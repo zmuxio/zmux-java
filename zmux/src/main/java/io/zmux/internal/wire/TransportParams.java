@@ -87,6 +87,11 @@ public final class TransportParams implements Cloneable {
     public long maxStreamsBidi;
     public long maxStreamsUni;
     public long maxDatagramFrameSize;
+    /**
+     * The peer sent the retired {@code zmux_datagram_flows} of an earlier datagram encoding (decoding only).
+     * It identifies the same family, but its datagrams cannot be interpreted, so neither end uses them.
+     */
+    public boolean legacyFlows;
     public long maxRecordSize = DEFAULT_MAX_RECORD_SIZE;
     public int role;
     public long roleNonce;
@@ -157,7 +162,12 @@ public final class TransportParams implements Cloneable {
             if (!values.advance()) throw WireException.param("truncated parameter block");
             long id = values.type();
             if (prohibited(id)) throw WireException.param("prohibited QUIC parameter");
-            if (id == ID_RETIRED_DATAGRAM_FLOWS) throw WireException.param("retired zmux_datagram_flows parameter");
+            if (id == ID_RETIRED_DATAGRAM_FLOWS) {
+                if (p.legacyFlows) throw WireException.param("duplicate parameter");
+                if (values.length() != 0) throw WireException.param("non-empty flag parameter");
+                p.legacyFlows = true;
+                continue;
+            }
             int bit = bitOf(id);
             if (bit == 0) {
                 if (unknown == null) unknown = new long[8];
@@ -175,6 +185,11 @@ public final class TransportParams implements Cloneable {
             for (int k = 1; k < unknownCount; k++) {
                 if (unknown[k] == unknown[k - 1]) throw WireException.param("duplicate parameter");
             }
+        }
+        if (p.legacyFlows) {
+            // The same family with a different datagram encoding: no datagram is sent to this peer.
+            p.present = (p.present | FAMILY) & ~DATAGRAM;
+            p.maxDatagramFrameSize = 0;
         }
         p.validate();
         return p;

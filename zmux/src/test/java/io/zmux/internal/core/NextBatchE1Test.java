@@ -27,11 +27,6 @@ class NextBatchE1Test {
         byte[] incompatible = local.toBytes();
         assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, assertThrows(WireException.class,
                 () -> TransportParams.decode(ByteBuffer.wrap(incompatible), 0, incompatible.length)).code());
-        ByteBuffer retired = ByteBuffer.allocate(16);
-        VarInt.put(retired, TransportParams.ID_RETIRED_DATAGRAM_FLOWS);
-        VarInt.put(retired, 0);
-        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, assertThrows(WireException.class,
-                () -> TransportParams.decode(retired, 0, retired.position())).code());
         assertFalse(TransportParams.decode(ByteBuffer.allocate(0), 0, 0).isZmux());
     }
 

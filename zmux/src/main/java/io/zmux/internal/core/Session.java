@@ -539,7 +539,7 @@ public final class Session {
         boolean goAway = both(l, p, TransportParams.GOAWAY);
         boolean preamble = both(l, p, TransportParams.PREAMBLE);
         boolean priority = both(l, p, TransportParams.PRIORITY);
-        boolean flows = both(l, p, TransportParams.FAMILY);
+        boolean flows = both(l, p, TransportParams.FAMILY) && !p.legacyFlows;
         boolean carrierDatagrams = flows && both(l, p, TransportParams.CARRIER_DATAGRAMS);
         boolean multipath = false, jsu = false, pskSelected = false;
         if (both(l, p, TransportParams.MULTIPATH)) {
@@ -566,6 +566,7 @@ public final class Session {
                 flows && p.has(TransportParams.DATAGRAM) && p.maxDatagramFrameSize > 0);
         tx.peerRecordLimit(p.maxRecordSize);
         dg.peer(p.has(TransportParams.DATAGRAM) ? p.maxDatagramFrameSize : 0, p.maxRecordSize, flows);
+        if (p.legacyFlows) dg.legacyPeer();
         conn.sendLimit(p.initialMaxData);
         streams.peerLimits(p.maxStreamsBidi, p.maxStreamsUni);
         if (multipath && (l.secretFlags & TransportParams.SECRET_EXPORTER) != 0) readExporter();

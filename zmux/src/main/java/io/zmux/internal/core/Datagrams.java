@@ -342,6 +342,8 @@ public final class Datagrams {
     private long peerMax;
     private long peerMaxRecord;
     private boolean sequenced;
+    /** The peer uses the retired datagram encoding: every DATAGRAM from it is dropped unparsed. */
+    private boolean legacyPeer;
     private long nextSequence;
     private final DatagramWindow receiveWindow;
     final DatagramFeedback feedback;
@@ -397,6 +399,11 @@ public final class Datagrams {
     /** Sets the session's view of the datagram pipe and its channel. */
     void channels(Channels c) {
         channels = c;
+    }
+
+    /** The peer uses the retired datagram encoding: its datagrams are dropped unparsed. */
+    void legacyPeer() {
+        legacyPeer = true;
     }
 
     /** The peer's parameters are known. */
@@ -1087,6 +1094,10 @@ public final class Datagrams {
      * resolves a stream flow.
      */
     void onFrame(Frame f, FlowLookup lookup, long pipe, boolean channel) throws WireException {
+        if (legacyPeer) {
+            dropReceived();
+            return;
+        }
         int pos = f.dataPos, end = f.dataPos + f.dataLen;
         if (!sequenced) {
             byte[] payload = new byte[end - pos];

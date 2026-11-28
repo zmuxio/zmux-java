@@ -442,9 +442,13 @@ public final class CapacityChange implements AutoCloseable {
                 boolean settled = true;
                 for (SessionCapacity.Member member : members) {
                     var current = snapshot.members().stream().filter(m -> m.id().equals(member.id())).findFirst().orElse(null);
-                    if (current != null && current.complete() && current.stable() == current.expected()) continue;
+                    // A confirmed member that was forgotten or holds a failed attachment never settles:
+                    // the batch ends now, not at its deadline, and the controller can recover.
+                    if (current == null || !session.core.pipeGroup(current.pipes().stream().mapToLong(PipeId::value).toArray()).alive())
+                        return rejected(Status.ATTEMPT_FAILED, snapshot);
+                    if (current.complete() && current.stable() == current.expected()) continue;
                     settled = false;
-                    if (current != null) for (var pipe : current.pipes()) session.core.observeStability(pipe.value());
+                    for (var pipe : current.pipes()) session.core.observeStability(pipe.value());
                 }
                 if (!settled) return new Result(Status.WAITING_STABILITY, snapshot, Set.of());
                 var cleanup = new Retirement(controllerOwner);

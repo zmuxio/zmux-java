@@ -15,6 +15,32 @@ import org.junit.jupiter.api.Timeout;
 
 @Timeout(60)
 class CapacityChangeTest {
+    /** A confirmed replacement whose attachment fails ends its batch at once instead of waiting for Settle. */
+    @Test void aReplacementThatLostItsAttachmentEndsTheBatch() throws Exception {
+        try (var loops = EventLoops.create(2);
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).stabilityHold(Duration.ofHours(1)).build())) {
+            var initial = fixture.client.capacity();
+            var base = initial.members().getFirst().id();
+            var spec = new MemberSpec("replacement", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())));
+            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofHours(1), List.of(spec), Set.of(base), 0);
+            try (var change = fixture.client.beginChange(request)) {
+                Attempt attempt = change.startMember(0, (setup, args) -> {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                    return new CarrierOpener.Opened(List.of(pair[0]));
+                });
+                var result = attempt.completion().get(30, TimeUnit.SECONDS);
+                assertEquals(Attempt.Disposition.CONFIRMED, result.disposition(), () -> String.valueOf(result.error()));
+                assertEquals(CapacityChange.Status.WAITING_STABILITY, change.commit().status());
+                var pipe = fixture.client.pipes().stream().filter(p -> p.id().equals(result.pipes().getFirst())).findFirst().orElseThrow();
+                pipe.abort();
+                SessionTestSupport.await(fixture.client, () -> SessionTestSupport.isInactive(pipe));
+                // The hold has an hour left: only the lost attachment ends the batch.
+                assertEquals(CapacityChange.Status.ATTEMPT_FAILED, change.commit().status());
+            }
+        }
+    }
+
     @Test void aSplitMemberConsumesTwoAttachmentsButSharesOnePhysicalConnection() throws Exception {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3))) {
             var initial = fixture.client.capacity();

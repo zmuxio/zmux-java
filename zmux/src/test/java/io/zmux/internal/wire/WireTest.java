@@ -4,6 +4,7 @@ package io.zmux.internal.wire;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -13,6 +14,32 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class WireTest {
+    /** A peer of the retired datagram encoding is the same family without datagrams: neither end uses them. */
+    @Test
+    void retiredDatagramFlowsIsTheFamilyWithoutDatagrams() throws WireException {
+        ByteBuffer b = ByteBuffer.allocate(32);
+        VarInt.put(b, TransportParams.ID_GOAWAY); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_RETIRED_DATAGRAM_FLOWS); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(b, 2); b.put((byte) 0x44).put((byte) 0xb0);
+        int len = b.position();
+        TransportParams p = TransportParams.decode(b, 0, len);
+        assertTrue(p.legacyFlows);
+        assertTrue(p.isZmux());
+        assertFalse(p.has(TransportParams.DATAGRAM));
+        assertEquals(0, p.maxDatagramFrameSize);
+
+        VarInt.put(b, TransportParams.ID_RETIRED_DATAGRAM_FLOWS); VarInt.put(b, 0);
+        int twice = b.position();
+        WireException dup = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, twice));
+        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, dup.code());
+
+        ByteBuffer v = ByteBuffer.allocate(8);
+        VarInt.put(v, TransportParams.ID_RETIRED_DATAGRAM_FLOWS); VarInt.put(v, 1); v.put((byte) 0);
+        int vl = v.position();
+        WireException nonEmpty = assertThrows(WireException.class, () -> TransportParams.decode(v, 0, vl));
+        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, nonEmpty.code());
+    }
+
     /** Many unknown parameters decode in near-linear time; a duplicate among them, at any distance, is still found. */
     @Test
     void manyUnknownParametersAreCheckedForDuplicatesWithoutAQuadraticScan() throws WireException {
