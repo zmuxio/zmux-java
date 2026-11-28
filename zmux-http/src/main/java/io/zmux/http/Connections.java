@@ -231,6 +231,11 @@ final class Connections {
                                     f.completeExceptionally(cause);
                                     ctx.close();
                                 }
+
+                                @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                                    f.completeExceptionally(cause);
+                                    ctx.close();
+                                }
                             });
                         } else if (priorKnowledge) {
                             h2(ch);

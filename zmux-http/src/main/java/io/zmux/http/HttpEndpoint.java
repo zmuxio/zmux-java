@@ -124,6 +124,9 @@ public final class HttpEndpoint implements AutoCloseable {
                             if (ApplicationProtocolNames.HTTP_2.equals(protocol)) http2(ctx.pipeline(), h);
                             else http1(ctx.pipeline(), h);
                         }
+
+                        // A peer may reset or abort before the protocol is selected; the connection ends there.
+                        @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) { ctx.close(); }
                     });
                 } else {
                     p.addLast(new PrefaceDetector(h));
