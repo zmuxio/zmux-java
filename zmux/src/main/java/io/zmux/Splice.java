@@ -1768,6 +1768,7 @@ final class Splice {
         }
 
         /** Disposes all reliable work, incorporating any progress reported by an interrupted write. */
+        @SuppressWarnings("resource") // dispose closes each group
         private void revokeQueuedCallbacks(ArrayDeque<HookWork> queue) {
             // The executing callback still owns its borrowed views. It disposes them on return.
             while (queue.size() > 1) {
@@ -1775,7 +1776,6 @@ final class Splice {
                 if (work.resolving() != null) work.resolving().cancel();
                 // A datagram still in its hooks at the end is dropped, as one still queued.
                 if (work.group().datagram()) countDrop(Drop.DROPPED_FLOW_CLOSED);
-                //noinspection resource dispose closes the group
                 dispose(work.group(), Disposition.DIRECTION_ENDED);
             }
         }
