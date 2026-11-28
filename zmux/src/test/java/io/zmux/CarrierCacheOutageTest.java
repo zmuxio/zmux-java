@@ -3,7 +3,6 @@ package io.zmux;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
-import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -18,9 +17,13 @@ class CarrierCacheOutageTest {
     private final CarrierCache cache = new CarrierCache(
             new CarrierCache.Config(Duration.ofHours(6), Duration.ofSeconds(60), Duration.ofSeconds(60),
                     Duration.ofMinutes(10), new Backoff(Duration.ofMinutes(1), Duration.ofHours(6), 0, 0), 16 << 20, 65536),
-            clock.domain(), new Random(0) {
-                @Override public double nextDouble() { return 1; }
-            });
+            clock.domain(), new FullDraw());
+
+    /** Every jitter and recovery draw takes the full nominal wait. */
+    private static final class FullDraw implements java.util.random.RandomGenerator {
+        @Override public long nextLong() { return 0; }
+        @Override public double nextDouble() { return 1; }
+    }
 
     CarrierCacheOutageTest() {
         for (var name : new String[] {"a", "b"}) cache.recoveryDemand(new CarrierCache.Key(name, KIND, ""), this, true);

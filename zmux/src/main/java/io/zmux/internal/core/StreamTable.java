@@ -348,7 +348,7 @@ public final class StreamTable {
     public Stream openStream(boolean bidi) throws CoreException {
         openCheck();
         int t = Stream.typeIndex(bidi);
-        if (port.established() && loc[t].reserved >= loc[t].limit) {
+        if (port.established() && !openRoom(t)) {
             markStreamsBlocked(t);
             throw CoreException.of(CoreException.Reason.STREAM_LIMIT);
         }
@@ -378,14 +378,20 @@ public final class StreamTable {
     /** Withdraws sig; when it was due to open, the next opener is woken instead. */
     public void cancelOpenWait(boolean bidi, Waiter sig) {
         int t = Stream.typeIndex(bidi);
-        if (openW[t].remove(sig) && loc[t].reserved < loc[t].limit && !openW[t].isEmpty()) openW[t].wakeFirst(outbox);
+        if (openW[t].remove(sig) && openRoom(t) && !openW[t].isEmpty()) openW[t].wakeFirst(outbox);
     }
 
     void wakeOpeners() {
         for (int t = 0; t < 2; t++) {
-            if (loc[t].reserved < loc[t].limit && !openW[t].isEmpty()) openW[t].wakeFirst(outbox);
+            if (openRoom(t) && !openW[t].isEmpty()) openW[t].wakeFirst(outbox);
         }
     }
+
+    /**
+     * Whether the peer's stream count admits one more reservation: the limit counts
+     * identifiers ever opened, so the allocated ones and the reserved ones are both below it.
+     */
+    private boolean openRoom(int t) { return loc[t].next + loc[t].reserved < loc[t].limit; }
 
     /** Wakes every open waiter (GOAWAY, shutdown). */
     void wakeOpenWaiters() {
@@ -438,7 +444,7 @@ public final class StreamTable {
         st.tab.id = candidateId(st);
         loc[t].next++;
         st.tab.idSet = true;
-        provisional.remove(st);
+        if (provisional.remove(st) && loc[t].reserved > 0) loc[t].reserved--;
         if (st.bidi) openLocalBidiRecv++;
         streams.put(st.tab.id, st);
         port.opened(st);
@@ -532,6 +538,12 @@ public final class StreamTable {
         if (st.snd.cancelled()) throw CoreException.stream(st.snd.errState());
         if (!port.established()) throw CoreException.of(CoreException.Reason.NOT_ESTABLISHED);
         if (port.features().preamble() && !preambleFits(st)) throw CoreException.preambleTooLarge(preambleLimit());
+        int t = Stream.typeIndex(st.bidi);
+        if (!idAvailable(t)) {
+            // Opened before the peer's limit was known: it waits for credit.
+            markStreamsBlocked(t);
+            throw CoreException.of(CoreException.Reason.STREAM_LIMIT);
+        }
         allocId(st);
         st.tab.pinned = true;
         sched.ensure(st);
@@ -550,7 +562,7 @@ public final class StreamTable {
         if (st.snd.errState() != null) throw CoreException.stream(st.snd.errState());
         if (port.error() != null) throw CoreException.session(port.error());
         if (!st.tab.idSet) {
-            if (port.established()) pinId(st);
+            if (port.established() && idAvailable(Stream.typeIndex(st.bidi))) pinId(st);
             else st.tab.openWant = true;
         }
         sched.ensure(st);
@@ -931,7 +943,6 @@ public final class StreamTable {
                 publishIncoming(t);
             });
         } else {
-            if (loc[t].reserved > 0) loc[t].reserved--;
             retireBacking(st, () -> {
                 conn.releaseStreams(1, st.bidi, true);
                 wakeOpeners();

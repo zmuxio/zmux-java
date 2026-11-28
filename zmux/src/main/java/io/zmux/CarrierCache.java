@@ -209,8 +209,6 @@ public final class CarrierCache {
 
         Outage(CarrierCache cache) { this.cache = cache; }
 
-        CarrierCache cache() { return cache; }
-
         /** The journal an attempt failure committed now belongs to, or null outside an outage. */
         Outage forAttempt() { return active && !finished ? this : null; }
 
@@ -273,7 +271,7 @@ public final class CarrierCache {
         /** This journal, or null once finished. Callers hold the cache monitor. */
         Outage live() { return finished ? null : this; }
 
-        Undo undo(Key key) { return keys.computeIfAbsent(key, ignored -> new Undo()); }
+        private Undo undo(Key key) { return keys.computeIfAbsent(key, ignored -> new Undo()); }
     }
 
     /** History weights are decayed to the anchor. Cooling and recovery restore only if still ours. */

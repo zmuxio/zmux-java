@@ -109,7 +109,7 @@
     <Class name="~io\.zmux\.internal\..*"/>
   </Match>
 
-  <!-- Public-API values that hold their argument by design: handles (sessions, pipes, carriers, a listener whose limits change at run time), throwables and
+  <!-- Public-API values that hold their argument by design: handles (sessions, pipes, carriers, a shared carrier cache, a listener whose limits change at run time), throwables and
        immutable collections are shared, not copied; the byte arrays of StreamDatagram are documented as not copied
        (the datagram path moves payloads without a copy). The seal Reply and Finish records belong to
        package-private classes. -->
@@ -119,6 +119,7 @@
       <Class name="io.zmux.Attempt$Result"/>
       <Class name="io.zmux.CarrierOpener$Opened"/>
       <Class name="io.zmux.SessionController$Opened"/>
+      <Class name="io.zmux.SessionController$Options"/>
       <Class name="~io\.zmux\.CandidateResult"/>
       <Class name="~io\.zmux\.DuplicateResult"/>
       <Class name="~io\.zmux\.PipeStats\$Failure"/>
