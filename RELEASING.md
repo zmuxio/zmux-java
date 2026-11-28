@@ -7,6 +7,7 @@ Published coordinates:
 
 - `io.github.zmuxio:zmux-parent`
 - `io.github.zmuxio:zmux`
+- `io.github.zmuxio:zmux-shaping`
 - `io.github.zmuxio:zmux-quic`
 - `io.github.zmuxio:zmux-http`
 - `io.github.zmuxio:zmux-http3`
