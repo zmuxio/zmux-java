@@ -12,7 +12,9 @@ import org.junit.jupiter.api.Test;
 class PendingDeadlineTest {
     @Test
     void aPassedSuspicionDeadlineStaysPendingUntilThePass() {
-        Session s = PipeTargetTest.session();
+        // No probe jitter: the bootstrap pipe's first keepalive wait is otherwise drawn from
+        // the whole interval and may come before the suspicion deadline.
+        Session s = PipeTargetTest.session(CoreConfig.builder().probeJitter(0));
         Pipe p = PipeTargetTest.appendOut(s, true, Attach.OUT_ACTIVE, Attach.IN_OPEN);
         Poke.set(p.mp().link, "unacked", true);
         Poke.set(p.mp().link, "oldestAt", 0L);
