@@ -946,6 +946,7 @@ final class Splice {
             if (decision != null) {
                 if (decision instanceof SpliceEnd.HookFailed(var cause)) measures.cause = cause.orElse(null);
                 dispose(group, Disposition.DIRECTION_ENDED);
+                //noinspection DeconstructionCanBeUsed record patterns compile to stores SpotBugs reports as dead
                 long code = decision instanceof SpliceEnd.HookReset reset ? reset.code() : TransportError.CANCELLED;
                 terminate(decision, code, false);
                 return;
@@ -1416,6 +1417,7 @@ final class Splice {
             return true;
         }
 
+        @SuppressWarnings("DeconstructionCanBeUsed") // record patterns compile to stores SpotBugs reports as dead
         private boolean admitReceivedDatagram(Object received) {
             SplicePayload input;
             long context, expiry;
@@ -1773,6 +1775,7 @@ final class Splice {
                 if (work.resolving() != null) work.resolving().cancel();
                 // A datagram still in its hooks at the end is dropped, as one still queued.
                 if (work.group().datagram()) countDrop(Drop.DROPPED_FLOW_CLOSED);
+                //noinspection resource dispose closes the group
                 dispose(work.group(), Disposition.DIRECTION_ENDED);
             }
         }

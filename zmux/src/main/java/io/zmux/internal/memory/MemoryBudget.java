@@ -160,7 +160,7 @@ public final class MemoryBudget implements SharedMemory {
         return room();
     }
 
-    @SuppressWarnings("NonAtomicVolatileUpdate") // roomFor and limit changes hold the budget monitor
+    @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"}) // roomFor and limit changes hold the budget monitor
     private void reclaimViews() {
         for (var account : viewCaches) {
             long spare = account.spareViews.getAndSet(ReceiveAccount.RECLAIMING_VIEWS);
@@ -435,7 +435,7 @@ public final class MemoryBudget implements SharedMemory {
             return Math.min(wanted, roomFor(unitBytes(wanted, unit)) / unit);
         }
 
-        @SuppressWarnings("NonAtomicVolatileUpdate") // callers hold the enclosing budget monitor
+        @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"}) // callers hold the enclosing budget monitor
         private boolean book(long previous) {
             used += charged() - previous;
             return updatePressure();

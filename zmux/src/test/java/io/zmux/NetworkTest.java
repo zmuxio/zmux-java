@@ -209,7 +209,7 @@ class NetworkTest {
      * reports. A leak check must wait for that end.
      */
     @Test
-    void anAbortedSessionKeepsItsReadBuffersUntilItsEnd() throws Exception {
+    void anAbortedSessionReleasesItsReadBuffersAtItsEnd() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
             try (var listener = Zmux.listen(any(), ListenerConfig.of(cfg)); var relay = new TcpRelay(listener.localAddress());
@@ -219,9 +219,10 @@ class NetworkTest {
                 var in = server.acceptStream();
                 // Pushed to the stream's lane without copying: the rest of the piece references a read buffer.
                 try (Chunk first = in.readChunk(1)) { assertEquals(1, first.remaining()); }
+                assertTrue(loops.outstandingBuffers() > 0, "the queued rest holds no read buffer");
                 relay.blackhole = true;
+                // The abort ends the session asynchronously; its end releases what the lane held.
                 server.abort(1, "gone");
-                assertTrue(loops.outstandingBuffers() > 0, "released before the session's end");
                 server.awaitClosed();
                 Leaks.none(loops, () -> io.zmux.internal.diag.Diagnostics.outstandingTrace(loops));
                 client.abort(0, "done");

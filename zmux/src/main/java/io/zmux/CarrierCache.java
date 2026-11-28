@@ -1186,6 +1186,7 @@ public final class CarrierCache {
     }
 
     private static long integer(SnapshotJson.Value v) {
+        //noinspection DeconstructionCanBeUsed record patterns compile to stores SpotBugs reports as dead
         if (v instanceof SnapshotJson.Int integer) return integer.value();
         throw invalid(SnapshotError.FORMAT, "expected integer");
     }
