@@ -27,7 +27,6 @@ import java.util.function.Supplier;
  * entry, and a pipe of no declared kind, takes {@code default}.
  */
 public final class Bundle {
-    public static final int SCHEMA = 2;
     private static final List<String> KINDS = List.of("default", "websocket", "streaming", "split", "exchange", "quic", "http3", "webtransport");
     private static final Map<String, Set<String>> HANDSHAKES = Map.of(
             "establish", Set.of("hello", "reply", "finish"),
@@ -172,8 +171,7 @@ public final class Bundle {
     public static Bundle parse(byte[] json, MachineOptions o) throws DefinitionException {
         o.limits().check(json.length);
         Map<String, Object> d = DefinitionJson.members(DefinitionJson.parse(new String(json, StandardCharsets.UTF_8)),
-                Set.of("schema", "tables", "kinds"), "bundle");
-        if (!Long.valueOf(SCHEMA).equals(d.get("schema"))) throw err(SCHEMA_VERSION, "expected shaping schema " + SCHEMA);
+                Set.of("tables", "kinds"), "bundle");
         Map<String, Object> tables = DefinitionJson.tableSources(d.get("tables"));
         if (!(d.get("kinds") instanceof Map<?, ?> raw)) throw err(TYPE, "kinds");
         if (raw.get("default") == null) throw err(NO_DEFAULT, "kinds.default");

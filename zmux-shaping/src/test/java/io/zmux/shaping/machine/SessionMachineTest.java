@@ -30,14 +30,14 @@ class SessionMachineTest {
         assertTrue(e.isWakeSet() && e.isWakeNone());
     }
 
-    @Test void budgetsRejectOldSchemaAndUnsafeSampleCombinations() {
+    @Test void budgetsRejectAVersionMemberAndUnsafeSampleCombinations() {
         var options = MachineOptions.defaults();
         var legacy = "{\"schema\":1,\"kinds\":{\"default\":[{}]}}";
-        assertEquals(DefinitionException.Category.SCHEMA_VERSION,
+        assertEquals(DefinitionException.Category.UNKNOWN_MEMBER,
                 assertThrows(DefinitionException.class,
                         () -> Bundle.parse(legacy.getBytes(java.nio.charset.StandardCharsets.UTF_8), options)).category());
         String bundle = """
-                {"schema":2,"kinds":{"default":[{"budget":{"wire":{
+                {"kinds":{"default":[{"budget":{"wire":{
                   "ceiling":{"t":[[1,5,20]],"scope":"session"},
                   "initial":{"t":[[1,1,10]],"scope":"session"}
                 }}}]}}

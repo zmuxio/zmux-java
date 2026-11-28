@@ -17,7 +17,7 @@ class ReaderBoundsTest {
     }
 
     private static byte[] bundle(String... machines) {
-        return ("{\"schema\":2,\"kinds\":{\"default\":[{\"machines\":[" + String.join(",", machines) + "]}]}}").getBytes(StandardCharsets.UTF_8);
+        return ("{\"kinds\":{\"default\":[{\"machines\":[" + String.join(",", machines) + "]}]}}").getBytes(StandardCharsets.UTF_8);
     }
 
     private static DefinitionException.Category failed(byte[] b, MachineOptions o) {
@@ -53,7 +53,7 @@ class ReaderBoundsTest {
         String each = "{\"t\":\"a\"}";
         String candidate = "{\"handshakes\":{\"join\":{\"hello\":{\"pad\":" + each + "}}},"
                 + "\"pool\":{\"count\":1,\"retire\":[{\"metric\":\"age\",\"above\":" + each + "}]}}";
-        Bundle b = Bundle.parse(("{\"schema\":2,\"tables\":{\"a\":[[1,1,1000]]},\"kinds\":{\"default\":[" + candidate + "]}}").getBytes(StandardCharsets.UTF_8), o);
+        Bundle b = Bundle.parse(("{\"tables\":{\"a\":[[1,1,1000]]},\"kinds\":{\"default\":[" + candidate + "]}}").getBytes(StandardCharsets.UTF_8), o);
         var k = b.kind("default");
         assertNotNull(k.pool);
         var view = java.util.List.of(new MachinePoolPolicy.Metrics(1, 5, 0, 1, 0, 0));
@@ -110,7 +110,7 @@ class ReaderBoundsTest {
 
     @Test void maxBytesCountsTheTables() throws Exception {
         String pad = " ".repeat(500);
-        byte[] b = ("{\"schema\":2,\"tables\":{\"a\":[[1,1,1]" + pad + "]},\"kinds\":{\"default\":[{}]}}").getBytes(StandardCharsets.UTF_8);
+        byte[] b = ("{\"tables\":{\"a\":[[1,1,1]" + pad + "]},\"kinds\":{\"default\":[{}]}}").getBytes(StandardCharsets.UTF_8);
         assertEquals(DefinitionException.Category.LIMIT, failed(b, MachineOptions.defaults().withLimits(SizeLimits.NONE.withMaxBytes(100))));
         Bundle.parse(b, MachineOptions.defaults().withLimits(SizeLimits.NONE.withMaxBytes(b.length)));
     }
