@@ -935,6 +935,7 @@ final class Splice {
             if (cancelled.get() || writeFault.get() != null || readFault.get() != null
                     || (group.datagram() ? dgClosed : endStage != End.OPEN)
                     || group.sourceEnd > source.in.reliableCut()) {
+                if (group.datagram()) countDrop(Drop.DROPPED_FLOW_CLOSED);
                 dispose(group, Disposition.DIRECTION_ENDED);
                 return;
             }
@@ -1770,6 +1771,8 @@ final class Splice {
             while (queue.size() > 1) {
                 var work = queue.removeLast();
                 if (work.resolving() != null) work.resolving().cancel();
+                // A datagram still in its hooks at the end is dropped, as one still queued.
+                if (work.group().datagram()) countDrop(Drop.DROPPED_FLOW_CLOSED);
                 dispose(work.group(), Disposition.DIRECTION_ENDED);
             }
         }
