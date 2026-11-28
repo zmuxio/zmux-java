@@ -166,14 +166,14 @@ final class BootstrapRace implements AutoCloseable {
                             }
                             long retry = controller.retryDelay(candidate);
                             if (retry != 0) {
-                                var block = controller.admission(candidate, false);
+                                var block = controller.admission(candidate, false, Time.NEVER);
                                 if (block != null) owner.suppressDue(new SessionController.BlockedStart(candidate, block, Time.add(now, retry)));
                                 wait = Math.min(wait, Time.add(now, retry));
                                 continue;
                             }
                             eligible = true;
                             var admitted = owner.acquire(candidate, false, BOOTSTRAP.size(), true,
-                                    () -> controller.initialDialAfter().getOrDefault(candidate.id(), 0L));
+                                    () -> controller.initialDialAfter().getOrDefault(candidate.id(), 0L), Time.NEVER);
                             // Opening owns the lease until the winner is transferred or an attempt is discarded.
                             //noinspection resource
                             var lease = admitted.lease();

@@ -68,7 +68,7 @@ class ControllerLifecycleTest {
             var old = controller.new Owner();
             var next = controller.new Owner();
             old.recoveryDemand(Set.of(a, b));
-            try (var permit = cache.acquire(KEY, KIND, "", true, () -> 0).attempt()) {
+            try (var permit = cache.acquire(KEY, KIND, "", true, () -> 0, Long.MAX_VALUE).attempt()) {
                 assertTrue(permit.start());
                 old.recoveryDemand(Set.of(b));
                 next.recoveryDemand(Set.of(a));
@@ -92,9 +92,9 @@ class ControllerLifecycleTest {
         var owner = new Object();
         cache.recoveryDemand(key, owner, true);
         cache.report(KEY, KIND, "", CarrierCache.Outcome.FAILED);
-        assertNull(cache.acquire(KEY, KIND, "", false, () -> 0).attempt());
+        assertNull(cache.acquire(KEY, KIND, "", false, () -> 0, Long.MAX_VALUE).attempt());
         for (int seconds : new int[]{1, 2, 4, 8, 16, 32, 60, 60}) {
-            try (var permit = cache.acquire(KEY, KIND, "", true, () -> 0).attempt()) {
+            try (var permit = cache.acquire(KEY, KIND, "", true, () -> 0, Long.MAX_VALUE).attempt()) {
                 assertTrue(permit.start());
                 permit.terminal(false, true, clock.nanoTime()).join();
             }
@@ -136,13 +136,13 @@ class ControllerLifecycleTest {
             assertNotNull(admitted.change());
             try (var change = admitted.change(); var lease = change.controllerLease()) {
                 assertNotNull(lease);
-                assertNull(secondOwner.acquire(candidate, true, member.attachments().size(), false, () -> 0).lease());
+                assertNull(secondOwner.acquire(candidate, true, member.attachments().size(), false, () -> 0, Long.MAX_VALUE).lease());
                 change.cancel();
                 change.done().get(5, TimeUnit.SECONDS);
                 assertFalse(lease.started());
                 assertFalse(invoked.isDone());
             }
-            try (var lease = secondOwner.acquire(candidate, true, member.attachments().size(), false, () -> 0).lease()) {
+            try (var lease = secondOwner.acquire(candidate, true, member.attachments().size(), false, () -> 0, Long.MAX_VALUE).lease()) {
                 assertNotNull(lease);
                 assertTrue(lease.start());
             }
@@ -155,21 +155,21 @@ class ControllerLifecycleTest {
         cache.report(KEY, KIND, "", CarrierCache.Outcome.FAILED);
         clock.advance(Duration.ofSeconds(5));
         var after = new java.util.concurrent.atomic.AtomicLong();
-        try (var reserved = cache.acquire(KEY, KIND, "", true, after::get).attempt()) {
+        try (var reserved = cache.acquire(KEY, KIND, "", true, after::get, Long.MAX_VALUE).attempt()) {
             assertNotNull(reserved);
             after.set(Duration.ofSeconds(70).toNanos());
             assertFalse(reserved.start());
             assertEquals(after.get(), reserved.blockedUntil());
         }
         // A different candidate may share the cache key and keep its own schedule.
-        try (var independent = cache.acquire(KEY, KIND, "", true, () -> 0).attempt()) {
+        try (var independent = cache.acquire(KEY, KIND, "", true, () -> 0, Long.MAX_VALUE).attempt()) {
             assertNotNull(independent);
         }
         clock.advance(Duration.ofSeconds(65).minusNanos(1));
-        assertNull(cache.acquire(KEY, KIND, "", true, after::get).attempt());
+        assertNull(cache.acquire(KEY, KIND, "", true, after::get, Long.MAX_VALUE).attempt());
         clock.advance(Duration.ofNanos(1));
         for (int i = 0; i < 2; i++) {
-            try (var ordinary = cache.acquire(KEY, KIND, "", true, after::get).attempt()) {
+            try (var ordinary = cache.acquire(KEY, KIND, "", true, after::get, Long.MAX_VALUE).attempt()) {
                 assertNotNull(ordinary);
                 assertTrue(ordinary.start());
             }
@@ -188,7 +188,7 @@ class ControllerLifecycleTest {
         var options = new SessionController.Options("cache-listener-removal", List.of(candidate),
                 SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(1), cache, null, java.util.Map.of());
         var controller = new SessionController(options);
-        try (var lease = controller.new Owner().acquire(candidate, false, candidate.attachments().size(), false, () -> 0).lease()) {
+        try (var lease = controller.new Owner().acquire(candidate, false, candidate.attachments().size(), false, () -> 0, Long.MAX_VALUE).lease()) {
             assertNotNull(lease);
             assertTrue(lease.start());
             controller.close();

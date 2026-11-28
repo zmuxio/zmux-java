@@ -93,7 +93,7 @@ public final class CarrierCache {
     public enum CooldownReason { ATTEMPT, REJECTED, SHORT_DROP, LATE_DROP }
 
     /** An ordered local cooldown commit. Timestamps are readings of the cache's clock domain. */
-    public sealed interface CooldownEvent permits CooldownStarted, CooldownReset {
+    public sealed interface CooldownEvent permits CooldownStarted, CooldownReset, CooldownRetracted {
         Key key();
     }
 
@@ -103,6 +103,13 @@ public final class CarrierCache {
 
     /** Continuous health cleared the sequence. A zero episode indicates imported cooldown state. */
     public record CooldownReset(Key key, long episode, long resetAt) implements CooldownEvent {}
+
+    /**
+     * A provisional cooldown round was withdrawn: when its session's outage began (an onset drop) or when the
+     * session reconnected. The level and retry time are the restored state; the retry time is null when no wait
+     * remains.
+     */
+    public record CooldownRetracted(Key key, long episode, long level, Long retryAt, long retractedAt) implements CooldownEvent {}
 
     /** Process-local counters and current local cooldown, excluding hard restrictions. */
     public record RetryMetrics(long attemptedStarts, long faults, Duration recoveryNominal, Duration recoverySampled, Long recoveryRetryAt,
@@ -171,6 +178,182 @@ public final class CarrierCache {
         private long nominal, level, episode;
         private long until, peerUntil;
         private final ArrayList<Anchor> shortDrops = new ArrayList<>(3);
+
+        Cooling copy() {
+            var c = new Cooling();
+            c.anchor = anchor;
+            c.nominal = nominal;
+            c.level = level;
+            c.episode = episode;
+            c.until = until;
+            c.peerUntil = peerUntil;
+            c.shortDrops.addAll(shortDrops);
+            return c;
+        }
+    }
+
+    /**
+     * One session's failures committed while it had no usable pipe, and the member drops that led into that
+     * state. History and the recovery cadence take them at once; ordinary cooldown never rises during the outage:
+     * the onset drops' rounds are withdrawn when it begins and later rounds are deferred. {@link #connected}
+     * retracts everything during an outage; {@link #finish} commits the deferred rounds. Only the session owner
+     * calls the instance methods.
+     */
+    static final class Outage {
+        private final CarrierCache cache;
+        // Guarded by the cache monitor.
+        private final java.util.LinkedHashMap<Key, Undo> keys = new java.util.LinkedHashMap<>();
+        // Written under the cache monitor; a finished journal never becomes active again, so a failure
+        // observed after the binding ended is committed as an ordinary fault.
+        private volatile boolean active, finished;
+
+        Outage(CarrierCache cache) { this.cache = cache; }
+
+        CarrierCache cache() { return cache; }
+
+        /** The journal an attempt failure committed now belongs to, or null outside an outage. */
+        Outage forAttempt() { return active && !finished ? this : null; }
+
+        /** Records the session's coverage. A pipe that carries again ends an outage as a success. */
+        void observe(boolean connected) {
+            if (connected) {
+                if (active) connected();
+                return;
+            }
+            boolean began = false;
+            synchronized (cache) {
+                if (!finished && !active) {
+                    active = began = true;
+                    cache.suspend(this);
+                }
+            }
+            if (began) cache.signalChange();
+        }
+
+        /** Ends the journal without a success: each key's deferred round is committed as one ordinary fault. */
+        void finish() {
+            boolean commit;
+            synchronized (cache) {
+                commit = active;
+                active = false;
+                finished = true;
+                if (commit) cache.commitDeferred(this);
+                keys.clear();
+            }
+            if (commit) cache.signalChange();
+        }
+
+        /** A confirmed attempt or a member gain: retract during an outage, otherwise settle earlier drops. */
+        void connected() {
+            boolean retract;
+            synchronized (cache) {
+                retract = active;
+                active = false;
+                if (retract) cache.retract(this);
+                keys.clear();
+            }
+            if (retract) cache.signalChange();
+        }
+
+        /** Carries the journal to a successor binding on the same cache. */
+        void adopt(Outage previous) {
+            if (previous.cache != cache) {
+                previous.finish();
+                return;
+            }
+            synchronized (cache) {
+                keys.putAll(previous.keys);
+                previous.keys.clear();
+                active = previous.active;
+                previous.active = false;
+                previous.finished = true;
+            }
+        }
+
+        /** This journal, or null once finished. Callers hold the cache monitor. */
+        Outage live() { return finished ? null : this; }
+
+        Undo undo(Key key) { return keys.computeIfAbsent(key, ignored -> new Undo()); }
+    }
+
+    /** History weights are decayed to the anchor. Cooling and recovery restore only if still ours. */
+    private static final class Undo {
+        long anchor = Time.NEVER, attempts;
+        double failure, shortDrop, lateDrop;
+        Cooling cooling;
+        long episode;
+        boolean recovered;
+        final ArrayList<Outcome> rounds = new ArrayList<>(), deferred = new ArrayList<>(1);
+
+        /** Keeps one deferred round per key, the most severe: a rejection wins over other faults. */
+        void defer(Outcome outcome) {
+            if (deferred.isEmpty()) deferred.add(outcome);
+            else if (outcome == Outcome.REJECTED) deferred.set(0, outcome);
+        }
+        long recoveryNominal, recoverySampled, recoveryAt, lastNominal, lastSampled, lastAt = Time.NEVER;
+    }
+
+    private void retract(Outage outage) {
+        long nano = clock.getAsLong();
+        Anchor now = new Anchor(now(), nano, 0);
+        for (var row : outage.keys.entrySet()) {
+            Key key = row.getKey();
+            Undo u = row.getValue();
+            Entry e = entries.get(key);
+            if (e == null) continue;
+            if (u.anchor != Time.NEVER) {
+                double factor = decay(Math.max(0, nano - u.anchor));
+                e.history.advance(now, decay(e.history.anchor.age(nano)));
+                subtract(e.history, Metric.FAILURE, u.failure * factor);
+                subtract(e.history, Metric.SHORT, u.shortDrop * factor);
+                subtract(e.history, Metric.LATE, u.lateDrop * factor);
+                e.history.attempts -= Math.min(e.history.attempts, u.attempts);
+            }
+            if (u.cooling != null && u.episode != 0 && e.cooling.episode == u.episode) restore(key, e, u, nano);
+            // Restore only while the key still holds exactly the sequence this journal produced.
+            if (u.recovered && e.recoveryDraw == null && e.recoveryNominal == u.lastNominal
+                    && e.recoverySampled == u.lastSampled && e.recoveryAt == u.lastAt) {
+                e.recoveryNominal = u.recoveryNominal;
+                e.recoverySampled = u.recoverySampled;
+                e.recoveryAt = u.recoveryAt;
+            }
+        }
+    }
+
+    private void restore(Key key, Entry e, Undo u, long nano) {
+        var restored = u.cooling;
+        restored.peerUntil = e.cooling.peerUntil;
+        e.cooling = restored;
+        armHealth(key, e);
+        publish(new CooldownRetracted(key, u.episode, restored.level, restored.until > nano ? restored.until : null, nano));
+    }
+
+    /** The outage began: withdraw the rounds that its onset drops committed, deferring them. */
+    private void suspend(Outage outage) {
+        long nano = clock.getAsLong();
+        for (var row : outage.keys.entrySet()) {
+            Undo u = row.getValue();
+            Entry e = entries.get(row.getKey());
+            if (u.cooling != null && u.episode != 0 && e != null && e.cooling.episode == u.episode) {
+                restore(row.getKey(), e, u, nano);
+                for (var outcome : u.rounds) u.defer(outcome);
+            }
+            u.cooling = null;
+            u.rounds.clear();
+        }
+    }
+
+    private void commitDeferred(Outage outage) {
+        Anchor now = new Anchor(now(), clock.getAsLong(), 0);
+        for (var row : outage.keys.entrySet()) {
+            Entry e = entries.get(row.getKey());
+            if (e == null) continue;
+            for (var outcome : row.getValue().deferred) cool(row.getKey(), e, now, outcome, null, null);
+        }
+    }
+
+    private static void subtract(History history, Metric metric, double value) {
+        history.values.put(metric, Math.max(0, history.get(metric) - value));
     }
 
     private record Performance(Anchor anchor, double value, long validity, MeasurementSource source) {
@@ -195,6 +378,16 @@ public final class CarrierCache {
         private final java.util.Set<Object> recoveryOwners = new java.util.HashSet<>();
         private long recoveryNominal, recoverySampled, recoveryAt;
         private Object recoveryDraw;
+
+        /**
+         * The recovery gate for a session whose latest useful start is {@code cutoff}. The cap applies only to a
+         * wait drawn before the cutoff, so the session gets one start at the cutoff and later failures keep the
+         * cadence.
+         */
+        long recoveryGate(long cutoff) {
+            long drawn = Time.sub(recoveryAt, recoverySampled);
+            return cutoff < recoveryAt && drawn < cutoff ? cutoff : recoveryAt;
+        }
 
         private void resetRecovery() {
             recoveryNominal = recoverySampled = recoveryAt = 0;
@@ -224,13 +417,15 @@ public final class CarrierCache {
         private final Key candidate;
         private final boolean recovery;
         private final LongSupplier dialAfter;
+        private final long cutoff;
         private boolean started, closed;
         private long blockedUntil;
 
-        private Attempt(Key candidate, boolean recovery, LongSupplier dialAfter) {
+        private Attempt(Key candidate, boolean recovery, LongSupplier dialAfter, long cutoff) {
             this.candidate = candidate;
             this.recovery = recovery;
             this.dialAfter = dialAfter;
+            this.cutoff = cutoff;
         }
 
         boolean start() { return startReason() == null; }
@@ -247,7 +442,7 @@ public final class CarrierCache {
                     return Suppression.DIAL_AFTER;
                 }
                 if (now < cooling.peerUntil) return Suppression.RETRY_AFTER;
-                if (recovery && now < entry.recoveryAt) return Suppression.RECOVERY_WAIT;
+                if (recovery && now < entry.recoveryGate(cutoff)) return Suppression.RECOVERY_WAIT;
                 if (!recovery && now < cooling.until) return Suppression.COOLING;
                 entry.attemptedStarts = increment(entry.attemptedStarts);
                 started = true;
@@ -265,22 +460,29 @@ public final class CarrierCache {
             }
         }
 
-        void report(Outcome outcome, long at, boolean cooldown) {
+        void report(Outcome outcome, long at, boolean cooldown) { report(outcome, at, cooldown, null); }
+
+        void report(Outcome outcome, long at, boolean cooldown, Outage outage) {
             update(candidate, outcome, new Observation(domain.wallTime(at), Duration.ZERO, Duration.ZERO, 0),
-                    null, cooldown && outcome == Outcome.FAILED, true);
+                    null, cooldown && outcome == Outcome.FAILED, true, outage);
         }
 
-        void cooldownOnly(long at) {
+        void cooldownOnly(long at, Outage outage) {
             synchronized (CarrierCache.this) {
                 var anchor = new Anchor(domain.wallTime(at), at, 0);
-                cool(candidate, entries.get(candidate), anchor, Outcome.FAILED, null);
+                cool(candidate, entries.get(candidate), anchor, Outcome.FAILED, null, outage);
             }
             signalChange();
         }
 
         CompletableFuture<Void> terminal(boolean confirmed, boolean candidateFailure, long at) {
+            return terminal(confirmed, candidateFailure, at, null);
+        }
+
+        CompletableFuture<Void> terminal(boolean confirmed, boolean candidateFailure, long at, Outage outage) {
             Object draw = new Object();
             long nominal;
+            Undo undo = null;
             synchronized (CarrierCache.this) {
                 if (!started || closed) return CompletableFuture.completedFuture(null);
                 Entry entry = entries.get(candidate);
@@ -289,10 +491,22 @@ public final class CarrierCache {
                     return CompletableFuture.completedFuture(null);
                 }
                 nominal = Math.clamp(entry.recoveryNominal * 2, Time.SECOND, 60 * Time.SECOND);
+                if (outage != null && outage.live() != null) {
+                    var u = outage.undo(candidate);
+                    if (!u.recovered) {
+                        u.recovered = true;
+                        u.recoveryNominal = entry.recoveryNominal;
+                        u.recoverySampled = entry.recoverySampled;
+                        u.recoveryAt = entry.recoveryAt;
+                    }
+                    u.lastNominal = nominal;
+                    undo = u;
+                }
                 entry.recoveryNominal = nominal;
                 entry.recoveryDraw = draw;
             }
             var settled = new CompletableFuture<Void>();
+            Undo journaled = undo;
             sampler.execute(() -> {
                 long sampled = sample(nominal, 1, 0);
                 synchronized (CarrierCache.this) {
@@ -301,6 +515,10 @@ public final class CarrierCache {
                         entry.recoverySampled = sampled;
                         entry.recoveryAt = Time.add(at, sampled);
                         entry.recoveryDraw = null;
+                        if (journaled != null) {
+                            journaled.lastSampled = sampled;
+                            journaled.lastAt = entry.recoveryAt;
+                        }
                     }
                 }
                 settled.complete(null);
@@ -328,27 +546,33 @@ public final class CarrierCache {
 
     record Reservation(Attempt attempt, Suppression blocked) {}
 
-    synchronized Reservation acquire(String key, CarrierKind kind, String variant, boolean recovery, LongSupplier dialAfter) {
+    /** {@code cutoff} is the session's latest useful recovery start; it caps the shared cadence wait. */
+    synchronized Reservation acquire(String key, CarrierKind kind, String variant, boolean recovery, LongSupplier dialAfter,
+                                     long cutoff) {
         Key candidate = key(key, kind, variant);
         var entry = entries.computeIfAbsent(candidate, ignored -> new Entry());
         long now = clock.getAsLong();
-        var blocked = now < dialAfter.getAsLong() ? Suppression.DIAL_AFTER : admission(candidate, entry, now, recovery);
+        var blocked = now < dialAfter.getAsLong() ? Suppression.DIAL_AFTER : admission(candidate, entry, now, recovery, cutoff);
         if (blocked != null) return new Reservation(null, blocked);
         inFlight.add(candidate);
-        return new Reservation(new Attempt(candidate, recovery, dialAfter), null);
+        return new Reservation(new Attempt(candidate, recovery, dialAfter, cutoff), null);
     }
 
-    private Suppression admission(Key key, Entry entry, long now, boolean recovery) {
+    private Suppression admission(Key key, Entry entry, long now, boolean recovery, long cutoff) {
         if (inFlight.contains(key)) return Suppression.ALREADY_IN_FLIGHT;
         if (entry == null) return null;
         if (now < entry.cooling.peerUntil) return Suppression.RETRY_AFTER;
-        if (recovery) return now < entry.recoveryAt ? Suppression.RECOVERY_WAIT : null;
+        if (recovery) return now < entry.recoveryGate(cutoff) ? Suppression.RECOVERY_WAIT : null;
         return now < entry.cooling.until ? Suppression.COOLING : null;
     }
 
     synchronized Suppression admission(String key, CarrierKind kind, String variant, boolean recovery) {
+        return admission(key, kind, variant, recovery, Time.NEVER);
+    }
+
+    synchronized Suppression admission(String key, CarrierKind kind, String variant, boolean recovery, long cutoff) {
         Key id = key(key, kind, variant);
-        return admission(id, entries.get(id), clock.getAsLong(), recovery);
+        return admission(id, entries.get(id), clock.getAsLong(), recovery, cutoff);
     }
 
     synchronized boolean recoveryDue(Key key) {
@@ -388,9 +612,10 @@ public final class CarrierCache {
         });
     }
 
-    synchronized long recoveryDelay(String key, CarrierKind kind, String variant) {
+    synchronized long recoveryDelay(String key, CarrierKind kind, String variant, long cutoff) {
         Entry entry = entries.get(key(key, kind, variant));
-        return entry == null ? 0 : Math.max(0, Time.sub(Math.max(entry.recoveryAt, entry.cooling.peerUntil), clock.getAsLong()));
+        return entry == null ? 0 : Math.max(0, Time.sub(Math.max(entry.recoveryGate(cutoff), entry.cooling.peerUntil),
+                clock.getAsLong()));
     }
 
     synchronized void recoveryDemand(Key key, Object owner, boolean wanted) {
@@ -527,11 +752,11 @@ public final class CarrierCache {
     }
 
     void reportFault(String key, CarrierKind kind, String variant, Outcome outcome, Instant at,
-                     io.zmux.carrier.CarrierFaultException.Episode episode) {
+                     io.zmux.carrier.CarrierFaultException.Episode episode, Outage outage) {
         synchronized (this) {
             Key id = key(key, kind, variant);
             boolean sample = episode == null || physicalFaults.computeIfAbsent(episode, ignored -> new java.util.HashSet<>()).add(id);
-            commit(id, outcome, new Observation(at, Duration.ZERO, Duration.ZERO, 0), null, sample, null);
+            commit(id, outcome, new Observation(at, Duration.ZERO, Duration.ZERO, 0), null, sample, null, outage);
         }
         signalChange();
     }
@@ -545,11 +770,11 @@ public final class CarrierCache {
     }
 
     private void update(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown) {
-        update(key, outcome, observation, redirect, startCooldown, false);
+        update(key, outcome, observation, redirect, startCooldown, false, null);
     }
 
     private void update(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown,
-                        boolean ownerCommit) {
+                        boolean ownerCommit, Outage outage) {
         boolean needsDraw = startCooldown && switch (outcome) {
             case FAILED, REJECTED, SHORT_DROP, LATE_DROP -> true;
             default -> false;
@@ -564,7 +789,7 @@ public final class CarrierCache {
                 draw = sampled.join();
             }
         }
-        synchronized (this) { commit(key, outcome, observation, redirect, startCooldown, draw); }
+        synchronized (this) { commit(key, outcome, observation, redirect, startCooldown, draw, outage); }
         signalChange();
     }
 
@@ -581,7 +806,8 @@ public final class CarrierCache {
         return RetryTiming.sample(nominal, down, up, fraction());
     }
 
-    private void commit(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown, Double draw) {
+    private void commit(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown, Double draw,
+                        Outage outage) {
         Instant wall = now();
         long nano = clock.getAsLong();
         Instant at = observation.at == null ? wall : observation.at;
@@ -594,6 +820,8 @@ public final class CarrierCache {
             case PERFORMANCE, RECOVERED -> { }
         }
         double w = decay(observationAge);
+        if (outage != null) outage = outage.live();
+        if (outage != null) journal(outage.undo(key), outcome, w, nano);
         switch (outcome) {
             case USABLE -> {
                 if (e.history.attempts < Long.MAX_VALUE) e.history.attempts++;
@@ -603,13 +831,13 @@ public final class CarrierCache {
             case FAILED, REJECTED -> {
                 if (e.history.attempts < Long.MAX_VALUE) e.history.attempts++;
                 e.history.add(Metric.FAILURE, w);
-                if (startCooldown) cool(key, e, new Anchor(at, Time.sub(nano, observationAge), 0), outcome, draw);
+                if (startCooldown) cool(key, e, new Anchor(at, Time.sub(nano, observationAge), 0), outcome, draw, outage);
                 e.url = "";
             }
             case SURVIVED -> e.history.add(Metric.SURVIVED, w);
             case SHORT_DROP, LATE_DROP -> {
                 e.history.add(outcome == Outcome.SHORT_DROP ? Metric.SHORT : Metric.LATE, w);
-                if (startCooldown) cool(key, e, new Anchor(at, Time.sub(nano, observationAge), 0), outcome, draw);
+                if (startCooldown) cool(key, e, new Anchor(at, Time.sub(nano, observationAge), 0), outcome, draw, outage);
             }
             case LIFETIME -> {
                 double decayRate = Math.log(2) / seconds(config.halfLife());
@@ -660,6 +888,47 @@ public final class CarrierCache {
         });
     }
 
+    /**
+     * Clears the key's ordinary cooldown (level, backoff, retry time and short-drop marks) and its recovery cadence
+     * at once, as a health reset does. Scoring history, the peer retry deadline and an in-flight attempt are kept.
+     * Hosts call it when the network changes.
+     *
+     * @return whether any state was cleared
+     */
+    public boolean resetCooldown(String key, CarrierKind kind, String variant) {
+        boolean cleared;
+        synchronized (this) {
+            Key id = key(key, kind, variant);
+            Entry entry = entries.get(id);
+            cleared = entry != null && clearCooldown(id, entry);
+        }
+        if (cleared) signalChange();
+        return cleared;
+    }
+
+    /** Applies {@link #resetCooldown} to every key and returns how many had state to clear. */
+    public int resetCooldowns() {
+        int cleared = 0;
+        synchronized (this) {
+            for (var row : entries.entrySet()) if (clearCooldown(row.getKey(), row.getValue())) cleared++;
+        }
+        if (cleared != 0) signalChange();
+        return cleared;
+    }
+
+    private boolean clearCooldown(Key key, Entry entry) {
+        boolean cleared = false;
+        if (entry.cooling.level != 0 || entry.cooling.nominal != 0) {
+            resetCooldown(key, entry, new Anchor(now(), clock.getAsLong(), 0));
+            cleared = true;
+        }
+        if (entry.recoveryNominal != 0 || entry.recoveryAt != 0 || entry.recoveryDraw != null) {
+            entry.resetRecovery();
+            cleared = true;
+        }
+        return cleared;
+    }
+
     private void resetCooldown(Key key, Entry entry, Anchor now) {
         var previous = entry.cooling;
         entry.cooling = new Cooling();
@@ -669,7 +938,36 @@ public final class CarrierCache {
         if (previous.level != 0 || previous.nominal != 0) publish(new CooldownReset(key, previous.episode, now.nano));
     }
 
-    private void cool(Key key, Entry entry, Anchor now, Outcome outcome, Double draw) {
+    private void journal(Undo u, Outcome outcome, double weight, long nano) {
+        if (u.anchor != Time.NEVER) {
+            double factor = decay(Math.max(0, nano - u.anchor));
+            u.failure *= factor;
+            u.shortDrop *= factor;
+            u.lateDrop *= factor;
+        }
+        u.anchor = nano;
+        switch (outcome) {
+            case FAILED, REJECTED -> {
+                u.failure += weight;
+                u.attempts = increment(u.attempts);
+            }
+            case SHORT_DROP -> u.shortDrop += weight;
+            case LATE_DROP -> u.lateDrop += weight;
+            default -> { }
+        }
+    }
+
+    private void cool(Key key, Entry entry, Anchor now, Outcome outcome, Double draw, Outage outage) {
+        if (outage != null) outage = outage.live();
+        Undo undo = outage == null ? null : outage.undo(key);
+        if (undo != null && outage.active) {
+            undo.defer(outcome);
+            return;
+        }
+        if (undo != null) {
+            if (undo.cooling == null) undo.cooling = entry.cooling.copy();
+            undo.rounds.add(outcome);
+        }
         var c = entry.cooling;
         Backoff backoff = config.backoff();
         long max = backoff.max().toNanos();
@@ -686,6 +984,7 @@ public final class CarrierCache {
         c.nominal = nominal;
         c.level = increment(c.level);
         c.episode = lastEpisode;
+        if (undo != null) undo.episode = lastEpisode;
         c.until = Time.NEVER;
         entry.faults = increment(entry.faults);
         var reason = switch (outcome) {

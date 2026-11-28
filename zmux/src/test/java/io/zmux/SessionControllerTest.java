@@ -467,7 +467,7 @@ class SessionControllerTest {
         });
     }
 
-    @Test void aRoundOfHookFailuresParksUntilANewTarget() throws Exception {
+    @Test void aRoundOfHookFailuresRetriesOnTheCadence() throws Exception {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = domain(clock);
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
@@ -492,9 +492,17 @@ class SessionControllerTest {
                 SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.NO_ELIGIBLE_CANDIDATE
                         && view.attempts().isEmpty());
                 assertTrue(calls.isEmpty());
-                control.setTarget(new SessionTarget(2, List.of(group), List.of()));
-                assertEquals("p", calls.poll(5, TimeUnit.SECONDS));
-                for (var path : paths) assertNull(cache.retryMetrics(path.cacheKey(), path.kind(), "").recoveryRetryAt());
+                // Host failures are not charged, but each drew a recovery retry; the round resumes at the earliest.
+                long retry = Long.MAX_VALUE;
+                for (var path : paths) {
+                    Long at = cache.retryMetrics(path.cacheKey(), path.kind(), "").recoveryRetryAt();
+                    assertNotNull(at);
+                    assertEquals(0, cache.score(path.cacheKey(), path.kind(), "").cooldownLevel());
+                    retry = Math.min(retry, at);
+                }
+                clock.whenScheduled(retry).get(5, TimeUnit.SECONDS);
+                clock.advance(Duration.ofNanos(Math.max(0, retry - clock.now())));
+                assertNotNull(calls.poll(5, TimeUnit.SECONDS));
             }
         }
     }
@@ -665,6 +673,7 @@ class SessionControllerTest {
                 retryArmed.get(5, TimeUnit.SECONDS);
                 assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
                 clock.advance(Duration.ofSeconds(67));
+
                 var rescanned = control.awaitSnapshotChange(control.snapshot());
                 control.setDialAfter(id, updated);
                 rescanned.get(5, TimeUnit.SECONDS);
@@ -673,10 +682,10 @@ class SessionControllerTest {
                 assertFalse(called.isDone());
                 clock.advance(Duration.ofNanos(updated - clock.now()));
                 assertEquals(updated, called.get(5, TimeUnit.SECONDS));
-                var fault = settled.get(5, TimeUnit.SECONDS);
-                assertEquals(CarrierCache.CooldownReason.ATTEMPT, fault.reason());
-                assertEquals(Duration.ofMinutes(2), fault.nominalWait());
-                assertEquals(2, fault.level());
+                // By now the receive pipe has also gone quiet, so the session carries nothing: the refusal is
+                // charged to history once, but its cooldown round waits until the outage resolves.
+                assertEquals(Directions.NONE, fixture.client.capacity().covered());
+                assertFalse(settled.isDone());
                 // The cooldown is published before the attempt gives up its per-key reservation.
                 var afterRelease = new CompletableFuture<CarrierCache.Suppression>();
                 Runnable observeRelease = () -> {
@@ -690,6 +699,10 @@ class SessionControllerTest {
                 } finally {
                     unsubscribe.run();
                 }
+                var score = cache.score(id, kind, "");
+                assertEquals(2, score.attempts());
+                assertEquals(1, score.cooldownLevel());
+                assertFalse(settled.isDone());
             }
         }
     }
@@ -722,7 +735,7 @@ class SessionControllerTest {
                         || current.capacity().localAttachments() != 2) {
                     current = control.awaitSnapshotChange(current).get(30, TimeUnit.SECONDS);
                 }
-                try (var cleanup = controller.new Owner().acquire(null, false, options.limits().maximumCleanupAttachments(), false, () -> 0).lease()) {
+                try (var cleanup = controller.new Owner().acquire(null, false, options.limits().maximumCleanupAttachments(), false, () -> 0, Long.MAX_VALUE).lease()) {
                     assertNotNull(cleanup);
                     var empty = target(2, 0);
                     control.setTarget(empty);

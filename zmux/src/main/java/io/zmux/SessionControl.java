@@ -58,6 +58,9 @@ public final class SessionControl implements AutoCloseable {
     private final CompletableFuture<Void> stop = new CompletableFuture<>();
     private final Thread worker;
     private final MemberFeedback feedback;
+    // The active resume grace deadline, recorded on the session owner.
+    private volatile long grace = Time.NEVER;
+    private Runnable unwatchSuspension = () -> {};
     private volatile Target target;
     private volatile Snapshot snapshot;
     private CompletableFuture<Snapshot> nextSnapshot;
@@ -192,6 +195,10 @@ public final class SessionControl implements AutoCloseable {
     }
 
     void install(SessionControl previous) {
+        session.driver.post(() -> {
+            unwatchSuspension = session.core.watchSuspension(deadline -> grace = deadline);
+            grace = session.core.recoveryCutoff(0);
+        });
         fence().demand();
         if (previous == null) feedback.start();
         else {
@@ -217,8 +224,12 @@ public final class SessionControl implements AutoCloseable {
         return result;
     }
 
+    /** The binding's outage journal after recording the current coverage, or null without one. */
+    CarrierCache.Outage outageForAttempt() { return feedback.outage(); }
+
     void detach() {
         revoke();
+        session.driver.post(() -> unwatchSuspension.run());
         feedback.close();
     }
 
@@ -524,7 +535,7 @@ public final class SessionControl implements AutoCloseable {
                     return new Plan(List.of(new Provision(candidate, slot.quota())), drains, epoch,
                             Blocking.NONE, earliest(retry, hostRetry), slot.group().id());
                 }
-                var reason = controller.admission(candidate, false);
+                var reason = controller.admission(candidate, false, Time.NEVER);
                 if (reason != null) suppressed.add(new SessionController.BlockedStart(candidate, reason, Time.add(now, delay)));
                 retry = earliest(retry, Time.add(now, delay));
             }
@@ -560,6 +571,7 @@ public final class SessionControl implements AutoCloseable {
         var suppressed = new ArrayList<SessionController.BlockedStart>();
         Long retry = null, hostRetry = null;
         long now = controller.clock().now();
+        long cutoff = recoveryCutoff();
         boolean excluded = false, permitted = false;
         for (var candidate : controller.ranked(ids, true, now)) {
             if (candidate.attachments().isEmpty() || !intersects(need, candidate.member().directions())) continue;
@@ -569,9 +581,9 @@ public final class SessionControl implements AutoCloseable {
             }
             permitted = true;
             if (launched.contains(candidate.id())) continue;
-            long delay = controller.recoveryDelay(candidate);
+            long delay = controller.recoveryDelay(candidate, cutoff);
             Long after = dialBlock(candidate, now);
-            var reason = controller.admission(candidate, true);
+            var reason = controller.admission(candidate, true, cutoff);
             if (after != null || reason != null) {
                 Long next = delay > 0 ? Time.add(now, delay) : null;
                 if (after != null) {
@@ -647,7 +659,8 @@ public final class SessionControl implements AutoCloseable {
                         need.confirmed(covered);
                     } else if (result != null) {
                         if (result.disposition() == Attempt.Disposition.DIAL_AFTER) launched.remove(recovery.provision().candidate().id());
-                        retryRound |= candidateFailed(result);
+                        // Every failure drew a recovery retry; the next round waits for it.
+                        retryRound |= recoveryFailed(result.disposition());
                         Directions failed = recovery.provision().candidate().member().directions();
                         Directions remaining = Directions.NONE;
                         for (var other : running) {
@@ -909,6 +922,25 @@ public final class SessionControl implements AutoCloseable {
                 desired.value().evidenceValid(draining, session::validQualityInput)) : null;
     }
 
+    /** Whether the attempt failed to deliver; recovery pacing advances on every such failure. */
+    static boolean recoveryFailed(Attempt.Disposition disposition) {
+        return switch (disposition) {
+            case DIAL_FAILED, HOOK_FAILED, DEADLINE, JOIN_REFUSED, CONFIRMATION_FAILED -> true;
+            case CONFIRMED, CANCELLED, NO_LONGER_NEEDED, SESSION_CLOSED, DIAL_AFTER -> false;
+        };
+    }
+
+    /**
+     * The latest recovery start that leaves a full attempt before the resume grace expires, while the session is
+     * suspended with a known deadline, or {@link Time#NEVER}. It matches {@code Session.recoveryCutoff} on the
+     * owner, which the reservation applies.
+     */
+    long recoveryCutoff() {
+        long deadline = grace;
+        return deadline == Time.NEVER || !session.driver.info().suspended() ? Time.NEVER
+                : Time.sub(deadline, Time.nanos(controller.timeout()));
+    }
+
     static boolean candidateFailed(Attempt.Result result) {
         return switch (result.disposition()) {
             case DIAL_FAILED -> true;
@@ -918,6 +950,8 @@ public final class SessionControl implements AutoCloseable {
                     if (cause instanceof io.zmux.carrier.CarrierFaultException || cause instanceof java.io.EOFException
                             || cause instanceof java.net.SocketException
                             || cause instanceof java.nio.channels.ClosedChannelException
+                            && !(cause instanceof java.nio.channels.ClosedByInterruptException)
+                            && !(cause instanceof java.nio.channels.AsynchronousCloseException)
                             || (cause instanceof java.net.SocketTimeoutException && !(cause instanceof JoinTimeoutException))) {
                         transport = true;
                         break;

@@ -3,6 +3,7 @@ package io.zmux;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.carrier.Framing;
+import io.zmux.internal.core.Time;
 import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeIo;
@@ -296,7 +297,44 @@ class ControllerSettlementTest {
             assertEquals(origin, ended.at());
             assertEquals(Attempt.Disposition.HOOK_FAILED, ended.attempt().disposition());
             assertSame(failure, ended.attempt().error());
-            assertNull(cache.retryMetrics(candidate.cacheKey(), KIND, "").recoveryRetryAt());
+            // An unattributed failure is not charged, but the session still lacks a pipe: the next recovery
+            // follows the cadence without any other change.
+            Long retry = cache.retryMetrics(candidate.cacheKey(), KIND, "").recoveryRetryAt();
+            assertNotNull(retry);
+            assertEquals(0, cache.score(candidate.cacheKey(), KIND, "").cooldownLevel());
+            clock.whenScheduled(retry).get(5, java.util.concurrent.TimeUnit.SECONDS);
+            clock.advance(java.time.Duration.ofNanos(Math.max(0, retry - clock.now())));
+            var again = event(fixture.client, SessionEvent.AttemptEnded.class, e -> e.attempt().id() != ended.attempt().id());
+            assertEquals(Attempt.Disposition.HOOK_FAILED, again.attempt().disposition());
+            // The failed candidates leave no member behind.
+            assertTrue(fixture.client.capacity().members().stream().noneMatch(m -> candidate.id().equals(m.candidate())));
+        }
+    }
+
+    @Test void planningAndReservationApplyTheSameGraceCap() throws Exception {
+        var clock = new SpliceHooksTest.ManualClock();
+        var domain = SessionControllerTest.domain(clock);
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
+        var opened = new CompletableFuture<Void>();
+        var candidate = candidate("held", 0, (setup, request) -> { opened.complete(null); throw new AssertionError("host opener"); });
+        try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain);
+             var controller = controller("grace-cap", domain, cache, List.of(candidate))) {
+            fixture.client.pipes().getFirst().abort();
+            SessionTestSupport.awaitCapacity(fixture.client, view -> view.covered() == Directions.NONE);
+            try (var control = controller.manage(fixture.client, SessionTarget.empty())) {
+                opened.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                long timeout = Time.nanos(controller.timeout());
+                var owner = new CompletableFuture<Long>();
+                fixture.client.driver.post(() -> owner.complete(fixture.client.core.recoveryCutoff(timeout)));
+                long reserved = owner.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                assertNotEquals(Time.NEVER, reserved);
+                long planned = control.recoveryCutoff();
+                for (int i = 0; planned != reserved && i < 500; i++) {
+                    Thread.sleep(10); // the suspension watch registers on the owner
+                    planned = control.recoveryCutoff();
+                }
+                assertEquals(reserved, planned);
+            }
         }
     }
 
@@ -370,9 +408,9 @@ class ControllerSettlementTest {
              var next = controller("suppression-next", domain, cache, List.of(candidate))) {
             var predecessor = first.new Owner();
             predecessor.recoveryDemand(Set.of(candidate));
-            assertNull(predecessor.acquire(candidate, true, 1, false, hostGate::get).lease());
+            assertNull(predecessor.acquire(candidate, true, 1, false, hostGate::get, Long.MAX_VALUE).lease());
             hostGate.set(0);
-            try (var reserved = predecessor.acquire(candidate, true, 1, false, hostGate::get).lease()) {
+            try (var reserved = predecessor.acquire(candidate, true, 1, false, hostGate::get, Long.MAX_VALUE).lease()) {
                 assertNotNull(reserved);
                 hostGate.set(domain.now() + 1);
                 assertFalse(reserved.start());
@@ -381,12 +419,12 @@ class ControllerSettlementTest {
             successor.recoveryDemand(Set.of(candidate));
             successor.inheritOpportunities(predecessor, Set.of(candidate));
             predecessor.recoveryDemand(Set.of());
-            assertNull(successor.acquire(candidate, true, 1, false, hostGate::get).lease());
+            assertNull(successor.acquire(candidate, true, 1, false, hostGate::get, Long.MAX_VALUE).lease());
             assertEquals(1L, cache.retryMetrics(candidate.cacheKey(), KIND, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
 
             successor.recoveryDemand(Set.of());
             successor.recoveryDemand(Set.of(candidate));
-            assertNull(successor.acquire(candidate, true, 1, false, hostGate::get).lease());
+            assertNull(successor.acquire(candidate, true, 1, false, hostGate::get, Long.MAX_VALUE).lease());
             assertEquals(2L, cache.retryMetrics(candidate.cacheKey(), KIND, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
             successor.recoveryDemand(Set.of());
         }
@@ -411,7 +449,7 @@ class ControllerSettlementTest {
         var key = new CarrierCache.Key("sample", KIND, "");
         var demand = new Object();
         cache.recoveryDemand(key, demand, true);
-        try (var permit = cache.acquire(key.key(), key.kind(), key.variant(), true, () -> 0).attempt()) {
+        try (var permit = cache.acquire(key.key(), key.kind(), key.variant(), true, () -> 0, Long.MAX_VALUE).attempt()) {
             assertTrue(permit.start());
             long at = domain.now();
             var settled = permit.terminal(false, true, at);

@@ -473,18 +473,19 @@ public final class SessionController implements AutoCloseable {
 
     Map<String, Long> initialDialAfter() { return options.dialAfter(); }
 
-    CarrierCache.Suppression admission(Candidate c, boolean recovery) {
-        return cache.admission(c.cacheKey(), c.kind(), c.variant(), recovery);
+    CarrierCache.Suppression admission(Candidate c, boolean recovery, long cutoff) {
+        return cache.admission(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff);
     }
 
     private void suppress(Candidate c, CarrierCache.Suppression reason) {
         cache.suppress(c.cacheKey(), c.kind(), c.variant(), reason);
     }
 
-    long recoveryDelay(Candidate c) { return cache.recoveryDelay(c.cacheKey(), c.kind(), c.variant()); }
+    long recoveryDelay(Candidate c, long cutoff) { return cache.recoveryDelay(c.cacheKey(), c.kind(), c.variant(), cutoff); }
 
-    void reportFault(Candidate c, CarrierCache.Outcome outcome, long at, io.zmux.carrier.CarrierFaultException.Episode episode) {
-        cache.reportFault(c.cacheKey(), c.kind(), c.variant(), outcome, clock().wallTime(at), episode);
+    void reportFault(Candidate c, CarrierCache.Outcome outcome, long at, io.zmux.carrier.CarrierFaultException.Episode episode,
+                     CarrierCache.Outage outage) {
+        cache.reportFault(c.cacheKey(), c.kind(), c.variant(), outcome, clock().wallTime(at), episode, outage);
     }
 
     void retryAfter(Candidate c, Duration retry) {
@@ -573,9 +574,9 @@ public final class SessionController implements AutoCloseable {
         }
 
         private Admission retry(Candidate candidate, boolean recovery, java.util.function.LongSupplier dialAfter,
-                                CarrierCache.Suppression reason) {
+                                long cutoff, CarrierCache.Suppression reason) {
             long now = clock().now();
-            long delay = recovery ? recoveryDelay(candidate) : retryDelay(candidate);
+            long delay = recovery ? recoveryDelay(candidate, cutoff) : retryDelay(candidate);
             Long next = delay > 0 ? Time.add(now, delay) : null;
             if (reason == CarrierCache.Suppression.DIAL_AFTER) next = dialAfter.getAsLong();
             blocked();
@@ -610,8 +611,9 @@ public final class SessionController implements AutoCloseable {
             signalAvailability();
         }
 
+        /** {@code cutoff} is the session's latest useful recovery start, or {@link Time#NEVER}. */
         Admission acquire(Candidate candidate, boolean recovery, int attachments, boolean keepPending,
-                          java.util.function.LongSupplier dialAfter) {
+                          java.util.function.LongSupplier dialAfter, long cutoff) {
             synchronized (budget) {
                 if (closing.get()) return new Admission(null, SessionControl.Blocking.OWNER_CLOSED);
                 if (attachments > options.limits().maximumCleanupAttachments()) {
@@ -622,8 +624,8 @@ public final class SessionController implements AutoCloseable {
                 var demand = new Demand(candidate != null, attachments);
                 if (demand.opener()) {
                     var reason = clock().now() < dialAfter.getAsLong() ? CarrierCache.Suppression.DIAL_AFTER
-                            : admission(candidate, recovery);
-                    if (reason != null) return retry(candidate, recovery, dialAfter, reason);
+                            : admission(candidate, recovery, cutoff);
+                    if (reason != null) return retry(candidate, recovery, dialAfter, cutoff, reason);
                 }
                 var previous = pending.put(this, demand);
                 if (!demand.equals(previous)) signalAvailability();
@@ -644,8 +646,8 @@ public final class SessionController implements AutoCloseable {
                 if (demand.opener() && openerPriority) return deny(candidate, SessionControl.Blocking.EXECUTION);
                 CarrierCache.Attempt token = null;
                 if (demand.opener()) {
-                    var reserved = cache.acquire(candidate.cacheKey(), candidate.kind(), candidate.variant(), recovery, dialAfter);
-                    if (reserved.blocked() != null) return retry(candidate, recovery, dialAfter, reserved.blocked());
+                    var reserved = cache.acquire(candidate.cacheKey(), candidate.kind(), candidate.variant(), recovery, dialAfter, cutoff);
+                    if (reserved.blocked() != null) return retry(candidate, recovery, dialAfter, cutoff, reserved.blocked());
                     token = reserved.attempt();
                 }
                 pending.remove(this);
@@ -728,16 +730,17 @@ public final class SessionController implements AutoCloseable {
         void openerStarted() { signalAvailability(); }
 
         void report(CarrierCache.Outcome outcome, long at) {
-            report(outcome, at, true);
+            report(outcome, at, true, null);
         }
 
-        private void report(CarrierCache.Outcome outcome, long at, boolean cooldown) {
-            if (handshake.compareAndSet(false, true)) token.report(outcome, at, cooldown);
+        private void report(CarrierCache.Outcome outcome, long at, boolean cooldown, CarrierCache.Outage outage) {
+            if (handshake.compareAndSet(false, true)) token.report(outcome, at, cooldown, outage);
         }
 
         void terminal(boolean confirmed, boolean candidateFailure) { token.terminal(confirmed, candidateFailure, clock().now()); }
 
-        void settle(Attempt.Result result, boolean replied, boolean faultReported, long at) {
+        /** {@code outage} is the session's journal when it has no usable pipe, so failures stay retractable. */
+        void settle(Attempt.Result result, boolean replied, boolean faultReported, long at, CarrierCache.Outage outage) {
             if (!started()) {
                 close();
                 return;
@@ -746,10 +749,11 @@ public final class SessionController implements AutoCloseable {
             if (retry != null) retryAfter(candidate, retry.retryAfter());
             boolean confirmed = result.disposition() == Attempt.Disposition.CONFIRMED;
             boolean failed = SessionControl.candidateFailed(result);
-            var settled = token.terminal(confirmed, failed, at);
+            // Pacing advances on every failure; attribution decides only the charge.
+            var settled = token.terminal(confirmed, SessionControl.recoveryFailed(result.disposition()), at, outage);
             if (failed) {
-                if (replied && !faultReported) token.cooldownOnly(at);
-                else if (!replied) report(CarrierCache.Outcome.FAILED, at, !faultReported);
+                if (replied && !faultReported) token.cooldownOnly(at, outage);
+                else if (!replied) report(CarrierCache.Outcome.FAILED, at, !faultReported, outage);
             }
             settled.whenComplete((_, error) -> finished());
         }

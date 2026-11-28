@@ -109,8 +109,8 @@ class CarrierCacheSnapshotTest {
             @Override public void onComplete() { }
         });
         subscribed.get(5, java.util.concurrent.TimeUnit.SECONDS);
-        resilient.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection);
-        resilient.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection);
+        resilient.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection, null);
+        resilient.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection, null);
         assertEquals(Duration.ofMinutes(8), cooled.get(5, java.util.concurrent.TimeUnit.SECONDS).sampledWait());
         assertEquals(Duration.ofMinutes(4), plain.score(KEY, QUIC, VARIANT).nominalBackoff());
         var raised = resilient.score(KEY, QUIC, VARIANT);
@@ -136,7 +136,7 @@ class CarrierCacheSnapshotTest {
         var imported = time.open();
         imported.importSnapshot(snapshot);
         assertEquals(2, imported.score(KEY, QUIC, VARIANT).cooldownLevel());
-        try (var permit = imported.acquire(KEY, QUIC, VARIANT, true, () -> 0).attempt()) { assertNotNull(permit); }
+        try (var permit = imported.acquire(KEY, QUIC, VARIANT, true, () -> 0, Long.MAX_VALUE).attempt()) { assertNotNull(permit); }
 
         String json = new String(snapshot, StandardCharsets.UTF_8);
         var older = time.open();
@@ -184,7 +184,7 @@ class CarrierCacheSnapshotTest {
         var seconds = java.util.concurrent.TimeUnit.SECONDS;
         subscribed.get(5, seconds);
         var connection = new io.zmux.carrier.CarrierFaultException.Episode(new Object());
-        for (int i = 0; i < 2; i++) cache.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection);
+        for (int i = 0; i < 2; i++) cache.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection, null);
 
         var key = new CarrierCache.Key(KEY, QUIC, VARIANT);
         var minute = Duration.ofMinutes(1);
@@ -192,9 +192,9 @@ class CarrierCacheSnapshotTest {
                 0, minute, minute, minute.toNanos()), events.poll(5, seconds));
         assertEquals(1, cache.score(KEY, QUIC, VARIANT).cooldownLevel());
         time.advance(Duration.ofSeconds(5));
-        try (var probe = cache.acquire(KEY, QUIC, VARIANT, true, () -> 0).attempt()) {
+        try (var probe = cache.acquire(KEY, QUIC, VARIANT, true, () -> 0, Long.MAX_VALUE).attempt()) {
             assertNotNull(probe);
-            assertNull(cache.acquire(KEY, QUIC, VARIANT, true, () -> 0).attempt());
+            assertNull(cache.acquire(KEY, QUIC, VARIANT, true, () -> 0, Long.MAX_VALUE).attempt());
             assertTrue(probe.start());
         }
         var metrics = cache.retryMetrics(KEY, QUIC, VARIANT);

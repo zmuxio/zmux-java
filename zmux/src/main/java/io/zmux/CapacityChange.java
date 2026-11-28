@@ -141,7 +141,8 @@ public final class CapacityChange implements AutoCloseable {
                 } else if (attachments > snapshot.limits().localCarriers() - snapshot.localCarriers()) {
                     granted[0] = new SessionController.Admission(null, SessionControl.Blocking.CAPACITY);
                 } else {
-                    granted[0] = owner.acquire(candidate, recovery, attachments, false, dialAfter);
+                    granted[0] = owner.acquire(candidate, recovery, attachments, false, dialAfter,
+                            recovery ? session.core.recoveryCutoff(Time.nanos(request.timeout())) : Time.NEVER);
                 }
                 // The successful grant passes its lease to the capacity change below.
                 //noinspection resource
@@ -405,7 +406,11 @@ public final class CapacityChange implements AutoCloseable {
         }
         if (controllerLease != null) {
             if (fence != null && disposition != Attempt.Disposition.CONFIRMED) fence.demand();
-            controllerLease.settle(attempt.result(), attempt.hasVerifiedReplies(), member.faultReported(), finishedAt);
+            var control = session.control.get();
+            var outage = control == null ? null : control.outageForAttempt();
+            controllerLease.settle(attempt.result(), attempt.hasVerifiedReplies(), member.faultReported(), finishedAt,
+                    outage == null ? null : outage.forAttempt());
+            if (disposition == Attempt.Disposition.CONFIRMED && outage != null) outage.connected();
             if (disposition == Attempt.Disposition.CONFIRMED) controllerLease.cleanup.close();
         }
         attempt.publishResult();
@@ -475,7 +480,7 @@ public final class CapacityChange implements AutoCloseable {
                 owner.withdraw();
                 return true;
             }
-            var admission = owner.acquire(null, false, pipes.size(), false, () -> 0);
+            var admission = owner.acquire(null, false, pipes.size(), false, () -> 0, Time.NEVER);
             // This admission transfers its cleanup lease to the retirement tracker below.
             //noinspection resource
             if (admission.lease() == null) {

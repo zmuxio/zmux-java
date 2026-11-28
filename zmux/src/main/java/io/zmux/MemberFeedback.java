@@ -27,10 +27,19 @@ final class MemberFeedback {
     private final Map<MemberId, Member> known = new HashMap<>();
     private Runnable cancel = INACTIVE;
     private long scheduled = UNSET;
+    // Drops since the last member gain and, during an outage, every failure committed without a usable pipe.
+    private final CarrierCache.Outage outage;
 
     MemberFeedback(SessionController controller, ZmuxSession session) {
         this.controller = controller;
         this.session = session;
+        outage = new CarrierCache.Outage(controller.cache);
+    }
+
+    /** The outage journal after recording whether any attached pipe carries a direction. */
+    CarrierCache.Outage outage() {
+        outage.observe(session.core.capacity().covered() != Directions.NONE);
+        return outage;
     }
 
     void start() {
@@ -54,6 +63,7 @@ final class MemberFeedback {
     void takeOver(MemberFeedback previous) {
         long at = session.core.now();
         previous.cancel.run();
+        outage.adopt(previous.outage);
         for (var row : previous.known.entrySet()) {
             var member = row.getValue();
             previous.advance(member, at);
@@ -82,6 +92,11 @@ final class MemberFeedback {
     }
 
     void observe(MemberHealth edge) {
+        observeEdge(edge);
+        outage();
+    }
+
+    private void observeEdge(MemberHealth edge) {
         Member member = known.get(edge.id());
         boolean full = edge.covered() == edge.expected();
         boolean stable = full && edge.stable() == edge.expected();
@@ -97,7 +112,8 @@ final class MemberFeedback {
         if (edge.failed() && !member.failedRound) {
             member.failedRound = true;
             var outcome = member.window == UNSET ? CarrierCache.Outcome.LATE_DROP : CarrierCache.Outcome.SHORT_DROP;
-            controller.reportFault(member.candidate, outcome, at, edge.episode());
+            // A drop stays retractable until the session regains a member without an outage in between.
+            controller.reportFault(member.candidate, outcome, at, edge.episode(), outage);
             member.window = UNSET;
         }
         if (member.stable && (!stable || edge.retired())) {
@@ -106,6 +122,7 @@ final class MemberFeedback {
         } else if (!member.stable && stable && !edge.retired()) {
             if (member.window == UNSET) member.exposure = at;
             health(member, at);
+            outage.connected();
         }
         if (full && !edge.failed()) member.failedRound = false;
         member.stable = stable;
@@ -161,5 +178,8 @@ final class MemberFeedback {
             closeExposure(member, at);
         }
         known.clear();
+        // Without a success the provisional failures become final. The finished journal stays installed so a
+        // failure settled concurrently with the detach is committed as an ordinary fault, never lost.
+        outage.finish();
     }
 }

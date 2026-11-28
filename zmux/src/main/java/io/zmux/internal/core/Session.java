@@ -269,6 +269,14 @@ public final class Session {
         return () -> suspensionObservers.remove(observer);
     }
 
+    /**
+     * The latest recovery start that still leaves a full attempt of {@code attemptTimeout} nanoseconds before an
+     * active recovery grace expires, or {@link Time#NEVER}.
+     */
+    public long recoveryCutoff(long attemptTimeout) {
+        return state == SessionState.SUSPENDED && grace != Time.NEVER ? Time.sub(grace, attemptTimeout) : Time.NEVER;
+    }
+
     /** Bounds an attempt strictly before an active recovery grace deadline. */
     public long boundAttemptDeadline(long deadline) {
         return state == SessionState.SUSPENDED ? Math.min(deadline, Time.sub(grace, 1)) : deadline;

@@ -65,7 +65,7 @@ class ControllerDomainTest {
             var options = new SessionController.Options("domain-pool-rotation", candidates, SessionController.Choice.STATIC,
                     SessionController.Limits.DEFAULT.withMaximumOpeners(1), null, null, java.util.Map.of());
             try (var controller = new SessionController(options);
-                 var occupying = controller.new Owner().acquire(busy, false, 1, false, () -> 0).lease();
+                 var occupying = controller.new Owner().acquire(busy, false, 1, false, () -> 0, Long.MAX_VALUE).lease();
                  var aControl = controller.manage(a.client, new SessionTarget(1, List.of(group("p", 2), group("q", 1)), List.of()))) {
                 SessionTestSupport.observe(aControl, state -> state.blocked() == SessionControl.Blocking.EXECUTION);
                 try (var bControl = controller.manage(b.client, new SessionTarget(1, List.of(group("r", 1)), List.of()))) {
@@ -249,13 +249,13 @@ class ControllerDomainTest {
             var other = controller.new Owner();
             CompletableFuture<Void> hasRoom;
             try {
-                assertEquals(SessionControl.Blocking.CLEANUP, other.acquire(null, false, 1, false, () -> 0).blocked());
+                assertEquals(SessionControl.Blocking.CLEANUP, other.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
                 hasRoom = controller.available();
             } finally {
                 writer.released.complete(null);
             }
             hasRoom.get(5, TimeUnit.SECONDS);
-            try (var cleanup = other.acquire(null, false, 1, false, () -> 0).lease()) {
+            try (var cleanup = other.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
                 assertNotNull(cleanup);
             }
         }
@@ -272,14 +272,14 @@ class ControllerDomainTest {
             var leases = new ArrayList<SessionController.Lease>();
             try {
                 for (int i = 0; i < 5; i++) {
-                    var admission = controller.new Owner().acquire(candidates.get(i), false, 1, false, () -> 0);
+                    var admission = controller.new Owner().acquire(candidates.get(i), false, 1, false, () -> 0, Long.MAX_VALUE);
                     assertNotNull(admission.lease());
                     leases.add(admission.lease());
                 }
                 var last = controller.new Owner();
-                assertEquals(SessionControl.Blocking.EXECUTION, last.acquire(candidates.getLast(), false, 1, false, () -> 0).blocked());
+                assertEquals(SessionControl.Blocking.EXECUTION, last.acquire(candidates.getLast(), false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
                 leases.getFirst().hostReturned();
-                var next = last.acquire(candidates.getLast(), false, 1, false, () -> 0);
+                var next = last.acquire(candidates.getLast(), false, 1, false, () -> 0, Long.MAX_VALUE);
                 assertNotNull(next.lease());
                 leases.add(next.lease());
             } finally { leases.forEach(SessionController.Lease::close); }
@@ -292,22 +292,22 @@ class ControllerDomainTest {
         var options = new SessionController.Options("domain-cleanup", List.of(split, single),
                 SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, null, null, java.util.Map.of());
         try (var controller = new SessionController(options);
-             var retiring = controller.new Owner().acquire(null, false, 8, false, () -> 0).lease()) {
+             var retiring = controller.new Owner().acquire(null, false, 8, false, () -> 0, Long.MAX_VALUE).lease()) {
             var first = controller.new Owner();
             var second = controller.new Owner();
             first.enqueue();
             second.enqueue();
-            assertEquals(SessionControl.Blocking.CLEANUP, first.acquire(split, false, 2, false, () -> 0).blocked());
+            assertEquals(SessionControl.Blocking.CLEANUP, first.acquire(split, false, 2, false, () -> 0, Long.MAX_VALUE).blocked());
             retiring.cleanup.releaseOne();
-            assertEquals(SessionControl.Blocking.CLEANUP, second.acquire(single, false, 1, false, () -> 0).blocked());
+            assertEquals(SessionControl.Blocking.CLEANUP, second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
             retiring.cleanup.releaseOne();
-            try (var active = first.acquire(split, false, 2, false, () -> 0).lease()) {
+            try (var active = first.acquire(split, false, 2, false, () -> 0, Long.MAX_VALUE).lease()) {
                 assertNotNull(active);
                 active.hostReturned();
                 active.finished();
-                assertEquals(SessionControl.Blocking.CLEANUP, second.acquire(single, false, 1, false, () -> 0).blocked());
+                assertEquals(SessionControl.Blocking.CLEANUP, second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
                 active.cleanup.releaseOne();
-                try (var admitted = second.acquire(single, false, 1, false, () -> 0).lease()) {
+                try (var admitted = second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
                     assertNotNull(admitted);
                 }
             }
@@ -321,14 +321,14 @@ class ControllerDomainTest {
         var options = new SessionController.Options("domain-waiting-opener", List.of(occupied, waiting),
                 SessionController.Choice.STATIC, defaults, null, null, java.util.Map.of());
         try (var controller = new SessionController(options);
-             var host = controller.new Owner().acquire(occupied, false, 1, false, () -> 0).lease()) {
+             var host = controller.new Owner().acquire(occupied, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
             var first = controller.new Owner();
             var later = controller.new Owner();
-            assertEquals(SessionControl.Blocking.EXECUTION, first.acquire(waiting, false, 1, false, () -> 0).blocked());
-            assertEquals(SessionControl.Blocking.CLEANUP, later.acquire(null, false, 1, false, () -> 0).blocked());
+            assertEquals(SessionControl.Blocking.EXECUTION, first.acquire(waiting, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+            assertEquals(SessionControl.Blocking.CLEANUP, later.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
             host.hostReturned();
-            try (var granted = first.acquire(waiting, false, 1, false, () -> 0).lease();
-                 var cleanup = later.acquire(null, false, 1, false, () -> 0).lease()) {
+            try (var granted = first.acquire(waiting, false, 1, false, () -> 0, Long.MAX_VALUE).lease();
+                 var cleanup = later.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
                 assertNotNull(granted);
                 assertNotNull(cleanup);
             }
