@@ -308,7 +308,16 @@ final class ExchangeClient {
         if (timer != null && !timer.isDone() && timerAt - at <= 0) return;
         if (timer != null) timer.cancel(false);
         timerAt = at;
-        timer = Loops.schedule(loop, this::step, Math.max(at - now, 0), TimeUnit.NANOSECONDS, NOTHING);
+        timer = Loops.schedule(loop, this::fired, Math.max(at - now, 0), TimeUnit.NANOSECONDS, NOTHING);
+    }
+
+    /**
+     * The timer's step. The timer is no longer pending: while it runs its future is not done yet, and
+     * arm would otherwise take it for the timer of a later instant and arm none.
+     */
+    private void fired() {
+        timer = null;
+        step();
     }
 
     /** Seals the open piece when it is due and a slot is free, and the empty FIN piece after the write side ended. */

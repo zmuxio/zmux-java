@@ -664,6 +664,44 @@ class ExchangeTest {
         }
     }
 
+    /**
+     * A repeat falls due after the one the client's timer fired for: the timer is armed for it again. Here the
+     * first DOWN is answered BUSY, then the UP with the first record, so the UP's repeat is due after the DOWN's;
+     * the DOWN's repeat is then held by the server, and nothing but the timer is left to send the first record
+     * before the listener's first-record timeout.
+     */
+    @Test void aRepeatDueAfterTheTimerThatFiredIsStillSent() throws Exception {
+        var c = ExchangeConfig.builder(new byte[32]).backoff(new io.zmux.Backoff(Duration.ofMillis(300), Duration.ofMillis(300), 0)).build();
+        var downBusy = new java.util.concurrent.CountDownLatch(1);
+        var down = new java.util.concurrent.atomic.AtomicBoolean();
+        var up = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.function.UnaryOperator<byte[]> respond = body -> {
+            if (body.length < Exchange.HDR) return null;
+            var q = Exchange.parseHeader(ByteBuffer.wrap(body));
+            if (q.kind() == Exchange.KIND_DOWN && q.seq() == 0 && down.compareAndSet(false, true)) {
+                downBusy.countDown();
+                return answer(body, Exchange.FLAG_BUSY);
+            }
+            if (q.kind() == Exchange.KIND_UP && up.compareAndSet(false, true)) {
+                try {
+                    if (!downBusy.await(10, TimeUnit.SECONDS)) return null;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+                return answer(body, Exchange.FLAG_BUSY);
+            }
+            return null;
+        };
+        try (var f = Fixture.plain(b -> b.exchange(c));
+             var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), new TestProxy.Faults(0, 0, 0, 0, 0, 0, respond), 1);
+             var hc = f.client(b -> b);
+             var s = Zmux.open(hc.exchangePipe(px.base.toString(), c), Role.CLIENT, f.config)) {
+            echo(f, s, 1 << 10);
+        }
+        assertTrue(up.get(), "the UP was answered BUSY");
+    }
+
     /** A response to body with flags, computed without a PSK. */
     static byte[] answer(byte[] body, int flags) {
         if (body.length < Exchange.HDR) return null;

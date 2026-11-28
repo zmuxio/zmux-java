@@ -917,6 +917,7 @@ public final class SessionControl implements AutoCloseable {
                 for (Throwable cause = result.error(); cause != null; cause = cause.getCause()) {
                     if (cause instanceof io.zmux.carrier.CarrierFaultException || cause instanceof java.io.EOFException
                             || cause instanceof java.net.SocketException
+                            || cause instanceof java.nio.channels.ClosedChannelException
                             || (cause instanceof java.net.SocketTimeoutException && !(cause instanceof JoinTimeoutException))) {
                         transport = true;
                         break;
