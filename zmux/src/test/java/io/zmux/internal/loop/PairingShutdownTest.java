@@ -42,28 +42,25 @@ class PairingShutdownTest {
     /**
      * PipeWriter allows one abort after a graceful close, and its default abort calls close
      * again: the half counts the two calls apart. Ended once means one close, one abort, or a
-     * close the one abort escalates.
+     * close the one abort escalates. An escalated abort may overlap the close it follows, so
+     * the order the two calls reach the writer in is not asserted here (WriterCloseOrderTest).
      */
     private static final class CountingWriter implements PipeWriter {
-        final AtomicInteger closes = new AtomicInteger(), aborts = new AtomicInteger(), closesAfterAbort = new AtomicInteger();
+        final AtomicInteger closes = new AtomicInteger(), aborts = new AtomicInteger();
         @Override public void write(io.zmux.carrier.OutboundBatch bytes, Completion done) { done.completed(); }
-        @Override public void close() {
-            if (aborts.get() > 0) closesAfterAbort.incrementAndGet();
-            closes.incrementAndGet();
-        }
+        @Override public void close() { closes.incrementAndGet(); }
         @Override public void abort(Throwable cause) { aborts.incrementAndGet(); }
         void assertEndedOnce() {
             assertTrue(closes.get() <= 1, "closed " + closes.get() + " times");
             assertTrue(aborts.get() <= 1, "aborted " + aborts.get() + " times");
             assertTrue(closes.get() + aborts.get() >= 1, "never ended");
-            assertEquals(0, closesAfterAbort.get(), "closed after the abort");
         }
     }
 
     @Test void listenerShutdownAfterTheTransferEndsEachHalfOnce() throws Exception {
         // The pair has moved to the uplink's loop and its session started; the shutdown fails
         // that session: its CONNECTION_CLOSE shuts the output gracefully, and the end of the loop
-        // escalates that close to the one abort.
+        // escalates that close to the one abort, which replaces it if the close had not begun.
         var started = new java.util.concurrent.CompletableFuture<Void>();
         var hub = hub(() -> started.complete(null));
         var up = new EventLoop("pair-up", true, BufferPool.DEFAULT_IDLE_BYTES);
@@ -84,7 +81,6 @@ class PairingShutdownTest {
             b.whenClosed().toCompletableFuture().get(5, TimeUnit.SECONDS);
             assertEquals(1, readsClosed.get());
             writer.assertEndedOnce();
-            assertEquals(1, writer.closes.get());
             assertEquals(1, writer.aborts.get());
         } finally { hub.close(); up.close(); down.close(); }
     }

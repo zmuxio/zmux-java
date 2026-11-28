@@ -534,12 +534,16 @@ final class ExternalTransport extends AbstractTransport {
         writerClose.start(cause);
     }
 
+    /** Creates the thread that ends the writer; tests hold it back to order it against an abort. */
+    java.util.function.Function<Runnable, Thread> closerThread = task -> Thread.ofVirtual().name("zmux-close-writer").unstarted(task);
+
     /** The writer can keep flushing after its graceful close call returns. */
     private final class WriterClose {
         private Thread graceful;
         private java.util.concurrent.CompletableFuture<Void> flushBound = DONE;
 
-        private boolean started, aborted;
+        private boolean started, aborted, entered;
+        private Throwable pendingAbort;
         private final java.util.concurrent.CompletableFuture<Void> finished = new java.util.concurrent.CompletableFuture<>();
         private java.util.concurrent.CompletableFuture<Void> escalation = DONE;
 
@@ -559,14 +563,24 @@ final class ExternalTransport extends AbstractTransport {
             started = true;
             aborted = cause != null;
             var writer = pio.writer();
-            Thread thread = Thread.ofVirtual().name("zmux-close-writer").unstarted(() -> {
+            Thread thread = closerThread.apply(() -> {
+                // The decision is taken under the lock: an abort requested before the graceful
+                // close began replaces it, so the writer never sees close() after abort().
+                Throwable how;
+                java.util.concurrent.CompletableFuture<Void> superseding;
+                synchronized (this) {
+                    entered = true;
+                    how = cause != null ? cause : pendingAbort;
+                    superseding = cause == null && pendingAbort != null ? escalation : null;
+                }
                 try {
-                    if (cause == null) writer.close(); else writer.abort(cause);
+                    if (how == null) writer.close(); else writer.abort(how);
                 } catch (RuntimeException ignored) {
                     // The release notification still owns any asynchronous flush.
                 } finally {
                     synchronized (this) { graceful = null; }
-                    if (cause == null) loop.tryExecute(() -> { if (!closed) outputShutDone(); });
+                    if (superseding != null) superseding.complete(null);
+                    if (how == null) loop.tryExecute(() -> { if (!closed) outputShutDone(); });
                     try { io.zmux.internal.spi.AdapterPorts.releasedHalf(writer).whenComplete((v, e) -> returned()); }
                     catch (RuntimeException failed) { returned(); }
                 }
@@ -578,8 +592,14 @@ final class ExternalTransport extends AbstractTransport {
         synchronized void escalate(Throwable cause) {
             if (!started || aborted || (pio.writer() instanceof io.zmux.internal.spi.AdapterPorts.ReleasingHalf && finished.isDone())) return;
             aborted = true;
-            if (graceful != null) graceful.interrupt();
-            escalation = java.util.concurrent.CompletableFuture.runAsync(() -> pio.writer().abort(cause), Callbacks.EXECUTOR);
+            if (!entered) {
+                // The graceful close has not begun: its thread aborts instead.
+                pendingAbort = cause;
+                escalation = new java.util.concurrent.CompletableFuture<>();
+            } else {
+                if (graceful != null) graceful.interrupt();
+                escalation = java.util.concurrent.CompletableFuture.runAsync(() -> pio.writer().abort(cause), Callbacks.EXECUTOR);
+            }
             escalation.whenComplete((v, e) -> flushBound.complete(null));
         }
 
