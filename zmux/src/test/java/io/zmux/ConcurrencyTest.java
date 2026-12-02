@@ -63,7 +63,7 @@ class ConcurrencyTest {
                 for (Future<?> task : tasks) task.get(30, TimeUnit.SECONDS);
                 for (var read : reads) {
                     var failure = assertThrows(ExecutionException.class, () -> read.get(30, TimeUnit.SECONDS));
-                    assertTrue(failure.getCause() instanceof IOException);
+                    assertInstanceOf(IOException.class, failure.getCause());
                 }
                 for (var peer : accepted) peer.close();
             }
@@ -86,7 +86,7 @@ class ConcurrencyTest {
                         got.complete(t);
                     }
                 });
-                assertTrue(got.get(10, TimeUnit.SECONDS) instanceof IllegalStateException);
+                assertInstanceOf(IllegalStateException.class, got.get(10, TimeUnit.SECONDS));
             }
         }
     }

@@ -118,8 +118,8 @@ sealed interface PathLayer permits SinglePath, PathSession {
     /** The scheduling policy changed. */
     void policyChanged();
 
-    /** [live outbound, live inbound] directions; closing: the session is closing. */
-    boolean[] liveDirections(boolean closing);
+    /** The session's serving directions, as an Action.DIR_* mask. */
+    int servingDirections();
 
     boolean wantsPick();
 

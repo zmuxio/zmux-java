@@ -130,7 +130,7 @@ class NonBlockingCallsTest {
     static final class Gate {
         final List<Runnable> held = new ArrayList<>();
         final CompletableFuture<Void> writeHeld = new CompletableFuture<>();
-        boolean closed;
+        private boolean closed;
         final CompletableFuture<Void> writerTerminated = new CompletableFuture<>();
 
         private interface ObservedWriter extends PipeWriter, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {}
@@ -168,6 +168,8 @@ class NonBlockingCallsTest {
             });
         }
 
+        synchronized void holdCompletions() { closed = true; }
+
         void open() {
             List<Runnable> go;
             synchronized (this) { closed = false; go = new ArrayList<>(held); held.clear(); }
@@ -192,7 +194,7 @@ class NonBlockingCallsTest {
             try (var c = Zmux.open(gate.wrap(p[0]), Role.CLIENT, cfg); var s = server.get(20, TimeUnit.SECONDS)) {
                 c.datagrams().send(ByteBuffer.allocate(1), noDeadline);
                 assertEquals(1, s.datagrams().receive(Duration.ofSeconds(20)).length);
-                synchronized (gate) { gate.closed = true; }
+                gate.holdCompletions();
                 try {
                     c.datagrams().send(ByteBuffer.allocate(1), noDeadline);
                     gate.writeHeld.get(20, TimeUnit.SECONDS);

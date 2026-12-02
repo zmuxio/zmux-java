@@ -172,7 +172,7 @@ class CloseWaitTest {
     /** A client and a server joined over n delayed pipes. */
     private record Mesh(ZmuxListener listener, ZmuxSession client, ZmuxSession server, List<Link> links) {
         static Mesh open(EventLoops loops, ScheduledExecutorService timer, long delayMs, int n) throws Exception {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
+            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                     .noProbation().scheduler(Scheduler.SPREAD_ETA).build();
             ZmuxListener l = Zmux.listener(ListenerConfig.of(cfg));
             List<Link> links = new ArrayList<>();

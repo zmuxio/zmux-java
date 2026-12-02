@@ -15,6 +15,30 @@ import org.junit.jupiter.api.Test;
 /** Shaping limits and probe intervals reject what they cannot honour; the exported defaults are the ones in use. */
 @org.junit.jupiter.api.Timeout(60)
 class ConfigBoundsTest {
+    @Test void controllerOptionsDefaultTheUpgradeRatio() {
+        var options = SessionController.Options.of("ratio", java.util.List.of());
+        assertEquals(SessionController.DEFAULT_UPGRADE_RATIO, options.upgradeRatio());
+        assertEquals(1.25, SessionController.DEFAULT_UPGRADE_RATIO);
+        // Zero is unset and selects the default; an explicit ratio is kept; an invalid one is rejected.
+        assertEquals(SessionController.DEFAULT_UPGRADE_RATIO, options.withUpgradeRatio(0).upgradeRatio());
+        assertEquals(1.5, options.withUpgradeRatio(1.5).upgradeRatio());
+        assertThrows(IllegalArgumentException.class, () -> options.withUpgradeRatio(1));
+        assertThrows(IllegalArgumentException.class, () -> options.withUpgradeRatio(Double.NaN));
+    }
+
+    @Test void defaultsWithWithersMatchTheExplicitForms() {
+        // A carrier limit left derived follows the envelope; an explicit one is kept.
+        assertEquals(new CapacityLimits(4, null, 0, 0), CapacityLimits.defaults().withSteadyAttachments(4));
+        assertEquals(new CapacityLimits(4, 2, 0, 0), CapacityLimits.defaults().withSteadyAttachments(4).withJoinHeadroom(2));
+        assertEquals(7, CapacityLimits.defaults().withLocalCarriers(7).withSteadyAttachments(4).localCarriers());
+        // A range above the default max is set at once, not one bound at a time.
+        var backoff = Backoff.defaults().withRange(Duration.ofMinutes(2), Duration.ofMinutes(5)).withJitter(0);
+        assertEquals(new Backoff(Duration.ofMinutes(2), Duration.ofMinutes(5), 0, 0), backoff);
+        assertEquals(new SessionPolicy(3, null, CapacityLimits.defaults(), java.util.Map.of(), Duration.ofSeconds(5), false), SessionPolicy.defaults().withRevision(3));
+        assertEquals(new CarrierCache.Observation(null, Duration.ofSeconds(1), Duration.ZERO, 5, Duration.ZERO,
+                CarrierCache.MeasurementSource.HOST_REPORT), CarrierCache.Observation.NOW.withDuration(Duration.ofSeconds(1)).withRate(5));
+    }
+
     @Test void anAccountFieldAboveItsMaximumIsInvalid() {
         assertDoesNotThrow(() -> new WireAccount(WireAccount.MAX_CEILING, 0, WireAccount.MAX_RATE, WireAccount.MAX_RATE));
         assertThrows(IllegalArgumentException.class, () -> new WireAccount(WireAccount.MAX_CEILING + 1, 0, 0, 0));
@@ -71,6 +95,16 @@ class ConfigBoundsTest {
         assertEquals(Integer.MAX_VALUE, builder.spreadChunk(Integer.MAX_VALUE).build().spreadChunk());
         assertThrows(IllegalArgumentException.class, () -> builder.spreadChunk(0));
         assertThrows(IllegalArgumentException.class, () -> builder.spreadChunk(Integer.MIN_VALUE));
+    }
+
+    @Test void announcesPipeHoldWheneverMultipathIsOffered() throws Exception {
+        var single = ZmuxConfig.defaults();
+        var multi = ZmuxConfig.builder().resumeTimeout(Duration.ofSeconds(20)).pipeAuth(PipeAuth.psk(new byte[32])).build();
+        for (var config : java.util.List.of(single, multi)) {
+            var params = config.toCore(CoreConfig.Role.INITIATOR, CoreConfig.Role.INITIATOR).local().toBytes();
+            var decoded = TransportParams.decode(ByteBuffer.wrap(params), 0, params.length);
+            assertEquals(config.isMultipath(), decoded.has(TransportParams.PIPE_HOLD));
+        }
     }
 
     @Test void exportedDefaults() {

@@ -46,6 +46,7 @@ class TlsWorkspaceTest {
         var pressureTransitions = new CountDownLatch(2);
         var target = new MemoryBudget(Long.MAX_VALUE, pressureTransitions::countDown);
         var engine = SSLContext.getDefault().createSSLEngine();
+        var closed = new java.util.concurrent.CompletionStage<?>[1];
         try (var channel = SocketChannel.open()) {
             ExternalTransportTest.run(loop, () -> {
                 var carrier = TlsTransport.create(loop, channel, engine, origin);
@@ -62,18 +63,25 @@ class TlsWorkspaceTest {
                     assertEquals(RECORDS, origin.used());
 
                     upper.reject(null);
-                    // The forwarding halves post the actual socket close back to this owner.
+                    // The upper view's attachment returns off this loop once its halves are
+                    // released: exact admission entered pressure, and the records being less than
+                    // a quarter of the attachment, the release clears it. The forwarding halves post
+                    // the actual socket close back to this loop, which this task occupies, so the
+                    // records stay charged in both ledgers.
+                    pressureTransitions.await();
                     assertTrue(channel.isOpen());
-                    assertEquals(attachment + RECORDS, target.used());
+                    assertEquals(RECORDS, target.used());
                     assertEquals(RECORDS, origin.used());
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
                 } finally {
                     carrier.reject(null);
                     upper.reject(null);
                 }
+                closed[0] = carrier.whenClosed();
             });
-            // Exact admission enters pressure. The records are less than a quarter of the
-            // attachment, so pressure clears when the final attachment charge is released.
-            pressureTransitions.await();
+            // The socket's release returns the records before it completes the carrier's close.
+            closed[0].toCompletableFuture().get();
             assertEquals(0, origin.used());
             assertEquals(0, target.used());
         } finally {

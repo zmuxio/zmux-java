@@ -102,6 +102,25 @@ class DatagramFeedbackTest {
         assertEquals(DatagramLossReport.IGNORED, feedback.reportLoss(nativePath, now, 1, 100, 5, now));
     }
 
+    @Test void replacingTheSourceRestartsEvidenceAlsoForTheFirstGeneration() {
+        var feedback = new DatagramFeedback(2);
+        long now = Time.MILLISECOND;
+        for (int sequence = 0; sequence < 3; sequence++) {
+            ack(feedback, ORIGINAL, sequence, now, 120);
+            ack(feedback, ALTERNATIVE, sequence + 3, now, 40);
+        }
+        assertTrue(feedback.impairment(ORIGINAL, ALTERNATIVE, now));
+        assertFalse(feedback.replaceSource(ALTERNATIVE, 0));
+        assertTrue(feedback.replaceSource(ALTERNATIVE, 1));
+        assertFalse(feedback.impairment(ORIGINAL, ALTERNATIVE, now), "the replaced path's timing evidence is gone");
+        assertFalse(feedback.replaceSource(ALTERNATIVE, 1));
+        assertEquals(DatagramLossReport.ACCEPTED, feedback.reportLoss(ALTERNATIVE, 0, 1, 100, 0, now),
+                "the first sample of the new source is accepted whatever its observation time");
+        assertEquals(DatagramLossReport.IGNORED, feedback.reportLoss(ALTERNATIVE, 0, 0, 100, 0, now));
+        assertTrue(feedback.replaceSource(ALTERNATIVE, 3));
+        assertEquals(DatagramLossReport.IGNORED, feedback.reportLoss(ALTERNATIVE, now, 2, 100, 0, now));
+    }
+
     @Test void retiringPipesPreservesTheBootstrapSourceGeneration() {
         var session = PipeTargetTest.session(CoreConfig.builder().datagrams(true));
         var feedback = session.datagrams().feedback;

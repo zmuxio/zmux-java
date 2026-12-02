@@ -24,9 +24,9 @@ final class CapacityViews {
     }
 
     private static CapacitySnapshot.Path path(SessionCapacity.Path view) {
-        return new CapacitySnapshot.Path(view.pipe(), view.health(), Optional.ofNullable(view.outbound()).map(CapacityViews::quality),
+        return new CapacitySnapshot.Path(view.pipe(), view.held(), view.health(), Optional.ofNullable(view.outbound()).map(CapacityViews::quality),
                 Optional.ofNullable((SessionRuntime.LossEvidence) view.loss()).map(SessionRuntime.LossEvidence::observed),
-                view.samples().stream().map(CapacityViews::sample).toList());
+                view.samples().stream().map(CapacityViews::sample).toList(), Optional.ofNullable(view.inbound()));
     }
 
     private static PathQuality quality(PathEvidence evidence) {
@@ -41,7 +41,7 @@ final class CapacityViews {
     private static PathQuality.Delivery delivery(PathEvidence.Delivery sample) {
         var load = switch (sample.load()) {
             case BACKLOGGED -> PathQuality.DeliveryLoad.BACKLOGGED;
-            case LIMITED -> PathQuality.DeliveryLoad.LIMITED;
+            case APPLICATION_LIMITED, CREDIT_LIMITED, LOCALLY_LIMITED -> PathQuality.DeliveryLoad.LIMITED;
             case UNKNOWN -> PathQuality.DeliveryLoad.UNKNOWN;
         };
         return new PathQuality.Delivery(sample.start(), sample.end(), sample.bytes(), sample.bytesPerSecond(),

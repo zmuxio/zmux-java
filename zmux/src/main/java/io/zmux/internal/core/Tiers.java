@@ -1,6 +1,8 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.wire.FrameEncoder;
+import io.zmux.internal.wire.FrameKind;
+import io.zmux.internal.wire.PipeStatus;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.wire.WireException;
@@ -17,6 +19,9 @@ public final class Tiers {
     interface Port {
         /** See {@link Probation}. */
         void dropProbation(Pipe p);
+
+        /** Re-evaluates suspension or resumption when the set of holders changes. */
+        void holdChanged();
 
         /** The usable capacity may have changed (quality floor). */
         void capacityChanged();
@@ -139,7 +144,7 @@ public final class Tiers {
     }
 
     boolean classUsable(boolean standby, boolean probOk, Pipe p) {
-        return p.mp() != null && p.mp().effStandby() == standby && (probOk || !p.mp().projection.outboundHeld())
+        return FrameClass.DATA.maySend(p) && p.mp() != null && !p.activeHeld() && p.mp().effStandby() == standby && (probOk || !p.mp().projection.outboundHeld())
                 && metrics.pipeUsable(p, probOk);
     }
 
@@ -377,7 +382,7 @@ public final class Tiers {
     }
 
     /** Tier settings of an attachment; null fields stay. */
-    public record PipeSettings(Long sendPriority, Boolean sendStandby, boolean clearSendPriority, boolean clearSendStandby, Long recvPriority, Boolean recvStandby, Long weight, Long probation) {
+    public record PipeSettings(Long sendPriority, Boolean sendStandby, boolean clearSendPriority, boolean clearSendStandby, Long recvPriority, Boolean recvStandby, Long weight, Long probation, Boolean hold) {
         public static Builder builder() { return new Builder(); }
 
         /** A builder holding these values. */
@@ -391,6 +396,7 @@ public final class Tiers {
             b.recvStandby = recvStandby;
             b.weight = weight;
             b.probation = probation;
+            b.hold = hold;
             return b;
         }
 
@@ -404,10 +410,13 @@ public final class Tiers {
             private Boolean recvStandby;
             private Long weight;
             private Long probation;
+            private Boolean hold;
 
             private Builder() { }
 
-            public PipeSettings build() { return new PipeSettings(sendPriority, sendStandby, clearSendPriority, clearSendStandby, recvPriority, recvStandby, weight, probation); }
+            public PipeSettings build() { return new PipeSettings(sendPriority, sendStandby, clearSendPriority, clearSendStandby, recvPriority, recvStandby, weight, probation, hold); }
+
+            public Builder hold(boolean v) { hold = v; return this; }
 
             public Builder sendPriority(Long v) { sendPriority = v; return this; }
 
@@ -456,14 +465,16 @@ public final class Tiers {
             a.tier.probOpt = o.probation;
             if (port.probationBase(p) < 0) port.dropProbation(p);
         }
-        if (req) requestStatus(p);
+        boolean holdChanged = o.hold != null && p.setLocalHold(o.hold);
+        boolean changedRequest = holdChanged || (req && !p.holdLocal());
         if (wasProbation != a.prob.probOn()) port.capacityChanged();
         if (a.effPrio() != bp || a.effStandby() != bs || a.tier.weight != bw) {
             emitPriority(p, false);
             port.pickChanged();
         }
-        checkTakeover();
+        checkTakeover(changedRequest ? p : null);
         pipes.wakeWriters();
+        if (holdChanged) publishHold(p);
         return true;
     }
 
@@ -473,6 +484,19 @@ public final class Tiers {
         port.emit(Event.pipePriority(p.id, p.carrier(), p.mp().effPrio(), p.mp().effStandby(), p.mp().tier.weight, peer));
     }
 
+    private void publishHold(Pipe p) {
+        port.pickChanged();
+        if (!p.activeHeld()) port.emit(Event.pipeHold(p));
+        port.holdChanged();
+    }
+
+    /** Current status of the request for the peer's outbound direction. */
+    static int requestedStatus(Pipe p) {
+        if (p.holdLocal()) return PipeStatus.HELD;
+        Slot tier = p.mp().tier;
+        return tier.recvStandby && !tier.takeover ? PipeStatus.STANDBY : PipeStatus.AVAILABLE;
+    }
+
     /** Queues the current request for the peer's outbound direction as a new PIPE_STATUS. */
     void requestStatus(Pipe p) {
         Attach a = p.mp();
@@ -480,7 +504,7 @@ public final class Tiers {
         a.tier.statusSeq++;
         a.tier.statusHeld |= a.handshaking();
         if (a.tier.statusQ.size() >= STATUS_OWED_MAX) a.tier.statusQ.removeFirst();
-        a.tier.statusQ.add(new long[] {a.tier.statusSeq, a.tier.recvStandby && !a.tier.takeover ? 1 : 0, a.tier.recvPrio});
+        a.tier.statusQ.add(new long[] {a.tier.statusSeq, requestedStatus(p), a.tier.recvPrio});
         pipes.wakeWriters();
     }
 
@@ -489,7 +513,7 @@ public final class Tiers {
         Attach a = p.mp();
         if (seq != a.tier.statusSeq) return;
         for (long[] r : a.tier.statusQ) if (r[0] == seq) return;
-        a.tier.statusQ.add(new long[] {seq, a.tier.recvStandby && !a.tier.takeover ? 1 : 0, a.tier.recvPrio});
+        a.tier.statusQ.add(new long[] {seq, requestedStatus(p), a.tier.recvPrio});
         pipes.wakeWriters();
     }
 
@@ -507,25 +531,32 @@ public final class Tiers {
         long bp = a.effPrio();
         boolean bs = a.effStandby();
         a.tier.peerSeq = f.seq;
-        a.tier.peerPrio = f.priority;
-        a.tier.peerStandby = f.status == 1;
+        boolean holdPeer = f.status == PipeStatus.HELD;
+        boolean holdChanged = q.setPeerHold(holdPeer);
+        if (!holdPeer) setPeerRequest(a, f.priority, f.status == PipeStatus.STANDBY);
         if (a.effPrio() != bp || a.effStandby() != bs) emitPriority(q, true);
         checkTakeover();
         pipes.wakeWriters();
+        if (holdChanged) publishHold(q);
     }
 
     /** The standby takeover. */
-    void checkTakeover() {
+    void checkTakeover() { checkTakeover(null); }
+
+    /** Publishes an explicit host request and any resulting takeover as one status per attachment. */
+    private void checkTakeover(Pipe changedRequest) {
         int c = usableClass();
         boolean ok = (c & 4) != 0, standby = (c & 1) != 0, probOk = (c & 2) != 0;
         for (Pipe p : pipes.all()) {
             Attach a = p.mp();
             if (a == null || a.health.retired()) continue;
-            boolean want = a.tier.recvStandby && a.effStandby() && ok && standby && metrics.pipeUsable(p, probOk);
-            if (want != a.tier.takeover) {
-                a.tier.takeover = want;
-                requestStatus(p);
-            }
+            boolean available = FrameClass.DATA.maySend(p);
+            // A peer hold alone does not change our last advertised request. Reconcile it on release.
+            if (!available && p != changedRequest) continue;
+            boolean want = available && a.tier.recvStandby && a.effStandby() && ok && standby && metrics.pipeUsable(p, probOk);
+            if (want == a.tier.takeover && p != changedRequest) continue;
+            a.tier.takeover = want;
+            requestStatus(p);
         }
     }
 
@@ -545,10 +576,17 @@ public final class Tiers {
     }
 
     /** Whether q's PIPE_STATUS may go out on p: the attachment is ACTIVE, and a change made while JOINING goes on the attachment itself. */
-    static boolean statusReady(Pipe q, Pipe p) {
+    boolean statusReady(Pipe q, Pipe p) {
         Attach qa = q.mp();
-        return qa != null && !qa.tier.statusQ.isEmpty() && !qa.health.retired() && q.in() != null && qa.health.in() == Attach.IN_OPEN
-                && !qa.handshaking() && (!qa.tier.statusHeld || q == p);
+        if (qa == null || qa.tier.statusQ.isEmpty() || qa.health.retired() || q.in() == null
+                || qa.health.in() != Attach.IN_OPEN || qa.handshaking()
+                || !FrameClass.maySend(p, FrameKind.PIPE_STATUS, q.id)) return false;
+        boolean ownOutbound = q.out() != null && qa.liveOut() && FrameClass.maySend(q, FrameKind.PIPE_STATUS, q.id);
+        if (qa.tier.statusHeld && ownOutbound) return q == p;
+        int usable = usableClass();
+        if ((usable & 4) != 0) return classUsable(p.mp().effStandby(), (usable & 2) != 0, p);
+        // Without a usable path send on the subject itself, if it has a surviving outbound direction.
+        return !ownOutbound || q == p;
     }
 
     /** The tier options of a local join. */
@@ -562,8 +600,8 @@ public final class Tiers {
         t.recvStandby = o.recvStandby();
     }
 
-    /** The tier the peer asked for in its join. */
-    static void initPeer(Attach a, long prio, boolean standby) {
+    /** Installs the underlying request from the Hello or a non-held PIPE_STATUS. */
+    static void setPeerRequest(Attach a, long prio, boolean standby) {
         a.tier.peerPrio = prio;
         a.tier.peerStandby = standby;
     }
@@ -572,7 +610,8 @@ public final class Tiers {
     static final class Slot {
         private Long sendPrio;
         private Boolean sendStandby;
-        private long peerPrio;
+        /** -1 until the peer supplies its first priority/standby request. */
+        private long peerPrio = -1;
         private boolean peerStandby;
         private long peerSeq;
         private long recvPrio;
@@ -596,15 +635,15 @@ public final class Tiers {
         }
 
         long peerPrio() {
-            return peerPrio;
+            return Math.max(0, peerPrio);
         }
 
         boolean peerStandby() {
             return peerStandby;
         }
 
-        long peerSeq() {
-            return peerSeq;
+        boolean hasPeerRequest() {
+            return peerPrio >= 0;
         }
 
         long recvPrio() {

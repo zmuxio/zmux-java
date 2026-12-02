@@ -1,0 +1,192 @@
+package io.zmux;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import io.zmux.carrier.Framing;
+import io.zmux.carrier.MemoryPipe;
+import io.zmux.carrier.PipeIo;
+import io.zmux.helper.PacketStream;
+import io.zmux.internal.core.CoreConfig;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+/**
+ * A packet relay turns a datagram into a DATAGRAM capsule only
+ * when the next hop has no datagrams or the datagram exceeds the next hop's negotiated
+ * structural limit; one above only the path or record limit is dropped as too large.
+ */
+@Timeout(60)
+class PacketSpliceConversionTest {
+    private static final long GUARD = 30;
+
+    static ZmuxConfig config(EventLoops loops, boolean datagrams) {
+        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(datagrams).build();
+    }
+
+    /** The next hop: its server advertises peerMaxDatagram as its DATAGRAM frame limit; the client's records are capped at maxRecord (0: none). */
+    static Pair nextHop(EventLoops loops, int peerMaxDatagram, int maxRecord) throws Exception {
+        var config = config(loops, true);
+        PipeIo[] p = MemoryPipe.pair(Framing.BYTE_STREAM);
+        PipeIo client = maxRecord == 0 ? p[0] : p[0].withMaxRecord(maxRecord);
+        var accepting = CompletableFuture.supplyAsync(() -> {
+            try {
+                var core = config.toCore(CoreConfig.Role.RESPONDER, CoreConfig.Role.RESPONDER);
+                core.local().maxDatagramFrameSize = peerMaxDatagram;
+                var peer = Zmux.started(io.zmux.internal.loop.Bootstrap.external(() -> config.eventLoops.group().next(), core, p[1], config.hooks), null);
+                peer.awaitEstablished(Long.MAX_VALUE);
+                return peer;
+            } catch (IOException e) { throw new CompletionException(e); }
+        }, r -> Thread.ofVirtual().start(r));
+        return new Pair(Zmux.open(client, Role.CLIENT, config), accepting.get(GUARD, TimeUnit.SECONDS));
+    }
+
+    record Relay(PacketStream endpoint, PacketStream destination, CompletableFuture<SpliceResult> splice) {}
+
+    static Relay relay(Pair left, Pair right) throws Exception {
+        var endpoint = PacketStream.open(left.client(), PacketStreamTest.HELLO, PacketStream.Options.defaults());
+        ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
+        ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO);
+        b.flush();
+        var splice = Zmux.splicePackets(a, b).toCompletableFuture();
+        var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(GUARD)));
+        return new Relay(endpoint, destination, splice);
+    }
+
+    static SpliceDirection end(Relay r) throws Exception {
+        r.endpoint().close();
+        assertNull(r.destination().receive(Duration.ofSeconds(GUARD)));
+        r.destination().close();
+        return r.splice().get(GUARD, TimeUnit.SECONDS).aToB();
+    }
+
+    /** L9-off: without datagrams at the next hop every datagram becomes a capsule. */
+    @Test void withoutDatagramsAtTheNextHopEveryDatagramIsACapsule() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = Pair.memory(config(loops, false))) {
+            var r = relay(left, right);
+            for (int i = 0; i < 3; i++) r.endpoint().send(i, ByteBuffer.wrap(new byte[] {(byte) i}));
+            for (int i = 0; i < 3; i++) assertNotNull(r.destination().receive(Duration.ofSeconds(GUARD)));
+            assertEquals(3, r.destination().stats().receivedAsCapsules());
+            var result = end(r);
+            assertEquals(3, result.datagramsAsCapsules());
+            assertEquals(0, result.datagramsDropped());
+        }
+    }
+
+    /** L9-peer-bound: above the next hop's negotiated structural limit a datagram becomes a capsule, not a drop. */
+    @Test void aboveTheNegotiatedStructuralLimitADatagramBecomesACapsule() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = nextHop(loops, 1200, 0)) {
+            var r = relay(left, right);
+            r.endpoint().send(7, ByteBuffer.wrap(new byte[2000]));
+            assertEquals(1, r.endpoint().stats().sentAsDatagrams(), "a datagram on the first hop");
+            var got = r.destination().receive(Duration.ofSeconds(GUARD));
+            assertEquals(7, got.context());
+            assertEquals(2000, got.payload().length);
+            assertEquals(1, r.destination().stats().receivedAsCapsules());
+            var result = end(r);
+            assertEquals(1, result.datagramsAsCapsules());
+            assertEquals(0, result.datagramsDropped());
+            assertTrue(result.dropCounts().values().stream().allMatch(n -> n == 0), result.dropCounts().toString());
+        }
+    }
+
+    /** L9-record-only: above only the next hop's record limit a datagram is dropped as too large. */
+    @Test void aboveOnlyTheRecordLimitADatagramIsDroppedAsTooLarge() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true));
+             var right = nextHop(loops, io.zmux.internal.wire.TransportParams.DEFAULT_DATAGRAM_FRAME_CAP, PipeIo.MIN_RECORD)) {
+            var r = relay(left, right);
+            r.endpoint().send(1, ByteBuffer.wrap(new byte[10_000]));
+            r.endpoint().send(2, ByteBuffer.wrap(new byte[] {2}));
+            var got = r.destination().receive(Duration.ofSeconds(GUARD));
+            assertEquals(2, got.context(), "the oversized one never arrives");
+            var result = end(r);
+            assertEquals(1, result.datagramsTooLarge());
+            assertEquals(1, result.datagramsDropped());
+            assertEquals(0, result.datagramsAsCapsules());
+            assertEquals(1, result.datagramBytes(), "a drop is not progress");
+            assertEquals(0, r.destination().stats().receivedAsCapsules());
+        }
+    }
+
+    /** L9-order: a converted datagram goes in at a capsule boundary, never inside the reliable capsules around it. */
+    @Test void aConvertedDatagramNeverSplitsTheCapsulesAroundIt() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = nextHop(loops, 1200, 0)) {
+            ZmuxStream raw = left.client().openStream(PacketStreamTest.HELLO);
+            raw.flush();
+            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
+            ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO);
+            b.flush();
+            var splice = Zmux.splicePackets(a, b).toCompletableFuture();
+            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(GUARD)));
+            byte[] x = PacketStreamTest.array(PacketStreamTest.bytes(60_000, 1)), y = PacketStreamTest.array(PacketStreamTest.bytes(60_000, 2));
+            byte[] d = PacketStreamTest.array(PacketStreamTest.bytes(2000, 3));
+            capsule(raw, 1, x);
+            raw.sendDatagram(5, ByteBuffer.wrap(d)); // above the next hop's structural limit: converted
+            capsule(raw, 3, y);
+            var order = new ArrayList<Long>();
+            for (int i = 0; i < 3; i++) {
+                var p = destination.receive(Duration.ofSeconds(GUARD));
+                assertArrayEquals(p.context() == 1 ? x : p.context() == 3 ? y : d, p.payload(), "whole, never split");
+                order.add(p.context());
+            }
+            assertTrue(order.indexOf(1L) < order.indexOf(3L), "reliable order kept: " + order);
+            assertEquals(3, destination.stats().receivedAsCapsules(), "the converted datagram is a capsule between them");
+            raw.finish();
+            assertNull(destination.receive(Duration.ofSeconds(GUARD)));
+            destination.close();
+            var result = splice.get(GUARD, TimeUnit.SECONDS).aToB();
+            assertEquals(1, result.datagramsAsCapsules());
+            raw.close();
+        }
+    }
+
+    /**
+     * L9-order with explicit sync points: each packet is written once the previous one arrived, so the receiver
+     * sees exactly X, the converted datagram as a capsule, then Y.
+     */
+    @Test void aConvertedDatagramArrivesBetweenTheReliablePacketsWrittenAroundIt() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = nextHop(loops, 1200, 0)) {
+            ZmuxStream raw = left.client().openStream(PacketStreamTest.HELLO);
+            raw.flush();
+            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
+            ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO);
+            b.flush();
+            var splice = Zmux.splicePackets(a, b).toCompletableFuture();
+            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(GUARD)));
+            byte[] x = {'X'}, y = {'Y'}, d = PacketStreamTest.array(PacketStreamTest.bytes(4000, 3));
+            capsule(raw, 1, x);
+            assertPacket(destination, 1, x);
+            raw.sendDatagram(2, ByteBuffer.wrap(d)); // above the next hop's structural limit: converted
+            assertPacket(destination, 2, d);
+            capsule(raw, 3, y);
+            assertPacket(destination, 3, y);
+            assertEquals(3, destination.stats().receivedAsCapsules());
+            raw.finish();
+            assertNull(destination.receive(Duration.ofSeconds(GUARD)));
+            destination.close();
+            var result = splice.get(GUARD, TimeUnit.SECONDS).aToB();
+            assertEquals(1, result.datagramsAsCapsules());
+            assertEquals(0, result.datagramsDropped());
+            raw.close();
+        }
+    }
+
+    private static void assertPacket(PacketStream destination, long context, byte[] payload) throws Exception {
+        var p = destination.receive(Duration.ofSeconds(GUARD));
+        assertNotNull(p);
+        assertEquals(context, p.context());
+        assertArrayEquals(payload, p.payload());
+    }
+
+    private static void capsule(ZmuxStream stream, long context, byte[] payload) throws IOException {
+        var head = io.zmux.internal.wire.Capsule.encodeHeader(io.zmux.internal.wire.Capsule.DATAGRAM, context, payload.length);
+        stream.write(head);
+        stream.write(ByteBuffer.wrap(payload));
+    }
+}

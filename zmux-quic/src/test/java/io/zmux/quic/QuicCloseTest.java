@@ -81,7 +81,7 @@ class QuicCloseTest {
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 for (long code : new long[] {0x2a, 0}) {
                     ZmuxSession client = endpoint.connect(server.address(), "localhost", config);
                     ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
@@ -107,7 +107,7 @@ class QuicCloseTest {
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 ZmuxSession client = endpoint.connect(server.address(), "localhost", config);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
                 assertNotNull(accepted);
@@ -132,7 +132,7 @@ class QuicCloseTest {
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 ZmuxSession client = endpoint.connect(server.address(), "localhost", config);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
                 assertNotNull(accepted);

@@ -37,6 +37,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     private final java.util.concurrent.atomic.AtomicBoolean disposed = new java.util.concurrent.atomic.AtomicBoolean();
     private ZmuxSession session;
     private boolean handshake;
+    private final CompletableFuture<Void> sendReady = new CompletableFuture<>();
     /** A server connection's source slot, taken when it is accepted, before its handshake; used by its first stream. */
     private io.zmux.adapter.Slot slot;
     /** An accepted (server) connection. */
@@ -205,8 +206,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
             awaitFirstStream(slot);
         }
         if (established && QuicHandshake.security(channel) == io.zmux.Admission.OuterSecurity.QUIC) {
-            handshake = true;
-            routePending();
+            confirmed();
         }
     }
     /** A reservation belongs to this connection only until it supplies the first admission stream. */
@@ -230,10 +230,20 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
 
     @Override public void userEventTriggered(ChannelHandlerContext context, Object event) {
         if (event instanceof SslHandshakeCompletionEvent completed) {
-            if (completed.isSuccess()) { handshake = true; routePending(); }
-            else { handshakeFailed(); context.close(); }
+            if (completed.isSuccess()) confirmed();
+            else {
+                sendReady.completeExceptionally(completed.cause());
+                handshakeFailed();
+                context.close();
+            }
         }
         context.fireUserEventTriggered(event);
+    }
+
+    private void confirmed() {
+        handshake = true;
+        sendReady.complete(null);
+        routePending();
     }
     private void stopSetups() {
         stopped = true;
@@ -242,6 +252,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
 
     @Override public void channelInactive(ChannelHandlerContext context) {
         stopSetups();
+        sendReady.completeExceptionally(new java.nio.channels.ClosedChannelException());
         if (!handshake) handshakeFailed();
         else releaseSlot();
         admissionFinished = true;
@@ -363,7 +374,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
 
     void bind(ZmuxSession owner) {
         // Refused: the loop is shutting down and closes the connection, which fails the session's pipe.
-        Loops.run(getBorrowedEventLoop(channel), () -> { if (listener == null) session = owner; handshake = true; routePending(); }, () -> {});
+        Loops.run(getBorrowedEventLoop(channel), () -> { if (listener == null) session = owner; routePending(); }, () -> {});
     }
     void incoming(QuicStreamChannel stream) {
         boolean bidi = stream.type() == QuicStreamType.BIDIRECTIONAL;
@@ -515,15 +526,17 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     /** The client's view of this connection for its credential. */
     private io.zmux.Admission.CarrierInfo clientInfo() {
         var remote = (java.net.InetSocketAddress) channel.remoteSocketAddress();
-        String protocol = applicationProtocol();
-        return new io.zmux.Admission.CarrierInfo(remote, remote, protocol == null ? "" : protocol, serverName, this::export, io.zmux.RequestHead.NONE)
+        return new io.zmux.Admission.CarrierInfo(remote, remote, applicationProtocol(), serverName, this::export, io.zmux.RequestHead.NONE, true, io.zmux.Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, io.zmux.Admission.OuterSecurity.CLEAR)
                 .withOuterSecurity(QuicHandshake.security(channel));
     }
-    /** The negotiated ALPN protocol; null without an engine or a negotiated protocol. */
-    String applicationProtocol() {
-        javax.net.ssl.SSLEngine engine = channel.sslEngine();
-        return engine == null ? null : engine.getApplicationProtocol();
+
+    /** The negotiated application protocol, or "" when none. */
+    String applicationProtocol() { return applicationProtocol(channel.sslEngine()); }
+
+    static String applicationProtocol(javax.net.ssl.SSLEngine engine) {
+        return engine == null ? "" : java.util.Objects.requireNonNullElse(engine.getApplicationProtocol(), "");
     }
+
     CompletionStage<io.zmux.carrier.PipeWriter> openLane() { return open(QuicStreamType.UNIDIRECTIONAL).thenApply(PipeIo::writer); }
     interface StreamObserver {
         void created(QuicStreamChannel stream);
@@ -531,11 +544,24 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     }
     CompletionStage<PipeIo> openManagedPipe(StreamObserver observer) { return open(QuicStreamType.BIDIRECTIONAL, observer); }
     private CompletionStage<PipeIo> open(QuicStreamType type) { return open(type, null); }
+
     private CompletionStage<PipeIo> open(QuicStreamType type, StreamObserver observer) {
         CompletableFuture<PipeIo> result = new CompletableFuture<>();
-        if (stopped && type == QuicStreamType.BIDIRECTIONAL) {
+        sendReady.whenComplete((ignored, error) -> {
+            if (error != null) openingFailed(result, observer, error);
+            else if (!result.isDone()) openConfirmed(type, observer, result);
+        });
+        return result;
+    }
+
+    private boolean sendAllowed(QuicStreamType type) {
+        return channel.isActive() && !(type == QuicStreamType.BIDIRECTIONAL ? stopped : lanesStopped);
+    }
+
+    private void openConfirmed(QuicStreamType type, StreamObserver observer, CompletableFuture<PipeIo> result) {
+        if (!sendAllowed(type)) {
             openingFailed(result, observer, new IOException("QUIC admission stopped"));
-            return result;
+            return;
         }
         try { channel.createStream(type, new ChannelInitializer<QuicStreamChannel>() {
             @Override protected void initChannel(QuicStreamChannel stream) {
@@ -547,7 +573,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
             else {
                 QuicStreamChannel stream = (QuicStreamChannel) done.getNow();
                 StreamCarrier handler = stream.pipeline().get(StreamCarrier.class);
-                if (handler == null || !stream.isActive() || (stopped && type == QuicStreamType.BIDIRECTIONAL)) {
+                if (result.isDone() || handler == null || !stream.isActive() || !sendAllowed(type)) {
                     IOException error = new IOException("QUIC stream initialization failed");
                     stream.close(); openingFailed(result, observer, error);
                     return;
@@ -564,7 +590,10 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
                         result.whenComplete((io, failure) -> { if (result.isCancelled()) stream.close(); });
                         handler.write(io.zmux.carrier.OutboundBatch.of(java.nio.ByteBuffer.wrap(prefix)), cause -> {
                             if (cause != null) { stream.close(); openingFailed(result, observer, cause); }
-                            else if (!result.complete(handler.io(this))) stream.close();
+                            else if (!stream.isActive() || !sendAllowed(type)) {
+                                stream.close();
+                                openingFailed(result, observer, new java.nio.channels.ClosedChannelException());
+                            } else if (!result.complete(handler.io(this))) stream.close();
                         });
                         return;
                     }
@@ -572,7 +601,6 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
                 if (!result.complete(handler.io(this))) stream.close();
             }
         }); } catch (RuntimeException error) { openingFailed(result, observer, error); }
-        return result;
     }
 
     private static void openingFailed(CompletableFuture<PipeIo> result, StreamObserver observer, Throwable error) {

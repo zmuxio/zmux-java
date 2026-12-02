@@ -185,6 +185,8 @@ public final class MemoryBudget implements SharedMemory {
         private long retained;
         private long optionalPaid;
         private long loaned;
+        /** Room optional growth leaves unused. */
+        private long keep;
         private boolean closed;
         private volatile boolean creditWithheld;
         private long waitingFor = Long.MAX_VALUE;
@@ -215,8 +217,14 @@ public final class MemoryBudget implements SharedMemory {
                 long previous = charged();
                 long excess = Math.max(0, retained - receiveStreams - working - Math.max(0, loaned - loanFloor));
                 long retainedCredit = excess == 0 ? 0 : (excess - 1) / cost + 1;
-                wanted = Math.max(Math.max(floor, retainedCredit), wanted);
-                credit = wanted <= credit ? wanted : credit + payable(wanted - credit, cost);
+                long required = Math.max(floor, retainedCredit);
+                wanted = Math.max(required, wanted);
+                if (wanted <= credit) credit = wanted;
+                else {
+                    // The floor is required; growth above it is optional and must not take the keep reserve.
+                    if (required > credit) credit += payable(required - credit, cost);
+                    if (wanted > credit && credit >= required) credit += growable(wanted - credit, cost);
+                }
                 granted = credit;
                 changed = book(previous);
                 creditWithheld = granted < wanted;
@@ -433,6 +441,16 @@ public final class MemoryBudget implements SharedMemory {
 
         private long payable(long wanted, long unit) {
             return Math.min(wanted, roomFor(unitBytes(wanted, unit)) / unit);
+        }
+
+        private long growable(long wanted, long unit) {
+            long room = roomFor(unitBytes(wanted, unit, Long.MAX_VALUE - keep) + keep);
+            return Math.min(wanted, Math.max(0, room - keep) / unit);
+        }
+
+        @Override public void keepFree(long bytes) {
+            if (bytes < 0) throw new IllegalArgumentException("negative reserve");
+            synchronized (lock) { keep = bytes; }
         }
 
         @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"}) // callers hold the enclosing budget monitor

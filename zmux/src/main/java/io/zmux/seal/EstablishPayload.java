@@ -12,17 +12,18 @@ import java.io.ByteArrayOutputStream;
  * The content of a handshake message. Absent items are null; application data that is empty is
  * not sent.
  */
-record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes, Proof proof, int padding, boolean randomPadding) {
+record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes, Proof proof, int padding, boolean randomPadding, boolean acceptsFirstBytes) {
     private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
 
     EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes, int padding) {
-        this(credential, appData, firstBytes, null, padding, false);
+        this(credential, appData, firstBytes, null, padding, false, false);
     }
 
     static final int KNOWN_CREDENTIAL = 1;
     static final int KNOWN_FIRST_BYTES = 2;
     static final int KNOWN_APP_DATA = 4;
     static final int KNOWN_PROOF = 8;
+    static final int KNOWN_ACCEPT_FIRST_BYTES = 16;
 
     /** The default bound on the application data of a received message. */
 
@@ -30,21 +31,26 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
     private static final int T_CREDENTIAL = 1;
     private static final int T_APP_DATA = 2;
     private static final int T_FIRST_BYTES = 3;
+    private static final int T_ACCEPT_FIRST_BYTES = 4;
     private static final int T_PROOF = 8;
 
     /** A payload of padding only, random for a message sent without a key. */
     static EstablishPayload padding(int n, boolean random) {
-        return new EstablishPayload(null, null, null, null, n, random);
+        return new EstablishPayload(null, null, null, null, n, random, false);
     }
 
     /** This payload with a padding field of n (see {@link Tlv#paddingField}), random for a message sent without a key. */
     EstablishPayload withPadding(int n, boolean random) {
-        return new EstablishPayload(credential, appData, firstBytes, proof, n, random);
+        return new EstablishPayload(credential, appData, firstBytes, proof, n, random, acceptsFirstBytes);
     }
 
     /** This payload with proof p. */
     EstablishPayload withProof(Proof p) {
-        return new EstablishPayload(credential, appData, firstBytes, p, padding, randomPadding);
+        return new EstablishPayload(credential, appData, firstBytes, p, padding, randomPadding, acceptsFirstBytes);
+    }
+
+    EstablishPayload offerFirstBytes() {
+        return new EstablishPayload(credential, appData, firstBytes, proof, padding, randomPadding, true);
     }
 
     private boolean hasAppData() {
@@ -54,7 +60,8 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
     /** The encoding, refusing what a message with these known types may not carry. */
     byte[] encode(int known) throws SecureCarrierException {
         if ((credential != null && (known & KNOWN_CREDENTIAL) == 0) || (firstBytes != null && (known & KNOWN_FIRST_BYTES) == 0)
-                || (hasAppData() && (known & KNOWN_APP_DATA) == 0) || (proof != null && (known & KNOWN_PROOF) == 0)) {
+                || (hasAppData() && (known & KNOWN_APP_DATA) == 0) || (proof != null && (known & KNOWN_PROOF) == 0)
+                || (acceptsFirstBytes && (known & KNOWN_ACCEPT_FIRST_BYTES) == 0)) {
             throw new SecureCarrierException(INVALID_CONFIG, "payload type not allowed in this message");
         }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -66,6 +73,7 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
         if (credential != null) Tlv.putItem(out, T_CREDENTIAL, encode(credential));
         if (hasAppData()) Tlv.putItem(out, T_APP_DATA, appData);
         if (firstBytes != null) Tlv.putItem(out, T_FIRST_BYTES, firstBytes);
+        if (acceptsFirstBytes) Tlv.putItem(out, T_ACCEPT_FIRST_BYTES, new byte[0]);
         if (proof != null) Tlv.putItem(out, T_PROOF, proof.encode());
         return out.toByteArray();
     }
@@ -85,6 +93,7 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
         if (credential != null) n += item(io.zmux.internal.wire.VarInt.length(credential.type()) + credential.raw().length);
         if (hasAppData()) n += item(appData.length);
         if (firstBytes != null) n += item(firstBytes.length);
+        if (acceptsFirstBytes) n += item(0);
         if (proof != null) n += item(proof.encode().length);
         return n;
     }
@@ -101,6 +110,7 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
         Credential[] cred = new Credential[1];
         byte[][] app = new byte[1][];
         byte[][] first = new byte[1][];
+        boolean[] acceptsFirstBytes = new boolean[1];
         Proof[] proof = new Proof[1];
         int[] padding = new int[1];
         Tlv.parse(b, (type, val) -> {
@@ -121,6 +131,8 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
                 app[0] = val;
             } else if (type == T_FIRST_BYTES && (known & KNOWN_FIRST_BYTES) != 0) {
                 first[0] = val;
+            } else if (type == T_ACCEPT_FIRST_BYTES && (known & KNOWN_ACCEPT_FIRST_BYTES) != 0) {
+                acceptsFirstBytes[0] = true;
             } else if (type == T_PROOF && (known & KNOWN_PROOF) != 0) {
                 proof[0] = Proof.parse(val);
             } else {
@@ -128,6 +140,6 @@ record EstablishPayload(Credential credential, byte[] appData, byte[] firstBytes
             }
             return true;
         });
-        return new EstablishPayload(cred[0], app[0], first[0], proof[0], padding[0], false);
+        return new EstablishPayload(cred[0], app[0], first[0], proof[0], padding[0], false, acceptsFirstBytes[0]);
     }
 }

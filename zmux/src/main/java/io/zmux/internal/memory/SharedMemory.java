@@ -29,8 +29,13 @@ public interface SharedMemory {
     interface Receive extends io.zmux.internal.buffer.ReceiveLoans.Budget {
         Object domain();
         long window();
-        /** Covers up to wanted unresolved offsets, while protecting offsets already advertised. */
+        /**
+         * Covers up to wanted unresolved offsets, while protecting offsets already advertised. Credit above
+         * {@code floor} is optional growth: it leaves the {@link #keepFree} reserve unused.
+         */
         long commit(long floor, long wanted);
+        /** Budget room that optional window growth leaves to the owner's required admissions (a stream open). */
+        void keepFree(long bytes);
         long reserveStreams(long wanted, long receive, long send);
         /** Holds a prepaid sending direction through its last pin, even after the account closes. */
         void claimSendFloor(long bytes);

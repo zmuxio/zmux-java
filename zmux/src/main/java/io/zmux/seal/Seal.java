@@ -11,10 +11,14 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.join.RecordProtection;
+import io.zmux.internal.wire.FrameEncoder;
+import io.zmux.internal.wire.TransportError;
+import io.zmux.internal.wire.Utf8;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.core.CarrierAdmission;
 import io.zmux.internal.core.HandshakePlans;
 import io.zmux.internal.join.Dispatch;
+import io.zmux.internal.join.Frames;
 import io.zmux.internal.join.Kdf;
 import io.zmux.internal.join.Mode;
 import io.zmux.internal.join.Tlv;
@@ -210,6 +214,7 @@ public final class Seal {
         var hs = EstablishClient.create(profile, mode, framing(p), c.handle(), c.psk(), binding, key).maxAppData(ClientConfig.appDataLimit(c.maxAppDataBound()));
         // Message 1 carries application data only under a pre-shared key.
         EstablishPayload first = new EstablishPayload(null, profile.isPskBased() ? appData(c.appData(), 1, new AppDataSource.Known(profile, null, null)) : null, null, 0);
+        if (profile.isPskBased()) first = first.offerFirstBytes();
         int noise = Handshake.minLength(profile, 0) + first.length();
         ShapeCost cost = new ShapeCost();
         int pad = shape(c.shaper(), c.establishLimits(), p, "hello", EstablishHello.headerLength(profile) + unit(p, noise), noise, cost);
@@ -341,6 +346,10 @@ public final class Seal {
         }, peer);
     }
 
+    /** The most a first-bytes item adds beside its value: its type and a length of up to four bytes. */
+    private static final int FIRST_BYTES_ITEM = 1 + 4;
+    private static final int MAX_HANDSHAKE_MESSAGE = io.zmux.internal.join.Sealer.MAX_MESSAGE;
+
     private static String reason(SecureCarrierException e) { return e.kind().name().toLowerCase(Locale.ROOT); }
 
     private static PipeIo server(PipeIo p, ServerConfig c, InboundTransform.Context context,
@@ -433,6 +442,7 @@ public final class Seal {
             if (!c.handshakeLimits().tryAcquire(anonymous)) throw refuse.of("handshake_capacity", null);
             ShapeCost cost = new ShapeCost();
             byte[] reply;
+            boolean carriedFirstBytes;
             try {
                 if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()) throw refuse.of("timeout", null);
                 Credential cred;
@@ -449,7 +459,16 @@ public final class Seal {
                 } catch (IOException failed) {
                     throw refuse.of("gate_error", failed);
                 }
-                EstablishPayload second = new EstablishPayload(cred, data, null, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
+                // The listener's parameters follow at completion if the PSK client did not offer
+                // to receive first bytes or if the parameters do not fit in message 2.
+                byte[] first = null;
+                if (withPsk && hs.acceptsFirstBytes()) {
+                    var base = new EstablishPayload(cred, data, null, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
+                    int room = MAX_HANDSHAKE_MESSAGE - Handshake.minLength(h.profile(), 1) - base.length() - FIRST_BYTES_ITEM;
+                    first = context.presenter().firstBytes(mode, h.handle(), room).orElse(null);
+                }
+                EstablishPayload second = new EstablishPayload(cred, data, first, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
+                carriedFirstBytes = first != null && first.length != 0;
                 int noise = Handshake.minLength(h.profile(), 1) + second.length();
                 int pad;
                 try {
@@ -507,7 +526,17 @@ public final class Seal {
             try {
                 value = c.gate().commit(new CommitRequest(h.handle(), early), src);
             } catch (Exception failed) {
-                throw refuse.of("gate_error", failed);
+                var rejection = refuse.of("commit", failed);
+                if (carriedFirstBytes && !cancelled.getAsBoolean() && !context.deadline().cancelled()
+                        && !context.deadline().expired()) {
+                    try {
+                        writeRefusal(io, hs.finish(), failed);
+                    } catch (IOException | RuntimeException writeFailed) {
+                        // The admission failure remains the primary cause even if the carrier fails.
+                        rejection.addSuppressed(writeFailed);
+                    }
+                }
+                throw rejection;
             }
             Established done;
             try {
@@ -523,6 +552,27 @@ public final class Seal {
             }
             throw e;
         }
+    }
+
+    private static void writeRefusal(HandshakeIo carrier, Established done, Exception cause) throws IOException {
+        var refusal = cause instanceof RefusalException r ? r : null;
+        boolean application = refusal != null;
+        long code = application ? refusal.code() : TransportError.CONNECTION_REFUSED;
+        byte[] reason = application
+                ? Utf8.truncate(refusal.reason(), Utf8.MAX_REASON)
+                : new byte[0];
+        var plain = ByteBuffer.allocate(FrameEncoder.closeLength(application, code, 0, reason.length));
+        FrameEncoder.close(plain, application, code, 0, reason);
+        byte[] record = plain.array();
+        if (done.sealer() != null) {
+            record = Frames.frame(carrier.messages() ? io.zmux.internal.join.Framing.MESSAGE : io.zmux.internal.join.Framing.STREAM,
+                    done.sealer().seal(record, 0, record.length));
+        } else if (!carrier.messages()) {
+            var framed = ByteBuffer.allocate(VarInt.length(record.length) + record.length);
+            VarInt.put(framed, record.length);
+            record = framed.put(record).array();
+        }
+        carrier.write(record);
     }
 
     private interface Refuser {

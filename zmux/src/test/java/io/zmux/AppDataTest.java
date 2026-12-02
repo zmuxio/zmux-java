@@ -3,6 +3,7 @@ package io.zmux;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -70,7 +72,7 @@ class AppDataTest {
                 assertNull(client.get(0).peer().input());
                 assertArrayEquals(SealTest.NODE.publicKey(), client.get(1).peer().input().peerStatic());
                 same(List.of(new AppData(2, "two".getBytes(UTF_8), true, false)), client.get(1).peer().input().peerAppData());
-                assertTrue(client.get(1).peer().verdict() != null);
+                assertNotNull(client.get(1).peer().verdict());
                 assertEquals(1, server.size());
                 assertEquals(2, server.getFirst().message());
                 VerifyInput known = server.getFirst().peer().input();
@@ -91,9 +93,13 @@ class AppDataTest {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = SealTest.sessions(loops).build();
             List<String> reasons = new CopyOnWriteArrayList<>();
+            var refused = new CountDownLatch(1);
             var sc = ServerConfig.builder(SealTest.gate(null), SealTest.NODE).acceptedProfiles(Profile.XXHFS_CHACHA, Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc))
-                    .onReject(i -> reasons.add(i.reason())).build();
+                    .onReject(i -> {
+                        reasons.add(i.reason());
+                        if ("too_large".equals(i.reason())) refused.countDown();
+                    }).build();
             try (var l = Zmux.listen(NetworkTest.any(), lc)) {
                 List<Asked> asked = new CopyOnWriteArrayList<>();
                 var noPsk = io.zmux.seal.ClientConfig.builder().anchor(SealTest.client().build().anchor()).allowedProfiles(Profile.XXHFS_CHACHA)
@@ -108,9 +114,7 @@ class AppDataTest {
 
                 var over = SealTest.client().appData((m, peer) -> CompletableFuture.completedFuture(Optional.of(new byte[300]))).handshakeTimeout(java.time.Duration.ofSeconds(2)).build();
                 assertFails(Seal.establish(SealTest.tcp(l.localAddress()), over).toCompletableFuture());
-                long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (!reasons.contains("too_large") && System.nanoTime() < until) Thread.sleep(2);
-                assertTrue(reasons.contains("too_large"), reasons.toString());
+                assertTrue(refused.await(5, TimeUnit.SECONDS), reasons::toString);
 
                 var huge = SealTest.client().appData((m, peer) -> CompletableFuture.completedFuture(Optional.of(new byte[70000]))).build();
                 var big = assertFails(Seal.establish(SealTest.tcp(l.localAddress()), huge).toCompletableFuture());

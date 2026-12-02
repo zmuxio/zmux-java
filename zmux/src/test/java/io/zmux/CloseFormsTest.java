@@ -116,7 +116,7 @@ class CloseFormsTest {
             try (var pair = Pair.open(pipes, cfg, cfg)) {
                 var server = pair.server();
                 pair.client().ping(Duration.ofSeconds(20));
-                synchronized (gate) { gate.closed = true; }
+                gate.holdCompletions();
                 try {
                     CloseLingerTest.closeOnOwner(server, 7, "server");
                     gate.writeHeld.get(20, TimeUnit.SECONDS);

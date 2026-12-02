@@ -21,7 +21,7 @@ class PipeOptionsReadbackTest {
         assertEquals(given.returnOnReply, held.returnOnReply);
         given.recordMode().ifPresent(m -> assertEquals(m, held.recordMode().orElseThrow()));
         assertTrue(held.recordMode().isPresent(), "the mode in use, also where the record policy chose it");
-        assertTrue(held.recordMode().get() != RecordMode.UNMANAGED);
+        assertNotSame(RecordMode.UNMANAGED, held.recordMode().get());
         given.keyGroup().ifPresent(g -> assertEquals(g, held.keyGroup().orElseThrow()));
         assertTrue(held.keyGroup().isPresent(), "the key group the join used, also where the default chose it");
     }

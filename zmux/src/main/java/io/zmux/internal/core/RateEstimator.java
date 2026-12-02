@@ -11,7 +11,6 @@ final class RateEstimator {
     static final int ROUNDS = 10;
     static final long WINDOW = 10 * Time.SECOND;
     static final double INITIAL = 1e6;
-    static final int KEEP = 64;
 
     private double r;
     /** R_lo, the limiter's rate bound; 0: none. */
@@ -86,19 +85,27 @@ final class RateEstimator {
         if (!bottleneck && rate <= value()) return 0;
         hasSample = true;
         if (bottleneck) measured = true;
-        if (sn == sr.length) {
-            int c = Math.max(4, sn * 2);
-            sr = Arrays.copyOf(sr, c);
-            sRound = Arrays.copyOf(sRound, c);
-            sAt = Arrays.copyOf(sAt, c);
+        // One entry per round trip, its largest sample: R_p is a maximum, so the smaller samples of a round never
+        // matter, and the window holds at most ROUNDS + 1 entries without any cap that could shorten it.
+        if (sn > 0 && sRound[sn - 1] == round && Time.sub(now, sAt[sn - 1]) <= WINDOW) {
+            if (rate > sr[sn - 1]) {
+                sr[sn - 1] = rate;
+                sAt[sn - 1] = now;
+            }
+        } else {
+            if (sn == sr.length) {
+                int c = Math.max(4, sn * 2);
+                sr = Arrays.copyOf(sr, c);
+                sRound = Arrays.copyOf(sRound, c);
+                sAt = Arrays.copyOf(sAt, c);
+            }
+            sr[sn] = rate;
+            sRound[sn] = round;
+            sAt[sn] = now;
+            sn++;
         }
-        sr[sn] = rate;
-        sRound[sn] = round;
-        sAt[sn] = now;
-        sn++;
         int cut = 0;
         while (cut < sn && !(sRound[cut] + ROUNDS >= round && Time.sub(now, sAt[cut]) <= WINDOW)) cut++;
-        if (sn - cut > KEEP) cut = sn - KEEP;
         if (cut > 0) {
             System.arraycopy(sr, cut, sr, 0, sn - cut);
             System.arraycopy(sRound, cut, sRound, 0, sn - cut);

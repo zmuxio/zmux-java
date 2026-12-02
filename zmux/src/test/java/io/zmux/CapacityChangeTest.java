@@ -5,24 +5,32 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeIo;
+import io.zmux.testutil.HostContract;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-@Timeout(60)
-class CapacityChangeTest {
-    /** A confirmed replacement whose attachment fails ends its batch at once instead of waiting for Settle. */
-    @Test void aReplacementThatLostItsAttachmentEndsTheBatch() throws Exception {
+public final class CapacityChangeTest {
+    private CapacityChangeTest() {}
+
+    /** A confirmed member whose attachment fails ends a growth or replacement batch at once. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(60)
+    void aConfirmedMemberThatLostItsAttachmentEndsTheBatch(boolean replacement) throws Exception {
         try (var loops = EventLoops.create(2);
-             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).stabilityHold(Duration.ofHours(1)).build())) {
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)).withStabilityHold(Duration.ofHours(1))).build())) {
             var initial = fixture.client.capacity();
             var base = initial.members().getFirst().id();
             var spec = new MemberSpec("replacement", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())));
-            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofHours(1), List.of(spec), Set.of(base), 0);
+            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofHours(1),
+                    List.of(spec), replacement ? Set.of(base) : Set.of(), 0);
             try (var change = fixture.client.beginChange(request)) {
                 Attempt attempt = change.startMember(0, (setup, args) -> {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -31,7 +39,7 @@ class CapacityChangeTest {
                 });
                 var result = attempt.completion().get(30, TimeUnit.SECONDS);
                 assertEquals(Attempt.Disposition.CONFIRMED, result.disposition(), () -> String.valueOf(result.error()));
-                assertEquals(CapacityChange.Status.WAITING_STABILITY, change.commit().status());
+                if (replacement) assertEquals(CapacityChange.Status.WAITING_STABILITY, change.commit().status());
                 var pipe = fixture.client.pipes().stream().filter(p -> p.id().equals(result.pipes().getFirst())).findFirst().orElseThrow();
                 pipe.abort();
                 SessionTestSupport.await(fixture.client, () -> SessionTestSupport.isInactive(pipe));
@@ -41,7 +49,118 @@ class CapacityChangeTest {
         }
     }
 
-    @Test void aSplitMemberConsumesTwoAttachmentsButSharesOnePhysicalConnection() throws Exception {
+    public static void execute(Map<String, Object> scenario) throws Exception {
+        var hold = HostClock.micros(HostContract.object(scenario.get("setup")).get("settle_us"));
+        var clock = HostClock.eager();
+        try (var loops = EventLoops.create(2);
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 6)
+                     .clockDomain(clock.domain())
+                     .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(6))
+                             .withStabilityHold(hold)).build())) {
+            var open = SessionTestSupport.memoryOpener(fixture.listener, (_, carrier) -> carrier);
+            var split = new MemberSpec("old", List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
+                    new AttachmentSpec(Directions.RECEIVE, PipeOptions.defaults())));
+            var initial = fixture.client.capacity();
+            var add = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofSeconds(30), List.of(split), Set.of(), 0);
+            Attempt.Result old;
+            try (var change = fixture.client.beginChange(add)) {
+                old = change.startMember(0, open).completion().get(10, TimeUnit.SECONDS);
+                assertEquals(Attempt.Disposition.CONFIRMED, old.disposition());
+                assertEquals(CapacityChange.Status.COMMITTED, change.commit().status());
+            }
+            var send = fixture.client.pipes().stream().filter(p -> p.id().equals(old.pipes().getFirst())).findFirst().orElseThrow();
+            var receive = fixture.client.pipes().stream().filter(p -> p.id().equals(old.pipes().getLast())).findFirst().orElseThrow();
+            var opened = new CompletableFuture<Void>();
+            var confirm = new CompletableFuture<Void>();
+            var duplex = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
+            var candidate = new SessionController.Candidate("replacement", "replacement", CarrierKind.STREAMING,
+                    "", 0, false, false, duplex, (setup, args) -> {
+                        opened.complete(null);
+                        confirm.join();
+                        return open.open(setup, args);
+                    });
+            var quota = SessionTarget.Quota.builder("replacement").count(1).directions(Directions.BOTH)
+                    .candidates(List.of(candidate.id())).build();
+            var group = new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE);
+            var target = new SessionTarget(1, List.of(group),
+                    List.of(new SessionTarget.Replacement("retire-old", Set.of(old.member()), 0, List.of())));
+            try (var controller = new SessionController(SessionController.Options.of("stale-retirement", List.of(candidate))
+                    .withClockDomain(clock.domain()))) {
+                SessionControl control = null;
+                SessionControl.Snapshot progress = null;
+                long retiredAt = 0;
+                try {
+                    for (var item : HostContract.list(scenario.get("steps"))) {
+                        var step = HostContract.object(item);
+                        String operation = HostContract.string(step.get("op"));
+                        String action = HostContract.string(step.getOrDefault("action", ""));
+                        String receiver = HostContract.string(step.getOrDefault("target", ""));
+                        switch (operation + "/" + receiver + "/" + action) {
+                            case "carrier/old/drop_send" -> {
+                                send.abort();
+                                SessionTestSupport.awaitCapacity(fixture.client, capacity -> capacity.members().stream()
+                                        .anyMatch(m -> m.id().equals(old.member()) && !m.complete() && m.covered() == Directions.RECEIVE));
+                            }
+                            case "call/pool/replace" -> {
+                                assertEquals("old", HostContract.object(step.get("args")).get("member"));
+                                assertNull(control, "replacement intent already installed");
+                                control = controller.manage(fixture.client, target);
+                            }
+                            case "carrier/replacement/confirm" -> {
+                                opened.get(10, TimeUnit.SECONDS);
+                                assertTrue(confirm.complete(null), "opener already released");
+                                progress = SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.STABILITY);
+                            }
+                            case "carrier/old/drop_receive" -> {
+                                receive.abort();
+                                retiredAt = awaitRetirement(fixture.client, old.member(), clock);
+                            }
+                            case "barrier//quiesce" -> progress = SessionTestSupport.observe(control, view ->
+                                    view.blocked() == SessionControl.Blocking.NONE
+                                            && view.capacity().members().stream().noneMatch(m -> m.id().equals(old.member()))
+                                            && view.capacity().members().stream().anyMatch(m -> m.complete() && m.candidate().equals(candidate.id())));
+                            case "expect/pool/" -> {
+                                assertNotNull(progress, "no controller observation");
+                                var replacement = progress.replacements().stream().filter(r -> r.member().equals(old.member()))
+                                        .findFirst().orElseThrow();
+                                var reason = replacement.reason();
+                                var blocked = progress.blocked();
+                                boolean drained = reason == SessionControl.ReplacementReason.DRAINING
+                                        || reason == SessionControl.ReplacementReason.RETIRED
+                                        || reason == SessionControl.ReplacementReason.AWAITING_COVERAGE;
+                                HostContract.compare(HostContract.object(step.get("values")), Map.of(
+                                        "blocked_reason", blocked == SessionControl.Blocking.STABILITY ? "settle_pending"
+                                                : blocked.name().toLowerCase(java.util.Locale.ROOT),
+                                        "clock_advanced_after_retirement_us", (clock.nanoTime() - retiredAt) / 1_000,
+                                        "stale_retirement", replacement.state() == SessionControl.ReplacementOutcome.ABANDONED
+                                                && reason == SessionControl.ReplacementReason.GONE,
+                                        "old_drains", drained ? 1 : 0));
+                            }
+                            default -> fail("unknown stale-retirement action " + step);
+                        }
+                    }
+                } finally {
+                    confirm.cancel(false);
+                    if (control != null) control.close();
+                }
+            }
+        }
+    }
+
+    private static long awaitRetirement(ZmuxSession session, MemberId old, HostClock clock) throws Exception {
+        java.util.function.Predicate<CapacitySnapshot> retired = capacity -> capacity.members().stream()
+                .noneMatch(member -> member.id().equals(old));
+        long ackDeadline = clock.nanoTime() + 2 * HostClock.ACK_DELAY_NANOS;
+        // Deliver the transport's delayed ACKs for retirement. Check on the owner before moving the clock
+        // so a late ACK cannot move time after the old member is already gone.
+        SessionTestSupport.awaitCapacity(session, retired, () -> assertDoesNotThrow(() -> session.run(op -> {
+            if (!retired.test(session.capacityOnOwner())) clock.advanceWithin(ackDeadline - clock.nanoTime());
+            return null;
+        })));
+        return clock.nanoTime();
+    }
+
+    @Test @Timeout(60) void aSplitMemberConsumesTwoAttachmentsButSharesOnePhysicalConnection() throws Exception {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3))) {
             var initial = fixture.client.capacity();
             var spec = new MemberSpec("split", List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
@@ -84,6 +203,48 @@ class CapacityChangeTest {
                 var member = capacity.members().stream().filter(m -> m.id().equals(result.member())).findFirst().orElseThrow();
                 assertEquals(result.pipes(), member.pipes());
                 assertEquals(Directions.BOTH, member.covered());
+            }
+        }
+    }
+
+    /** A held member is complete (its hold is looked through), so its change commits; it serves and carries nothing. */
+    @Test @Timeout(60) void aChangeAddingAHeldMemberCommitsWithoutServing() throws Exception {
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3))) {
+            var initial = fixture.client.capacity();
+            var spec = new MemberSpec("held", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.builder().hold(true).build())));
+            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofSeconds(45), List.of(spec), Set.of(), 0);
+            try (var change = fixture.client.beginChange(request)) {
+                Attempt attempt = change.startMember(0, (setup, args) -> {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                    return new CarrierOpener.Opened(List.of(pair[0]));
+                });
+                var result = attempt.completion().get(30, TimeUnit.SECONDS);
+                assertEquals(Attempt.Disposition.CONFIRMED, result.disposition(), () -> String.valueOf(result.error()));
+                var committed = change.commit();
+                assertEquals(CapacityChange.Status.COMMITTED, committed.status());
+                var capacity = committed.capacity();
+                var member = capacity.members().stream().filter(m -> m.id().equals(result.member())).findFirst().orElseThrow();
+                assertTrue(member.complete());
+                assertEquals(1, member.heldAttachments());
+                assertEquals(Directions.NONE, member.covered());
+                assertEquals(initial.covered(), capacity.covered());
+                assertEquals(initial.stable(), capacity.stable());
+                var held = fixture.client.pipes().stream().filter(p -> p.id().equals(result.pipes().getFirst())).findFirst().orElseThrow();
+                assertTrue(held.held());
+                long before = held.stats().orElseThrow().bytesSent();
+                var incoming = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try { return SessionTest.readAll(fixture.server.acceptStream()); } catch (Exception e) { throw new RuntimeException(e); }
+                });
+                byte[] data = new byte[256 << 10];
+                var stream = fixture.client.openStream();
+                stream.write(data);
+                stream.finish();
+                assertEquals(data.length, incoming.get(30, TimeUnit.SECONDS).length);
+                // Probes and keepalives only: far below the stream's bytes.
+                assertTrue(held.stats().orElseThrow().bytesSent() - before < 4096);
+                assertTrue(held.held());
+                assertEquals(initial.covered(), fixture.client.capacity().covered());
             }
         }
     }

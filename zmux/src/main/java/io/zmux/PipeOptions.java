@@ -59,6 +59,9 @@ public final class PipeOptions {
     /** Whether the peer's outbound direction is requested standby when set; empty: available. */
     public java.util.Optional<Boolean> receiveStandby() { return settings.receiveStandby == PipeUpdate.Change.SET ? java.util.Optional.of(settings.receiveStandbyValue) : java.util.Optional.empty(); }
 
+    /** Whether the local host holds the attachment. */
+    public boolean hold() { return settings.hold == PipeUpdate.Change.SET && settings.holdValue; }
+
     /** The weight when set; empty: 1. */
     public java.util.OptionalLong weight() { return settings.weight == PipeUpdate.Change.SET ? java.util.OptionalLong.of(settings.weightValue) : java.util.OptionalLong.empty(); }
 
@@ -159,6 +162,7 @@ public final class PipeOptions {
                 .sendStandby(s.sendStandby == PipeUpdate.Change.SET ? s.sendStandbyValue : null)
                 .recvPriority(s.receivePriority == PipeUpdate.Change.SET ? s.receivePriorityValue : 0)
                 .recvStandby(s.receiveStandby == PipeUpdate.Change.SET && s.receiveStandbyValue)
+                .hold(hold())
                 .weight(s.weight == PipeUpdate.Change.SET ? s.weightValue : 1)
                 .probation(s.probation != PipeUpdate.Change.SET ? null
                         : s.probationValue == null ? Long.valueOf(0) : Long.valueOf(ZmuxConfig.nanos(s.probationValue)))
@@ -208,6 +212,12 @@ public final class PipeOptions {
 
         /** {@link PipeUpdate.Builder#clearReceiveStandby}: the default. */
         public Builder clearReceiveStandby() { settings.clearReceiveStandby(); return this; }
+
+        /** Joins the attachment held from its first byte. Requires negotiated held attachments. */
+        public Builder hold(boolean on) { settings.hold(on); return this; }
+
+        /** Clears the local hold in these options. */
+        public Builder clearHold() { settings.clearHold(); return this; }
 
         /** {@link PipeUpdate.Builder#weight}; not set: 1. */
         public Builder weight(long w) { settings.weight(w); return this; }

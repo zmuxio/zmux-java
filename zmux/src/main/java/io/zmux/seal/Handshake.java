@@ -55,7 +55,7 @@ final class Handshake {
     };
     // Application data goes in message 1 of a Profile with a pre-shared key, and in messages 2 and 3; the msg2 of XX
     // does not authenticate the client, so it takes no first bytes of a carrier.
-    private static final int KNOWN_MSG1_PSK = EstablishPayload.KNOWN_APP_DATA;
+    private static final int KNOWN_MSG1_PSK = EstablishPayload.KNOWN_APP_DATA | EstablishPayload.KNOWN_ACCEPT_FIRST_BYTES;
     private static final int KNOWN_MSG2 = EstablishPayload.KNOWN_CREDENTIAL | EstablishPayload.KNOWN_APP_DATA | EstablishPayload.KNOWN_PROOF;
     private static final int KNOWN_MSG2_PSK = KNOWN_MSG2 | EstablishPayload.KNOWN_FIRST_BYTES;
     private static final int KNOWN_MSG3 = KNOWN_MSG2 | EstablishPayload.KNOWN_FIRST_BYTES;

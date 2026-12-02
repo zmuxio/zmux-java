@@ -83,7 +83,7 @@ class ProxyModeTest {
                 case SessionEvent.CarrierCandidate attempt -> assertEquals(tries.get(reported++), attempt.result(), message);
                 case SessionEvent.CarrierChosen choice -> {
                     assertEquals(tries.size(), reported, message);
-                    assertEquals(new SessionEvent.CarrierChosen(winner), choice, message);
+                    assertEquals(new SessionEvent.CarrierChosen(winner, ""), choice, message);
                     return;
                 }
                 default -> { }

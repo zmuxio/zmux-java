@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Random;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.Test;
@@ -19,14 +18,8 @@ class ResumeTest {
     @Test void tcpSessionResumesTheSameLogicalStreamAfterLosingEveryCarrier() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var clock = new SpliceHooksTest.ManualClock();
-            var domain = new ClockDomain(new ClockDomain.Source() {
-                @Override public long nanoTime() { return clock.now(); }
-                @Override public Instant wallTime() { return Instant.EPOCH.plusNanos(clock.now()); }
-                @Override public Runnable schedule(long delay, Runnable task) {
-                    return clock.schedule(Math.addExact(clock.now(), delay), task);
-                }
-            });
-            var config = ZmuxConfig.builder().eventLoops(loops).clockDomain(domain).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(10)).noProbation().build();
+            var domain = clock.domain();
+            var config = ZmuxConfig.builder().eventLoops(loops).clockDomain(domain).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(10)).noProbation().build();
             try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config));
                  var client = Zmux.connect(listener.localAddress(), config);
                  var server = listener.accept(Duration.ofSeconds(5))) {

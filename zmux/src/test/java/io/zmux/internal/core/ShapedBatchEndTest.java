@@ -4,10 +4,10 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.VarInt;
+import io.zmux.shaping.RecordCursor;
 import io.zmux.shaping.Capability;
 import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.RecordPlan;
-import io.zmux.shaping.RecordView;
 import io.zmux.shaping.RuntimeReason;
 import io.zmux.shaping.Shaper;
 import io.zmux.shaping.ShapingBudget;
@@ -36,8 +36,8 @@ class ShapedBatchEndTest {
         s.attachBootstrap(info, info);
         s.setShaper(pipe -> new Shaper() {
             @Override public Set<Capability> capabilities() { return EnumSet.of(Capability.PLAN); }
-            @Override public void plan(RecordView view, RecordPlan plan) {
-                plan.padTo(1000);
+            @Override public RecordCursor beginRecords() {
+                return _ -> new RecordPlan().padTo(1000);
             }
             @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
         }, new ShapingBudget(null, new ProfileLimits(10, 0, 2000, Duration.ZERO), true));

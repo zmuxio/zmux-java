@@ -32,8 +32,8 @@ public final class SessionCapacity {
     }
 
     /** One attachment’s health and current outbound evidence. */
-    public record Path(PipeId pipe, PipeHealth health, PathEvidence outbound, PathEvidence.Loss loss,
-                       List<PathEvidence.Sample> samples) {}
+    public record Path(PipeId pipe, boolean held, PipeHealth health, PathEvidence outbound, PathEvidence.Loss loss,
+                       List<PathEvidence.Sample> samples, io.zmux.PeerReceiveQuality inbound) {}
 
     /** The carrier registration and layout attributed to a live member. */
     public record CandidateIdentity(String key, io.zmux.CarrierKind kind, String variant, List<Directions> layout) {
@@ -55,7 +55,24 @@ public final class SessionCapacity {
     public record MemberHealth(MemberId id, String candidate, Directions expected, Directions covered,
                                Directions stable, long at, boolean failed, boolean retired, io.zmux.carrier.CarrierFaultException.Episode episode) {}
 
+    void holdChanged(PathSession path, Pipe pipe) {
+        changed();
+        publishMemberHealth(path, pipe, false, null);
+    }
+
     void healthChanged(PathSession path, Pipe changed, io.zmux.PipeHealth before, io.zmux.PipeHealth after) {
+        boolean endedStall = before != null && before.send().state() == io.zmux.DirectionHealth.State.UNAVAILABLE
+                && (before.send().reason() == io.zmux.DirectionHealth.Reason.ACK_STALL
+                    || before.send().reason() == io.zmux.DirectionHealth.Reason.WRITE_STALL)
+                && after.send().state() == io.zmux.DirectionHealth.State.ENDED;
+        boolean failed = before != null && !endedStall
+                && (failed(before.send(), after.send()) || failed(before.receive(), after.receive()));
+        var fault = failed ? io.zmux.carrier.CarrierFaultException.episodeOf(after.failure()) : null;
+        publishMemberHealth(path, changed, failed, fault != null && fault.connection() == changed.conn() ? fault : null);
+    }
+
+    private void publishMemberHealth(PathSession path, Pipe changed, boolean failed,
+                                     io.zmux.carrier.CarrierFaultException.Episode episode) {
         if (feedback == null) return;
         Member member = changed.member();
         if (member.candidate.isEmpty()) return;
@@ -68,21 +85,16 @@ public final class SessionCapacity {
             int directions = path.joins.confirmedCoverage(pipe);
             covered |= directions;
             var health = pipe.mp().projection.snapshot();
-            if (health == null) continue;
-            if (health.send().settled()) stable |= directions & Action.DIR_OUT;
-            if (health.receive().settled()) stable |= directions & Action.DIR_IN;
+            if (health != null) stable |= stableCoverage(directions, health);
         }
-        boolean endedStall = before != null && before.send().state() == io.zmux.DirectionHealth.State.UNAVAILABLE
-                && (before.send().reason() == io.zmux.DirectionHealth.Reason.ACK_STALL
-                    || before.send().reason() == io.zmux.DirectionHealth.Reason.WRITE_STALL)
-                && after.send().state() == io.zmux.DirectionHealth.State.ENDED;
-        boolean failed = before != null && !endedStall
-                && (failed(before.send(), after.send()) || failed(before.receive(), after.receive()));
         if (failed) member.faultReported = true;
-        var fault = failed ? io.zmux.carrier.CarrierFaultException.episodeOf(after.failure()) : null;
-        var episode = fault != null && fault.connection() == changed.conn() ? fault : null;
         feedback.accept(new MemberHealth(member.id, member.candidate, directions(member.expected), directions(covered),
                 directions(stable), session.now(), failed, retired, episode));
+    }
+
+    private static int stableCoverage(int covered, PipeHealth health) {
+        int settled = (health.send().settled() ? Action.DIR_OUT : 0) | (health.receive().settled() ? Action.DIR_IN : 0);
+        return covered & settled;
     }
 
     private static boolean failed(io.zmux.DirectionHealth before, io.zmux.DirectionHealth after) {
@@ -216,6 +228,7 @@ public final class SessionCapacity {
         private int stable;
         private final List<Path> paths = new ArrayList<>();
         private int fullAttachments;
+        private int attached;
         private boolean draining;
 
         void include(int service, int settled) {
@@ -236,30 +249,35 @@ public final class SessionCapacity {
                 if (attach == null || !attach.joining.held()) local++;
             } else peer++;
             var health = session.pipeHealth(pipe);
-            int covered = 0, stable = 0;
-            if (health.peerAttached()) {
-                if (path != null) covered = path.joins.confirmedCoverage(pipe);
-                else {
-                    if (health.send().serves()) covered |= Action.DIR_OUT;
-                    if (health.receive().serves()) covered |= Action.DIR_IN;
-                }
-                if (health.send().settled()) stable |= Action.DIR_OUT;
-                if (health.receive().settled()) stable |= Action.DIR_IN;
-            }
+            int covered = 0, attached;
+            if (path != null) {
+                attached = path.joins.attachedCoverage(pipe);
+                covered = pipe.held() ? 0 : attached;
+            } else if (health.peerAttached()) {
+                if (health.send().serves()) covered |= Action.DIR_OUT;
+                if (health.receive().serves()) covered |= Action.DIR_IN;
+                attached = covered;
+            } else attached = 0;
+            int stable = stableCoverage(covered, health);
             var member = members.computeIfAbsent(pipe.member(), key -> new Coverage());
-            var quality = pipe.out() == null ? null : pipe.out().snd.quality(health.send(), session.now());
+            var quality = pipe.out() == null ? null : pipe.out().snd.quality(health.send(), session.now(), session.config());
             var loss = quality == null ? null : session.publishedLoss(pipe.id);
             if (quality != null) pipe.out().snd.qualityEvidence.observe(quality, loss, session.now());
-            member.paths.add(new Path(PipeId.of(pipe.id), health, quality, loss, quality == null ? List.of() : pipe.out().snd.qualityEvidence.latest()));
+            var receive = session.peerQuality() == null || pipe.in() == null ? null
+                    : session.peerQuality().view(pipe, session.now(), session.config().rttEvidenceValidity());
+            member.paths.add(new Path(PipeId.of(pipe.id), pipe.held(), health, quality, loss,
+                    quality == null ? List.of() : pipe.out().snd.qualityEvidence.latest(), receive));
             member.include(covered, stable);
             member.draining |= attach != null && attach.health.draining();
-            if (covered == configuredDirections(pipe)) member.fullAttachments++;
+            // Completeness looks through a hold; service and coverage do not.
+            member.attached |= attached;
+            if (attached == configuredDirections(pipe)) member.fullAttachments++;
             total.include(covered, stable);
         }
         List<MemberView> views = new ArrayList<>(members.size());
         members.forEach((member, coverage) -> views.add(new MemberView(member.id, member.candidate, member.pipes,
                 directions(member.expected), directions(coverage.covered), directions(coverage.stable),
-                coverage.fullAttachments == member.expectedAttachments && coverage.covered == member.expected, coverage.draining,
+                coverage.fullAttachments == member.expectedAttachments && coverage.attached == member.expected, coverage.draining,
                 member.joinedAt, member.rotationDue(), coverage.paths)));
         long epoch = 0;
         int pending = 0, reserved = 0;
@@ -269,7 +287,7 @@ public final class SessionCapacity {
             reserved = path.joins.reservedJoins();
         }
         var policy = session.sessionPolicy();
-        return new Snapshot(observed, policy.revision(), policy.authGeneration(), epoch, Directions.BOTH,
+        return new Snapshot(observed, policy.revision(), session.authGeneration(), epoch, Directions.BOTH,
                 directions(total.covered), directions(total.stable), views, session.config().sessionPolicy().limits().attachmentLimit(),
                 local, peer, reserved, pending, carriers, authorizationExecutions, policy.limits(), policy.topology());
     }
@@ -277,13 +295,17 @@ public final class SessionCapacity {
     boolean validQualityInput(MemberId member, PipeId id, Direction direction, long generation, PathEvidence.Sample sample) {
         var pipe = session.pipes.get(id.value());
         if (pipe == null || (pipe.mp() != null && pipe.mp().retired()) || !pipe.member().id().equals(member)) return false;
+        long now = session.now();
+        if (direction == Direction.INBOUND && sample.field() != PathEvidence.Field.HEALTH) {
+            return pipe.in() != null && generation == pipe.id && pipe.in().quality() != null && now >= sample.sampledAt()
+                    && pipe.in().quality().evidence.contains(sample, now);
+        }
         var health = session.pipeHealth(pipe);
         if (!PathEvidence.matches(health, direction, generation)) return false;
         if (sample.field() == PathEvidence.Field.HEALTH) return true;
-        long now = session.now();
         if (pipe.out() == null || direction != Direction.OUTBOUND || now < sample.sampledAt()) return false;
         var evidence = pipe.out().snd.qualityEvidence;
-        evidence.observe(pipe.out().snd.quality(health.send(), now), session.publishedLoss(pipe.id), now);
+        evidence.observe(pipe.out().snd.quality(health.send(), now, session.config()), session.publishedLoss(pipe.id), now);
         return evidence.contains(sample, now);
     }
 
@@ -323,7 +345,8 @@ public final class SessionCapacity {
                 remaining |= path.joins.confirmedCoverage(pipe);
             }
         }
-        if (!found.equals(ids) || remaining != Action.DIR_BIDI) return false;
+        if (!found.equals(ids)) return false;
+        if (remaining != Action.DIR_BIDI && selected.stream().anyMatch(pipe -> !pipe.held())) return false;
         if (beforeDrain != null && !beforeDrain.test(selected.stream().map(pipe -> new PipeId(pipe.id)).toList())) return false;
         for (Pipe pipe : selected) path.health.removePipe(pipe.id, true);
         return true;
@@ -334,6 +357,7 @@ public final class SessionCapacity {
         if (selected == null || selected.mp().retired()) return false;
         if (selected.mp().health.draining()) return true;
         if (drainClaims != null && drainClaims.containsKey(selected.member().id())) return false;
+        if (selected.held()) return path.health.removePipe(id, true);
         int remaining = 0;
         for (Pipe pipe : session.pipes.all()) {
             if (pipe != selected) remaining |= path.joins.confirmedCoverage(pipe);

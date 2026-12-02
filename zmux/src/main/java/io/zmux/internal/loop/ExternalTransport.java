@@ -324,11 +324,21 @@ final class ExternalTransport extends AbstractTransport {
         }
     }
 
+    private boolean deferBootstrapReader;
+
+    void deferBootstrapReader() { deferBootstrapReader = true; }
+
+    void startBootstrapReader() {
+        if (closed || readerClosed || !deferBootstrapReader) return;
+        deferBootstrapReader = false;
+        startReader();
+    }
+
     @Override protected void begin() {
         openReader();
         ready = true;
         if (!redeliverBuffered()) return;
-        if (!inherited && !readerClosed && pio.reader() != null) startReader();
+        if (!deferBootstrapReader && !inherited && !readerClosed && pio.reader() != null) startReader();
         inbox.schedule();
     }
 
@@ -540,7 +550,7 @@ final class ExternalTransport extends AbstractTransport {
     /** The writer can keep flushing after its graceful close call returns. */
     private final class WriterClose {
         private Thread graceful;
-        private java.util.concurrent.CompletableFuture<Void> flushBound = DONE;
+        private volatile java.util.concurrent.CompletableFuture<Void> flushBound = DONE;
 
         private boolean started, aborted, entered;
         private Throwable pendingAbort;
@@ -579,6 +589,8 @@ final class ExternalTransport extends AbstractTransport {
                     // The release notification still owns any asynchronous flush.
                 } finally {
                     synchronized (this) { graceful = null; }
+                    // An aborted writer flushes nothing after abort returns.
+                    if (how != null) flushBound.complete(null);
                     if (superseding != null) superseding.complete(null);
                     if (how == null) loop.tryExecute(() -> { if (!closed) outputShutDone(); });
                     try { io.zmux.internal.spi.AdapterPorts.releasedHalf(writer).whenComplete((v, e) -> returned()); }

@@ -209,7 +209,7 @@ class HttpInteropTest {
 
     /** The peers' session configuration: multipath, joins in Bound only on a carrier that declares the contract. */
     static io.zmux.ZmuxConfig.Builder mp(io.zmux.ZmuxConfig.Builder b) {
-        return b.pipeAuth(io.zmux.PipeAuth.psk(JOIN_PSK).withEndToEnd()).sessionPolicy(new SessionPolicy(new CapacityLimits(4)))
+        return b.pipeAuth(io.zmux.PipeAuth.psk(JOIN_PSK).withEndToEnd()).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
                 .allowRecordMode((c, m, p) -> m == io.zmux.RecordMode.SEALED || (m == io.zmux.RecordMode.BOUND && c.isSecure() && c.isExporterPresent()));
     }
 

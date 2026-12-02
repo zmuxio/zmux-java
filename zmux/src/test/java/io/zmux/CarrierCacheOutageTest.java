@@ -15,8 +15,7 @@ class CarrierCacheOutageTest {
 
     private final SpliceHooksTest.ManualClock clock = new SpliceHooksTest.ManualClock();
     private final CarrierCache cache = new CarrierCache(
-            new CarrierCache.Config(Duration.ofHours(6), Duration.ofSeconds(60), Duration.ofSeconds(60),
-                    Duration.ofMinutes(10), new Backoff(Duration.ofMinutes(1), Duration.ofHours(6), 0, 0), 16 << 20, 65536),
+            CarrierCache.Config.DEFAULT.withBackoff(new Backoff(Duration.ofMinutes(1), Duration.ofHours(6), 0, 0)),
             clock.domain(), new FullDraw());
 
     /** Every jitter and recovery draw takes the full nominal wait. */

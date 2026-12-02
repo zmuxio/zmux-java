@@ -30,7 +30,7 @@ class ListenerLimitsTest {
                 var accepted = ex.submit((Callable<ZmuxSession>) listener::accept);
                 var c = Zmux.connect(listener.localAddress(), cfg); var s = accepted.get();
                 c.pipes().getFirst().abort();
-                while (!(s.nextEvent() instanceof SessionEvent.SessionSuspended)) { /* event barrier */ }
+                SessionTestSupport.awaitEvent(SessionEvent.SessionSuspended.class, s::nextEvent);
                 assertFalse(s.isClosed());
                 listener.setLimits(changed.toBuilder().maxSuspended(0).build());
                 assertInstanceOf(SessionError.ResumeTimeout.class, s.awaitClosed());

@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 
 /** What a handshake holds of its carrier goes when it fails, and so does what arrives after. */
 class HandshakeIoTest {
-    @Test void failClosesWhatIsHeldAndWhatArrives() {
+    @Test void failClosesWhatIsHeldAndWhatArrives() throws Exception {
         AtomicInteger released = new AtomicInteger(), consumed = new AtomicInteger();
         PipeReader.Sink[] sink = new PipeReader.Sink[1];
         PipeReader r = new PipeReader() {
@@ -36,7 +36,7 @@ class HandshakeIoTest {
         assertEquals(3, consumed.get());
     }
 
-    @Test void closingTheRestBeforeItIsStartedClosesWhatIsHeld() {
+    @Test void closingTheRestBeforeItIsStartedClosesWhatIsHeld() throws Exception {
         AtomicInteger released = new AtomicInteger(), consumed = new AtomicInteger(), carrierClosed = new AtomicInteger();
         PipeReader.Sink[] sink = new PipeReader.Sink[1];
         PipeReader r = new PipeReader() {

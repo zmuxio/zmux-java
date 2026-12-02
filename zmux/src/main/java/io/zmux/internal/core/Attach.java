@@ -34,9 +34,7 @@ final class Attach {
     /** The Join handshake is running: nothing but it on the carrier. */
     private boolean handshaking;
     private byte[] binding;
-    private io.zmux.internal.join.Joiner joiner;
-    private io.zmux.internal.join.Framing joinFraming;
-    private boolean tpSkipped;
+    private Joins.ReplyReader reply;
     private long suspectFloor;
     /** The pipe's own dead timeout: 0 follows the carrier, then the session; negative: stall-based failure off. */
     private long deadTimeout;
@@ -110,7 +108,7 @@ final class Attach {
     void usedGroup(long g) { usedGroup = g; }
 
     void startHandshake(io.zmux.internal.join.Mode m, byte[] b) { mode = m; binding = b; handshaking = true; }
-    void endHandshake() { handshaking = false; joiner = null; binding = null; verified = null; }
+    void endHandshake() { handshaking = false; reply = null; binding = null; verified = null; }
 
     /** A Reply that verified and is not yet acted on: the attachment is still joining. */
     private io.zmux.internal.join.ReplyPayload verified;
@@ -122,11 +120,9 @@ final class Attach {
     /** A handshake that still runs; a failed one stays handshaking, since nothing else was allowed on its carrier. */
     boolean joining() { return handshaking && health.out() != OUT_FAILED && health.in() != IN_ENDED; }
     byte[] binding() { return binding; }
-    io.zmux.internal.join.Joiner joiner() { return joiner; }
-    io.zmux.internal.join.Framing joinFraming() { return joinFraming; }
-    void joiner(io.zmux.internal.join.Joiner j, io.zmux.internal.join.Framing f) { joiner = j; joinFraming = f; }
-    boolean tpSkipped() { return tpSkipped; }
-    void tpSkipped(boolean v) { tpSkipped = v; }
+    /** The Reply reader of the Hello this joiner sent; null before the Hello and after the handshake. */
+    Joins.ReplyReader reply() { return reply; }
+    void reply(Joins.ReplyReader r) { reply = r; }
 
     int out() {
         return health.out();

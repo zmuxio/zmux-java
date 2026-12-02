@@ -5,7 +5,14 @@ import java.time.Duration;
 
 /** Direction-local readings. Byte counters are unsigned and saturating. */
 public record ShapingMeters(long wireLeft, long stallLeft, long wireSpent, long stallSpentMicros, long earnedBytes,
-                            OverheadMeters overhead, Duration maxAddedDelay, long generation) {
+                            OverheadMeters overhead, Duration maxAddedDelay, long generation, long wireOut,
+                            java.util.function.IntToLongFunction windowOutput) {
+    public ShapingMeters(long wireLeft, long stallLeft, long wireSpent, long stallSpentMicros, long earnedBytes,
+                         OverheadMeters overhead, Duration maxAddedDelay, long generation) {
+        this(wireLeft, stallLeft, wireSpent, stallSpentMicros, earnedBytes, overhead, maxAddedDelay, generation, 0, owner -> 0);
+    }
+
+    public long windowOut(int owner) { return windowOutput.applyAsLong(owner); }
     public static final ShapingMeters ZERO = new ShapingMeters(0, 0, 0, 0, 0, null, Duration.ZERO, 0);
 
     /** The boundary where byte counts and local release times are measured. */

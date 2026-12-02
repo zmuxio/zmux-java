@@ -31,17 +31,19 @@ import org.junit.jupiter.api.Timeout;
 /** A join on a real WebSocket whose server reports its Reply's write late: the Confirm and the records after it arrive first. */
 @Timeout(60)
 class WebSocketJoinTest {
-    /** Sends the first carrier message but holds its write receipt until the peer answers it. */
+    /** Sends the Reply, the carrier message after the listener's parameters, but holds its write receipt until the peer answers it. */
     private static final class LateReply extends ChannelDuplexHandler {
         final CompletableFuture<Runnable> release = new CompletableFuture<>();
         final CompletableFuture<Void> confirm = new CompletableFuture<>();
         private boolean upgraded;
         private boolean held;
+        private int written;
 
         @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
             if (!upgraded && message instanceof ByteBuf bytes && bytes.isReadable() && bytes.getByte(bytes.readerIndex()) == 'H') {
                 upgraded = true;
-            } else if (upgraded && !held && !promise.isVoid()) {
+            } else if (upgraded && !held && !promise.isVoid() && ++written == 2) {
+                // The first message is the listener's parameters (SPEC.md 13.2 rule 7); the second the Reply.
                 held = true;
                 ctx.write(message).addListener(result -> release.complete(() -> {
                     if (result.isSuccess()) promise.trySuccess();
@@ -60,7 +62,7 @@ class WebSocketJoinTest {
     }
 
     @Test void aLateReplyReportLosesNothingOnMessages() throws Exception {
-        try (var f = new Fixture(b -> b.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation(),
+        try (var f = new Fixture(b -> b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation(),
                 b -> b, b -> b.webSocket(), false, null); var c = f.client(b -> b)) {
             var inner = f.endpoint.initializer(null, () -> new HostHandler(new java.util.concurrent.LinkedBlockingQueue<>()));
             var gate = new LateReply();

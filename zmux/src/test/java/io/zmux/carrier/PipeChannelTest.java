@@ -74,7 +74,11 @@ class PipeChannelTest {
                 @Override public void failed(Throwable cause) { wroteOn.completeExceptionally(cause); }
             });
             ByteBuffer sink = ByteBuffer.allocate(1 << 16);
-            for (long got = 0; got < n; got += peer.read(sink.clear())) { }
+            for (long got = 0; got < n; ) {
+                int read = peer.read(sink.clear());
+                assertTrue(read >= 0, "peer reached EOF before the full batch");
+                got += read;
+            }
             peer.write(ByteBuffer.wrap(new byte[] {1}));
             Thread writer = wroteOn.get(10, TimeUnit.SECONDS), reader = readOn.get(10, TimeUnit.SECONDS);
             assertFalse(writer.isVirtual(), "write on " + writer);
@@ -99,7 +103,7 @@ class PipeChannelTest {
             };
             PipeIo io = PipeChannel.pipe(whole, whole, Framing.BYTE_STREAM, 1 << 16);
             SocketChannel peer = server.accept();
-            var got = new java.util.concurrent.LinkedBlockingQueue<Object>();
+            java.util.concurrent.BlockingQueue<Object> got = new java.util.concurrent.LinkedBlockingQueue<>();
             io.reader().start(new PipeReader.Sink() {
                 @Override public void onChunk(io.zmux.Chunk chunk, Runnable consumed) { Runnable release = () -> { chunk.close(); consumed.run(); }; got.add(chunk.remaining()); release.run(); }
                 @Override public void onEnd() { got.add("end"); }

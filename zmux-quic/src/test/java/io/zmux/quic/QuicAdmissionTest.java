@@ -51,7 +51,7 @@ class QuicAdmissionTest {
                      return Admission.Decision.accept(0);
                  }));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
                 assertNotNull(accepted);
@@ -107,7 +107,7 @@ class QuicAdmissionTest {
                     })).peekTimeout(Duration.ofSeconds(2)).build()).build();
             try (var listener = Zmux.listener(lc);
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 var connecting = endpoint.connectAsync(server.address(), "localhost", config);
                 byte[] prefix = decided.get(10, TimeUnit.SECONDS);
                 byte[] first = got.get(10, TimeUnit.SECONDS);
@@ -139,7 +139,7 @@ class QuicAdmissionTest {
                             .peekTimeout(Duration.ofSeconds(2)).build()).build();
             try (var listener = Zmux.listener(lc);
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 var connecting = endpoint.connectAsync(server.address(), "localhost", config);
                 Takeover t = taken.get(10, TimeUnit.SECONDS);
                 assertEquals(7, t.value());
@@ -162,7 +162,7 @@ class QuicAdmissionTest {
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(admitting(config, (info, prefix) -> Admission.Decision.CLOSE));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 var connecting = endpoint.connectAsync(server.address(), "localhost", config);
                 assertThrows(Exception.class, () -> connecting.get(10, TimeUnit.SECONDS));
                 assertThrows(java.net.SocketTimeoutException.class, () -> listener.accept(Duration.ofMillis(100)));
@@ -243,7 +243,7 @@ class QuicAdmissionTest {
             try (var listener = Zmux.listener(ListenerConfig.builder().session(config)
                          .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, verifier(false, new byte[32])).peekTimeout(Duration.ofSeconds(5)).build()).build());
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 var withCredential = ZmuxConfig.builder().eventLoops(loops).carrierCredential(auth).build();
                 try (var _ = endpoint.connectAsync(server.address(), "localhost", withCredential).get(10, TimeUnit.SECONDS);
                      var accepted = listener.accept(Duration.ofSeconds(5))) {

@@ -1,14 +1,13 @@
 package io.zmux;
 
-import io.zmux.internal.core.Session.DatagramAdmission;
 import io.zmux.internal.core.Session.DatagramMode;
 import io.zmux.internal.spi.Spi;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletionStage;
 
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -44,15 +43,24 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
                 return of(stage, cancel);
             }
 
-            @Override public DatagramAdmission submitPacketBlocking(ZmuxStream stream, long context, ByteBuffer payload,
-                    DatagramSendOptions options, DatagramMode mode) throws IOException {
-                return stream.session.submitDatagram(stream.st, context, payload, options, mode, false, Long.MAX_VALUE);
+            @Override public ZmuxFuture<Object> sendPacket(ZmuxStream stream, int maxPacket, long context,
+                    ByteBuffer payload, DatagramSendOptions options, DatagramMode mode, boolean evictable, boolean awaitCommit) {
+                return stream.session.sendPacket(stream.st, maxPacket, context, payload, options, mode, evictable, awaitCommit);
             }
 
-            @Override public ZmuxFuture<DatagramAdmission> submitPacket(ZmuxStream stream, long context,
-                    ByteBuffer payload, DatagramSendOptions options, DatagramMode mode) {
-                return stream.session.submitPacketAsync(stream.st, context, payload, options, mode);
+            @Override public ZmuxFuture<Object> finishPackets(ZmuxStream stream) {
+                return stream.session.finishPackets(stream.st);
             }
+
+            @Override public io.zmux.internal.core.PacketSend.Counters packetCounters(ZmuxStream stream) {
+                return io.zmux.internal.core.PacketSend.counters(stream.st);
+            }
+
+            @Override public long sendDeadline(ZmuxStream stream) {
+                return ZmuxSession.until(stream.writeTimeout().orElse(null));
+            }
+
+            @Override public void checkBlocking(ZmuxStream stream) { stream.session.driver.checkBlocking(); }
         });
     }
 
@@ -61,11 +69,18 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
      * arrives after the future was cancelled or completed from outside is discarded.
      */
     static <T> ZmuxFuture<T> of(java.util.concurrent.CompletionStage<T> stage, Runnable cancel) {
+        var decided = new AtomicBoolean();
         ZmuxFuture<T> f = new ZmuxFuture<>(() -> {
+            if (!decided.compareAndSet(false, true)) return false;
             if (cancel != null) cancel.run();
             return true;
         });
         stage.whenComplete((v, e) -> {
+            // The cancel hook may itself finish the stage before the future publishes cancellation.
+            if (!decided.compareAndSet(false, true)) {
+                if (e == null) discard(v);
+                return;
+            }
             if (e == null) f.publishOrDiscard(v);
             else f.publishFailure(io.zmux.internal.spi.Spi.completionCause(e));
         });

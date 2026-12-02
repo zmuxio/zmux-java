@@ -46,6 +46,9 @@ public final class ListenerHub {
         /** The configuration and hooks of a new session on this carrier; an exception closes it, counted rejected. */
         default Chosen choose(Admission.CarrierInfo info, Object admitted) { return new Chosen(config(), hooks(), null); }
 
+        /** Whether a new session would find room now (the accept queue): asked before its parameters go out. */
+        default boolean admitsSession() { return true; }
+
         /** A session was started on its loop (on that loop, before its first round). */
         void started(SessionRuntime d, String applicationProtocol, io.zmux.CarrierCredential credential, CarrierSetup setup);
     }
@@ -84,26 +87,16 @@ public final class ListenerHub {
         private static final class VariantCounts {
             long accepted, fallback, takeover, stalled, closed;
 
-            Admission.VariantStat snapshot(String name, boolean overflow) {
-                return new Admission.VariantStat(name, overflow, accepted, fallback, takeover, stalled, closed);
+            Admission.VariantStat snapshot(String name) {
+                return new Admission.VariantStat(name, accepted, fallback, takeover, stalled, closed);
             }
         }
 
         private final java.util.Map<String, VariantCounts> variants = new java.util.TreeMap<>();
-        private VariantCounts variantOverflow;
 
         private synchronized void variant(String name, AdmissionVerdict verdict) {
             if (name.isEmpty()) return;
-            VariantCounts c = variants.get(name);
-            if (c == null) {
-                if (variants.size() < Admission.MAX_VARIANTS) {
-                    c = new VariantCounts();
-                    variants.put(name, c);
-                } else {
-                    if (variantOverflow == null) variantOverflow = new VariantCounts();
-                    c = variantOverflow;
-                }
-            }
+            VariantCounts c = variants.computeIfAbsent(name, _ -> new VariantCounts());
             switch (verdict) {
                 case ACCEPT -> c.accepted++;
                 case FALLBACK -> c.fallback++;
@@ -127,11 +120,10 @@ public final class ListenerHub {
             variant(variant, verdict);
         }
 
-        /** A copy sorted by name, a bucket of further labels last. */
+        /** A copy sorted by name. */
         public synchronized java.util.List<Admission.VariantStat> variantStats() {
-            var out = new java.util.ArrayList<Admission.VariantStat>(variants.size() + 1);
-            variants.forEach((n, c) -> out.add(c.snapshot(n, false)));
-            if (variantOverflow != null) out.add(variantOverflow.snapshot("", true));
+            var out = new java.util.ArrayList<Admission.VariantStat>(variants.size());
+            variants.forEach((n, c) -> out.add(c.snapshot(n)));
             return out;
         }
 
@@ -268,7 +260,7 @@ public final class ListenerHub {
     /** Registers routing and resource policies on the session owner, before bootstrap I/O starts. */
     public Runnable register(SessionRuntime driver) {
         var core = driver.core();
-        String locator = core.localParams().has(TransportParams.MULTIPATH) ? HexFormat.of().formatHex(core.locator()) : null;
+        String locator = core.localParams().has(TransportParams.MULTIPATH) && core.locator().length != 0 ? HexFormat.of().formatHex(core.locator()) : null;
         Registration registration = new Registration(driver, locator);
         synchronized (this) {
             if (closed || shuttingDown) throw new IllegalStateException("listener closed");
@@ -846,7 +838,7 @@ public final class ListenerHub {
     public void socket(EventLoop loop, SocketChannel ch, InetSocketAddress peer) {
         var setup = socketArrival(loop, ch, peer);
         if (setup == null) return;
-        var info = new Admission.CarrierInfo(peer, peer, "", "", null, io.zmux.RequestHead.NONE);
+        var info = new Admission.CarrierInfo(peer, peer, "", "", null, io.zmux.RequestHead.NONE, false, io.zmux.Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, io.zmux.Admission.OuterSecurity.CLEAR);
         Next next = transformed(io.zmux.JoinHint.inBand(peer), info, (c, value) -> gate(c, peer, "", value, info) != null);
         if (!loop.tryExecute(() -> {
             var c = setup.own(() -> new SocketTransport(loop, ch));
@@ -1467,11 +1459,160 @@ public final class ListenerHub {
             counts.refused();
             return null;
         }
-        c.setup().phase(c.loop(), p.shutdown);
+        c.setup().phase(c.loop(), p.interrupt);
         c.loop().onShutdown(p.shutdown);
         c.loop().schedule(p, Time.add(Clock.now(), firstRecordTimeout));
+        // A bidirectional carrier may start a session: its parameters go out while its first
+        // record is read (SPEC.md Section 6.1 rule 4, Section 13.2 rule 7); the write needs a
+        // started carrier. A split pair is classified already: its session writes them after
+        // pairing (Section 6.1.1 step 4).
+        Choice asked = choiceInHandshake.remove(c);
+        if (asked != null) p.choice = asked;
+        Prepared early = presentedInHandshake.remove(c);
+        if (early != null) {
+            // The transform's handshake carried them: nothing is written here, and the session
+            // attaches its bootstrap pipe as usual, without them.
+            p.prepared = early;
+            p.paramsOut = true;
+        } else {
+            p.presentNext = c.directions() == Action.DIR_BIDI && c.info().carrier().kind() != io.zmux.CarrierKind.SPLIT;
+        }
         c.start(p);
+        if (p.presentNext) p.present(c);
         return p;
+    }
+
+    /**
+     * The session a new carrier would start, made before a byte of it is read, so that every
+     * value of its parameters is fixed by local configuration and randomness alone. Null when
+     * the session cannot be made quietly here: the first record then decides, as without one.
+     */
+    private Prepared prepared(Transport c, Admitted admitted, Admission.CarrierInfo info, Choice choice) {
+        return prepared(choice, admitted, info, cfg -> Bootstrap.exporterError(cfg, c) != null ? null : Bootstrap.withExporter(cfg, c));
+    }
+
+    /**
+     * The session configuration chosen for a carrier, asked once, before it is classified: a new
+     * session uses it, a join does not need it (a failure then closes only a new session).
+     */
+    private static final class Choice {
+        Chosen chosen;
+        RuntimeException failed;
+        boolean asked;
+    }
+
+    private Chosen choose(Choice choice, Admission.CarrierInfo info, Admitted admitted) {
+        if (!choice.asked) {
+            choice.asked = true;
+            try { choice.chosen = owner.choose(info, admitted.value()); }
+            catch (RuntimeException failed) { choice.failed = failed; }
+        }
+        if (choice.failed != null) throw choice.failed;
+        return choice.chosen;
+    }
+
+    /**
+     * {@link #prepared(Transport, Admitted, Admission.CarrierInfo, Choice)} with its choice; exporter
+     * completes the configuration with the carrier's secret source, null when that refuses it.
+     */
+    private Prepared prepared(Choice choice, Admitted admitted, Admission.CarrierInfo info,
+                              java.util.function.UnaryOperator<CoreConfig> exporter) {
+        // A listener that would refuse a new session now writes its refusal once the carrier is classified.
+        synchronized (this) {
+            if (closed || shuttingDown || drainReason != null) return null;
+        }
+        if ((budget != null && budget.pressure()) || !owner.admitsSession()) return null;
+        Chosen chosen;
+        CoreConfig cfg;
+        try {
+            chosen = choose(choice, info, admitted);
+            synchronized (this) {
+                cfg = prepare(chosen.config());
+            }
+            // A refused configuration is reported once the first record shows a session.
+            cfg = exporter.apply(cfg);
+            if (cfg == null) return null;
+        } catch (RuntimeException notQuiet) {
+            return null;
+        }
+        try {
+            return new Prepared(chosen, cfg, new Session(cfg, chosen.hooks().clockDomain().now()), null);
+        } catch (io.zmux.internal.memory.SharedMemory.Unavailable exhausted) {
+            return null;
+        }
+    }
+
+    /** A session made for a carrier before its class was known, its parameters written on it. */
+    private record Prepared(Chosen chosen, CoreConfig cfg, Session session, String refusal) {}
+
+    /** Sessions whose parameters a transform's handshake carried, by the carrier it returned, until its gate takes them. */
+    private final ConcurrentHashMap<Transport, Prepared> presentedInHandshake = new ConcurrentHashMap<>();
+    /** The session configuration a transform's present asked for, by the carrier it returned, until its gate takes it. */
+    private final ConcurrentHashMap<Transport, Choice> choiceInHandshake = new ConcurrentHashMap<>();
+
+    /**
+     * Sessions whose parameters, their Locator included, went out before the session was
+     * registered (SPEC.md Section 13.2 rule 7): its peer may already join on another carrier.
+     * A Join naming one waits, within its handshake timeout, for the registration; one whose
+     * presentation is dropped is refused at once.
+     */
+    private final ConcurrentHashMap<String, PendingLocator> pendingLocators = new ConcurrentHashMap<>();
+
+    /** The Joins waiting for a presented session's registration: each takes whether it was registered. */
+    private static final class PendingLocator {
+        private final java.util.List<java.util.function.Consumer<Boolean>> waiters = new java.util.ArrayList<>();
+        private boolean settled;
+
+        /** False once settled: the caller then decides on its own. */
+        synchronized boolean await(java.util.function.Consumer<Boolean> waiter) {
+            if (settled) return false;
+            waiters.add(waiter);
+            return true;
+        }
+
+        synchronized boolean cancel(java.util.function.Consumer<Boolean> waiter) { return waiters.remove(waiter); }
+
+        synchronized int waiting() { return waiters.size(); }
+
+        java.util.List<java.util.function.Consumer<Boolean>> settle() {
+            synchronized (this) {
+                settled = true;
+                var w = java.util.List.copyOf(waiters);
+                waiters.clear();
+                return w;
+            }
+        }
+    }
+
+    private static String locatorKey(Session s) {
+        return s.localParams().has(TransportParams.MULTIPATH) && s.locator().length != 0 ? HexFormat.of().formatHex(s.locator()) : null;
+    }
+
+    /** The Joins waiting for a pending Locator, in every session; for tests of the order. */
+    public int joinsAwaitingLocator() {
+        int n = 0;
+        for (var p : pendingLocators.values()) n += p.waiting();
+        return n;
+    }
+
+    /** s's parameters are about to go out on a carrier not yet classified: its Locator is pending first. */
+    private void locatorPresented(Session s) {
+        String key = locatorKey(s);
+        if (key != null) pendingLocators.putIfAbsent(key, new PendingLocator());
+    }
+
+    /** s was registered (true) or its presentation dropped (false): the Joins waiting for it go on. */
+    private void locatorSettled(Session s, boolean registered) {
+        String key = locatorKey(s);
+        PendingLocator p = key == null ? null : pendingLocators.remove(key);
+        if (p == null) return;
+        for (var w : p.settle()) w.accept(registered);
+    }
+
+    /** Ends a prepared session that started no session: a Join waiting for its Locator is refused. */
+    private void release(Prepared made) {
+        locatorSettled(made.session(), false);
+        made.session().abandon();
     }
 
     /** A carrier waiting for its first record: its admission slot and first-record timer. */
@@ -1483,7 +1624,38 @@ public final class ListenerHub {
         final Admitted admitted;
         final Admission.CarrierInfo info;
         boolean done;
-        final Runnable shutdown = () -> ended(null, false, false);
+        /** The loop's shutdown: the carrier closes at once. */
+        final Runnable shutdown = () -> stop(false);
+        /** The listener's close: a carrier that has the parameters gets CONNECTION_CLOSE first. */
+        final Runnable interrupt = () -> stop(true);
+        /** The session whose parameters went out on the carrier; null without one, or once it left. */
+        Prepared prepared;
+        /** The session configuration, asked once for the carrier (a transform's present may have asked it). */
+        Choice choice = new Choice();
+        /** The batch the prepared session writes through on the carrier. */
+        io.zmux.internal.core.Batch out;
+        /** A write of out is in flight. */
+        boolean writing;
+        /** The parameters are still to be written (gate). */
+        boolean presentNext;
+        /** The parameters went out (or are going out) on the carrier, or in its transform's handshake. */
+        boolean paramsOut;
+        /** A shaped first record not due yet: written when its plan allows. */
+        final TimerHeap.Timer presentRetry = new TimerHeap.Timer() {
+            @Override public void fire(long now) {
+                Prepared made = prepared;
+                if (made != null && !done) made.session().handleTimeout(made.chosen().hooks().clockDomain().now());
+                writeParameters();
+            }
+        };
+        /** Classification has a complete first record, paused until the parameters are written. */
+        boolean classificationWaiting;
+        boolean inputEnded;
+        boolean drainingClose;
+        boolean closeStarted;
+        /** The unstarted session whose carrier is sending CONNECTION_CLOSE or draining input. */
+        Session closing;
+        final Transport carrier;
 
         Pending(Transport carrier, InetSocketAddress source, String alpn, Admitted admitted, Admission.CarrierInfo info) {
             this.info = info;
@@ -1492,35 +1664,224 @@ public final class ListenerHub {
             this.source = source;
             this.alpn = alpn;
             this.admitted = admitted;
+            this.carrier = carrier;
         }
 
         private void classified() {
             done = true;
+            loop.schedule(presentRetry, Time.NEVER);
             loop.schedule(this, Time.NEVER);
             loop.removeShutdownHook(shutdown);
         }
 
+        /**
+         * Writes the parameters of the session the carrier would start (gate), beside the read
+         * of its first record: a peer that does not read never holds the classification up.
+         */
+        void present(Transport c) {
+            presentNext = false;
+            if (done) return;
+            // An HTTP request carrier gets its success head, and the parameters after it, only once
+            // its first record shows a session: a refusal or the host's fallback writes its status alone.
+            if (info.request() != io.zmux.RequestHead.NONE && !info.upgrade()) return;
+            Prepared made = prepared(c, admitted, info, choice);
+            if (made == null) return;
+            Session core = made.session();
+            var info0 = c.info().carrier();
+            if (!admitted.variant().isEmpty()) info0 = info0.withVariant(admitted.variant());
+            core.attachBootstrap(info0, info0);
+            core.pipes().setCarrierConn(0, c.info().connection());
+            out = new io.zmux.internal.core.Batch();
+            out.workspace(((PhysicalTransport) c).encoder());
+            prepared = made;
+            writeParameters();
+        }
+
+        /**
+         * Polls the prepared session's first record, the parameters, through its shaping, and
+         * writes it; a plan that holds it retries when the session's next deadline comes.
+         */
+        private void writeParameters() {
+            Prepared made = prepared;
+            if (done || made == null || paramsOut) return;
+            Session core = made.session();
+            long now = made.chosen().hooks().clockDomain().now();
+            core.setNow(now);
+            // The parameters alone: whatever follows them waits for the session to start.
+            core.pipes().holdActive(0, true);
+            boolean wrote = core.pollTransmit(0, 0, out, Session.DEFAULT_BATCH, now);
+            core.pipes().holdActive(0, false);
+            if (wrote) {
+                paramsOut = true;
+                locatorPresented(core);
+                writing = true;
+                carrier.write(out);
+                return;
+            }
+            core.refreshDeadlines();
+            long at = core.nextTimeout();
+            if (at == Time.NEVER) { dropPrepared(); return; } // nothing will let it out: the session writes them once started
+            loop.schedule(presentRetry, at);
+        }
+
+        /** The carrier is no session and goes on (a Join): its prepared session ends unseen. */
+        private void dropPrepared() {
+            Prepared made = prepared;
+            prepared = null;
+            loop.schedule(presentRetry, Time.NEVER);
+            if (made != null) release(made);
+        }
+
+        /**
+         * Ends a carrier that started no session after its parameters went out: CONNECTION_CLOSE
+         * with NO_ERROR follows them behind a write still in flight, within the close bound.
+         * The carrier then drains input within the linger. False when no parameters went out.
+         */
+        private boolean closeAfterParameters() {
+            Prepared made = prepared;
+            if (made == null) return false;
+            // Nothing went out yet, or nothing more goes out on a loop that stops: no close is owed.
+            if (!paramsOut || loop.stopping()) { dropPrepared(); return false; }
+            prepared = null;
+            closing = made.session();
+            locatorSettled(closing, false);
+            if (out == null && !carrier.isClosed()) {
+                // The parameters went in the transform's handshake: the bootstrap pipe attaches for the close.
+                var info0 = carrier.info().carrier();
+                if (!admitted.variant().isEmpty()) info0 = info0.withVariant(admitted.variant());
+                closing.attachBootstrap(info0, info0);
+                out = new io.zmux.internal.core.Batch();
+                out.workspace(((PhysicalTransport) carrier).encoder());
+            }
+            loop.onShutdown(shutdown);
+            loop.schedule(this, Time.add(Clock.now(), Session.closeLimit));
+            if (classificationWaiting) carrier.resumeInput();
+            if (!writing && closing != null) sendClose();
+            return true;
+        }
+
+        private void sendClose() {
+            closeStarted = true;
+            closing.closeUnstarted();
+            flushClose();
+        }
+
+        private void flushClose() {
+            Session s = closing;
+            if (s != null && out != null && !carrier.isClosed() && s.pollTransmit(0, 0, out, Session.DEFAULT_BATCH, s.now())) {
+                writing = true;
+                carrier.write(out);
+            } else if (s != null && !carrier.isClosed()) {
+                drainingClose = true;
+                loop.schedule(this, Time.add(Clock.now(), s.lingerTimeout()));
+                carrier.shutdownOutput();
+                if (inputEnded) finishClose();
+            } else {
+                finishClose();
+            }
+        }
+
+        private void finishClose() {
+            Session s = closing;
+            if (s == null) return;
+            closing = null;
+            loop.schedule(this, Time.NEVER);
+            loop.removeShutdownHook(shutdown);
+            s.finishUnstarted();
+            closeCarrier();
+        }
+
+        /** Closes the carrier, aborting any write still in flight. */
+        private void closeCarrier() {
+            setup.close(writing ? new java.io.InterruptedIOException("carrier closed with its parameters unwritten") : null);
+        }
+
+        @Override
+        public void written(Transport c, io.zmux.internal.core.Batch b, int confirmed, Throwable cause) {
+            if (b != out) { b.discard(); return; }
+            writing = false;
+            Session s = closing != null ? closing : prepared != null ? prepared.session() : null;
+            if (s != null) s.writeDone(b, confirmed, cause, s.now());
+            else b.discard();
+            if (closing != null) {
+                if (cause != null) finishClose();
+                else if (!closeStarted) sendClose();
+                else flushClose();
+                return;
+            }
+            if (cause != null) {
+                dropPrepared();
+                if (!done) { classified(); setup.close(null); counts.rejected(); }
+                return;
+            }
+            if (classificationWaiting && !done) {
+                classificationWaiting = false;
+                c.resumeInput();
+                if (!done && !c.isClosed() && c.inbound() == this) c.redeliver();
+            }
+        }
+
         @Override
         public void fire(long now) {
+            if (closing != null) { finishClose(); return; } // the close or linger bound
             if (done) return;
             classified();
-            setup.close(null);
             counts.timedOut();
+            if (!closeAfterParameters()) closeCarrier();
         }
 
         @Override
         public void ended(Transport c, boolean graceful, boolean partial) {
+            inputEnded = true;
+            if (closing != null) {
+                if (drainingClose || !graceful) finishClose();
+                return;
+            }
             if (done) return;
             classified();
-            setup.close(null);
-            // The loop's shutdown (no carrier given) refuses it; a carrier that ended first was not zmux.
-            if (c == null) counts.refused(); else counts.rejected();
+            if (graceful && closeAfterParameters()) return;
+            dropPrepared();
+            closeCarrier();
+            counts.rejected();
+        }
+
+        /** Refuses the carrier as the listener closes (polite) or its loop shuts down. */
+        private void stop(boolean polite) {
+            if (closing != null) {
+                if (!polite) finishClose();
+                return;
+            }
+            if (done) return;
+            classified();
+            counts.refused();
+            if (polite && closeAfterParameters()) return;
+            dropPrepared();
+            closeCarrier();
+        }
+
+        /** Refuses the carrier at classification: after its parameters, with CONNECTION_CLOSE. */
+        private void refuse(Transport c) {
+            if (!closeAfterParameters()) c.reject(null);
+            counts.rejected();
         }
 
         @Override
         public int bytes(Transport c, ReadBuf buf, ByteBuffer data, int pos, int lim) {
+            if (closing != null) return lim - pos; // Drain the carrier while writing or after the close.
+            if (done) return Inbound.GONE;
+            if (closed || setup.interrupted()) {
+                stop(true);
+                return closing != null ? lim - pos : Inbound.GONE;
+            }
+            if (presentNext) present(c);
             int helloAt = helloOffset(c, data, pos, lim);
             if (helloAt == HELLO_MORE) return 0;
+            if (helloAt >= 0 && writing) {
+                // The parameters precede the Reply: the carrier moves once they are written.
+                pauseForParameters(c);
+                return 0;
+            }
+            if (helloAt >= 0) dropPrepared();
             if (helloAt >= 0) {
                 io.zmux.internal.join.Framing f = helloAt > pos ? io.zmux.internal.join.Framing.MESSAGE : io.zmux.internal.join.Framing.STREAM;
                 byte[] b = new byte[lim - helloAt];
@@ -1552,21 +1913,24 @@ public final class ListenerHub {
                 }
                 default -> {
                     classified();
-                    c.reject(null);
-                    counts.rejected();
-                    return Inbound.GONE;
+                    refuse(c);
+                    return closing != null ? lim - pos : Inbound.GONE;
                 }
+            }
+            if (writing) {
+                pauseForParameters(c);
+                return 0;
             }
             if (cl.kind() == CarrierAdmission.Kind.SESSION) {
                 if (c.directions() != Action.DIR_BIDI) {
                     classified();
-                    c.reject(null);
-                    counts.rejected();
-                    return Inbound.GONE;
+                    refuse(c);
+                    return closing != null ? lim - pos : Inbound.GONE;
                 }
                 classified(); // The new session keeps the slots until its transport parameters are exchanged.
-                return startSession(c, buf, data, pos, lim, alpn, admitted, info);
+                return startSession(c, buf, data, pos, lim, alpn, admitted, info, this);
             }
+            dropPrepared();
             int sn = VarInt.lengthOf(data.get(pos));
             byte[] body = new byte[cl.firstRecordLength() - sn];
             data.get(pos + sn, body);
@@ -1576,16 +1940,26 @@ public final class ListenerHub {
             if (target == null || !resources.containsKey(target)) { c.reject(null); counts.rejected(); } else transferLane(c, body, target);
             return Inbound.GONE;
         }
+
+        private void pauseForParameters(Transport c) {
+            if (!classificationWaiting) c.pauseInput();
+            classificationWaiting = true;
+        }
     }
 
     /** Starts a session on c, which holds the slots of source: the session gives them back once established, or ended. */
     private int startSession(Transport c, ReadBuf buf, ByteBuffer data, int pos, int lim, String alpn,
-                             Admitted admitted, Admission.CarrierInfo info) {
-        if (closed) {
-            c.reject(null);
+                             Admitted admitted, Admission.CarrierInfo info, Pending pending) {
+        if (closed || c.setup().interrupted()) {
             counts.refused();
+            if (pending.closeAfterParameters()) return lim - pos;
+            c.reject(null);
             return Inbound.GONE;
         }
+        Prepared made = pending.prepared;
+        pending.prepared = null;
+        if (made != null) return startSession(c, buf, data, pos, lim, alpn, admitted, made, pending.out);
+        Choice choice = pending.choice;
         // Refused by policy: the session starts, unregistered, and ends with CONNECTION_REFUSED
         // after its own parameters.
         String policy = drainReason;
@@ -1593,7 +1967,7 @@ public final class ListenerHub {
         Chosen chosen;
         CoreConfig cfg;
         try {
-            chosen = c.setup().host(() -> owner.choose(info, admitted.value()));
+            chosen = c.setup().host(() -> choose(choice, info, admitted));
         } catch (RuntimeException failed) {
             owner.log(System.Logger.Level.WARNING, "the listener's sessionConfigs failed; the carrier is closed", failed);
             c.reject(null);
@@ -1625,22 +1999,42 @@ public final class ListenerHub {
             refusal = exhausted.getMessage();
             session = Session.refusing(cfg, now);
         }
+        return run(c, buf, data, pos, lim, alpn, admitted, new Prepared(chosen, cfg, session, refusal), null);
+    }
+
+    /** Starts the session made for c before its first record, whose parameters it wrote through presented. */
+    private int startSession(Transport c, ReadBuf buf, ByteBuffer data, int pos, int lim, String alpn,
+                             Admitted admitted, Prepared made, io.zmux.internal.core.Batch presented) {
+        if (!CarrierCapacity.reserve(c, budget, false)) {
+            // The parameters went out: the session ends after them as refused.
+            return run(c, buf, data, pos, lim, alpn, admitted, new Prepared(made.chosen(), made.cfg(), made.session(), "memory budget"), presented);
+        }
+        return run(c, buf, data, pos, lim, alpn, admitted, made, presented);
+    }
+
+    /** Runs the made session on c, refused when made says so; presented as for {@link SessionRuntime#attachBootstrap(Transport, io.zmux.internal.core.Batch)}. */
+    private int run(Transport c, ReadBuf buf, ByteBuffer data, int pos, int lim, String alpn,
+                    Admitted admitted, Prepared made, io.zmux.internal.core.Batch presented) {
+        Chosen chosen = made.chosen();
+        Session session = made.session();
+        String refusal = made.refusal();
         SessionRuntime d = new SessionRuntime(c.loop(), session, chosen.hooks());
         // An Establish's peer is the session's host value, in place of the admission's.
         d.admitted(admitted.value(), c.carrierPeer());
         d.bootstrapVariant(admitted.variant());
 
         if (refusal == null) {
-            try { register(d); }
+            try { register(d); locatorSettled(session, true); }
             catch (IllegalStateException ended) {
                 refusal = drainReason;
-                if (closed || refusal == null) { c.reject(null); d.failInternalNow(ended); counts.refused(); return Inbound.GONE; }
+                if (closed || refusal == null) { locatorSettled(session, false); c.reject(null); d.failInternalNow(ended); counts.refused(); return Inbound.GONE; }
             }
         }
+        if (refusal != null) locatorSettled(session, false);
         if (refusal != null) {
             String reason = refusal;
             counts.refused();
-            int r = d.attachBootstrap(c).bytes(c, buf, data, pos, lim);
+            int r = d.attachBootstrap(c, presented).bytes(c, buf, data, pos, lim);
             c.setup().refused();
             d.post(() -> d.core().refuse(reason));
             return r;
@@ -1649,7 +2043,7 @@ public final class ListenerHub {
         c.setup().phase(d.loop(), () -> d.failInternalNow(new java.io.InterruptedIOException()));
         CarrierSetup setup = c.setup();
         owner.started(d, alpn, chosen.credential(), setup);
-        return d.attachBootstrap(c).bytes(c, buf, data, pos, lim);
+        return d.attachBootstrap(c, presented).bytes(c, buf, data, pos, lim);
     }
 
     /** Hands a lane to its session's loop: joins when its pipe accepts it, rejected when it names none. */
@@ -1865,9 +2259,11 @@ public final class ListenerHub {
         CarrierSetup setup = c.setup();
         if (closed) { c.reject(null); counts.refused(); return; }
         io.zmux.RecordMode mode = io.zmux.internal.join.Mode.record(h.mode());
-        SessionRuntime d = sessions.get(HexFormat.of().formatHex(h.locator()));
+        String key = HexFormat.of().formatHex(h.locator());
+        SessionRuntime d = sessions.get(key);
         if (d == null) {
-            rejectJoin(c, mode, "unknown_locator", source);
+            PendingLocator pending = pendingLocators.get(key);
+            if (pending == null || !awaitLocator(pending, c, h, skip, admitted, source, mode)) rejectJoin(c, mode, "unknown_locator", source);
             return;
         }
         long slotAt = d.now();
@@ -1897,6 +2293,37 @@ public final class ListenerHub {
             }
         });
         if (!ok) { moved.reject(null); counts.refused(); }
+    }
+
+    /**
+     * Holds a Join for a Locator whose session's parameters went out but which is not registered
+     * yet; false when it settled meanwhile. It goes on once registered, and is refused when the
+     * presentation is dropped or its handshake timeout passes first.
+     */
+    private boolean awaitLocator(PendingLocator pending, Transport c, io.zmux.internal.join.Hello h, int skip, Admitted admitted,
+                                 InetSocketAddress source, io.zmux.RecordMode mode) {
+        var decided = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable[] cancelTimeout = {() -> {}};
+        java.util.function.Consumer<Boolean> waiter = registered -> {
+            if (!c.loop().tryExecute(() -> {
+                if (!decided.compareAndSet(false, true)) return;
+                cancelTimeout[0].run();
+                if (registered) join(c, h, skip, admitted, source);
+                else rejectJoin(c, mode, "unknown_locator", source);
+            })) c.reject(null);
+        };
+        if (!pending.await(waiter)) return false;
+        long timeout = owner.config().handshakeTimeout();
+        if (timeout != Time.NEVER) {
+            // The session's clock domain times the handshake, as the session would.
+            io.zmux.ClockDomain clock = owner.hooks().clockDomain();
+            cancelTimeout[0] = clock.schedule(Time.add(clock.now(), timeout), () -> c.loop().tryExecute(() -> {
+                if (!decided.compareAndSet(false, true)) return;
+                pending.cancel(waiter);
+                rejectJoin(c, mode, "unknown_locator", source);
+            }));
+        }
+        return true;
     }
 
     private final java.util.concurrent.atomic.AtomicInteger offered = new java.util.concurrent.atomic.AtomicInteger();
@@ -1965,7 +2392,7 @@ public final class ListenerHub {
             var deadline = new Admission.Deadline(System.nanoTime() + Math.max(0, due - Clock.now()), setup::interrupted);
             processing = c.setup().cleanup();
             if (!processing.active()) { fail(new java.io.IOException("carrier setup ended"), null); return; }
-            var context = new io.zmux.InboundTransform.Context(hint, java.util.Optional.ofNullable(v.value()), deadline);
+            var context = new io.zmux.InboundTransform.Context(hint, java.util.Optional.ofNullable(v.value()), deadline, this::present);
             var f = c.setup().stage(() -> transform.transform(given, context));
             pending = f;
             f.whenComplete((r, e) -> {
@@ -1989,8 +2416,58 @@ public final class ListenerHub {
 
         private boolean same(io.zmux.carrier.PipeIo r) { return r.reader() == given.reader() && r.writer() == given.writer(); }
 
+        /** The session made for {@link #present}, and the carrier its exporter reads once the transform returned it. */
+        private Prepared presented;
+        private volatile Transport presentedOn;
+        private final Choice choice = new Choice();
+
+        /** {@link io.zmux.InboundTransform.Presenter#firstBytes}, on the layer's thread. */
+        private java.util.Optional<byte[]> present(io.zmux.RecordMode mode, byte[] pskIdentity, int room) {
+            java.util.Objects.requireNonNull(mode, "mode");
+            if (mode == io.zmux.RecordMode.UNMANAGED || given.reader() == null || given.writer() == null) return java.util.Optional.empty();
+            byte[] identity = pskIdentity == null ? null : pskIdentity.clone();
+            var f = new CompletableFuture<java.util.Optional<byte[]>>();
+            if (!loop.tryExecute(() -> {
+                try { f.complete(presentOnLoop(mode, identity, room)); }
+                catch (RuntimeException failed) { f.complete(java.util.Optional.empty()); }
+            })) return java.util.Optional.empty();
+            try {
+                return f.get();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return java.util.Optional.empty();
+            } catch (java.util.concurrent.ExecutionException e) {
+                return java.util.Optional.empty();
+            }
+        }
+
+        private java.util.Optional<byte[]> presentOnLoop(io.zmux.RecordMode mode, byte[] identity, int room) {
+            if (done || presented != null || room <= 0) return java.util.Optional.empty();
+            var first = io.zmux.internal.join.Mode.of(mode);
+            // The session configuration sees what the handshake has read of its peer.
+            var seen = identity == null ? info : info.withSealPskIdentity(identity);
+            Prepared made = prepared(choice, value, seen, cfg -> Bootstrap.withSecureFirstPipe(cfg, first, () -> presentedOn));
+            if (made == null) return java.util.Optional.empty();
+            boolean messageFramed = mode == io.zmux.RecordMode.SEALED
+                    || given.framing() == io.zmux.carrier.Framing.MESSAGES;
+            byte[] record = made.session().presentParameters(messageFramed);
+            // Whole or not at all: the record goes at completion when it does not fit.
+            if (record.length > room) { made.session().abandon(); return java.util.Optional.empty(); }
+            presented = made;
+            locatorPresented(made.session());
+            return java.util.Optional.of(record);
+        }
+
+        /** The carrier is no session's: a session made for its handshake ends unseen. */
+        private void dropPresented() {
+            Prepared made = presented;
+            presented = null;
+            if (made != null) release(made);
+        }
+
         @Override public void fire(long now) {
             if (!end()) return;
+            dropPresented();
             setup.cancelStage(pending, null);
             view.release();
             counts.setupFailed();
@@ -2008,6 +2485,7 @@ public final class ListenerHub {
 
         /** Closes the carrier (and result r, unless it is the carrier) and counts a setup failure. */
         private void fail(Throwable cause, io.zmux.carrier.PipeIo r) {
+            dropPresented();
             if (!end()) { if (r != null && !same(r)) closeIo(r, cause); return; }
             setup.cancelStage(pending, cause);
             if (r != null && !same(r)) closeIo(r, cause);
@@ -2018,7 +2496,8 @@ public final class ListenerHub {
         private void finish(io.zmux.carrier.PipeIo r, Throwable error) {
             if (done) { if (r != null && !same(r)) closeIo(r, new java.io.IOException("inbound transform ended")); return; }
             if (io.zmux.internal.spi.Spi.completionCause(error) instanceof io.zmux.CarrierRejectedException x) {
-                // Not closed by the transform: the carrier goes to the reject policy, nothing written.
+                // The transform leaves the carrier with the listener's reject policy.
+                dropPresented();
                 end();
                 view.release();
                 rejectFirst(setup.borrow(), x.profile(), x.recordMode(), x.reason(), hint.source(), establishStall(), x);
@@ -2038,6 +2517,7 @@ public final class ListenerHub {
             Transport c = setup.borrow();
             if (same(r) && view.untouched()) {
                 // The carrier itself: it goes on as it is, its input where the admission left it.
+                dropPresented();
                 view.release();
                 if (next.start(c, value) && !c.isClosed() && !parked(c)) c.resumeInput();
                 return;
@@ -2051,13 +2531,31 @@ public final class ListenerHub {
             } catch (IllegalArgumentException belowFloor) { // The transform's carrier is closed: refused, the listener goes on.
                 owner.log(System.Logger.Level.DEBUG, "the transformed carrier takes records below the floor; refused", belowFloor);
                 // What fail() does once end() ran: the result carrier is closed by Transport.of, the original aborts.
+                dropPresented();
                 setup.cancelStage(pending, belowFloor);
                 view.abort(belowFloor);
                 counts.setupFailed();
                 return;
             }
-            if (t == null) { view.abort(new java.io.IOException("transformed carrier closed")); counts.setupFailed(); return; }
-            if (!c.setup().adoptTracked(t)) { t.reject(null); counts.setupFailed(); return; }
+            if (t == null) { dropPresented(); view.abort(new java.io.IOException("transformed carrier closed")); counts.setupFailed(); return; }
+            if (!c.setup().adoptTracked(t)) { dropPresented(); t.reject(null); counts.setupFailed(); return; }
+            Prepared made = presented;
+            presented = null;
+            if (made != null) {
+                presentedOn = t;
+                presentedInHandshake.put(t, made);
+            }
+            if (choice.asked) choiceInHandshake.put(t, choice);
+            if (made != null || choice.asked) {
+                // A carrier that ends before its gate took them leaves them here.
+                SessionHost at = t.loop();
+                t.whenClosed().whenComplete((v, e) -> {
+                    choiceInHandshake.remove(t);
+                    Prepared left = presentedInHandshake.remove(t);
+                    // A loop that refuses the task is gone, the session with it.
+                    if (left != null) at.tryExecute(() -> release(left));
+                });
+            }
             next.start(t, value);
         }
     }

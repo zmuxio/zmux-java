@@ -29,6 +29,7 @@ public final class WindowTuner {
     private final CoreConfig cfg;
     private final ConnFlow conn;
     private final Port port;
+    private final Tuner.Span span = this::interval;
     private long carrierMin;
     private final Tuner.MinFilter loopMin = new Tuner.MinFilter();
     private boolean paused;
@@ -59,7 +60,16 @@ public final class WindowTuner {
         loopMin.update(rtt, now);
     }
 
+    /**
+     * autotune_rtt(scope): the scope's base RTT, raised to its recent blocked credit-loop round
+     * trip. A base minimum older than a path change (the path grew longer) would otherwise hold
+     * the window below the path's BDP, and the window-limited arrival rate would never raise it.
+     */
     private long rtt(Tuner t) {
+        return Math.max(baseRtt(t), t.minLoopSeen());
+    }
+
+    private long baseRtt(Tuner t) {
         if (port.multipath()) return t.maxRttSeen();
         if (carrierMin > 0) return carrierMin;
         return loopMin.has() ? loopMin.value() : -1;
@@ -68,7 +78,11 @@ public final class WindowTuner {
     private void scopeData(Tuner t, long off, long now) {
         boolean multi = port.multipath();
         if (multi) t.seenRtt(port.inputPipeMinRtt());
-        t.arrived(off, now, multi ? null : loopMin, Math.max(Tuner.RATE_FLOOR, rtt(t)));
+        t.arrived(off, now, multi ? null : loopMin, span);
+    }
+
+    private long interval(Tuner t) {
+        return Math.max(Tuner.RATE_FLOOR, rtt(t));
     }
 
     private long grow(Tuner t, long window, long maxWindow, long allowance) {
@@ -79,10 +93,19 @@ public final class WindowTuner {
         if (rtt > 0 && Tuner.K * rtt > span) span = Tuner.K * rtt;
         double target = r * span / 1e9;
         if (target <= window) return window;
-        long w = (long) target;
+        long w = growthStep((long) target, window);
         if (maxWindow > 0) w = Math.min(w, maxWindow);
         w = Math.min(w, allowance);
         return Math.max(w, window);
+    }
+
+    /**
+     * The window a target allows in one update: at most double the current one. One sample that is not a round trip
+     * of the path (a credit loop that waited on a stalled sender) then moves the window one step, not to the budget,
+     * while a path that grew longer still reaches its BDP in a few round trips.
+     */
+    static long growthStep(long target, long window) {
+        return Math.min(target, window > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * window);
     }
 
     /** Stream data up to end arrived on st. */

@@ -82,8 +82,7 @@ public final class QuicServer implements AutoCloseable {
      * ({@link QuicTakeover#connection}), and is closed once the fallback is done with it.
      * The connection's codec must hand its streams on with {@link #streamHandler()}, and a
      * stream that arrives before serve is called is closed: call it on the connection's loop
-     * when its handshake completes. Netty
-     * offers no query for whether a connection used 0-RTT: a host whose listener has an
+     * when its handshake completes. Netty offers no query for whether a connection used 0-RTT: a host whose listener has an
      * admission gives connections whose TLS refused early data.
      *
      * <p>The service can stop new admission independently of lane acceptance. An explicitly

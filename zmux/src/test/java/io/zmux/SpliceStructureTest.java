@@ -20,7 +20,7 @@ class SpliceStructureTest {
             "grant", "inputPermit", "memberPermit", "writePermit", "memberCharge", "memberChargeOffset", "writeCharge",
             "direct", "batch", "batchSettings", "directEnd", "active",
             "dgActive", "dgSend", "collected", "compacted", "readCopy", "readingSize", "inputHooks", "inputAt", "inputStart", "inputGeneration",
-            "inputSequence", "sequence", "fifoOrder", "inputOrder", "resetCode", "protectedBytes", "targetBytes", "bytes", "datagramBytes",
+            "inputSequence", "sequence", "fifoOrder", "inputOrder", "resetCode", "protectedBytes", "targetBytes", "streamedDatagram",
             "asCapsules", "timerAt", "stopTimer", "fin", "rawHeader", "streaming", "writingAtTarget",
             "dgClosed", "dgInputClosed", "sourcePosition", "datagramLength", "end", "callbackFailure",
             "writeLength", "outputGrant", "compactedPayload", "discardingCapsule", "dgRoute", "dgRouting", "capacity", "packetPending");

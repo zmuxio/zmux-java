@@ -15,8 +15,12 @@ public interface CarrierOpener {
 
     /** The actual layout and lifetime of one carrier handoff. */
     record Request(long attempt, Stage stage, Directions need, List<AttachmentSpec> layout,
-                   CarrierCredential credential, Duration timeout, Cancellation lifetime) {
-        public Request { layout = List.copyOf(layout); }
+                   CarrierCredential credential, Duration timeout, Cancellation lifetime, Attempt.Cause cause) {
+        public Request {
+            layout = List.copyOf(layout);
+            java.util.Objects.requireNonNull(cause);
+        }
+
     }
 
     /** The resources opened by the callback and any failure obtained while opening them. */

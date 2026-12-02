@@ -25,20 +25,28 @@ public final class CarrierSampler {
 
     private CarrierSampler() {}
 
-    private static final class Shared {
-        private static final Registry REGISTRY = new Registry(System::nanoTime, Thread::startVirtualThread);
+    private static volatile Registry shared = new Registry(System::nanoTime, Thread::startVirtualThread);
+
+    /** The native monotonic clock of the shared registry: the time base of every published interval. */
+    static long nanoTime() { return shared.clock.getAsLong(); }
+
+    /** Makes registry the process-wide one and returns the previous; a host-contract driver gives it a script's clock. */
+    static Registry exchange(Registry registry) {
+        var previous = shared;
+        shared = registry;
+        return previous;
     }
 
     static Connection attach(Object identity, CarrierProvider.Query query) {
-        return identity == null ? null : Shared.REGISTRY.attach(identity, query);
+        return identity == null ? null : shared.attach(identity, query);
     }
 
     static void detach(Object identity) {
-        if (identity != null) Shared.REGISTRY.detach(identity);
+        if (identity != null) shared.detach(identity);
     }
 
     static Connection connection(Object identity) {
-        return identity == null ? null : Shared.REGISTRY.connection(identity);
+        return identity == null ? null : shared.connection(identity);
     }
 
     static Optional<CarrierSample> sample(Connection connection) {

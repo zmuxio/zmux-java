@@ -1,10 +1,14 @@
 package io.zmux.shaping.machine;
 
 import io.zmux.shaping.Capability;
+import io.zmux.shaping.CoverIntent;
+import io.zmux.shaping.CoverIntent.Placement;
+import io.zmux.shaping.EventKind;
 import io.zmux.shaping.DatagramView;
 import io.zmux.shaping.UnitPlan;
 import io.zmux.shaping.Effects;
 import io.zmux.shaping.Event;
+import io.zmux.shaping.RecordCursor;
 import io.zmux.shaping.RecordPlan;
 import io.zmux.shaping.RecordView;
 import io.zmux.shaping.Shaper;
@@ -70,6 +74,7 @@ public final class Machines {
             for (Machine m : d.machines) {
                 for (State st : m.states()) {
                     if (st.datagram() != null) caps.add(Capability.DATAGRAM_PLAN);
+                    if (st.enter().stream().anyMatch(a -> a.op() == Op.RESET || a.to() != null)) caps.add(Capability.BUDGET);
                     for (Transition t : st.next()) {
                         switch (t.on()) {
                             case OUTBOUND -> caps.add(Capability.OUTBOUND);
@@ -89,9 +94,59 @@ public final class Machines {
 
     /** The shaper of one pipe. Times inside are microseconds of the session clock. */
     static final class MachineShaper implements Shaper {
+        private final Sampler source;
+        // An injected generator need not be copyable. Keep unread words from discarded previews.
+        private final ArrayList<Long> unread = new ArrayList<>();
+        private final Sampler live;
+        private MachineState state;
+
+        MachineShaper(Compiled c, Sampler source) {
+            this.source = source;
+            live = new Sampler(() -> unread.isEmpty() ? source.next() : unread.removeFirst());
+            state = new MachineState(c, live);
+        }
+
+        @Override public io.zmux.shaping.GateRequirement gateRequirement() { return state.c.d.gates; }
+        @Override public Set<Capability> capabilities() { return state.c.caps; }
+        @Override public void onEvent(Event e, Effects effects) { state.onEvent(e, effects); }
+        @Override public void planDatagram(DatagramView v, UnitPlan p, Effects e) { state.planDatagram(v, p, e); }
+        int state(int machine) { return state.cur[machine]; }
+        long window(int machine) { return state.windows[machine]; }
+        long recordSequence() { return state.seq; }
+        long[] counters(int machine) { return state.counters[machine]; }
+
+        @Override public RecordCursor beginRecords() {
+            return new RecordCursor() {
+                private int words, firstWords, samples;
+                private final Sampler random = new Sampler(() -> {
+                    if (words == unread.size()) unread.add(source.next());
+                    return unread.get(words++);
+                });
+                private final MachineState working = new MachineState(state, random);
+                private MachineState first;
+
+                @Override public RecordPlan sample(RecordView view) {
+                    if (samples == 1) first = new MachineState(working, random);
+                    var p = new RecordPlan();
+                    working.plan(view, p);
+                    if (++samples == 1) firstWords = words;
+                    return p;
+                }
+
+                @Override public void finish(int accepted) {
+                    if (accepted == 0) return;
+                    state = accepted == samples ? working : first;
+                    state.s = live;
+                    unread.subList(0, accepted == samples ? words : firstWords).clear();
+                }
+            };
+        }
+    }
+
+    private static final class MachineState {
         private final Compiled c;
         private final List<Machine> ms;
-        private final Sampler s;
+        private Sampler s;
         private final int[] cur, gen;
         private final long[][] counters, timers;
         private final long[] rate, burst, weight;
@@ -99,7 +154,7 @@ public final class Machines {
         private long pauseUntil, seq;
         /** Length of the triggering event. */
         private long len;
-        private long now;
+        private long now, entryNanos;
         private boolean stopped;
         /** The readings of this entrance. */
         private ShapingMeters meters = ShapingMeters.ZERO;
@@ -108,14 +163,15 @@ public final class Machines {
         /** The FIFO of triggers, four ints each: machine, trigger, slot, generation. */
         private int[] q = new int[64];
         private int qHead, qTail;
-        /** The machine of the injection last reported; -1: none. */
-        private int injectionOwner = -1;
-        private boolean canInject, consumedWake;
-        private long requestId, requestSeq, injectAt, lastInjection;
-        private int injectLength;
+        private final long[] windows;
+        private final java.util.BitSet resetWindows = new java.util.BitSet();
+        private CoverIntent intent;
+        private long requestSeq, lastInjection;
+        private Long stream;
+        private boolean peerUni, consumedWake;
         private long lastWake = NONE, lastUntil, lastRate, lastBurst, lastWeight;
 
-        MachineShaper(Compiled c, Sampler s) {
+        MachineState(Compiled c, Sampler s) {
             this.c = c;
             this.ms = c.d.machines;
             this.s = s;
@@ -127,6 +183,7 @@ public final class Machines {
             rate = new long[n];
             burst = new long[n];
             weight = new long[n];
+            windows = new long[n];
             for (int i = 0; i < n; i++) {
                 cur[i] = ms.get(i).start();
                 counters[i] = new long[ms.get(i).counters()];
@@ -137,16 +194,36 @@ public final class Machines {
             pipeHas = new BitsOf(c.d.pipeSlots);
         }
 
-        @Override public io.zmux.shaping.GateRequirement gateRequirement() { return c.d.gates; }
-        @Override public Set<Capability> capabilities() { return c.caps; }
+        MachineState(MachineState from, Sampler random) {
+            this(from.c, random);
+            for (int i = 0; i < cur.length; i++) {
+                cur[i] = from.cur[i];
+                gen[i] = from.gen[i];
+                windows[i] = from.windows[i];
+                rate[i] = from.rate[i];
+                burst[i] = from.burst[i];
+                weight[i] = from.weight[i];
+                System.arraycopy(from.counters[i], 0, counters[i], 0, counters[i].length);
+                System.arraycopy(from.timers[i], 0, timers[i], 0, timers[i].length);
+            }
+            System.arraycopy(from.pipeKept, 0, pipeKept, 0, pipeKept.length);
+            System.arraycopy(from.pipeHas.words, 0, pipeHas.words, 0, pipeHas.words.length);
+            seq = from.seq;
+            stopped = from.stopped;
+            pauseUntil = from.pauseUntil;
+            intent = from.intent;
+            requestSeq = from.requestSeq;
+            lastInjection = from.lastInjection;
+            lastWake = from.lastWake;
+            lastUntil = from.lastUntil;
+            lastRate = from.lastRate;
+            lastBurst = from.lastBurst;
+            lastWeight = from.lastWeight;
+        }
 
-        int state(int machine) { return cur[machine]; }
-
-        long[] counters(int machine) { return counters[machine]; }
-
-        @Override public void plan(RecordView view, RecordPlan p) {
-            now = view.nowNanos() / NANOS;
-            meters = view.meters();
+        void plan(RecordView view, RecordPlan p) {
+            if (stopped) return;
+            begin(view.nowNanos(), view.meters(), null, false);
             sizes.clear();
             int maxLen = 0;
             boolean flush = false;
@@ -165,9 +242,9 @@ public final class Machines {
             effects(p.effects());
         }
 
-        @Override public void planDatagram(DatagramView view, UnitPlan p, Effects out) {
-            now = view.nowNanos() / NANOS;
-            meters = view.meters();
+        void planDatagram(DatagramView view, UnitPlan p, Effects out) {
+            if (stopped) return;
+            begin(view.nowNanos(), view.meters(), null, false);
             for (int i = 0; i < ms.size(); i++) {
                 RecordRule rule = ms.get(i).states().get(cur[i]).datagram();
                 if (rule != null) drawUnit(rule, p);
@@ -193,31 +270,46 @@ public final class Machines {
             return maxLen;
         }
 
-        @Override public void onEvent(Event e, Effects out) {
-            now = e.nowNanos() / NANOS;
-            meters = e.meters();
-            canInject = e.kind() == io.zmux.shaping.EventKind.OUTBOUND || e.kind() == io.zmux.shaping.EventKind.TIMER;
-            consumedWake = e.kind() == io.zmux.shaping.EventKind.TIMER && lastWake != NONE && lastWake <= now;
+        private final java.util.ArrayList<Long> grants = new java.util.ArrayList<>();
+
+        private void begin(long nanos, ShapingMeters snapshot, Long streamId, boolean peerUnidirectional) {
+            now = nanos / NANOS;
+            entryNanos = nanos;
+            meters = snapshot;
+            stream = streamId;
+            peerUni = peerUnidirectional;
+            resetWindows.clear();
+            grants.clear();
+            consumedWake = false;
+        }
+
+        void onEvent(Event e, Effects out) {
+            if (stopped || !e.kind().mayInject()) return;
+            boolean open = e.kind() == EventKind.STREAM_OPEN;
+            begin(e.nowNanos(), e.meters(), open && e.hasStream() ? e.stream() : null, open && e.peerUnidirectional());
+            consumedWake = e.kind() == EventKind.TIMER && lastWake != NONE && lastWake <= now;
             switch (e.kind()) {
                 case START -> {
+                    len = 0;
                     for (int i = 0; i < ms.size(); i++) enter(i, ms.get(i).start());
                     drain();
                 }
                 case OUTBOUND -> fire(Trigger.OUTBOUND, -1, e.length(), -1);
                 case INJECTION_ACCEPTED, INJECTION_REJECTED -> {
-                    if (e.requestId() != requestId || requestId == 0) return;
-                    requestId = 0;
-                    if (e.kind() == io.zmux.shaping.EventKind.INJECTION_ACCEPTED) fire(Trigger.INJECTION_ACCEPTED, -1, e.length(), -1);
-                    else fire(Trigger.INJECTION_REJECTED, -1, 0, injectionOwner);
+                    if (e.requestId() == 0 || e.requestOwner() < 0 || e.requestOwner() >= ms.size()) return;
+                    if (intent != null && e.requestId() == intent.id()) {
+                        if (e.requestOwner() != intent.owner()) return;
+                        intent = null;
+                    }
+                    if (e.kind() == EventKind.INJECTION_ACCEPTED) fire(Trigger.INJECTION_ACCEPTED, -1, e.length(), -1);
+                    else fire(Trigger.INJECTION_REJECTED, -1, 0, e.requestOwner());
                 }
                 case TIMER -> wake();
                 case STREAM_OPEN -> fire(Trigger.STREAM_OPEN, -1, 0, -1);
                 case STREAM_END -> fire(Trigger.STREAM_END, -1, 0, -1);
-                default -> { return; }
+                default -> throw new IllegalStateException("read-only entry");
             }
-            canInject = false;
             effects(out);
-            consumedWake = false;
             if (stopped) out.stop();
         }
 
@@ -292,36 +384,61 @@ public final class Machines {
                 case WIRE_SPENT -> meters.wireSpent();
                 case EARNED_BYTES -> meters.earnedBytes();
                 case WIRE_PPM -> meters.wirePpm();
+                case WIRE_OUT -> meters.wireOut();
+                case WINDOW_OUT -> resetWindows.get(m) ? 0 : meters.windowOut(m);
             };
             return k.cmp().holds(x, val(k.value()));
         }
 
         private void enter(int m, int to) {
-            cur[m] = to;
-            gen[m]++;
-            for (Action a : ms.get(m).states().get(to).enter()) {
-                if (a.op() == Op.RESTART) {
-                    enter(m, ms.get(m).start());
+            Machine machine = ms.get(m);
+            for (;;) {
+                cur[m] = to;
+                gen[m]++;
+                boolean restart = false;
+                for (Action a : machine.states().get(to).enter()) {
+                    if (a.op() == Op.RESTART) {
+                        restart = true;
+                        break;
+                    }
+                    act(m, a);
+                }
+                if (!restart) {
+                    push(m, Trigger.ENTER, -1);
                     return;
                 }
-                act(m, a);
+                to = machine.start();
             }
-            push(m, Trigger.ENTER, -1);
         }
 
         private void act(int m, Action a) {
             switch (a.op()) {
+                case GRANT -> grants.add(val(a.len()));
                 case INJECT -> {
                     if (a.cancel()) {
-                        if (m == injectionOwner) requestId = 0;
-                    } else if (canInject) {
-                        requestId = ++requestSeq;
-                        injectAt = now + val(a.after());
-                        injectLength = (int) val(a.len());
-                        injectionOwner = m;
+                        if (intent != null && m == intent.owner()) intent = null;
+                    } else {
+                        long after = val(a.after());
+                        boolean target = a.to() != null;
+                        long amount = val(target ? a.to() : a.len());
+                        boolean first = a.place() == Placement.MERGE_STREAM_FIRST_FRAME;
+                        if (!first || !peerUni) {
+                            long delay = after * NANOS;
+                            long notBefore = entryNanos > Long.MAX_VALUE - delay ? Long.MAX_VALUE : entryNanos + delay;
+                            intent = new CoverIntent(++requestSeq, notBefore, a.place(), amount,
+                                    target, m, windows[m], first ? stream : null);
+                        }
                     }
                 }
-                case PAUSE -> pauseUntil = Math.max(pauseUntil, now + val(a.after()));
+                case RESET -> {
+                    windows[m]++;
+                    resetWindows.set(m);
+                    if (intent != null && intent.owner() == m && intent.target()) intent = null;
+                }
+                case PAUSE -> {
+                    long delay = val(a.after());
+                    if (delay != 0) pauseUntil = Math.max(pauseUntil, now + delay);
+                }
                 case RATE -> {
                     rate[m] = val(a.rate());
                     burst[m] = a.burst() == null ? 0 : val(a.burst());
@@ -363,10 +480,15 @@ public final class Machines {
 
         /** What differs from the last report. */
         private void effects(Effects out) {
+            grants.forEach(out::grant);
+            long requestId = intent == null ? 0 : intent.id();
             if (requestId != lastInjection) {
-                if (requestId == 0) out.noInject();
-                else out.inject(requestId, injectAt * NANOS, injectLength);
+                if (intent == null) out.noInject();
+                else out.inject(intent);
                 lastInjection = requestId;
+            }
+            for (int m = resetWindows.nextSetBit(0); m >= 0; m = resetWindows.nextSetBit(m + 1)) {
+                out.resetWindow(m, windows[m]);
             }
             long wake = NONE;
             for (long[] ts : timers) for (long t : ts) if (t != NONE && (wake == NONE || t < wake)) wake = t;

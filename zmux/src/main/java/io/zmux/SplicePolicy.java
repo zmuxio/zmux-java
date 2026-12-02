@@ -64,6 +64,8 @@ final class SplicePolicy {
     private final SpliceRoots queueRoots = new SpliceRoots();
     record QueueCharge(Map<Object, SpliceRoots.Size> roots, int items) {}
     private final Consumer<SpliceController.Event> events;
+    private volatile boolean eventsDetached;
+    private volatile Error eventError;
     private Rejection closedReason = Rejection.CLOSED;
     private boolean closed;
 
@@ -88,7 +90,7 @@ final class SplicePolicy {
     }
 
     CompletionStage<Long> replaceHooks(SpliceHooks newHooks) {
-        Objects.requireNonNull(newHooks).validate(packets, limits.maxHookSteps());
+        Objects.requireNonNull(newHooks).validate(packets);
         CompletableFuture<Long> result = new CompletableFuture<>();
         if (offer(new Install(newHooks, result), result)) wake.run();
         return result.minimalCompletionStage();
@@ -122,8 +124,23 @@ final class SplicePolicy {
     CompletionStage<SpliceEnd> finished() { return finished.minimalCompletionStage(); }
 
     void event(SpliceController.Event event) {
-        if (events != null) completions.execute(() -> events.accept(event));
+        if (events != null) completions.execute(() -> {
+            if (eventsDetached) return;
+            try {
+                events.accept(event);
+            } catch (Throwable failure) {
+                // The same rule as the progress observer: detached; an Error reaches the caller.
+                eventsDetached = true;
+                if (failure instanceof Error vm && eventError == null) eventError = vm;
+            }
+        });
     }
+
+    /** The direction's ordered callback context: events and progress notifications, in submission order. */
+    java.util.concurrent.Executor callbacks() { return completions::execute; }
+
+    /** An Error the event observer threw; null if none. */
+    Error eventError() { return eventError; }
 
     void finish(SpliceEnd reason) {
         if (events != null) event(new SpliceController.DirectionFinished(reason));

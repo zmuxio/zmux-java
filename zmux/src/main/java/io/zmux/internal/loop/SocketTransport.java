@@ -10,6 +10,7 @@ import java.nio.channels.SocketChannel;
 
 /** A TCP (or Unix-domain) transport on the loop's selector: non-blocking, writability-driven writes. */
 final class SocketTransport extends NioTransport {
+    /** A raw socket declares no low-water mark and reports no unsent count: the core's limiter paces it. */
     private static final TransportInfo INFO = new TransportInfo(
             new CarrierInfo(Framing.BYTES, false, false, false, false).withKind(io.zmux.CarrierKind.RAW), "", null, 0, 0);
 

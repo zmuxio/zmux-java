@@ -91,10 +91,22 @@ public final class MemoryPipe {
             }
             if (items.length == 0) { c.completed(); return; }
             // The write completes when the reader released every part: the writer's backpressure.
+            // An abort before that fails it, as a reset connection fails what it had not delivered.
             var left = new java.util.concurrent.atomic.AtomicInteger(items.length);
-            Runnable release = () -> { if (left.decrementAndGet() == 0) c.completed(); };
+            var outcome = new java.util.concurrent.atomic.AtomicBoolean();
+            Runnable fail = () -> { if (outcome.compareAndSet(false, true)) c.failed(new java.io.IOException("aborted")); };
+            Runnable release = () -> {
+                if (left.decrementAndGet() == 0 && outcome.compareAndSet(false, true)) {
+                    synchronized (this) { pending.remove(fail); }
+                    c.completed();
+                }
+            };
+            synchronized (this) { pending.add(fail); }
             for (ByteBuffer d : items) peer.push(new Data(d, once(release)));
         }
+
+        /** The failures of the writes the reader has not consumed yet. */
+        private final java.util.Set<Runnable> pending = new java.util.LinkedHashSet<>();
 
         private static ByteBuffer gather(OutboundBatch batch, int from, int to) {
             int n = 0;
@@ -112,10 +124,19 @@ public final class MemoryPipe {
         }
 
         @Override
-        public synchronized void abort(Throwable cause) {
-            if (done) return;
-            done = true;
-            try { peer.push(cause == null ? new java.io.IOException("aborted") : cause); } finally { released.complete(null); }
+        public void abort(Throwable cause) {
+            Runnable[] failing;
+            synchronized (this) {
+                if (done) return;
+                done = true;
+                failing = pending.toArray(Runnable[]::new);
+                pending.clear();
+            }
+            try { peer.push(cause == null ? new java.io.IOException("aborted") : cause); }
+            finally {
+                for (Runnable f : failing) f.run();
+                released.complete(null);
+            }
         }
     }
 }

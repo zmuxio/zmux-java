@@ -68,7 +68,7 @@ final class SinglePath implements PathLayer {
     @Override public long nextPipeId() { return 0; }
     @Override public boolean joinReady() { return false; }
     @Override public void policyChanged() {}
-    @Override public boolean[] liveDirections(boolean closing) { return new boolean[] {!closing, !closing}; }
+    @Override public int servingDirections() { return Action.DIR_BIDI; }
     @Override public boolean wantsPick() { return false; }
     @Override public boolean takePick(PathScheduler.PickRequest req) { return false; }
     @Override public void answerPick(PathScheduler.PickRequest req, List<PathScheduler.PickAnswer> answers, boolean failed) {}

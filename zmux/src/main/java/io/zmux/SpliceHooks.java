@@ -22,10 +22,8 @@ public record SpliceHooks(List<SpliceHook> stream, List<SpliceHook> capsule, Lis
 
     boolean empty() { return stream.isEmpty() && capsule.isEmpty() && datagram.isEmpty(); }
 
-    void validate(boolean packets, int maxSteps) {
+    void validate(boolean packets) {
         if (packets ? !stream.isEmpty() : !capsule.isEmpty())
             throw new IllegalArgumentException("hook chain does not match the splice mode");
-        if (stream.size() > maxSteps || capsule.size() > maxSteps || datagram.size() > maxSteps)
-            throw new IllegalArgumentException("splice hook chain exceeds its step budget");
     }
 }

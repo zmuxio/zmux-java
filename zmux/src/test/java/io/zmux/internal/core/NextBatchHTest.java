@@ -35,8 +35,8 @@ class NextBatchHTest {
     private static TraceRunner answerer() throws Exception {
         var runner = replay("multipath/epoch/answerer_switches_on_peer_join.ndjson", 12);
         var limits = runner.s.sessionPolicy().limits();
-        runner.s.setSessionPolicy(new CoreSessionPolicy(1, 0,
-                new CapacityLimits(limits.steadyAttachments(), limits.joinHeadroom(), limits.localCarriers(), 1)));
+        runner.s.setSessionPolicy(new CoreSessionPolicy(1,
+                new CapacityLimits(limits.steadyAttachments(), limits.joinHeadroom(), limits.localCarriers(), 1)), false);
         assertEquals(0, runner.s.epoch());
         return runner;
     }
@@ -51,7 +51,7 @@ class NextBatchHTest {
         var locator = epoch == 0 ? runner.s.locator() : TraceFrames.hex("4c4f43414c2d31");
         var joiner = Joiner.create(Suite.AES, Mode.TRUSTED, Framing.STREAM, locator,
                 runner.joinPsk(true, epoch), new byte[0], Group.X25519_MLKEM768, epoch & 1);
-        var wire = joiner.writeHello(new HelloPayload(new JoinPipe(id, 0, 0, 0, false), null, 0));
+        var wire = joiner.writeHello(new HelloPayload(new JoinPipe(id, 0, 0, 0, 0), null, 0));
         var opened = runner.s.openHello(Hello.parseExact(wire, 0, wire.length, Framing.STREAM), Framing.STREAM, new byte[0]);
         assertEquals(Joins.JoinResult.ACCEPTED, opened.result());
         return new Peer(joiner, opened.join(), wire);
@@ -142,7 +142,7 @@ class NextBatchHTest {
         assertEquals(8, limits.joinHeadroom());
         assertEquals(18, limits.localCarriers());
         assertEquals(4, limits.pendingPeerJoins());
-        session.setSessionPolicy(new CoreSessionPolicy(2, 0, limits));
+        session.setSessionPolicy(new CoreSessionPolicy(2, limits), false);
 
         for (int i = 0; i < limits.localCarriers(); i++) assertTrue(session.acquireCarriers(1));
         assertFalse(session.acquireCarriers(1));
@@ -158,22 +158,22 @@ class NextBatchHTest {
     @Test void attachmentCapacityCanReturnToTheInitialEnvelope() throws Exception {
         var session = answerer().s;
         var initial = session.sessionPolicy().limits();
-        var reduced = new CoreSessionPolicy(2, 0, new CapacityLimits(1, 0));
-        session.setSessionPolicy(reduced);
-        session.setSessionPolicy(reduced);
+        var reduced = new CoreSessionPolicy(2, CapacityLimits.defaults().withSteadyAttachments(1).withJoinHeadroom(0));
+        session.setSessionPolicy(reduced, false);
+        session.setSessionPolicy(reduced, false);
         assertEquals(reduced, session.sessionPolicy());
         assertThrows(IllegalArgumentException.class, () -> session.setSessionPolicy(
-                new CoreSessionPolicy(3, 0, new CapacityLimits(initial.attachmentLimit() + 1, 0))));
+                new CoreSessionPolicy(3, CapacityLimits.defaults().withSteadyAttachments(initial.attachmentLimit() + 1).withJoinHeadroom(0)), true));
+        assertEquals(0, session.authGeneration());
         assertEquals(reduced, session.sessionPolicy());
-        var restored = new CoreSessionPolicy(3, 0, initial);
-        session.setSessionPolicy(restored);
+        var restored = new CoreSessionPolicy(3, initial);
+        session.setSessionPolicy(restored, false);
         assertEquals(restored, session.sessionPolicy());
     }
 
     private static void switchGeneration(Session session) throws CoreException {
         CoreSessionPolicy policy = session.sessionPolicy();
-        session.setSessionPolicy(new CoreSessionPolicy(policy.revision() + 1, policy.authGeneration() + 1,
-                policy.limits()));
+        session.setSessionPolicy(new CoreSessionPolicy(policy.revision() + 1, policy.limits()), true);
     }
 
     private static void readConfirmation(Peer pending, Joins.Claimed reply) throws Exception {
@@ -296,10 +296,10 @@ class NextBatchHTest {
         long old = runner.pipes.get(0L).lane(0).written;
 
         var limits = session.sessionPolicy().limits();
-        session.setSessionPolicy(new CoreSessionPolicy(1, 0, limits, Map.of("primary", Directions.SEND)));
+        session.setSessionPolicy(new CoreSessionPolicy(1, limits, Map.of("primary", Directions.SEND)), false);
         assertTrue(session.pipeHealth(0).receive().stableSince().isEmpty());
         runner.advance(Time.MILLISECOND);
-        session.setSessionPolicy(new CoreSessionPolicy(2, 0, limits));
+        session.setSessionPolicy(new CoreSessionPolicy(2, limits), false);
 
         acknowledge(runner, 0, 0, old);
         var restored = session.pipeHealth(0);

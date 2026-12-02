@@ -563,42 +563,24 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
     final class Opening {
         final CompletableFuture<Void> ready = new CompletableFuture<>();
         private final CompletableFuture<?> hostWrite;
-        private final boolean acknowledged;
-
-        Opening(io.zmux.adapter.Upgrade step, ListenerHub.Owner listener, boolean accepted) {
+        Opening(io.zmux.adapter.Upgrade step, ListenerHub.Owner listener) {
             SessionHost loop = ownerLoop();
             var released = new CompletableFuture<Void>();
             track(released);
-            boolean observed;
             try {
-                observed = host(() -> {
-                    var signal = step.released();
-                    if (signal == null) return false;
-                    signal.whenComplete((v, e) -> released.complete(null));
-                    return true;
-                });
+                host(() -> java.util.Objects.requireNonNull(step.released(), "upgrade gave no release signal")
+                        .whenComplete((v, e) -> released.complete(null)));
             } catch (RuntimeException failed) {
                 released.complete(null);
-                acknowledged = false;
                 hostWrite = ready;
                 ready.completeExceptionally(failed);
                 return;
             }
-            acknowledged = observed;
             hostWrite = stage(() -> java.util.Objects.requireNonNull(step.open(), "upgrade gave no stage"));
-            if (acknowledged) {
-                OpeningDeadline.watch(loop, released, elapsed -> {
-                    if (elapsed) Callbacks.EXECUTOR.execute(() -> listener.log(System.Logger.Level.DEBUG,
-                            "adapter opening write still awaits release after one linger", null));
-                });
-            } else {
-                if (accepted) boundRelease(loop, released);
-                // Expiry also unlinks this observer from an accepted stage that never finishes.
-                CompletableFuture.anyOf(ready, released).whenComplete((v, error) -> {
-                    if (!ready.isCancelled()) released.complete(null);
-                    else if (!accepted) boundRelease(loop, released);
-                });
-            }
+            OpeningDeadline.watch(loop, released, elapsed -> {
+                if (elapsed) Callbacks.EXECUTOR.execute(() -> listener.log(System.Logger.Level.DEBUG,
+                        "adapter opening write still awaits release after one linger", null));
+            });
             // A host that ignores cancel retains only the relay after its carrier ends.
             var relay = ready;
             try {
@@ -608,29 +590,19 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
             } catch (RuntimeException failed) { relay.completeExceptionally(failed); }
         }
 
-        private static void boundRelease(SessionHost loop, CompletableFuture<Void> released) {
-            OpeningDeadline.watch(loop, released, elapsed -> released.complete(null));
-        }
-
         void cancel(Throwable reason) {
             if (!ready.completeExceptionally(new java.util.concurrent.CancellationException("carrier opening withdrawn"))) return;
-            if (acknowledged) {
-                // The adapter can prove retirement. Wait for both that signal and the off-loop cancel call to finish.
-                cancelStage(hostWrite, reason);
-            } else {
-                // A legacy cancel can itself block forever. Dispatch it independently of the bounded attachment share.
-                cancelAsync(hostWrite, reason);
-            }
+            cancelStage(hostWrite, reason);
         }
     }
 
     Opening openUpgrade(io.zmux.adapter.Upgrade step, ListenerHub.Owner listener) {
-        return new Opening(step, listener, false);
+        return new Opening(step, listener);
     }
 
-    /** A slow accepted upgrade may still fail the live carrier even after its unacknowledged share has expired. */
+    /** A slow accepted upgrade may still fail the live carrier. */
     boolean acceptedUpgrade(Transport carrier, io.zmux.adapter.Upgrade step, ListenerHub.Owner listener) {
-        var opening = new Opening(step, listener, true);
+        var opening = new Opening(step, listener);
         var upgrade = opening.ready;
         onResult(error -> { if (error != null) opening.cancel(error); });
         if (upgrade.isCompletedExceptionally()) {
@@ -695,6 +667,7 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
     public static final class Handoff implements AutoCloseable {
         private final CarrierSetup setup;
         private Handoff(CarrierSetup setup) { this.setup = setup; }
+        public void releasePending() { setup.releaseSlots(); }
         public void commit() { setup.complete(Event.SUCCESS, null); }
         @Override public void close() { setup.refused(); }
     }

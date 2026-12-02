@@ -19,7 +19,7 @@ class EpochTest {
     }
 
     private static ZmuxConfig.Builder builder(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
                 .resumeTimeout(Duration.ofSeconds(10));
     }
 

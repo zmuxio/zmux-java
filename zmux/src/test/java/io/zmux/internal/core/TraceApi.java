@@ -118,7 +118,6 @@ final class TraceApi {
                         data = new byte[0];
                     }
                     boolean fin = getB(args, "fin");
-                    res = Map.of("accepted", 0L);
                     int n = s.send.write(h, ByteBuffer.wrap(data), fin);
                     if (fin && n == data.length && data.length == 0) s.send.finish(h);
                     res = Map.of("accepted", (long) n);

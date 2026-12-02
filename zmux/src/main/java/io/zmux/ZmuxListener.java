@@ -48,6 +48,7 @@ public final class ZmuxListener implements AutoCloseable {
     private final boolean tlsSecure;
     private final InetSocketAddress localAddress;
     private final int backlog;
+    private final BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached;
     /**
      * Established sessions not yet accepted. The loop offers without locks: a count reserves
      * a backlog slot, a permit per queued session wakes one acceptor.
@@ -97,6 +98,7 @@ public final class ZmuxListener implements AutoCloseable {
         this.tls = t == null ? null : () -> t.serverEngine(protos);
         tlsSecure = t != null && t.secure();
         this.backlog = o.backlog();
+        this.onPipeAttached = o.onPipeAttached();
         this.pressureListener = o.memoryPressureListener();
         this.budget = new MemoryBudget(o.memoryBudget().orElse(io.zmux.internal.core.CoreConfig.UNLIMITED), this::memoryChanged);
         this.hub = new ListenerHub(new ListenerHub.Owner() {
@@ -120,6 +122,8 @@ public final class ZmuxListener implements AutoCloseable {
                 if (c == null) c = cfg;
                 return new ListenerHub.Chosen(c.toCore(CoreConfig.Role.RESPONDER, CoreConfig.Role.RESPONDER), c.hooks, c.carrierCredential);
             }
+
+            @Override public boolean admitsSession() { return !closed; }
 
             @Override
             public void started(SessionRuntime d, String alpn, CarrierCredential credential, io.zmux.internal.loop.CarrierSetup setup) {
@@ -217,15 +221,6 @@ public final class ZmuxListener implements AutoCloseable {
             default -> AdmissionVerdict.ACCEPT;
         }, d.value(), d.takeover()));
         try {
-            String protocol = io.capabilities().applicationProtocol();
-            if (!acceptsProtocol(protocol)) {
-                hub.counts().rejected();
-                var failure = new javax.net.ssl.SSLHandshakeException("carrier refused");
-                code.complete(new ListenerHub.Decided(ListenerHub.Admit.CLOSE, null));
-                h.taken(false);
-                setup.discard(failure, false);
-                return h;
-            }
             var loop = io.carrierConn() instanceof SessionRuntime parent ? parent.loop() : cfg.nextLoop();
             io.zmux.internal.loop.Transport carrier = hub.external(loop, io, hint, admitted, value, entry, code, h.setup);
             if (carrier == null) { h.taken(false); return h; }
@@ -238,12 +233,6 @@ public final class ZmuxListener implements AutoCloseable {
             setup.discard(error, true);
             return h;
         }
-    }
-
-
-
-    private boolean acceptsProtocol(String protocol) {
-        return protocol.isEmpty() || ZmuxConfig.withAliases(cfg.alpn()).contains(protocol);
     }
 
     private CoreConfig outgoing(CoreConfig.Role role) throws IOException {
@@ -288,13 +277,39 @@ public final class ZmuxListener implements AutoCloseable {
         }
     }
 
+    /** Binds admitted joins during outgoing setup to the session handle returned to its caller. */
+    private final class OutgoingSession {
+        private final CompletableFuture<ZmuxSession> handle = new CompletableFuture<>();
+
+        Runnable register(SessionRuntime runtime) {
+            Runnable unregister = hub.register(runtime);
+            if (onPipeAttached != null) {
+                runtime.inboundAttachment((id, receipt) -> handle.thenAccept(session ->
+                        attached(session, new ZmuxPipe(session, id, null, receipt))));
+            }
+            return unregister;
+        }
+
+        ZmuxSession establish(CompletableFuture<Bootstrap.Started> started) throws IOException {
+            try {
+                var session = Zmux.established(started, cfg);
+                handle.complete(session);
+                return session;
+            } catch (IOException | RuntimeException failure) {
+                handle.completeExceptionally(failure);
+                throw failure;
+            }
+        }
+    }
+
     /** Dials a session whose peer can join new carriers through this listener; presents {@link ZmuxConfig#carrierCredential()}. */
     public ZmuxSession connect(InetSocketAddress address) throws IOException {
         CoreConfig core = outgoing(CoreConfig.Role.INITIATOR);
         var loop = cfg.nextLoop();
         SocketChannel channel = Zmux.dial(address, cfg.handshakeNanos());
         Zmux.present(channel, cfg.carrierCredential, address);
-        return Zmux.established(Bootstrap.socket(loop, core, channel, cfg.hooks, hub::register), cfg);
+        var outgoing = new OutgoingSession();
+        return outgoing.establish(Bootstrap.socket(loop, core, channel, cfg.hooks, outgoing::register));
     }
 
     /** Dials a TLS session and registers its inbound join route before sending its parameters; presents {@link ZmuxConfig#carrierCredential()}. */
@@ -303,7 +318,9 @@ public final class ZmuxListener implements AutoCloseable {
         SSLEngine engine = tls.clientEngine(address.getPort(), cfg.alpn());
         var loop = cfg.nextLoop();
         SocketChannel channel = Zmux.dial(address, cfg.handshakeNanos());
-        return Zmux.established(Bootstrap.tls(loop, core, channel, engine, tls.secure(), cfg.hooks, hub::register, Zmux.presenter(cfg.carrierCredential, address)), cfg);
+        var outgoing = new OutgoingSession();
+        return outgoing.establish(Bootstrap.tls(loop, core, channel, engine, tls.secure(), cfg.hooks,
+                outgoing::register, Zmux.presenter(cfg.carrierCredential, address)));
     }
 
     /**
@@ -318,17 +335,17 @@ public final class ZmuxListener implements AutoCloseable {
 
     private ZmuxSession external(PipeIo io, CoreConfig.Role role) throws IOException {
         Objects.requireNonNull(io);
+        var outgoing = new OutgoingSession();
         CompletableFuture<Bootstrap.Started> started;
         try {
             CoreConfig core = outgoing(role);
-            if (!acceptsProtocol(io.capabilities().applicationProtocol())) throw new javax.net.ssl.SSLHandshakeException("carrier ALPN refused");
             started = Bootstrap.external(() -> io.carrierConn() instanceof SessionRuntime parent
-                    ? parent.loop() : cfg.nextLoop(), core, io, cfg.hooks, hub::register);
+                    ? parent.loop() : cfg.nextLoop(), core, io, cfg.hooks, outgoing::register);
         } catch (IOException | RuntimeException error) {
             Bootstrap.discard(io, error);
             throw error;
         }
-        return Zmux.established(started, cfg);
+        return outgoing.establish(started);
     }
 
     static ZmuxListener bind(InetSocketAddress address, ListenerConfig cfg) throws IOException {
@@ -369,6 +386,8 @@ public final class ZmuxListener implements AutoCloseable {
     private static final long ACCEPT_BACKOFF_MIN = TimeUnit.MILLISECONDS.toNanos(5);
     /** Hands s to the accept queue once established; the queue (or a backlog close) then owns it. */
     private void offerWhenEstablished(SessionRuntime d, ZmuxSession s, io.zmux.internal.loop.CarrierSetup setup) {
+        if (onPipeAttached != null) d.inboundAttachment((id, receipt) ->
+                attached(s, new ZmuxPipe(s, id, null, receipt)));
         boolean[] offered = {false};
         d.eventSink(e -> {
             if (e.kind() == Event.Kind.ESTABLISHED && !offered[0]) {
@@ -379,11 +398,25 @@ public final class ZmuxListener implements AutoCloseable {
                         s.abort(0x02, "carrier setup interrupted");
                         return;
                     }
-                    if (offer(s)) { publication.commit(); return; }
+                    if (offer(s, publication)) {
+                        publication.commit();
+                        if (onPipeAttached != null) attached(s, s.pipe(0));
+                        return;
+                    }
                 }
                 // This bootstrap was already counted in sessions.
                 if (closed) abortUnaccepted(s);
                 else d.post(() -> d.core().refuse("backlog"));
+            }
+        });
+    }
+
+    private void attached(ZmuxSession session, ZmuxPipe pipe) {
+        SessionRuntime.publishIndependently(() -> {
+            try {
+                onPipeAttached.accept(session, pipe);
+            } catch (RuntimeException | Error failure) {
+                session.driver.hooks().log(System.Logger.Level.WARNING, "pipe attachment callback failed", failure);
             }
         });
     }
@@ -415,12 +448,13 @@ public final class ZmuxListener implements AutoCloseable {
     }
 
     /** Queues an established session unless the listener is closed or the backlog is full; never locks. */
-    private boolean offer(ZmuxSession s) {
+    private boolean offer(ZmuxSession s, CarrierSetup.Handoff publication) {
         if (closed) return false;
         for (int n = queued.get();; n = queued.get()) {
             if (n >= backlog) return false;
             if (queued.compareAndSet(n, n + 1)) break;
         }
+        publication.releasePending();
         ready.add(s);
         if (closed && ready.remove(s)) { queued.decrementAndGet(); return false; } // Raced close's drain.
         available.release();

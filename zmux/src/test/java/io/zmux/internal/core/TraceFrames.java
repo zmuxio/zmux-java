@@ -18,6 +18,8 @@ import java.util.function.BiFunction;
 final class TraceFrames {
     private TraceFrames() {}
 
+    private static final List<String> PIPE_STATUSES = List.of("available", "standby", "held");
+
     static final Map<String, Long> PARAM_IDS = Map.ofEntries(
             Map.entry("max_idle_timeout", TransportParams.ID_MAX_IDLE_TIMEOUT),
             Map.entry("initial_max_data", TransportParams.ID_INITIAL_MAX_DATA),
@@ -38,12 +40,15 @@ final class TraceFrames {
             Map.entry("zmux_multipath", TransportParams.ID_MULTIPATH),
             Map.entry("zmux_session_crypto", TransportParams.ID_SESSION_CRYPTO),
             Map.entry("zmux_ack_threshold", TransportParams.ID_ACK_THRESHOLD),
+            Map.entry("zmux_pipe_hold", TransportParams.ID_PIPE_HOLD),
             Map.entry("zmux_pipe_ack", TransportParams.ID_PIPE_ACK),
+            Map.entry("zmux_ack_time", TransportParams.ID_ACK_TIME),
+            Map.entry("zmux_peer_quality", TransportParams.ID_PEER_QUALITY),
             Map.entry("zmux_max_ack_delay", TransportParams.ID_MAX_ACK_DELAY),
             Map.entry("zmux_max_lanes", TransportParams.ID_MAX_LANES), Map.entry("zmux_resume", TransportParams.ID_RESUME));
 
     static final Set<String> EMPTY_PARAMS = Set.of("reset_stream_at", "zmux_goaway", "zmux_priority",
-            "zmux_datagram_family", "zmux_datagram_flows", "zmux_pipe_ack", "zmux_carrier_datagrams",
+            "zmux_datagram_family", "zmux_datagram_flows", "zmux_pipe_ack", "zmux_pipe_hold", "zmux_ack_time", "zmux_peer_quality", "zmux_carrier_datagrams",
             "zmux_carrier_datagram_padding");
 
     static byte[] hex(Object v) {
@@ -174,6 +179,9 @@ final class TraceFrames {
                 }
                 case "zmux_ack_threshold" -> { p.present |= TransportParams.ACK_THRESHOLD; p.ackThreshold = num(v); }
                 case "zmux_pipe_ack" -> p.present |= TransportParams.PIPE_ACK;
+                case "zmux_pipe_hold" -> p.present |= TransportParams.PIPE_HOLD;
+                case "zmux_ack_time" -> p.present |= TransportParams.ACK_TIME;
+                case "zmux_peer_quality" -> p.present |= TransportParams.PEER_QUALITY;
                 case "zmux_carrier_datagrams" -> p.present |= TransportParams.CARRIER_DATAGRAMS;
                 case "zmux_carrier_datagram_padding" -> p.present |= TransportParams.CARRIER_DATAGRAM_PADDING;
                 case "zmux_max_ack_delay" -> { p.present |= TransportParams.ACK_DELAY; p.maxAckDelayMillis = num(v); }
@@ -191,12 +199,7 @@ final class TraceFrames {
     }
 
     /** Encodes peer frames; sent resolves {"$sent": pipe, "lane": l, "plus": n} placeholders. */
-    static final class Encoder {
-        final BiFunction<Long, Long, Long> sent;
-
-        Encoder(BiFunction<Long, Long, Long> sent) {
-            this.sent = sent;
-        }
+    record Encoder(BiFunction<Long, Long, Long> sent) {
 
         void frame(ByteBuffer b, Map<String, Object> f) {
             String type = (String) f.get("type");
@@ -214,7 +217,7 @@ final class TraceFrames {
                     byte[] data = hex(f.get("data"));
                     long off = getU(f, "off");
                     boolean hasOff = f.get("has_off") instanceof Boolean x ? x : off > 0;
-                    boolean hasLen = f.get("has_len") instanceof Boolean x ? x : true;
+                    boolean hasLen = !(f.get("has_len") instanceof Boolean hasLength) || hasLength;
                     int t = 0x08 | (hasOff ? 4 : 0) | (hasLen ? 2 : 0) | (getB(f, "fin") ? 1 : 0);
                     b.put((byte) t);
                     VarInt.put(b, getU(f, "id"));
@@ -235,7 +238,7 @@ final class TraceFrames {
                         f.get("reason") instanceof String r ? hex(r) : new byte[0]);
                 case "DATAGRAM" -> {
                     byte[] data = hex(f.get("data"));
-                    boolean hasLen = f.get("has_len") instanceof Boolean x ? x : true;
+                    boolean hasLen = !(f.get("has_len") instanceof Boolean hasLength) || hasLength;
                     FrameEncoder.datagramHeader(b, data.length, hasLen);
                     b.put(data);
                 }
@@ -256,9 +259,20 @@ final class TraceFrames {
                 case "QX_PING" -> FrameEncoder.ping(b, getB(f, "response"), getU(f, "seq"));
                 case "GOAWAY" -> FrameEncoder.goAway(b, getU(f, "max_bidi"), getU(f, "max_uni"), getU(f, "code"));
                 case "PRIORITY_UPDATE" -> FrameEncoder.priorityUpdate(b, getU(f, "id"), getU(f, "seq"), (int) getU(f, "urgency"), getB(f, "incremental"));
+                case "PIPE_QUALITY" -> {
+                    var entries = list(f.get("entries"));
+                    FrameEncoder.pipeQualityHeader(b, getU(f, "batch_sequence"), entries.size());
+                    for (Object entry : entries) {
+                        var e = map(entry);
+                        FrameEncoder.pipeQualityEntry(b, getU(e, "pipe"), getU(e, "interval_us"), getU(e, "report_delay_us"),
+                                getU(e, "delivered"), getU(e, "load"), getU(e, "flags"), getU(e, "sent"), getU(e, "lost"));
+                    }
+                }
                 case "PIPE_ACK" -> {
                     List<Object> ents = list(f.get("entries"));
-                    FrameEncoder.pipeAckHeader(b, ents.size());
+                    // ACK Time only where the trace gives one: the frame of a session with zmux_ack_time in use.
+                    if (f.containsKey("ack_time")) FrameEncoder.pipeAckHeader(b, getU(f, "ack_time"), ents.size());
+                    else FrameEncoder.pipeAckHeader(b, ents.size());
                     for (Object ev : ents) {
                         Map<String, Object> e = map(ev);
                         VarInt.put(b, getU(e, "pipe"));
@@ -280,7 +294,7 @@ final class TraceFrames {
                         getU(f, "epoch"), f.get("share") instanceof String sh ? hex(sh) : new byte[0], f.get("locator") instanceof String l ? hex(l) : new byte[0]));
                 case "PIPE_ABANDON" -> FrameEncoder.pipeAbandon(b, getU(f, "pipe"), getU(f, "code"));
                 case "PIPE_STATUS" -> FrameEncoder.pipeStatus(b, getU(f, "pipe"), getU(f, "seq"),
-                        "standby".equals(f.get("status")) ? 1 : 0, getU(f, "priority"));
+                        PIPE_STATUSES.indexOf(f.getOrDefault("status", "available")), getU(f, "priority"));
                 default -> throw new IllegalArgumentException("unknown frame type " + type);
             }
         }
@@ -345,6 +359,27 @@ final class TraceFrames {
             case PRIORITY_UPDATE -> {
                 o.put("id", f.streamId); o.put("seq", f.seq); o.put("urgency", (long) f.urgency); o.put("incremental", f.incremental);
             }
+            case PIPE_QUALITY -> {
+                o.put("batch_sequence", f.seq);
+                List<Object> entries = new ArrayList<>();
+                var it = new Frame.QualityEntries();
+                it.reset(f);
+                while (it.next()) {
+                    Map<String, Object> e = new LinkedHashMap<>();
+                    e.put("pipe", it.pipe);
+                    e.put("interval_us", it.interval);
+                    e.put("report_delay_us", it.delay);
+                    e.put("delivered", it.delivered);
+                    e.put("load", it.load);
+                    e.put("flags", it.flags);
+                    if (it.flags == 1) {
+                        e.put("sent", it.sent);
+                        e.put("lost", it.lost);
+                    }
+                    entries.add(e);
+                }
+                o.put("entries", entries);
+            }
             case PIPE_ACK -> {
                 List<Object> ents = new ArrayList<>();
                 Frame.AckEntries it = f.entries(new Frame.AckEntries());
@@ -354,6 +389,7 @@ final class TraceFrames {
                     ents.add(e);
                 }
                 o.put("entries", ents);
+                if (f.hasAckTime) o.put("ack_time", f.ackTime);
             }
             case PIPE_LANE -> {
                 byte[] key = new byte[16];
@@ -363,7 +399,7 @@ final class TraceFrames {
             case PIPE_ABANDON -> { o.put("pipe", f.pipeId); o.put("code", f.code); }
             case PIPE_STATUS -> {
                 o.put("pipe", f.pipeId); o.put("seq", f.seq); o.put("priority", f.priority);
-                o.put("status", f.status == 0 ? "available" : "standby");
+                o.put("status", PIPE_STATUSES.get(Math.toIntExact(f.status)));
             }
             case PIPE_PING -> { }
             case SESSION_EPOCH -> {
@@ -430,6 +466,8 @@ final class TraceFrames {
                     if (!matchParams(pat, got)) return false;
                 }
                 default -> {
+                    // A wildcard requires the field: "ack_time": "*" matches only a PIPE_ACK with ACK Time.
+                    if ("ack_time".equals(k) && !got.containsKey(k)) return false;
                     if (!matchValue(e.getValue(), got.get(k))) return false;
                 }
             }

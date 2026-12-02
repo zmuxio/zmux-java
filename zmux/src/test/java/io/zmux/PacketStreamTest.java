@@ -59,7 +59,7 @@ class PacketStreamTest {
                     assertEquals(((Number) expected.get(i).get("context")).longValue(), got.get(i).context(), id);
                     assertArrayEquals(SpecFixtures.hex(expected.get(i).get("payload")), got.get(i).payload(), id);
                 }
-                assertEquals(((Long) c.get("skipped")).longValue(), receiver.stats().capsulesSkipped(), id);
+                assertEquals((Long) c.get("skipped"), receiver.stats().capsulesSkipped(), id);
                 if (error == null) assertNull(failure, id);
                 else {
                     assertNotNull(failure, id);
@@ -342,7 +342,9 @@ class PacketStreamTest {
             destination.close();
             var result = splice.get(30, TimeUnit.SECONDS);
             assertEquals(new SpliceEnd.Finished(), result.aToB().end());
-            assertEquals(3 + 20, result.aToB().datagramBytes(), "converted datagrams count as datagrams");
+            assertEquals(3 + 20 + 20L * PacketStream.DEFAULT_MAX_PACKET, result.aToB().datagramBytes(),
+                    "converted datagrams and forwarded capsules count their payload as datagrams");
+            assertEquals(0, result.aToB().bytes(), "no capsule header counts");
             assertEquals(21, result.aToB().datagramsAsCapsules(), "every datagram went as a capsule");
             assertEquals(0, result.aToB().datagramsDropped());
         }
@@ -402,8 +404,10 @@ class PacketStreamTest {
             assertEquals(9, d.context()); assertEquals(10, d.payload().length);
             endpoint.finish(); destination.close();
             var result = splice.get(30, TimeUnit.SECONDS);
-            assertEquals(expected, result.aToB().bytes());
-            assertEquals(10, result.aToB().datagramBytes());
+            // Forwarded DATAGRAM capsules count their payload as datagram bytes; no capsule header counts.
+            assertEquals(0, result.aToB().bytes());
+            assertEquals(100 + 3000 + 10, result.aToB().datagramBytes());
+            assertTrue(expected > 3100);
             assertEquals(List.of(104L, 3L, 3004L, 10L), calls.stream().map(c -> c[1]).toList(), "acquire per capsule, tryAcquire per datagram");
             for (long[] c : calls) assertEquals(c[0], c[1], "acquire(n, n)");
             assertEquals(104 + 3 + 3004 + 10, charged.get(), "grants stay with their forwarded units");
@@ -449,7 +453,7 @@ class PacketStreamTest {
             endpoint.finish(); destination.close();
             var result = splice.get(30, TimeUnit.SECONDS);
             assertEquals(3, result.aToB().datagramsLimited()); assertEquals(3, result.aToB().datagramsDropped());
-            assertEquals(10, result.aToB().datagramBytes());
+            assertEquals(10 + 20, result.aToB().datagramBytes(), "the datagram and the forwarded capsule's payload");
             assertEquals(11, refunded.get(), "only the over-large grant is given back");
             endpoint.close();
         }
@@ -521,8 +525,9 @@ class PacketStreamTest {
             try (var pair = Pair.memory(config); var sender = PacketStream.open(pair.client(), HELLO, options)) {
                 var peer = pair.server().acceptStream(Duration.ofSeconds(30));
                 // The first capsule is larger than the available send buffer and the peer's window.
+                // Committed whole at once (nothing unsent yet); what follows waits in the capsule queue.
                 var blocker = sender.sendAsync(1, bytes(maxPacket, 0));
-                assertFalse(blocker.isDone());
+                blocker.get(30, TimeUnit.SECONDS);
                 var cancelled = sender.sendAsync(998, ByteBuffer.wrap(new byte[] {1}));
                 assertTrue(cancelled.cancel(true));
                 var interrupted = new CompletableFuture<Throwable>();
@@ -569,6 +574,62 @@ class PacketStreamTest {
             assertEquals(0, result.aToB().datagramsTooLarge(), "dropped for the end, not for its size");
             assertEquals(1, result.aToB().datagramsDropped());
             destination.close(); raw.close();
+        }
+    }
+
+    /**
+     * Z3-T1, Z3-T2, Z3-T9, Z3-T11 through the helper: trySend never waits at a zero window, the
+     * stream's budget drops the oldest queued capsules, a blocking send keeps its queue place,
+     * and the statistics project the core's counters in their scopes.
+     */
+    @Test void trySendIsBoundedAtAZeroWindowAndBlockingSendsKeepTheirPlace() throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            var config = ZmuxConfig.builder().eventLoops(loops).initialStreamReceiveWindow(4096)
+                    .maxStreamReceiveWindow(4096).datagramStreamBytes(8000).build();
+            var options = new Options(SendPolicy.STREAM_ONLY, 1000);
+            try (var pair = Pair.memory(config); var sender = PacketStream.open(pair.client(), HELLO, options)) {
+                var peer = pair.server().acceptStream(Duration.ofSeconds(30)); // not read: the window closes
+                int n = 40;
+                assertEquals(PacketStream.PacketForm.CAPSULE, sender.trySend(0, bytes(1000, 0)));
+                for (int i = 1; i < n; i++) {
+                    var form = sender.trySend(i, bytes(1000, i));
+                    assertNotEquals(PacketStream.PacketForm.DATAGRAM, form);
+                    assertTrue(sender.stats().pendingCapsuleBytes() <= 8000 + 1000, sender.stats().toString());
+                }
+                var queued = sender.stats();
+                assertTrue(queued.droppedOverflow() > 0);
+                assertTrue(queued.queuedCapsules() > 0);
+                assertEquals(queued.droppedOverflow(), queued.dropped());
+                long before = queued.queuedCapsules();
+                var blocking = new CompletableFuture<Throwable>();
+                Thread.ofVirtual().start(() -> {
+                    try { sender.send(n, bytes(1000, n)); blocking.complete(null); }
+                    catch (Throwable error) { blocking.complete(error); }
+                });
+                while (sender.stats().queuedCapsules() == before) Thread.onSpinWait(); // it is queued
+                for (int i = n + 1; i < n + 20; i++) sender.trySend(i, bytes(1000, i));
+                assertFalse(blocking.isDone());
+                var session = pair.client().stats();
+                var stats = sender.stats();
+                assertEquals(stats.droppedOverflow(), session.capsulesDroppedSend().queueOverflow());
+                assertEquals(0, session.datagramsDroppedSend(), "capsule drops are not datagram drops");
+                sender.finishAsync();
+                var got = new ArrayList<Long>();
+                try (var receiver = PacketStream.of(peer, options)) {
+                    for (StreamDatagram p; (p = receiver.receive(Duration.ofSeconds(30))) != null; ) {
+                        assertArrayEquals(array(bytes(1000, (int) p.context())), p.payload());
+                        got.add(p.context());
+                    }
+                }
+                assertNull(blocking.get(30, TimeUnit.SECONDS));
+                for (int i = 1; i < got.size(); i++) assertTrue(got.get(i) > got.get(i - 1), "in order, no duplicate");
+                assertTrue(got.contains((long) n), "the blocking send is never evicted");
+                var end = sender.stats();
+                assertEquals(n + 20 - end.droppedOverflow(), got.size());
+                assertEquals(got.size(), end.sentAsCapsules());
+                assertEquals(end.sentAsCapsules(), pair.client().stats().capsulesSent());
+                assertEquals(1000L * got.size(), pair.client().stats().capsuleBytesSent());
+            }
         }
     }
 }

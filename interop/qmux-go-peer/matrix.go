@@ -13,7 +13,6 @@ import (
 
 type matrixRequest struct {
 	Op        string              `json:"op"`
-	Version   int                 `json:"version"`
 	Carrier   string              `json:"carrier"`
 	Scenario  string              `json:"scenario"`
 	Role      string              `json:"role"`
@@ -26,9 +25,6 @@ func matrix() error {
 	var req matrixRequest
 	if err := input.Decode(&req); err != nil {
 		return err
-	}
-	if req.Version != 1 {
-		return fmt.Errorf("unsupported matrix version %d", req.Version)
 	}
 	if req.Op == "probe" {
 		return matrixProbe(output)

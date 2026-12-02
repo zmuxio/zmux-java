@@ -23,5 +23,13 @@ public enum EventKind {
     /** A stream got its identifier ({@link Capability#STREAMS}). */
     STREAM_OPEN,
     /** A stream's state was discarded ({@link Capability#STREAMS}). */
-    STREAM_END
+    STREAM_END;
+
+    /** Whether the entry may update the active instance's effects. */
+    public boolean mayInject() {
+        return switch (this) {
+            case START, OUTBOUND, TIMER, STREAM_OPEN, STREAM_END, INJECTION_ACCEPTED, INJECTION_REJECTED -> true;
+            case REPLACED, STOPPED, PIPE_FAILED, INJECTION_CARRIER_COMPLETED -> false;
+        };
+    }
 }

@@ -40,6 +40,7 @@ class ShapingTest {
         static boolean carriesPipeAck(byte[] b, java.util.function.Predicate<io.zmux.internal.wire.Frame.AckEntries> matches) {
             var buf = ByteBuffer.wrap(b);
             var dec = new io.zmux.internal.wire.FrameDecoder();
+            dec.ackTime(true); // two endpoints with the defaults use zmux_ack_time
             var f = new io.zmux.internal.wire.Frame();
             try {
                 for (int i = 0; i < b.length;) {
@@ -123,7 +124,13 @@ class ShapingTest {
     static ShaperFactory planShaper(Consumer<RecordPlan> f) {
         return pipe -> new Shaper() {
             @Override public Set<Capability> capabilities() { return EnumSet.of(Capability.PLAN); }
-            @Override public void plan(RecordView view, RecordPlan plan) { f.accept(plan); }
+            @Override public RecordCursor beginRecords() {
+                return _ -> {
+                    var plan = new RecordPlan();
+                    f.accept(plan);
+                    return plan;
+                };
+            }
             @Override public void onEvent(Event event, Effects effects) {}
         };
     }
@@ -160,10 +167,13 @@ class ShapingTest {
     /** Delays the first record of each pipe it shapes, or every record with all. */
     static ShaperFactory firstDelay(long delayNanos, boolean all) {
         return pipe -> new Shaper() {
-            private long n;
             @Override public Set<Capability> capabilities() { return EnumSet.of(Capability.PLAN); }
-            @Override public void plan(RecordView view, RecordPlan plan) {
-                if (n++ == 0 || all) plan.delayNanos(delayNanos);
+            @Override public RecordCursor beginRecords() {
+                return view -> {
+                    var plan = new RecordPlan();
+                    if (view.seq() == 0 || all) plan.delayNanos(delayNanos);
+                    return plan;
+                };
             }
             @Override public void onEvent(Event event, Effects effects) {}
         };

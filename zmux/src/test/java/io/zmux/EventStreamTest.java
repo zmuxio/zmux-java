@@ -23,7 +23,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class EventStreamTest {
     private static ZmuxConfig.Builder multipath(EventLoops loops, byte[] psk) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(psk).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(psk).withEndToEnd()).noProbation();
     }
 
     /** Records the tracer's events of every session it serves, and completes a future once want holds. */
@@ -43,9 +43,7 @@ class EventStreamTest {
     @Test void theTracerGetsOnePipesRetiredPerRetiredPipeNotMergedWithTheStreams() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             long[] ids = new long[2];
-            Seen tracer = new Seen(events -> {
-                synchronized (events) { return events.stream().filter(e -> e instanceof SessionEvent.PipesRetired).count() >= 2; }
-            });
+            Seen tracer = new Seen(events -> events.stream().filter(SessionEvent.PipesRetired.class::isInstance).count() >= 2);
             ZmuxConfig cfg = multipath(loops, new byte[32]).tracer(tracer).build();
             ZmuxConfig plain = multipath(loops, new byte[32]).build();
             try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(plain))) {
@@ -99,9 +97,7 @@ class EventStreamTest {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             byte[] other = new byte[32];
             other[0] = 1;
-            Seen tracer = new Seen(events -> {
-                synchronized (events) { return events.stream().filter(e -> e instanceof SessionEvent.JoinAuthFailed).count() >= failures; }
-            });
+            Seen tracer = new Seen(events -> events.stream().filter(SessionEvent.JoinAuthFailed.class::isInstance).count() >= failures);
             var lc = ListenerConfig.builder().session(multipath(loops, new byte[32]).tracer(tracer).build())
                     .firstRecordTimeout(Duration.ofMillis(200)).build();
             try (ZmuxListener l = Zmux.listen(NetworkTest.any(), lc)) {

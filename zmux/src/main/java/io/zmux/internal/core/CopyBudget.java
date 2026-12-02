@@ -40,28 +40,25 @@ final class CopyBudget {
         originals[index] = Time.add(originals[index], bytes);
     }
 
-    long remaining(long now) {
-        if (!enabled()) return 0;
-        long second = second(now), original = 0, copied = 0;
+    /** Extra payload charged in every bin whose end is after the window start, current bin included. */
+    long charged(long now) { return sum(now, copies, WINDOW + 1); }
+
+    /** Original payload in the bins that start after the window start, current bin included. */
+    long originals(long now) { return sum(now, originals, WINDOW); }
+
+    private long sum(long now, long[] bins, int ages) {
+        long second = second(now), total = 0;
         for (int i = 0; i < BUCKETS; i++) {
-            if (seconds[i] < 0) continue;
-            long age = second - seconds[i];
-            if (age < WINDOW) original = Time.add(original, originals[i]);
-            if (age <= WINDOW) copied = Time.add(copied, copies[i]);
+            if (seconds[i] >= 0 && second - seconds[i] < ages) total = Time.add(total, bins[i]);
         }
-        long allowance = original / 100 * percent + original % 100 * percent / 100;
-        return Math.max(0, Time.add(allowance - copied, Math.max(0, burst)));
+        return total;
     }
 
-    /** The next instant at which an outstanding copy leaves the rolling budget. */
-    long nextRefill(long now) {
-        long second = second(now);
-        long next = Time.NEVER;
-        for (int i = 0; i < BUCKETS; i++) {
-            if (copies[i] == 0 || second - seconds[i] > WINDOW) continue;
-            next = Math.min(next, Time.add(origin, Time.mul(Time.add(seconds[i], WINDOW + 1), Time.SECOND)));
-        }
-        return next;
+    long remaining(long now) {
+        if (!enabled()) return 0;
+        long original = originals(now);
+        long allowance = original / 100 * percent + original % 100 * percent / 100;
+        return Math.max(0, Time.add(allowance - charged(now), Math.max(0, burst)));
     }
 
     void copy(long now, long bytes) {

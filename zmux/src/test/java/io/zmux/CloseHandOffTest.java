@@ -42,17 +42,17 @@ class CloseHandOffTest {
     }
 
     static ZmuxConfig.Builder resuming(ZmuxConfig.Builder b) {
-        return b.sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
+        return b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                 .resumeTimeout(Duration.ofSeconds(20)).noHandshakeTimeout().noProbation();
     }
 
     /** The child process: connects, opens a stream, closes and halts as soon as close returned. */
     public static final class Child {
-        public static void main(String[] args) throws Exception {
+        static void main(String[] args) throws Exception {
             var client = Zmux.connect(new java.net.InetSocketAddress("127.0.0.1", Integer.parseInt(args[0])),
                     resuming(ZmuxConfig.builder()).build());
             var s = client.openStream(); s.write(new byte[] {1});
-            System.in.read(); // The parent accepted the stream.
+            if (System.in.read() == -1) throw new java.io.EOFException("parent did not acknowledge the stream");
             client.close();
             Runtime.getRuntime().halt(0);
         }
@@ -124,8 +124,9 @@ class CloseHandOffTest {
             catch (Exception e) { throw new CompletionException(e); }
         }, r -> Thread.ofVirtual().start(r));
         var client = Zmux.open(PipeIo.of(io[0].reader(), writers[0]), Role.CLIENT, cfg);
-        client.awaitEstablished(System.nanoTime() + TimeUnit.SECONDS.toNanos(3));
-        return new ZmuxSession[] {client, server.get(3, TimeUnit.SECONDS)};
+        // Setup guards only (the class timeout is the bound); no assertion depends on their length.
+        client.awaitEstablished(System.nanoTime() + TimeUnit.SECONDS.toNanos(20));
+        return new ZmuxSession[] {client, server.get(20, TimeUnit.SECONDS)};
     }
 
     /** An abort whose CONNECTION_CLOSE a stuck carrier never takes still ends the session. */
@@ -145,12 +146,18 @@ class CloseHandOffTest {
         long saved = io.zmux.internal.core.Session.closeLimit;
         io.zmux.internal.core.Session.closeLimit = TimeUnit.MILLISECONDS.toNanos(300);
         CountDownLatch release = new CountDownLatch(1), entered = new CountDownLatch(1);
+        CompletableFuture<Boolean> released = new CompletableFuture<>();
         try (EventLoops loops = EventLoops.create(2); var f = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 2))) {
             try {
                 // The flush operation then stays queued: close must not wait for the loop past its bound.
                 assertTrue(f.client.driver.executeCarrier(() -> {
                     entered.countDown();
-                    try { release.await(10, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    try {
+                        released.complete(release.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        released.completeExceptionally(e);
+                    }
                 }));
                 assertTrue(entered.await(3, TimeUnit.SECONDS));
                 f.client.close();
@@ -159,6 +166,7 @@ class CloseHandOffTest {
                 release.countDown();
             }
             f.client.closed().get(3, TimeUnit.SECONDS);
+            assertTrue(released.get(3, TimeUnit.SECONDS), "the test must release the owner before its guard expires");
         } finally {
             io.zmux.internal.core.Session.closeLimit = saved;
         }
@@ -374,7 +382,7 @@ class CloseHandOffTest {
              var ch = java.nio.channels.SocketChannel.open(server.getLocalAddress());
              var far = server.accept()) {
             PipeIo io = PipeChannel.pipe(ch, ch, Framing.BYTE_STREAM, 1 << 16);
-            var got = new LinkedBlockingQueue<Object>();
+            LinkedBlockingQueue<Object> got = new LinkedBlockingQueue<>();
             io.reader().start(new PipeReader.Sink() {
                 @Override public void onChunk(io.zmux.Chunk chunk, Runnable consumed) { Runnable release = () -> { chunk.close(); consumed.run(); }; got.add(chunk.remaining()); release.run(); }
                 @Override public void onEnd() { got.add("end"); }

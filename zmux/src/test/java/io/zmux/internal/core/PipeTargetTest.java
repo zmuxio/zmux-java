@@ -11,7 +11,7 @@ class PipeTargetTest {
     }
 
     static Session session(CoreConfig.Builder b) {
-        CoreConfig config = b.sessionPolicy(new CoreSessionPolicy(new CapacityLimits(2, 8))).build();
+        CoreConfig config = b.sessionPolicy(new CoreSessionPolicy(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(8))).build();
         Session s = new Session(config, 0); var info = new CarrierInfo(Framing.BYTES, false, false, false, false);
         s.pipes().attachBootstrap(info, info); Poke.set(s, "peerSeen", true); Poke.set(s, "state", SessionState.ACTIVE);
         Poke.set(s, "path", s.multiPath()); Poke.set(s.mp().joins, "keysPending", false); return s;

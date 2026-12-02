@@ -15,7 +15,7 @@ public record ShapingLimits(WireAccount wire, ProfileLimits profile, boolean pad
 
     /** Policy and local byte tests can have different windows. */
     public record Effective(WireAccount wire, ProfileLimits policy, ProfileLimits local,
-                            boolean padding, boolean pause, boolean injection) {
+                            boolean padding, boolean pause, boolean injection, WireAccount grant) {
         public Duration maxAddedDelay() {
             return local != null && local.maxAddedDelay().compareTo(policy.maxAddedDelay()) < 0
                     ? local.maxAddedDelay() : policy.maxAddedDelay();
@@ -23,8 +23,7 @@ public record ShapingLimits(WireAccount wire, ProfileLimits profile, boolean pad
     }
 
     public Effective under(ShapingBudget budget) {
-        WireAccount grant = budget.wire();
-        return new Effective(grant == null ? null : grant.under(wire), budget.profile(), profile,
-                padding, pause, injection && budget.injection());
+        return new Effective(budget.wire() == null ? null : budget.wire().under(wire), budget.profile(), profile,
+                padding, pause, injection && budget.injection(), budget.grant());
     }
 }

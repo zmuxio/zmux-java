@@ -54,6 +54,8 @@ class StreamLimitsTest {
         assertThrows(IllegalArgumentException.class, () -> b.datagramStreamBytes(0));
         assertEquals(java.util.OptionalLong.of(512 << 10), b.build().datagramStreamBytes());
         assertEquals(java.util.OptionalLong.empty(), b.noDatagramStreamBytes().build().datagramStreamBytes());
+        assertEquals(java.util.OptionalLong.of(4096), b.datagramStreamBytes(4096).build().datagramStreamBytes());
+        assertEquals(512 << 10, ZmuxConfig.DEFAULT_DATAGRAM_STREAM_BYTES);
     }
 
     @Test void theStreamCreditMaximumIsAdvertisedAndRaised() throws Exception {

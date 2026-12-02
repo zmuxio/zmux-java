@@ -27,9 +27,15 @@ class QuicServeTest {
     @Test void anEstablishedConnectionIsAdmittedOnceAndServedUntilItEnds() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().eventLoops(loops).alpn(java.util.List.of("another-protocol")).build();
             var decisions = new AtomicInteger();
+            var attachments = new AtomicInteger();
+            var attached = new CompletableFuture<java.util.Map.Entry<ZmuxSession, ZmuxPipe>>();
             var lc = ListenerConfig.builder().session(config)
+                    .onPipeAttached((session, pipe) -> {
+                        attachments.incrementAndGet();
+                        attached.complete(java.util.Map.entry(session, pipe));
+                    })
                     .admission(Admission.builder(0, Admission.Decider.immediate((i, p) -> { decisions.incrementAndGet(); return Admission.Decision.accept(0, "q"); })).build())
                     .build();
             var served = new CompletableFuture<QuicConnectionService>();
@@ -43,6 +49,7 @@ class QuicServeTest {
 
                             @Override public void handlerAdded(ChannelHandlerContext ctx) {
                                 buffered = streamEvidence((QuicChannel) ctx.channel());
+                                QuicStreamPipe.observe(buffered);
                                 arrival = QuicHandshake.observe(buffered);
                             }
 
@@ -60,11 +67,15 @@ class QuicServeTest {
                         .streamHandler(QuicServer.streamHandler()).build();
                 Channel udp = new Bootstrap().group(group).channel(NioDatagramChannel.class).handler(codec)
                         .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-                try (var endpoint = new QuicClient(TestTls.client, options)) {
+                try (var endpoint = new QuicClient(TestTls.client, options, null)) {
                     ZmuxSession client = endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", config)
                             .toCompletableFuture().get(10, TimeUnit.SECONDS);
                     ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
-                    assertNotNull(accepted);
+                    var attachment = attached.get(5, TimeUnit.SECONDS);
+                    assertSame(accepted, attachment.getKey());
+                    assertEquals(accepted.pipe(0).id(), attachment.getValue().id());
+                    assertEquals(1, attachments.get());
+                    assertEquals("qmux-02", accepted.info().applicationProtocol());
                     assertEquals(java.util.Optional.of("q"), accepted.admitted());
                     assertEquals(java.util.List.of(Admission.OuterSecurity.EARLY_DATA, Admission.OuterSecurity.EARLY_DATA,
                             Admission.OuterSecurity.QUIC), evidence.get(5, TimeUnit.SECONDS));
@@ -96,6 +107,7 @@ class QuicServeTest {
         return (QuicStreamChannel) java.lang.reflect.Proxy.newProxyInstance(QuicStreamChannel.class.getClassLoader(),
                 new Class<?>[] {QuicStreamChannel.class}, (ignored, method, args) -> switch (method.getName()) {
                     case "parent" -> parent;
+                    case "eventLoop" -> parent.eventLoop();
                     case "attr" -> attributes.attr((io.netty.util.AttributeKey<?>) args[0]);
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
@@ -113,7 +125,7 @@ class QuicServeTest {
                 return waiting;
             }).build();
             var options = QuicOptions.defaults();
-            try (var listener = Zmux.listener(lc); var endpoint = new QuicClient(TestTls.client, options)) {
+            try (var listener = Zmux.listener(lc); var endpoint = new QuicClient(TestTls.client, options, null)) {
                 var codec = options.apply(new QuicServerCodecBuilder()).sslContext(TestTls.server.build())
                         .handler(new ChannelInboundHandlerAdapter() {
                             @Override public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
@@ -167,7 +179,7 @@ class QuicServeTest {
                     .fallback(t -> { takeover.complete(t); return stage; }).build();
             var served = new CompletableFuture<QuicConnectionService>();
             var options = QuicOptions.defaults();
-            try (var listener = Zmux.listener(lc); var client = new QuicClient(TestTls.client, options)) {
+            try (var listener = Zmux.listener(lc); var client = new QuicClient(TestTls.client, options, null)) {
                 var codec = options.apply(new QuicServerCodecBuilder()).sslContext(TestTls.server.build())
                         .handler(new ChannelInboundHandlerAdapter() {
                             @Override public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
@@ -209,7 +221,7 @@ class QuicServeTest {
                     .firstRecordTimeout(Duration.ofSeconds(ending.equals("first record") ? 1 : 20)).build();
             var options = QuicOptions.defaults();
             try (var l = Zmux.listener(lc); var server = new QuicServer(QuicTest.any(), TestTls.server, options, l);
-                 var client = new QuicClient(TestTls.client, options)) {
+                 var client = new QuicClient(TestTls.client, options, null)) {
                 var first = client.connectCarrier(server.address(), server.address().getHostName(), null, ConnectionCarrier.POOLED)
                         .toCompletableFuture().get(5, TimeUnit.SECONDS);
                 var accepted = server.connections().getFirst();
@@ -252,7 +264,7 @@ class QuicServeTest {
                     .streamHandler(QuicServer.streamHandler()).build();
             Channel udp = new Bootstrap().group(group).channel(NioDatagramChannel.class).handler(codec)
                     .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-            try (var endpoint = new QuicClient(TestTls.client, options)) {
+            try (var endpoint = new QuicClient(TestTls.client, options, null)) {
                 var dialing = endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", config);
                 var done = served.get(10, TimeUnit.SECONDS).whenDrained().toCompletableFuture();
                 var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> done.get(10, TimeUnit.SECONDS));

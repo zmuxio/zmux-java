@@ -24,7 +24,7 @@ class SecureCarrierTcpTest {
     private static final Duration WAIT = Duration.ofSeconds(5);
 
     private static ZmuxConfig.Builder multipath(ZmuxConfig.Builder b, PipeAuth auth) {
-        return b.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(auth).noProbation();
+        return b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(auth).noProbation();
     }
 
     private static ZmuxConfig.Builder config(EventLoops loops) {
@@ -108,18 +108,19 @@ class SecureCarrierTcpTest {
     private static byte[] unknownHello() throws Exception {
         var j = io.zmux.internal.join.Joiner.create(io.zmux.internal.join.Suite.AES, io.zmux.internal.join.Mode.SEALED,
                 io.zmux.internal.join.Framing.STREAM, new byte[16], new byte[32], new byte[0]);
-        return j.writeHello(new io.zmux.internal.join.HelloPayload(new io.zmux.internal.join.JoinPipe(1, 2, 0, 0, false), null, 0));
+        return j.writeHello(new io.zmux.internal.join.HelloPayload(new io.zmux.internal.join.JoinPipe(1, 2, 0, 0, 0), null, 0));
     }
 
-    /** Reads until the peer ends the carrier; the bytes read. */
+    /** Reads until the peer ends the carrier; the bytes read after the listener's leading parameters record. */
     private static int readToEnd(SocketChannel ch) throws IOException {
         ch.socket().setSoTimeout(0);
+        var got = new java.io.ByteArrayOutputStream();
         ByteBuffer b = ByteBuffer.allocate(1024);
-        int total = 0;
         try {
-            for (int n; (n = ch.read(b)) >= 0; b.clear()) total += n;
+            for (int n; (n = ch.read(b)) >= 0; b.clear()) got.write(b.array(), 0, n);
         } catch (IOException reset) { /* An abortive end is an end. */ }
-        return total;
+        byte[] all = got.toByteArray();
+        return LeadingParameters.after(all, all.length);
     }
 
     @Test void anUnknownLocatorClosesOrStallsWithoutAByte() throws Exception {
@@ -140,7 +141,9 @@ class SecureCarrierTcpTest {
                 ListenerEntryTest.await(() -> l.stats().rejected() == 1);
                 ch.configureBlocking(false);
                 Thread.sleep(200);
-                assertEquals(0, ch.read(ByteBuffer.allocate(16)), "a stalled carrier neither answers nor ends");
+                ByteBuffer got = ByteBuffer.allocate(4096);
+                assertTrue(ch.read(got) >= 0, "a stalled carrier does not end");
+                assertEquals(0, LeadingParameters.after(got.array(), got.position()), "a stalled carrier answers nothing but the parameters");
             }
         }
     }
@@ -154,7 +157,7 @@ class SecureCarrierTcpTest {
         byte[] psk = io.zmux.internal.join.Kdf.joinPsk(io.zmux.internal.join.Suite.AES, secret, true, suites);
         var j = io.zmux.internal.join.Joiner.create(io.zmux.internal.join.Suite.AES, io.zmux.internal.join.Mode.SEALED,
                 io.zmux.internal.join.Framing.STREAM, peer.locator, psk, new byte[0]);
-        return j.writeHello(new io.zmux.internal.join.HelloPayload(new io.zmux.internal.join.JoinPipe(id, 2, 0, 0, false), null, 0));
+        return j.writeHello(new io.zmux.internal.join.HelloPayload(new io.zmux.internal.join.JoinPipe(id, 2, 0, 0, 0), null, 0));
     }
 
     @Test void aHelloWithTheWrongKeyIsRejectedAsAuthAndTheSessionLives() throws Exception {
@@ -167,7 +170,7 @@ class SecureCarrierTcpTest {
                 var peer = (io.zmux.internal.wire.TransportParams) c.run(op -> c.core.peerParams());
                 var j = io.zmux.internal.join.Joiner.create(io.zmux.internal.join.Suite.AES, io.zmux.internal.join.Mode.SEALED,
                         io.zmux.internal.join.Framing.STREAM, peer.locator, new byte[32], new byte[0]);
-                writeAll(ch, j.writeHello(new io.zmux.internal.join.HelloPayload(new io.zmux.internal.join.JoinPipe(2, 2, 0, 0, false), null, 0)));
+                writeAll(ch, j.writeHello(new io.zmux.internal.join.HelloPayload(new io.zmux.internal.join.JoinPipe(2, 2, 0, 0, 0), null, 0)));
                 assertEquals(0, readToEnd(ch));
                 ListenerEntryTest.await(() -> infos.size() == 1);
                 assertEquals("auth", infos.getFirst().reason());
@@ -183,23 +186,25 @@ class SecureCarrierTcpTest {
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
                 InetSocketAddress at = l.localAddress();
                 SocketChannel[] chs = new SocketChannel[5];
-                ByteBuffer one = ByteBuffer.allocate(1);
-                for (int i = 0; i < 5; i++) {
-                    chs[i] = SocketChannel.open(at);
-                    writeAll(chs[i], helloFor(c, 2L * (i + 1)));
-                    one.clear();
-                    assertEquals(1, chs[i].read(one), "the Reply of Hello " + i);
+                try {
+                    ByteBuffer one = ByteBuffer.allocate(1);
+                    for (int i = 0; i < chs.length; i++) {
+                        chs[i] = SocketChannel.open(at);
+                        writeAll(chs[i], helloFor(c, 2L * (i + 1)));
+                        one.clear();
+                        assertEquals(1, chs[i].read(one), "the Reply of Hello " + i);
+                    }
+                    assertEquals(1, s.pipes().size(), "Unconfirmed attachments hold no pipe");
+                    ByteBuffer rest = ByteBuffer.allocate(4096);
+                    int n;
+                    try { do { rest.clear(); n = chs[0].read(rest); } while (n >= 0); } catch (IOException reset) { n = -1; }
+                    assertEquals(-1, n, "the oldest was closed");
+                    chs[4].configureBlocking(false);
+                    rest.clear();
+                    assertTrue(chs[4].read(rest) >= 0, "the newest stays");
+                } finally {
+                    for (var ch : chs) if (ch != null) ch.close();
                 }
-                assertEquals(1, s.pipes().size(), "Unconfirmed attachments hold no pipe");
-                chs[0].socket();
-                ByteBuffer rest = ByteBuffer.allocate(4096);
-                int n;
-                try { do { rest.clear(); n = chs[0].read(rest); } while (n >= 0); } catch (IOException reset) { n = -1; }
-                assertEquals(-1, n, "the oldest was closed");
-                chs[4].configureBlocking(false);
-                rest.clear();
-                assertTrue(chs[4].read(rest) >= 0, "the newest stays");
-                for (var ch : chs) ch.close();
                 bidi(c, s, 1 << 10);
             }
         }

@@ -4,55 +4,29 @@ import static io.zmux.internal.core.TraceFrames.getU;
 import static io.zmux.internal.core.TraceFrames.list;
 import static io.zmux.internal.core.TraceFrames.map;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.zmux.DatagramCopyPolicy;
 import io.zmux.DirectionHealth;
 import io.zmux.MemberId;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.TransportParams;
-import io.zmux.testutil.Json;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestFactory;
 
 /** Virtual owner cuts, real cumulative ACKs and real scheduler handoff of the retained STREAM range. */
 class RelativeStallTest {
-    @TestFactory List<DynamicTest> contractVectors() throws Exception {
-        String vectorFile = System.getProperty("zmux.pipe.health.vectors");
-        String json;
-        if (vectorFile != null) {
-            json = Files.readString(Path.of(vectorFile));
-        } else {
-            try (var input = getClass().getResourceAsStream("/host-contracts/pipe-health.json")) {
-                assumeTrue(input != null, "development fixture pipe-health.json is unavailable");
-                json = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-            }
-        }
-        var suite = Json.object(json);
-        assertEquals("zmux-host-contract-1", suite.get("schema"));
-        List<DynamicTest> tests = new ArrayList<>();
-        for (Object item : list(suite.get("cases"))) {
-            var vector = map(item);
-            var setup = map(vector.get("setup"));
-            if (!"relative-stall-replay".equals(setup.get("profile"))) continue;
-            tests.add(DynamicTest.dynamicTest((String) vector.get("id"), () -> {
-                var replay = new Replay(setup);
-                for (Object step : list(vector.get("steps"))) replay.step(map(step));
-            }));
-        }
-        assertFalse(tests.isEmpty());
-        return tests;
+    /** One case of the pipe-health contract whose setup profile is relative-stall-replay. */
+    static void execute(Map<String, Object> vector) throws Exception {
+        var setup = map(vector.get("setup"));
+        assertEquals("relative-stall-replay", setup.get("profile"));
+        var replay = new Replay(setup);
+        for (Object step : list(vector.get("steps"))) replay.step(map(step));
     }
 
     @Test void aCreditBlockedPrefixUsesTheSameDeadlineAndKeepsOneOutstandingCopy() throws Exception {
@@ -224,23 +198,35 @@ class RelativeStallTest {
         assertEquals(Attach.OUT_SUSPECT, r.pipes.get("p").mp().out());
     }
 
-    @Test void duePrefixWaitsUntilTheCopyBudgetRefillsWithoutPolling() throws Exception {
-        Replay r = new Replay(true, 60 * Time.SECOND, false);
-        r.add("p", 0, 20_000_000, 118_750, 10_100_000);
-        r.add("q", 1, 4_800_000, 43_750, 1_000_000);
+    /**
+     * The directional copy budget covers only DATAGRAM and urgent STREAM replicas: an exhausted one leaves an
+     * opportunistic repair to the session copy bound alone, which it waits on when full.
+     */
+    @Test void aPrefixIgnoresTheDirectionalBudgetAndWaitsOnlyOnTheCopyBound() throws Exception {
+        var r = new Replay(true, 30 * Time.SECOND, false);
+        r.add("p", 0, 6_000_000, 118_750, 3_100_000);
+        r.add("q", 1, 80_000, 3750, 55_000);
         r.prepare();
         r.open("s", "p", 16, 0);
         var budget = r.session.tx.copyBudget();
         budget.copy(r.session.now(), budget.remaining(r.session.now()));
+        assertEquals(0, budget.remaining(r.session.now()));
+        long bound = r.path.retention.copyBound();
+        Stream disjoint = r.session.streams().openStream(true);
+        assertTrue(r.path.retention.queueCopy(disjoint, 0, bound - 8, false, new OwnerQueue<>()));
         r.record("q", "q1");
-        r.at(6_000_000);
+        r.at(80_000);
         r.ack("q", "q1");
         r.barrier();
-        assertEquals(0, r.session.stats().bytesOpportunistic());
-        r.at(10_999_999);
+        r.at(120_000);
         r.barrier();
-        assertEquals(0, r.session.stats().bytesOpportunistic());
-        r.at(11_000_000);
+        assertEquals(8, r.session.stats().bytesOpportunistic());
+        assertEquals(bound, r.path.retention.copiesOutstanding());
+        r.at(160_000);
+        r.barrier();
+        assertEquals(8, r.session.stats().bytesOpportunistic());
+        r.at(200_000);
+        r.ackPosition(r.pipes.get("q"), r.copies.get("s"));
         r.barrier();
         assertEquals(16, r.session.stats().bytesOpportunistic());
     }
@@ -456,7 +442,7 @@ class RelativeStallTest {
         Replay(boolean resume, long idle, boolean managed) throws Exception {
             session = CounterSemanticsTest.established(config -> {
                 config.random(new Random(0)).keepAlive(CoreConfig.OFF).probeInterval(0).standbyProbe(0)
-                        .localIdleTimeout(idle).settleFor(SETTLE).redundancy(false)
+                        .localIdleTimeout(idle).sessionPolicy(new CoreSessionPolicy(0, io.zmux.CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(8), java.util.Map.of(), SETTLE)).redundancy(false)
                         .policy(CoreConfig.Policy.SPREAD_ETA)
                         .test(new CoreConfig.TestHooks(true, null, 0, 0, Map.of(), 0, null))
                         .resume(resume ? 30 * Time.SECOND : 0)

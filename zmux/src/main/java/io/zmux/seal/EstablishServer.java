@@ -50,10 +50,16 @@ final class EstablishServer {
         return this;
     }
 
+    private boolean acceptsFirstBytes;
+
     /** Reads message 1. */
     public void readHello() throws SecureCarrierException {
-        early = AppData.of(1, hs.readMessage(hello.message()).appData());
+        var payload = hs.readMessage(hello.message());
+        early = AppData.of(1, payload.appData());
+        acceptsFirstBytes = payload.acceptsFirstBytes();
     }
+
+    boolean acceptsFirstBytes() { return acceptsFirstBytes; }
 
     /** What is known of the client before message 2: its PSK identity and its data of message 1. */
     public AppDataSource.Known known(Object localContext) {

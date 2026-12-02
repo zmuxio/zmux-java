@@ -12,9 +12,15 @@ public record CapacitySnapshot(long observed, long policyRevision, long authGene
         topology = java.util.Map.copyOf(topology);
     }
 
+    /** Number of held attachments, including those still reporting healthy probes. */
+    public long heldAttachments() {
+        return members.stream().mapToLong(Member::heldAttachments).sum();
+    }
+
     /** An attachment's health, current outbound measurements, and their sample identities. */
-    public record Path(PipeId pipe, PipeHealth health, java.util.Optional<PathQuality> outbound,
-                       java.util.Optional<ObservedLoss> outboundLoss, List<QualitySample> samples) {
+    public record Path(PipeId pipe, boolean held, PipeHealth health, java.util.Optional<PathQuality> outbound,
+                       java.util.Optional<ObservedLoss> outboundLoss, List<QualitySample> samples,
+                       java.util.Optional<PeerReceiveQuality> inbound) {
         public Path { samples = List.copyOf(samples); }
     }
 
@@ -29,5 +35,8 @@ public record CapacitySnapshot(long observed, long policyRevision, long authGene
     public record Member(MemberId id, String candidate, List<PipeId> pipes, Directions expected, Directions covered,
                          Directions stable, boolean complete, boolean draining, long joinedAt, boolean rotationDue, List<Path> paths) {
         public Member { pipes = List.copyOf(pipes); paths = List.copyOf(paths); }
+
+        /** The held attachments in this member. Each direction of a pair belongs to the same attachment. */
+        public long heldAttachments() { return paths.stream().filter(Path::held).count(); }
     }
 }

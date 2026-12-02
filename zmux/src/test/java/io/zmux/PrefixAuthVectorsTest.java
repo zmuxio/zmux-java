@@ -15,6 +15,7 @@ import io.zmux.carrier.PipeIo;
 import io.zmux.testutil.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.io.IOException;
+import java.io.Serial;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.security.Key;
@@ -71,7 +72,7 @@ class PrefixAuthVectorsTest {
     }
 
     private static final class FixedRandom extends SecureRandom {
-        private static final long serialVersionUID = 1L;
+        @Serial private static final long serialVersionUID = 1L;
         private final byte[] nonce;
         FixedRandom(byte[] nonce) { this.nonce = nonce.clone(); }
         @Override public void nextBytes(byte[] bytes) {
@@ -117,7 +118,7 @@ class PrefixAuthVectorsTest {
             return binding.clone();
         };
         Map<String, List<String>> headers = fields.isEmpty() ? Map.of() : Map.of(HEADER_NAMES.getFirst(), fields);
-        return new CarrierInfo(null, null, "", "", exporter, RequestHead.of(headers)).withOuterSecurity(security)
+        return new CarrierInfo(null, null, "", "", exporter, RequestHead.of(headers), exporter != null, Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, Admission.OuterSecurity.CLEAR).withOuterSecurity(security)
                 .at(form.equals("header") ? Admission.Stage.HEAD : Admission.Stage.CARRIER,
                         form.equals("message") ? Framing.MESSAGES : Framing.BYTE_STREAM, false);
     }

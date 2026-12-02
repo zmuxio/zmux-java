@@ -15,6 +15,12 @@ public final class Stream {
             RECV_RESET_RECVD = 4, RECV_RESET_READ = 5;
 
     final StreamSend.SendPart snd = new StreamSend.SendPart(this);
+    /** The packet-stream sending state, from the first packet; written on the owner, read anywhere. */
+    private volatile PacketSend.Flow packet;
+
+    PacketSend.Flow packet() { return packet; }
+
+    void packet(PacketSend.Flow flow) { packet = flow; }
     /** The stream's own statistics counters that its parts do not keep. */
     final Counters counters = new Counters();
     /** The final statistics, taken when the session released the stream; null before. */
@@ -89,6 +95,8 @@ public final class Stream {
         long from = Math.max(off, snd.preLen());
         if (off + n > from) counters.bytesSent += off + n - from;
     }
+
+    void payloadRewound(long bytes) { counters.bytesSent -= bytes; }
 
     /** The stream's statistics now; on its session's loop. */
     public io.zmux.StreamStats stats() {

@@ -10,7 +10,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class RelayTest {
     static ZmuxConfig.Builder multipath(int pipes) {
-        return ZmuxConfig.builder().sessionPolicy(new SessionPolicy(new CapacityLimits(pipes))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(pipes))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
     }
 
     static ZmuxConfig config(EventLoops loops, ZmuxConfig.Builder m) { return m.eventLoops(loops).build(); }

@@ -30,13 +30,12 @@ class SplitJoinTest {
     static SessionController controller(HttpCarrierClient client, URI uri, PipeOptions options) {
         var candidate = new SessionController.Candidate(CANDIDATE, "split", CarrierKind.SPLIT, "", 0, false, false,
                 List.of(new AttachmentSpec(Directions.BOTH, options)), client.splitOpener(uri, Map.of()));
-        return new SessionController(new SessionController.Options(UUID.randomUUID().toString(), List.of(candidate),
-                SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofSeconds(45)), null, null, java.util.Map.of()));
+        return new SessionController(SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofSeconds(45))));
     }
 
     static SessionTarget target() {
         return new SessionTarget(1, List.of(new SessionTarget.Group("route",
-                List.of(new SessionTarget.Quota("member", 1, Directions.BOTH, List.of(CANDIDATE))), SessionTarget.Rotation.NONE)), List.of());
+                List.of(SessionTarget.Quota.builder("member").count(1).directions(Directions.BOTH).candidates(List.of(CANDIDATE)).build()), SessionTarget.Rotation.NONE)), List.of());
     }
 
     static CapacitySnapshot.Member member(ZmuxSession session, Predicate<CapacitySnapshot.Member> test) throws Exception {

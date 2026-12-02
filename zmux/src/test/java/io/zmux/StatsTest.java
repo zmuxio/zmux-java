@@ -236,7 +236,7 @@ class StatsTest {
 
     private static ZmuxConfig.Builder multipath(EventLoops loops, byte[] psk) {
         return ZmuxConfig.builder().eventLoops(loops)
-                .sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(psk).withEndToEnd()).noProbation();
+                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(psk).withEndToEnd()).noProbation();
     }
 
     @Test
@@ -272,7 +272,11 @@ class StatsTest {
                     SessionTestSupport.await(loops, () -> l.stats().rejected() == 2);
                 }
                 ListenerStats ls = l.stats();
-                assertEquals(1 + 0 + 2 + 0 + 1, ls.sessions() + ls.joins() + ls.rejected() + ls.refused() + ls.timedOut());
+                assertEquals(1, ls.sessions());
+                assertEquals(0, ls.joins());
+                assertEquals(2, ls.rejected());
+                assertEquals(0, ls.refused());
+                assertEquals(1, ls.timedOut());
                 assertEquals(0, ls.setupFailures());
                 c.close(); s.close(); c.awaitClosed(); s.awaitClosed();
             }
@@ -331,11 +335,11 @@ class StatsTest {
     void aJoinRefusedAtThePeersPipeLimitIsCounted() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             ZmuxConfig server = ZmuxConfig.builder().eventLoops(loops)
-                    .sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
             try (ZmuxListener l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(server))) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
                 ZmuxSession c = Zmux.connect(l.localAddress(), ZmuxConfig.builder().eventLoops(loops)
-                        .sessionPolicy(new SessionPolicy(new CapacityLimits(16))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build());
+                        .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(16))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build());
                 ZmuxSession s = sf.get(5, TimeUnit.SECONDS);
                 // The peer's limit is its pipe count and a headroom of 8: joins beyond it are refused.
                 for (int i = 0; i < 9; i++) c.addPipe(l.localAddress(), PipeOptions.defaults());

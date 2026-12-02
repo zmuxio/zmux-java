@@ -17,6 +17,7 @@ import io.zmux.internal.join.Suite;
 import io.zmux.internal.join.Tlv;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameType;
+import io.zmux.internal.wire.PipeStatus;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
@@ -33,6 +34,7 @@ public final class Joins {
     /** What Joins asks of the rest of the path layer and the session. */
     interface Port {
         CoreSessionPolicy sessionPolicy();
+        long authGeneration();
 
         boolean peerAttached(Pipe p);
 
@@ -64,13 +66,16 @@ public final class Joins {
         /** See {@link PathHealth}. */
         void failPipe(Pipe p, long code, Throwable cause);
 
+        /** Whether an ACTIVE outbound direction may carry stream data, including standby fallback. */
+        boolean hasUsablePipe();
+
         /** First batch frames of unacknowledged stream data, or null. */
         StreamSend.FirstBatch firstBatch(int limit, Batch receipt);
         int firstBatchStreamCount();
-        void firstBatchAccepted(long own);
+        void firstBatchAccepted(java.util.List<Long> streams);
 
         /** Applies frames of a verified Hello or Reply. */
-        void applyBatch(byte[] frames);
+        void applyBatch(Pipe pipe, byte[] frames);
 
         /** A verified Reply accepted: the attachment is ACTIVE. */
         void proven(Pipe p);
@@ -107,6 +112,7 @@ public final class Joins {
     private final CoreConfig cfg;
     private final PipeTable pipes;
     private final boolean initiator;
+    private final Features features;
     private final long[] usable;
     /** The exporter kept while the join keys wait. */
     private byte[] heldExporter;
@@ -135,7 +141,7 @@ public final class Joins {
     private final java.util.ArrayDeque<JoinReservation> reservations = new java.util.ArrayDeque<>();
     private int reserved;
 
-    Joins(CoreConfig cfg, SessionStats stats, TransportParams peer, boolean initiator, PipeTable pipes, Port port,
+    Joins(CoreConfig cfg, SessionStats stats, TransportParams peer, boolean initiator, Features features, PipeTable pipes, Port port,
           byte[] exporter, byte[] psk, ConnFlow conn) {
         this.conn = conn;
         this.port = port;
@@ -143,6 +149,7 @@ public final class Joins {
         this.stats = stats;
         this.pipes = pipes;
         this.initiator = initiator;
+        this.features = features;
         TransportParams l = cfg.local();
         ep = new EpochSet(peer.locator);
         initNonce = initiator ? l.sessionNonce : peer.sessionNonce;
@@ -244,7 +251,7 @@ public final class Joins {
     }
 
     /** Options of a local join. */
-    public record JoinOptions(int dir, long fateGroup, Mode mode, byte[] binding, Long sendPriority, Boolean sendStandby, long recvPriority, boolean recvStandby, long weight, Long probation, long suspectFloor, long deadTimeout, long probeInterval, double probeJitter, CarrierInfo in, CarrierInfo out, long group) {
+    public record JoinOptions(int dir, long fateGroup, Mode mode, byte[] binding, Long sendPriority, Boolean sendStandby, long recvPriority, boolean recvStandby, boolean hold, long weight, Long probation, long suspectFloor, long deadTimeout, long probeInterval, double probeJitter, CarrierInfo in, CarrierInfo out, long group) {
         /** The defaults. */
         public static final JoinOptions DEFAULT = builder().build();
 
@@ -261,6 +268,7 @@ public final class Joins {
             b.sendStandby = sendStandby;
             b.recvPriority = recvPriority;
             b.recvStandby = recvStandby;
+            b.hold = hold;
             b.weight = weight;
             b.probation = probation;
             b.suspectFloor = suspectFloor;
@@ -289,6 +297,8 @@ public final class Joins {
             Boolean sendStandby() { return sendStandby; }
             private long recvPriority;
             long recvPriority() { return recvPriority; }
+            private boolean hold;
+            public Builder hold(boolean value) { hold = value; return this; }
             private boolean recvStandby;
             boolean recvStandby() { return recvStandby; }
             private long weight = 1;
@@ -304,7 +314,7 @@ public final class Joins {
 
             private Builder() { }
 
-            public JoinOptions build() { return new JoinOptions(dir, fateGroup, mode, binding, sendPriority, sendStandby, recvPriority, recvStandby, weight, probation, suspectFloor, deadTimeout, probeInterval, probeJitter, in, out, group); }
+            public JoinOptions build() { return new JoinOptions(dir, fateGroup, mode, binding, sendPriority, sendStandby, recvPriority, recvStandby, hold, weight, probation, suspectFloor, deadTimeout, probeInterval, probeJitter, in, out, group); }
 
             /** The direction of the pipe: 0 up, 1 down, 2 bidirectional (the joiner's view). */
             public Builder dir(int v) { dir = v; return this; }
@@ -363,7 +373,7 @@ public final class Joins {
         for (Pipe q : pipes.all()) if (q != p && q.mp() != null && q.mp().joinerLocal && !q.mp().health.retired() && !q.mp().joining.held) n++;
         if ((long) n + reserved >= localLimit()) {
             boolean in = p.in() != null, out = p.out() != null;
-            if (!mayDisplace || reserved != 0 || port.state() != SessionState.SUSPENDED || !makeRoom(true, in, out)) return false;
+            if (!mayDisplace || p.held() || reserved != 0 || port.state() != SessionState.SUSPENDED || !makeRoom(true, in, out)) return false;
         }
         a.joining.held = false;
         return true;
@@ -375,9 +385,11 @@ public final class Joins {
 
     /** Maintenance targets exclude failed attachments; headroom is for their retained state. */
     boolean joinReady() {
-        if (keysPending || port.now() < backoffUntil || steadyRoom() <= reserved) return false;
+        if (keysPending || port.now() < backoffUntil) return false;
+        boolean recovery = port.state() == SessionState.SUSPENDED && lacks(true, true);
+        if (!recovery && steadyRoom() <= reserved) return false;
         return (long) ownAttachments() + reserved < localLimit()
-                || (port.state() == SessionState.SUSPENDED && roomCandidate(true, true, true) != null);
+                || (recovery && reserved == 0 && roomCandidate(true, true, true) != null);
     }
 
     private int steadyRoom() {
@@ -457,7 +469,7 @@ public final class Joins {
 
     /** Takes a pipe ID and enters JOINING; returns the ID, -id - 1 when the cap or the backoff holds it. */
     long addPipe(JoinOptions o, SessionCapacity.Member member) {
-        if (port.state() == SessionState.SUSPENDED && reserved == 0 && ownAttachments() >= localLimit()) {
+        if (!o.hold() && port.state() == SessionState.SUSPENDED && reserved == 0 && ownAttachments() >= localLimit()) {
             makeRoom(true, o.dir != 0, o.dir != 1);
         }
         long id = nextId;
@@ -474,12 +486,14 @@ public final class Joins {
                 o.dir != 1 ? new Pipe.OutDir(o.out) : null, a, info.kind());
         p.label(info.label());
         p.variant(info.variant());
+        p.setLocalHold(o.hold());
         boolean pending = !joinAllowed();
         if (pending) a.joining.held = true;
         if (member != null) p.member(member);
         pipes.add(p);
         stats.pipeAdded();
         port.emitPipeState(p);
+        if (p.held() && !p.activeHeld()) port.emit(Event.pipeHold(p));
         return pending ? -id - 1 : id;
     }
 
@@ -490,7 +504,7 @@ public final class Joins {
         // A join that cannot go before the keys does not displace an attachment for nothing.
         if (!joinAllowedFor(p, !keysPending)) return null;
         if (keysPending) throw CoreException.joinPending(0);
-        boolean early = earlyLimit > 0 && noUsablePipe(p);
+        boolean early = earlyLimit > 0 && maySendFirstBatch(p);
         a.joining.early = early;
         return early ? "hello_early" : "hello";
     }
@@ -555,9 +569,10 @@ public final class Joins {
         a.usedGroup(used.id());
         Joiner j = Joiner.create(suite, a.mode(), framing, e.peer, k[initiator ? 0 : 1], a.binding(), used, (int) (e.n & 1));
         boolean up = a.dir == 0;
-        JoinPipe pipe = new JoinPipe(p.id, a.dir, a.fate, up ? 0 : a.tier.recvPrio(), !up && a.tier.recvStandby());
+        int status = up ? PipeStatus.AVAILABLE : Tiers.requestedStatus(p);
+        JoinPipe pipe = new JoinPipe(p.id, a.dir, a.fate, up ? 0 : a.tier.recvPrio(), status);
         HelloPayload empty = new HelloPayload(pipe, null, 0);
-        int limit = a.joining.early ? firstBatchLimit(earlyLimit, port.profileBounded() ? 0 : plan.padTo(), j.helloLength(empty) + overhead) : 0;
+        int limit = a.joining.early && maySendFirstBatch(p) ? firstBatchLimit(earlyLimit, port.profileBounded() ? 0 : plan.padTo(), j.helloLength(empty) + overhead) : 0;
         // The frames item stays within what the Hello's ciphertext holds.
         // and within the handshake message floor, which every acceptor takes.
         if (limit > 0) limit = Math.clamp(HandshakePlans.fit(Sealer.MESSAGE_FLOOR - j.helloLength(empty)), 0, limit);
@@ -579,8 +594,8 @@ public final class Joins {
             if (receipt != null && item != HandshakePlans.NO_ITEM)
                 receipt.handshakePadding(new HandshakePlans.Padding(j.helloPayloadOffset(), HandshakePlans.itemSize(item)));
             a.joining.joinedEpoch = e.n;
-            a.joining.firstOwn = first == null ? 0 : first.own();
-            a.joiner(j, framing);
+            a.joining.firstStreams = first == null ? java.util.List.of() : first.firstStreams();
+            a.reply(new ReplyReader(j, framing));
             return hello;
         } finally {
             if (workspace > 0) conn.releaseOptional(workspace);
@@ -591,12 +606,8 @@ public final class Joins {
         return (int) Math.min(structuralRoom, port.joinPaddingRoom());
     }
 
-    private boolean noUsablePipe(Pipe p) {
-        for (Pipe q : pipes.all()) {
-            Attach a = q.mp();
-            if (q != p && a != null && q.out() != null && !a.handshaking() && a.health.out() == Attach.OUT_ACTIVE && !a.health.retired()) return false;
-        }
-        return true;
+    private boolean maySendFirstBatch(Pipe joining) {
+        return FrameClass.DATA.maySend(joining) && !port.hasUsablePipe();
     }
 
     /** What {@link #verifyReply} concluded. */
@@ -613,50 +624,91 @@ public final class Joins {
     /** The bound of what a joiner reads before a verified Reply: never max_record_size. */
     private static final int JOIN_READ_BOUND = 2 * 65535 + 64;
 
+    /**
+     * The authentication of a joiner's Reply: the Hello's handshake state and the carrier's framing, and nothing of the
+     * session. A carrier can be read with it after its attachment left the session.
+     */
+    public static final class ReplyReader {
+        private final Joiner joiner;
+        private final Framing framing;
+        private boolean tpSkipped;
+
+        private ReplyReader(Joiner joiner, Framing framing) {
+            this.joiner = joiner;
+            this.framing = framing;
+        }
+
+        Joiner joiner() { return joiner; }
+
+        /** What one read concluded; a Reply that parsed is PROVEN or, when it refuses the join, DECLINED. */
+        private record Read(Step status, int consumed, int need, SecureCarrierException failure, ReplyPayload reply) {
+            static Read more(int consumed, int need) { return new Read(Step.MORE, consumed, need, null, null); }
+            static Read failed(SecureCarrierException.Kind kind) { return failed(new SecureCarrierException(kind)); }
+            static Read failed(SecureCarrierException cause) { return new Read(Step.FAILED, 0, 0, cause, null); }
+        }
+
+        private Read read(byte[] b, int off, int len) {
+            if (len > JOIN_READ_BOUND) return Read.failed(SecureCarrierException.Kind.TOO_LARGE);
+            int skip = 0;
+            if (len > 0 && b[off] != 0x03) {
+                if (tpSkipped) return Read.failed(SecureCarrierException.Kind.MALFORMED);
+                if (framing == Framing.MESSAGE) {
+                    if (!startsWithParameters(b, off, len)) return Read.failed(SecureCarrierException.Kind.MALFORMED);
+                    tpSkipped = true;
+                    return Read.more(len, 0);
+                }
+                var cl = CarrierAdmission.classify(java.nio.ByteBuffer.wrap(b), off, off + len, 65535);
+                if (cl.kind() == CarrierAdmission.Kind.MORE || (cl.kind() == CarrierAdmission.Kind.SESSION && cl.firstRecordLength() == 0)) {
+                    return Read.more(0, len + 1);
+                }
+                if (cl.kind() != CarrierAdmission.Kind.SESSION) return Read.failed(SecureCarrierException.Kind.MALFORMED);
+                tpSkipped = true;
+                skip = cl.firstRecordLength();
+                off += skip;
+                len -= skip;
+            }
+            ReplyPayload reply;
+            int used;
+            try {
+                reply = joiner.readReply(b, off, len);
+                used = joiner.replyConsumed();
+            } catch (SecureCarrierException e) {
+                if (e.kind() == SecureCarrierException.Kind.INCOMPLETE) return Read.more(skip, e.need());
+                return Read.failed(e);
+            }
+            return new Read(reply.decision() == 1 ? Step.DECLINED : Step.PROVEN, skip + used, 0, null, reply);
+        }
+
+        /** Authenticates bytes read after the attachment left the session. Nothing is committed to the session. */
+        public JoinStep observe(byte[] b, int off, int len) {
+            var read = read(b, off, len);
+            return new JoinStep(read.status(), read.consumed(), read.need(), read.failure());
+        }
+    }
+
     /** Feeds bytes read from a JOINING carrier. A verified Reply records the join time before confirmation. */
     JoinStep verifyReply(Pipe p, byte[] b, int off, int len) {
         Attach a = p.mp();
-        if (a == null || !a.joining() || a.joiner() == null || a.verified() != null) return new JoinStep(Step.FAILED, 0, 0);
-        if (len > JOIN_READ_BOUND) return failedStep(p, new SecureCarrierException(SecureCarrierException.Kind.TOO_LARGE));
-        int skip = 0;
-        if (len > 0 && b[off] != 0x03) {
-            if (a.tpSkipped()) return failedStep(p, new SecureCarrierException(SecureCarrierException.Kind.MALFORMED));
-            if (a.joinFraming() == Framing.MESSAGE) {
-                if (!startsWithParameters(b, off, len)) return failedStep(p, new SecureCarrierException(SecureCarrierException.Kind.MALFORMED));
-                a.tpSkipped(true);
-                return new JoinStep(Step.MORE, len, 0);
-            }
-            var cl = CarrierAdmission.classify(java.nio.ByteBuffer.wrap(b), off, off + len, 65535);
-            if (cl.kind() == CarrierAdmission.Kind.MORE || (cl.kind() == CarrierAdmission.Kind.SESSION && cl.firstRecordLength() == 0)) {
-                return new JoinStep(Step.MORE, 0, len + 1);
-            }
-            if (cl.kind() != CarrierAdmission.Kind.SESSION) return failedStep(p, new SecureCarrierException(SecureCarrierException.Kind.MALFORMED));
-            a.tpSkipped(true);
-            skip = cl.firstRecordLength();
-            off += skip;
-            len -= skip;
-        }
-        Joiner j = a.joiner();
-        ReplyPayload reply;
-        int used;
-        try {
-            reply = j.readReply(b, off, len);
-            used = j.replyConsumed();
-        } catch (SecureCarrierException e) {
-            if (e.kind() == SecureCarrierException.Kind.INCOMPLETE) return new JoinStep(Step.MORE, skip, e.need());
-            return failedStep(p, e);
+        // The acceptor's leading parameters can arrive before the Hello is made: they wait for it.
+        if (a != null && a.joining() && a.reply() == null && a.verified() == null) return new JoinStep(Step.MORE, 0, len + 1);
+        if (a == null || !a.joining() || a.reply() == null || a.verified() != null) return new JoinStep(Step.FAILED, 0, 0);
+        var read = a.reply().read(b, off, len);
+        switch (read.status()) {
+            case MORE -> { return new JoinStep(Step.MORE, read.consumed(), read.need()); }
+            case FAILED -> { return failedStep(p, read.failure()); }
+            default -> { }
         }
         joinFailures = 0;
         stats.joinFailures(0);
-        if (reply.decision() == 1) {
+        if (read.status() == Step.DECLINED) {
             refusedForResources();
             port.retireDeclined(p);
-            return new JoinStep(Step.DECLINED, skip + used, 0);
+            return new JoinStep(Step.DECLINED, read.consumed(), 0);
         }
-        a.verified(reply);
+        a.verified(read.reply());
         a.joined(port.now());
         port.healthChanged(p);
-        return new JoinStep(Step.PROVEN, skip + used, 0);
+        return new JoinStep(Step.PROVEN, read.consumed(), 0);
     }
 
     /**
@@ -667,7 +719,7 @@ public final class Joins {
         Attach a = p == null ? null : p.mp();
         if (a == null || !a.joining() || a.verified() == null) return null;
         ReplyPayload reply = a.verified();
-        Joiner j = a.joiner();
+        Joiner j = a.reply().joiner();
         byte[] confirm;
         HandshakePlans.Padding padding;
         Result result;
@@ -681,12 +733,12 @@ public final class Joins {
             failedStep(p, e);
             throw e;
         }
-        long own = a.joining.firstOwn;
-        a.joining.firstOwn = 0;
+        var firstStreams = a.joining.firstStreams;
+        a.joining.firstStreams = java.util.List.of();
         a.endHandshake();
-        port.firstBatchAccepted(own);
+        port.firstBatchAccepted(firstStreams);
         port.proven(p);
-        port.applyBatch(reply.frames());
+        port.applyBatch(p, reply.frames());
         return new Finished(confirm, result, padding);
     }
 
@@ -715,6 +767,8 @@ public final class Joins {
 
     /** An authenticated Hello owned by authorization, then by the confirmation gate. */
     public static final class PeerJoin implements AutoCloseable {
+        final OutputObservation output = new OutputObservation();
+
         private final JoinPipe pipe;
         private final Mode mode;
         private Acceptor acceptor;
@@ -748,6 +802,10 @@ public final class Joins {
 
         /** Service directions relative to the accepting endpoint. */
         public int directions() { return directions; }
+
+        private boolean held() {
+            return (directions & Action.DIR_OUT) != 0 && pipe.status() == PipeStatus.HELD;
+        }
 
         public int firstBatchBytes() { return firstBatchBytes(acceptor.payload()); }
 
@@ -798,7 +856,7 @@ public final class Joins {
             // The key of the joiner's role, which is the peer's, never inferred from the ID.
             // The epoch by the key phase; none matching opens with a key no joiner has, failing as auth.
             byte[] psk = e != null ? e.keysOf(h.suite())[initiator ? 1 : 0] : NO_EPOCH_KEY;
-            acceptor = Acceptor.accept(h, f, psk, binding, usableGroups);
+            acceptor = Acceptor.accept(h, f, psk, binding, usableGroups, features.pipeHold());
         } catch (SecureCarrierException failed) {
             stats.joinAuthFailed();
             port.emit(Event.joinAuthFailed(failed.kind().name().toLowerCase(java.util.Locale.ROOT)));
@@ -814,7 +872,7 @@ public final class Joins {
         long charge = PEER_JOIN_STATE + h.ciphertext().length + PeerJoin.firstBatchBytes(payload);
         if (!conn.reserveOptional(charge)) return new Opened(JoinResult.CLOSE, null, "memory_budget");
         return new Opened(JoinResult.ACCEPTED, new PeerJoin(payload.pipe(), h.mode(), acceptor, e.n,
-                port.sessionPolicy().authGeneration(), () -> conn.releaseOptional(charge)));
+                port.authGeneration(), () -> conn.releaseOptional(charge)));
     }
 
     private Epoch acceptedEpoch(int phase) {
@@ -872,7 +930,7 @@ public final class Joins {
     }
 
     boolean currentAuthorization(PeerJoin pj) {
-        if (pj.authGeneration == port.sessionPolicy().authGeneration()) return true;
+        if (pj.authGeneration == port.authGeneration()) return true;
         stats.joinAuthFailed();
         port.emit(Event.joinAuthFailed("authorization_changed"));
         return false;
@@ -916,11 +974,11 @@ public final class Joins {
             return new Claimed(JoinResult.CLOSE, null);
         }
         epochPeerJoined(pj.epoch);
-        port.applyBatch(pj.acceptor.payload().firstBatch());
+        port.applyBatch(null, pj.acceptor.payload().firstBatch());
         boolean needIn = (pj.directions & Action.DIR_IN) != 0, needOut = (pj.directions & Action.DIR_OUT) != 0;
         int pendingLimit = port.sessionPolicy().limits().pendingPeerJoins();
         boolean refuse = (needIn && !c.hasIn()) || (needOut && !c.hasOut()) || c.refuse()
-                || !capRoom(needIn, needOut);
+                || !capRoom(pj, false);
         try {
             ReplyPayload bare = new ReplyPayload(refuse ? 1 : 0, null, 0);
             int wire = pj.acceptor.replyLength(bare) + overhead;
@@ -937,24 +995,28 @@ public final class Joins {
         }
     }
 
-    private boolean capRoom(boolean needIn, boolean needOut) {
+    /** Admission checks the same displacement rule at Reply and Confirmed. Only confirmation retires a pipe. */
+    private boolean capRoom(PeerJoin pj, boolean confirmed) {
         if (peerAttachments() < peerCap) return true;
-        return port.state() == SessionState.SUSPENDED && roomCandidate(false, needIn, needOut) != null;
+        if (pj.held() || port.state() != SessionState.SUSPENDED) return false;
+        boolean in = (pj.directions & Action.DIR_IN) != 0;
+        boolean out = (pj.directions & Action.DIR_OUT) != 0;
+        return confirmed ? makeRoom(false, in, out) : roomCandidate(false, in, out) != null;
     }
 
     /** The result of publishing an accepted peer Join. */
     public record Confirmed(JoinResult result, Result protection, String reason) {}
 
     /** The only commit that installs the attachment of an accepted Reply. */
-    Confirmed confirmJoin(PeerJoin pj) {
+    Confirmed confirmJoin(PeerJoin pj, boolean activationHeld) {
         PendingPeerJoin join = takePending(pj);
         if (join == null) return new Confirmed(JoinResult.CLOSE, null, "session_closed");
         try (pj) {
-            return confirm(pj, join);
+            return confirm(pj, join, activationHeld);
         }
     }
 
-    private Confirmed confirm(PeerJoin pj, PendingPeerJoin join) {
+    private Confirmed confirm(PeerJoin pj, PendingPeerJoin join, boolean activationHeld) {
         if (port.isClosing()) return new Confirmed(JoinResult.CLOSE, null, "session_closed");
         if (!currentAuthorization(pj)) return new Confirmed(JoinResult.CLOSE, null, "authorization_changed");
         if (port.now() >= join.deadline()) return new Confirmed(JoinResult.CLOSE, null, "expired");
@@ -970,7 +1032,7 @@ public final class Joins {
         JoinPipe j = pj.pipe;
         long id = j.id();
         boolean needIn = (pj.directions & Action.DIR_IN) != 0, needOut = (pj.directions & Action.DIR_OUT) != 0;
-        if (c.refuse() || (peerAttachments() >= peerCap && (port.state() != SessionState.SUSPENDED || !makeRoom(false, needIn, needOut)))) {
+        if (c.refuse() || !capRoom(pj, true)) {
             pendAbandon.put(id, TransportError.PIPE_RESOURCE_LIMIT);
             pipes.wakeWriters();
             return new Confirmed(JoinResult.REFUSED, null, "capacity");
@@ -982,11 +1044,16 @@ public final class Joins {
         a.mode(pj.mode);
         a.ownFailure((c.hasOut() && c.out().ownFailure()) || (c.hasIn() && c.in().ownFailure()));
         a.usedGroup(pj.acceptor.joinerShare().group().id());
-        Tiers.initPeer(a, j.priority(), j.standby());
+        boolean peerHold = pj.held();
+        if (needOut && !peerHold) Tiers.setPeerRequest(a, j.priority(), j.status() == PipeStatus.STANDBY);
         initialRtt(a, id);
         CarrierInfo info = needOut ? c.out() : c.in();
         Pipe p = new Pipe(id, needIn ? new Pipe.InDir(new Pipe.InLane(0, false, false)) : null,
                 needOut ? new Pipe.OutDir(c.out()) : null, a, info.kind());
+        p.wireObservation(pj.output);
+        p.setPeerHold(peerHold);
+        // Held for BeforeActive from its first moment: a hold is reported only when activation is released.
+        p.activeHeld(activationHeld);
         p.label(info.label());
         p.variant(info.variant());
         pipes.add(p);
@@ -997,6 +1064,7 @@ public final class Joins {
             port.startReinjectHold(p);
         }
         port.emitPipeState(p);
+        if (p.held() && !p.activeHeld()) port.emit(Event.pipeHold(p));
         port.checkTakeover();
         port.checkResumed();
         ep.joins++;
@@ -1068,11 +1136,19 @@ public final class Joins {
 
     /** Service directions whose loss would reduce coverage. */
     int confirmedCoverage(Pipe pipe) {
+        return pipe.held() ? 0 : attachedCoverage(pipe);
+    }
+
+    /**
+     * What a confirmed attachment would serve without its hold (MULTIPATH Section 9.1): a held
+     * attachment that is otherwise attached and healthy is complete, not broken.
+     */
+    int attachedCoverage(Pipe pipe) {
         Attach a = pipe.mp();
         if (a == null || a.health.retired() || a.health.draining() || !port.peerAttached(pipe)) return 0;
         int mask = 0;
-        if (pipe.in() != null && a.health.in() == Attach.IN_OPEN) mask |= Action.DIR_IN;
-        if (pipe.out() != null && a.health.out() == Attach.OUT_ACTIVE) {
+        if (pipe.liveIn() && a.health.in() == Attach.IN_OPEN) mask |= Action.DIR_IN;
+        if (pipe.liveOut() && a.health.out() == Attach.OUT_ACTIVE) {
             mask |= Action.DIR_OUT;
         }
         return mask & ~a.topologyExcluded();
@@ -1492,7 +1568,7 @@ public final class Joins {
     /** Whether the current SESSION_EPOCH is owed on p. */
     boolean epochWanted(Pipe p) {
         Attach a = p.mp();
-        return ep.frame != null && !a.joining.epochSent && a.health.out() == Attach.OUT_ACTIVE && epochPipe(p);
+        return ep.frame != null && FrameClass.CONTROL.maySend(p) && !a.joining.epochSent && a.health.out() == Attach.OUT_ACTIVE && epochPipe(p);
     }
 
     /** Puts the current SESSION_EPOCH on p once per repeat interval; a record carrying an answer is tracked for its acknowledgement. */
@@ -1525,7 +1601,7 @@ public final class Joins {
         if (ep.frame != null) {
             for (Pipe p : pipes.all()) {
                 Attach a = p.mp();
-                if (a == null || !a.joining.epochSent || !epochPipe(p)) continue;
+                if (a == null || !a.joining.epochSent || !FrameClass.CONTROL.maySend(p) || !epochPipe(p)) continue;
                 if (a.joining.epochAt > now || !apply) {
                     n = Math.min(n, a.joining.epochAt);
                 } else {
@@ -1549,7 +1625,7 @@ public final class Joins {
         private final long attachedAt;
         /** The epoch selected for the Hello, or -1 while it is unset. */
         private long joinedEpoch = -1;
-        private long firstOwn;
+        private java.util.List<Long> firstStreams = java.util.List.of();
         private boolean held;
         /** No other pipe was usable when the Hello was prepared. */
         private boolean early;

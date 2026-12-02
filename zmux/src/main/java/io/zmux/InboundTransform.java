@@ -53,12 +53,42 @@ public interface InboundTransform {
      * @param admitted the value of the admission that accepted the carrier ({@link
      *     Admission.Decision#value()}); empty without one
      * @param deadline when the transform is due
+     * @param presenter the first bytes of the session the carrier would start, for a layer whose
+     *     handshake carries them
      */
-    record Context(JoinHint hint, Optional<Object> admitted, Admission.Deadline deadline) {
+    record Context(JoinHint hint, Optional<Object> admitted, Admission.Deadline deadline, Presenter presenter) {
         public Context {
             Objects.requireNonNull(hint, "hint");
             Objects.requireNonNull(admitted, "admitted");
             Objects.requireNonNull(deadline, "deadline");
+            Objects.requireNonNull(presenter, "presenter");
         }
+
+    }
+
+    /**
+     * The start of the zmux byte stream of the session a carrier would start, for a layer whose
+     * handshake can carry it before it completes (secure-carrier message 2 item 3): the listener's
+     * parameters go out at the earliest point the carrier allows (SPEC.md Section 6.1 rule 4).
+     */
+    @FunctionalInterface
+    interface Presenter {
+        /** Presents nothing: the listener writes its parameters once the layer completes. */
+        Presenter NONE = (mode, pskIdentity, room) -> Optional.empty();
+
+        /**
+         * At most room bytes that begin the session's byte stream once the layer completes with a
+         * first pipe of mode, which the layer sends inside its handshake and the session then never
+         * writes; empty when none go now (the listener writes them at completion, as without a
+         * presenter). They depend on no byte of the carrier, only on what the listener's session
+         * configuration already knows of it. Called at most once, from the layer's own thread, not a
+         * listener loop: it waits for the listener. Bytes once given are the layer's to send. They
+         * include the record Size on byte streams. A message-framed carrier or a Sealed first pipe
+         * presents the first record's Frames field.
+         *
+         * @param pskIdentity the PSK identity (Handle) the layer's handshake has read, null without one;
+         *     the session configuration sees it ({@link Admission.CarrierInfo#sealPskIdentity()})
+         */
+        Optional<byte[]> firstBytes(RecordMode mode, byte[] pskIdentity, int room);
     }
 }

@@ -64,9 +64,8 @@ final class Resume {
         if (port.state() != SessionState.SUSPENDED) return;
         boolean act = false, open = false;
         for (Pipe p : pipes.all()) {
-            if (p.mp() == null || p.mp().health.retired()) continue;
-            if (p.out() != null && p.mp().health.out() == Attach.OUT_ACTIVE) act = true;
-            if (p.in() != null && p.mp().health.in() == Attach.IN_OPEN) open = true;
+            if (p.servingOut() && p.mp().out() == Attach.OUT_ACTIVE) act = true;
+            if (p.servingIn() && p.mp().in() == Attach.IN_OPEN) open = true;
         }
         if (!act || !open) return;
         port.resumed();

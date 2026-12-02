@@ -25,7 +25,7 @@ import org.junit.jupiter.api.Timeout;
 class ListenerEntryTest {
     static ZmuxConfig config(EventLoops loops) {
         return ZmuxConfig.builder().eventLoops(loops)
-                .sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
+                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
     }
 
     static InetSocketAddress ip(String literal, int port) {
@@ -140,7 +140,7 @@ class ListenerEntryTest {
             l.close();
             ended.get(5, TimeUnit.SECONDS);
             assertThrows(java.util.concurrent.CancellationException.class, () -> f.get(3, TimeUnit.SECONDS));
-            assertEquals(new AdmissionStats(0, 0, 0, 1, 0, 0, 0, 0), l.stats().admission());
+            assertEquals(new AdmissionStats(0, 0, 0, 0, 1, 0, 0, 0, 0), l.stats().admission());
         }
     }
 
@@ -155,7 +155,12 @@ class ListenerEntryTest {
                         pending.add(f);
                         inDecider.countDown();
                         // The close runs while the decider has not returned its stage yet.
-                        try { closeDone.await(5, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        try {
+                            assertTrue(closeDone.await(5, TimeUnit.SECONDS), "the listener must close before the decider returns");
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
                         return f;
                     }).peekTimeout(Duration.ofSeconds(30)).build()).build();
             var l = Zmux.listener(lc);
@@ -167,7 +172,7 @@ class ListenerEntryTest {
             closeDone.countDown();
             ended.get(5, TimeUnit.SECONDS);
             await(() -> pending.peek().isCancelled());
-            assertEquals(new AdmissionStats(0, 0, 0, 1, 0, 0, 0, 0), l.stats().admission());
+            assertEquals(new AdmissionStats(0, 0, 0, 0, 1, 0, 0, 0, 0), l.stats().admission());
         }
     }
 
@@ -195,17 +200,17 @@ class ListenerEntryTest {
                 var fallback = carrier.apply(Admission.Decision.FALLBACK.withVariant("host"));
                 assertEquals(AdmissionVerdict.FALLBACK, fallback.verdict().join());
                 fallback.awaitSetup();
-                assertEquals(java.util.List.of(new Admission.VariantStat("host", false, 0, 1, 0, 0, 0)), l.variantStats());
+                assertEquals(java.util.List.of(new Admission.VariantStat("host", 0, 1, 0, 0, 0)), l.variantStats());
                 var takeover = carrier.apply(Admission.Decision.takeover(null).withVariant("host"));
                 assertEquals(AdmissionVerdict.TAKEOVER, takeover.verdict().join());
                 takeover.awaitSetup();
-                assertEquals(java.util.List.of(new Admission.VariantStat("host", false, 0, 1, 1, 0, 0)), l.variantStats());
+                assertEquals(java.util.List.of(new Admission.VariantStat("host", 0, 1, 1, 0, 0)), l.variantStats());
                 assertEquals(AdmissionVerdict.STALL, carrier.apply(Admission.Decision.STALL.withVariant("host")).verdict().toCompletableFuture().join());
                 assertEquals(AdmissionVerdict.STALL, carrier.apply(Admission.Decision.STALL.withVariant("host")).verdict().toCompletableFuture().join());
                 // Two stalls hold two of the source's three slots: a third stall is closed at once.
                 assertEquals(AdmissionVerdict.CLOSE, carrier.apply(Admission.Decision.STALL.withVariant("host")).verdict().toCompletableFuture().join());
                 await(() -> l.stats().admission().stallOverflow() == 1);
-                assertEquals(java.util.List.of(new Admission.VariantStat("host", false, 0, 1, 1, 3, 0)), l.variantStats());
+                assertEquals(java.util.List.of(new Admission.VariantStat("host", 0, 1, 1, 3, 0)), l.variantStats());
                 assertEquals(new AdmissionStats(0, 1, 1, 2, 3, 1, 0, 0, 0), l.stats().admission());
                 assertEquals(0, l.stats().rejected(), "an admission's decision is not a rejection");
             }

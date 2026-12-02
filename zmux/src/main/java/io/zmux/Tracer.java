@@ -21,6 +21,8 @@ public interface Tracer {
     default void established(SessionId session) {}
     /** An event of the session. */
     default void event(SessionId session, SessionEvent event) {}
+    /** The holders of an attachment changed. By default this is delivered to the general event hook. */
+    default void onPipeHold(SessionId session, SessionEvent.PipeHold change) { event(session, change); }
     /** count events of the session were lost because its trace backlog was full. */
     default void dropped(SessionId session, long count) {}
     /** The session ended with error. */

@@ -101,6 +101,18 @@ final class HandshakeIo implements PipeReader.Sink {
 
     /** The pipe input behind the handshake: first (or null), the unconsumed bytes, then the carrier's input. */
     PipeIo rest(byte[] first) {
+        if (first != null && messages) {
+            byte[] rest = buf;
+            buf = new byte[0];
+            PipeReader reader = new PipeReader() {
+                @Override public void start(Sink sink) {
+                    if (first.length > 0) sink.onChunk(Chunk.of(ByteBuffer.wrap(first)), () -> {});
+                    hand(rest, sink);
+                }
+                @Override public void close() { fail(); io.reader().close(); }
+            };
+            return io.withHalves(reader, io.writer());
+        }
         byte[] held = buf;
         if (first != null) {
             held = java.util.Arrays.copyOf(first, first.length + buf.length);

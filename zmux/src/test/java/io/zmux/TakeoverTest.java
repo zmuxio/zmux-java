@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.testutil.Watchdog;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -40,7 +41,7 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(60)
 class TakeoverTest {
-    private static final long WATCHDOG_SECONDS = 20;
+    private static final long WATCHDOG_SECONDS = Watchdog.DURATION.toSeconds();
 
     /** The closes and aborts each half of a carrier got. */
     static final class Counted {

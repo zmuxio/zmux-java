@@ -22,7 +22,7 @@ class PoolShrinkTest {
         for (var c : cases) {
             String name = (String) c.get("name");
             var decision = (Map<String, Object>) c.get("decision");
-            var named = new ArrayList<Long>((List<Long>) decision.get("retire"));
+            var named = new ArrayList<>((List<Long>) decision.get("retire"));
             var members = new ArrayList<PoolShrink.Candidate<Long>>();
             for (var m : (List<Map<String, Object>>) c.get("members")) {
                 long key = (Long) m.get("key");

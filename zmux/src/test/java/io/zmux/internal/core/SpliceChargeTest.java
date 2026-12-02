@@ -34,7 +34,7 @@ class SpliceChargeTest {
         batch.charge(tail, 1, 3);
         batch.refSeg(ByteBuffer.allocate(8));
         batch.addRecord(1, 2, 7);
-        batch.committed(null, Framing.BYTES, null);
+        batch.committed(null, Framing.BYTES, null, null);
         prefix.release();
         tail.release();
 

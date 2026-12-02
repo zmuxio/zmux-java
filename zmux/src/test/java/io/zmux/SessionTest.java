@@ -4,6 +4,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -78,7 +79,7 @@ class SessionTest {
             assertEquals(java.util.Optional.of(new Priority(1, true)), second.preamblePriority());
             // The priority a sending part holds is the last set, by the application or the peer, whichever came last.
             assertEquals(Priority.LOCAL_DEFAULT, first.priority());
-            assertTrue(!Priority.LOCAL_DEFAULT.equals(Priority.WIRE_DEFAULT));
+            assertNotEquals(Priority.LOCAL_DEFAULT, Priority.WIRE_DEFAULT);
             assertEquals(new Priority(1, true), second.priority(), "the opener's PRIORITY TLV");
             ranked.setPeerPriority(new Priority(5, false));
             long end = System.nanoTime() + 10_000_000_000L;

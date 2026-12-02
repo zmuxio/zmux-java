@@ -175,6 +175,9 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
 
     @Override public CompletionStage<Void> released() { return writeReleased.minimalCompletionStage(); }
 
+    /** The listener's handle of this request, set once the request is admitted. */
+    Handled handled() { return handled; }
+
     @Override public CompletionStage<?> open() {
         var result = new CompletableFuture<Void>();
         dispatch(() -> {

@@ -129,10 +129,45 @@ public final class FrameEncoder {
         b.put(Preamble.priorityByte(urgency, incremental));
     }
 
-    /** PIPE_ACK type and entry count; the entries follow. */
+    public static final int MAX_QUALITY_SIZE = 8192;
+    public static final long MAX_QUALITY_INTERVAL = 1_000_000;
+
+    public static void pipeQualityHeader(ByteBuffer b, long sequence, long entries) {
+        VarInt.put(b, FrameType.PIPE_QUALITY);
+        VarInt.put(b, sequence);
+        VarInt.put(b, entries);
+    }
+
+    public static void pipeQualityEntry(ByteBuffer b, long pipe, long interval, long delay, long delivered,
+                                        long load, long flags, long sent, long lost) {
+        VarInt.put(b, pipe);
+        VarInt.put(b, interval);
+        VarInt.put(b, delay);
+        VarInt.put(b, delivered);
+        VarInt.put(b, load);
+        VarInt.put(b, flags);
+        if ((flags & 1) != 0) {
+            VarInt.put(b, sent);
+            VarInt.put(b, lost);
+        }
+    }
+
+    /** PIPE_ACK type and entry count, without ACK Time (zmux_ack_time not in use); the entries follow. */
     public static void pipeAckHeader(ByteBuffer b, int count) {
         VarInt.put(b, FrameType.PIPE_ACK);
         VarInt.put(b, count);
+    }
+
+    /** PIPE_ACK type, ACK Time (the sender's clock in microseconds) and entry count; the entries follow. */
+    public static void pipeAckHeader(ByteBuffer b, long ackTime, int count) {
+        VarInt.put(b, FrameType.PIPE_ACK);
+        VarInt.put(b, ackTime);
+        VarInt.put(b, count);
+    }
+
+    /** The PIPE_ACK header length; ackTime &lt; 0: without ACK Time. */
+    public static int pipeAckHeaderLength(long ackTime, int count) {
+        return VarInt.length(FrameType.PIPE_ACK) + (ackTime >= 0 ? VarInt.length(ackTime) : 0) + VarInt.length(count);
     }
 
     public static void ackEntry(ByteBuffer b, long pipeId, long lane, long position, long delay) {
@@ -244,8 +279,16 @@ public final class FrameEncoder {
             case PING -> ping(b, f.response, f.value);
             case GOAWAY -> goAway(b, f.maxBidi, f.maxUni, f.code);
             case PRIORITY_UPDATE -> priorityUpdate(b, f.streamId, f.seq, f.urgency, f.incremental);
+            case PIPE_QUALITY -> {
+                pipeQualityHeader(b, f.seq, f.count);
+                for (int pos = f.entriesPos; pos < f.entriesEnd; ) {
+                    VarInt.put(b, f.varint(pos, f.entriesEnd));
+                    pos += VarInt.lengthOf(f.get(pos));
+                }
+            }
             case PIPE_ACK -> {
-                pipeAckHeader(b, f.count);
+                if (f.hasAckTime) pipeAckHeader(b, f.ackTime, f.count);
+                else pipeAckHeader(b, f.count);
                 Frame.AckEntries it = f.entries(new Frame.AckEntries());
                 while (it.next()) ackEntry(b, it.pipeId, it.lane, it.position, it.delay);
             }

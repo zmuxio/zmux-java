@@ -1,0 +1,156 @@
+package io.zmux;
+
+import static io.zmux.CacheHostSupport.GUARD;
+import static io.zmux.SessionTestSupport.configBuilder;
+import static io.zmux.testutil.HostContract.compare;
+import static io.zmux.testutil.HostContract.integer;
+import static io.zmux.testutil.HostContract.list;
+import static io.zmux.testutil.HostContract.nanos;
+import static io.zmux.testutil.HostContract.object;
+import static io.zmux.testutil.HostContract.require;
+import static io.zmux.testutil.HostContract.string;
+
+import io.zmux.carrier.Framing;
+import io.zmux.carrier.MemoryPipe;
+import io.zmux.internal.core.PoolEvidenceProbe;
+import io.zmux.testutil.HostContract;
+import io.zmux.testutil.Json;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * The pipe-health contract case of a sustained delivery-rate decline with continued service: scripted ACK intervals
+ * reach a managed session's attachment, and neither its health, the carrier cache nor the controller may react to the
+ * decline alone.
+ */
+public final class ContinuedServiceHostContractTest {
+    private ContinuedServiceHostContractTest() {}
+
+    private static final CarrierKind KIND = CarrierKind.QUIC;
+    private static final String KEY = "repair";
+
+    /** Runs the case; the pipe-health driver routes it here. */
+    public static void execute(Map<String, Object> test) throws Exception {
+        var setup = object(test.get("setup"));
+        require("send".equals(setup.get("direction")) && Boolean.TRUE.equals(setup.get("continuous_service_proof")),
+                "unsupported continued-service setup");
+        var clock = new HostClock();
+        long origin = clock.nanoTime();
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain());
+        try (var loops = EventLoops.create(2)) {
+            var config = configBuilder(loops, 4).clockDomain(clock.domain()).noMaxIdleTimeout().resumeTimeout(Duration.ofMinutes(2))
+                    .liveness(Liveness.builder().noKeepAlivePeriod().noProbeInterval().noDeadTimeout().noStandbyProbe().build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(config))) {
+                var candidate = new SessionController.Candidate(KEY, KEY, KIND, "", 0, false, true, List.of(), (scope, request) -> {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                    return new CarrierOpener.Opened(List.of(pair[0]));
+                });
+                var options = SessionController.Options.of("service-" + UUID.randomUUID(), List.of(candidate))
+                        .withChoice(SessionController.Choice.D160).withCache(cache).withClockDomain(clock.domain());
+                try (var controller = new SessionController(options)) {
+                    var opened = controller.open(config, SessionTarget.empty());
+                    var session = opened.session();
+                    try (var peer = listener.accept(GUARD)) {
+                        require(peer != null && opened.control() != null, "the managed fixture did not negotiate multipath");
+                        run(test, session, opened.control(), cache, clock, origin);
+                    } finally {
+                        session.abort(0, "");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void run(Map<String, Object> test, ZmuxSession session, SessionControl control, CarrierCache cache,
+                            HostClock clock, long start) throws Exception {
+        // The script's time zero is the moment its member is proven: evidence counts from the attachment's stable time.
+        long[] origin = {start};
+        for (Object raw : list(test.get("steps"))) {
+            var step = object(raw);
+            switch (string(step.get("op"))) {
+                case "carrier" -> {
+                    var args = object(step.get("args"));
+                    switch (string(step.get("action"))) {
+                        // The managed bootstrap attachment is revalidated and proven by a probe; script time starts there.
+                        case "confirm_and_prove" -> {
+                            session.pipes().stream().filter(pipe -> pipe.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow().revalidate();
+                            SessionTestSupport.awaitCapacity(session, capacity -> {
+                                var health = capacity.members().getFirst().paths().getFirst().health().send();
+                                return health.settled() && health.canCarry() && health.proofKind() != DirectionHealth.ProofKind.NONE;
+                            }, () -> clock.advanceWithin(HostClock.ACK_DELAY_NANOS));
+                            // Drain the ACK-eliciting work before moving the script clock. ACK-only
+                            // bytes can stay in flight without an acknowledgement deadline.
+                            long guard = System.nanoTime() + GUARD.toNanos();
+                            while (clock.advanceWithin(HostClock.ACK_DELAY_NANOS) || !idle(session)) {
+                                if (System.nanoTime() >= guard) throw new AssertionError("the probe was never acknowledged: " + clock);
+                            }
+                            origin[0] = clock.nanoTime();
+                        }
+                        case "ack_interval" -> session.recordDelivery(PipeId.BOOTSTRAP, origin[0] + nanos(args.get("start_us")),
+                                origin[0] + nanos(args.get("end_us")), integer(args.get("delivered_bytes")));
+                        default -> throw new IllegalArgumentException("unsupported carrier action " + step.get("action"));
+                    }
+                }
+                case "advance" -> clock.advance(origin[0] + nanos(step.get("at_us")));
+                case "barrier" -> {
+                    require("quiesce".equals(step.get("action")), "unknown barrier");
+                    session.run(op -> null);
+                }
+                case "expect" -> compare(object(step.get("values")), observation(string(step.get("target")), session, control, cache));
+                default -> throw new IllegalArgumentException("unknown step " + step);
+            }
+        }
+    }
+
+    private static boolean idle(ZmuxSession session) throws Exception {
+        return (Boolean) session.run(op -> !PoolEvidenceProbe.awaitingAck(session.core, PipeId.BOOTSTRAP.value()));
+    }
+
+    private static Map<String, Object> observation(String target, ZmuxSession session, SessionControl control, CarrierCache cache)
+            throws Exception {
+        var view = new LinkedHashMap<String, Object>();
+        var history = history(cache);
+        switch (target) {
+            case "m" -> {
+                var member = session.capacity().members().getFirst();
+                var path = member.paths().getFirst();
+                var delivery = path.outbound().flatMap(PathQuality::delivery).orElseThrow(() -> new AssertionError("missing delivered rate: " + path.outbound() + " " + path.health().send()));
+                view.put("delivered_bytes_per_s", Math.round(delivery.bytesPerSecond()));
+                view.put("settled", path.health().send().settled());
+                view.put("usable", path.health().send().canCarry());
+                view.put("member_faults", whole(weight(history, "short_drop")) + whole(weight(history, "late_drop")));
+            }
+            case "cache" -> {
+                view.put("short_drops", whole(weight(history, "short_drop")));
+                view.put("post_window_faults", whole(weight(history, "late_drop")));
+                view.put("cooldown_level", cache.score(KEY, KIND, "").cooldownLevel());
+            }
+            case "pool" -> {
+                view.put("old_drains", session.capacity().members().stream().filter(CapacitySnapshot.Member::draining).count());
+                view.put("planned_replacements", (long) control.snapshot().attempts().size());
+            }
+            default -> throw new IllegalArgumentException("unknown observation target " + target);
+        }
+        return view;
+    }
+
+    private static Map<String, Object> history(CarrierCache cache) {
+        var snapshot = Json.object(new String(cache.export(), StandardCharsets.UTF_8));
+        return list(snapshot.get("entries")).stream().map(HostContract::object).filter(entry -> KEY.equals(entry.get("key")))
+                .findFirst().map(entry -> object(entry.get("history"))).orElse(Map.of());
+    }
+
+    private static double weight(Map<String, Object> history, String field) {
+        return history.get(field) instanceof Number number ? number.doubleValue() : 0;
+    }
+
+    private static long whole(double weight) {
+        require(Math.abs(weight - Math.rint(weight)) < 1e-9, "a whole event contribution was expected, got " + weight);
+        return Math.round(weight);
+    }
+}

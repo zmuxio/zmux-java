@@ -14,6 +14,37 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class WireTest {
+    @Test
+    void applicationProtocolNamesUseVarintLengths() throws WireException {
+        var p = new TransportParams();
+        p.present = TransportParams.APP_PROTOCOLS;
+        byte[] name = new byte[300];
+        p.appProtocols = List.of(name);
+        var expected = ByteBuffer.allocate(312);
+        VarInt.put(expected, TransportParams.ID_APP_PROTOCOLS);
+        VarInt.put(expected, 302);
+        expected.put((byte) 0x41).put((byte) 0x2c).put(name);
+        expected.flip();
+        assertEquals(expected, ByteBuffer.wrap(p.toBytes()));
+        var decoded = TransportParams.decode(expected, 0, expected.remaining());
+        assertArrayEquals(name, decoded.appProtocols.getFirst());
+    }
+
+    @Test
+    void anUndecodableApplicationProtocolListIsIgnoredButStillCountsAsPresentForDuplicates() throws WireException {
+        var b = ByteBuffer.allocate(24);
+        VarInt.put(b, TransportParams.ID_APP_PROTOCOLS);
+        VarInt.put(b, 3);
+        b.put((byte) 1).put((byte) 'a').put((byte) 0x40);
+        var p = TransportParams.decode(b, 0, b.position());
+        assertFalse(p.has(TransportParams.APP_PROTOCOLS));
+        assertTrue(p.appProtocols.isEmpty());
+        VarInt.put(b, TransportParams.ID_APP_PROTOCOLS);
+        VarInt.put(b, 0);
+        var err = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, b.position()));
+        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, err.code());
+    }
+
     /** A peer of the retired datagram encoding is the same family without datagrams: neither end uses them. */
     @Test
     void retiredDatagramFlowsIsTheFamilyWithoutDatagrams() throws WireException {
@@ -23,7 +54,7 @@ class WireTest {
         VarInt.put(b, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(b, 2); b.put((byte) 0x44).put((byte) 0xb0);
         int len = b.position();
         TransportParams p = TransportParams.decode(b, 0, len);
-        assertTrue(p.legacyFlows);
+        assertTrue(p.legacyDatagrams);
         assertTrue(p.isZmux());
         assertFalse(p.has(TransportParams.DATAGRAM));
         assertEquals(0, p.maxDatagramFrameSize);
@@ -40,6 +71,29 @@ class WireTest {
         assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, nonEmpty.code());
     }
 
+    /** A zmux peer without the family parameter (an earlier endpoint with datagrams off) is the family without datagrams. */
+    @Test
+    void zmuxEvidenceWithoutFamilyIsTheFamilyWithoutDatagrams() throws WireException {
+        ByteBuffer b = ByteBuffer.allocate(32);
+        VarInt.put(b, TransportParams.ID_GOAWAY); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_PIPE_ACK); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(b, 2); b.put((byte) 0x44).put((byte) 0xb0);
+        TransportParams p = TransportParams.decode(b, 0, b.position());
+        assertTrue(p.legacyDatagrams);
+        assertTrue(p.isZmux());
+        assertTrue(p.has(TransportParams.PIPE_ACK));
+        assertFalse(p.has(TransportParams.DATAGRAM));
+        assertEquals(0, p.maxDatagramFrameSize);
+
+        // Without zmux evidence the block stays a plain QMux peer that keeps its datagrams.
+        ByteBuffer q = ByteBuffer.allocate(8);
+        VarInt.put(q, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(q, 2); q.put((byte) 0x44).put((byte) 0xb0);
+        TransportParams plain = TransportParams.decode(q, 0, q.position());
+        assertFalse(plain.legacyDatagrams);
+        assertFalse(plain.isZmux());
+        assertEquals(1200, plain.maxDatagramFrameSize);
+    }
+
     /** Many unknown parameters decode in near-linear time; a duplicate among them, at any distance, is still found. */
     @Test
     void manyUnknownParametersAreCheckedForDuplicatesWithoutAQuadraticScan() throws WireException {
@@ -54,6 +108,23 @@ class WireTest {
         int dup = b.position();
         WireException x = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, dup));
         assertTrue(x.getMessage().endsWith("duplicate parameter"), x.getMessage());
+    }
+
+    @Test
+    void pipeHoldMustBeEmptyAndIsIgnoredWithoutMultipath() throws WireException {
+        ByteBuffer b = ByteBuffer.allocate(32);
+        VarInt.put(b, TransportParams.ID_DATAGRAM_FAMILY);
+        VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_PIPE_HOLD);
+        int lengthPos = b.position();
+        VarInt.put(b, 0);
+        assertFalse(TransportParams.decode(b, 0, b.position()).has(TransportParams.PIPE_HOLD));
+
+        b.position(lengthPos);
+        VarInt.put(b, 1);
+        b.put((byte) 0);
+        WireException error = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, b.position()));
+        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, error.code());
     }
 
     @Test
@@ -77,7 +148,7 @@ class WireTest {
         TransportParams p = new TransportParams();
         p.present = TransportParams.FAMILY | TransportParams.IDLE | TransportParams.MAX_DATA | TransportParams.BIDI_REMOTE | TransportParams.UNI
                 | TransportParams.RESET_AT | TransportParams.PREAMBLE | TransportParams.PIPE_ACK | TransportParams.LANES
-                | TransportParams.MULTIPATH | TransportParams.SESSION_CRYPTO | TransportParams.ROLE | TransportParams.RECORD_SIZE;
+                | TransportParams.MULTIPATH | TransportParams.PIPE_HOLD | TransportParams.SESSION_CRYPTO | TransportParams.ROLE | TransportParams.RECORD_SIZE;
         p.maxIdleTimeoutMillis = 30000;
         p.initialMaxData = 1 << 20;
         p.maxStreamDataBidiRemote = 262144;
@@ -188,5 +259,68 @@ class WireTest {
         int n = b.position();
         var e = assertThrows(WireException.class, () -> new FrameDecoder().decode(b, 0, n, new Frame()));
         assertEquals(TransportError.PROTOCOL_VIOLATION, e.code());
+    }
+
+    /**
+     * PIPE_ACK with zmux_ack_time in use: Type, ACK Time, Entry Count, entries, kept through decode and re-encode;
+     * without it the encoding is the one before ACK Time, and either decoder reading the other form fails.
+     */
+    @Test
+    void pipeAckTimeRoundTripsOnlyWhenNegotiated() throws Exception {
+        long ackTime = 1099511640121L;
+        ByteBuffer with = ByteBuffer.allocate(32);
+        FrameEncoder.pipeAckHeader(with, ackTime, 1);
+        FrameEncoder.ackEntry(with, 0, 0, 4096, 250);
+        int n = with.position();
+        assertEquals("8b2b3eebc000010000003039010000500040fa", HexFormat.of().formatHex(with.array(), 0, n));
+        assertEquals(FrameEncoder.pipeAckHeaderLength(ackTime, 1) + FrameEncoder.ackEntryLength(0, 0, 4096, 250), n);
+        FrameDecoder on = new FrameDecoder();
+        on.ackTime(true);
+        Frame f = new Frame();
+        assertEquals(n, on.decode(with, 0, n, f));
+        assertEquals(FrameKind.PIPE_ACK, f.kind);
+        assertTrue(f.hasAckTime);
+        assertEquals(ackTime, f.ackTime);
+        Frame.AckEntries it = f.entries(new Frame.AckEntries());
+        assertTrue(it.next());
+        assertEquals(4096, it.position);
+        assertEquals(250, it.delay);
+        assertFalse(it.next());
+        ByteBuffer again = ByteBuffer.allocate(32);
+        FrameEncoder.encode(again, f);
+        assertArrayEquals(java.util.Arrays.copyOf(with.array(), n), java.util.Arrays.copyOf(again.array(), again.position()));
+        // Not negotiated: the ACK Time would be read as the entry count.
+        assertThrows(WireException.class, () -> new FrameDecoder().decode(with, 0, n, new Frame()));
+
+        ByteBuffer without = ByteBuffer.allocate(32);
+        FrameEncoder.pipeAckHeader(without, 1);
+        FrameEncoder.ackEntry(without, 0, 0, 0, 0);
+        int m = without.position();
+        assertEquals("8b2b3eeb0100000000", HexFormat.of().formatHex(without.array(), 0, m));
+        assertEquals(FrameEncoder.pipeAckHeaderLength(-1, 1) + FrameEncoder.ackEntryLength(0, 0, 0, 0), m);
+        Frame g = new Frame();
+        assertEquals(m, new FrameDecoder().decode(without, 0, m, g));
+        assertFalse(g.hasAckTime);
+        ByteBuffer re = ByteBuffer.allocate(32);
+        FrameEncoder.encode(re, g);
+        assertEquals(m, re.position());
+        // Negotiated: the old form lacks an entry.
+        assertThrows(WireException.class, () -> on.decode(without, 0, m, new Frame()));
+    }
+
+    /** zmux_ack_time is an empty flag parameter; any value is a TRANSPORT_PARAMETER_ERROR. */
+    @Test
+    void ackTimeParameterIsAnEmptyFlag() throws Exception {
+        ByteBuffer b = ByteBuffer.allocate(32);
+        VarInt.put(b, TransportParams.ID_DATAGRAM_FAMILY); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_PIPE_ACK); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_ACK_TIME); VarInt.put(b, 0);
+        assertTrue(TransportParams.decode(b, 0, b.position()).has(TransportParams.ACK_TIME));
+        ByteBuffer bad = ByteBuffer.allocate(32);
+        VarInt.put(bad, TransportParams.ID_DATAGRAM_FAMILY); VarInt.put(bad, 0);
+        VarInt.put(bad, TransportParams.ID_PIPE_ACK); VarInt.put(bad, 0);
+        VarInt.put(bad, TransportParams.ID_ACK_TIME); VarInt.put(bad, 1); bad.put((byte) 0);
+        var e = assertThrows(WireException.class, () -> TransportParams.decode(bad, 0, bad.position()));
+        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, e.code());
     }
 }

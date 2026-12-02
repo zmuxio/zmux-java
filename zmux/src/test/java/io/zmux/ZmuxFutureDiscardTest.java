@@ -22,6 +22,15 @@ class ZmuxFutureDiscardTest {
         assertTrue(r.closed.await(3, TimeUnit.SECONDS));
     }
 
+    @Test void aStageCompletedByItsCancelHookCannotWinCancellation() {
+        var stage = new CompletableFuture<Resource>();
+        var resource = new Resource();
+        var future = ZmuxFuture.of(stage, () -> stage.complete(resource));
+        assertTrue(future.cancel(false));
+        assertTrue(future.isCancelled());
+        assertEquals(0, resource.closed.getCount());
+    }
+
     @Test void aStageValueAfterAnOutsideCompletionIsClosed() throws Exception {
         CompletableFuture<Resource> stage = new CompletableFuture<>();
         ZmuxFuture<Resource> f = ZmuxFuture.of(stage, null);

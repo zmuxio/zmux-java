@@ -32,6 +32,8 @@ class ListenerStatsTest {
             @Override public void completed() {}
             @Override public void failed(Throwable cause) {}
         });
+        // A peer reads what the listener writes: its parameters on a new carrier (SPEC.md 13.2 rule 7).
+        TakeoverTest.reading(p[0]);
         return p[1];
     }
 
@@ -89,7 +91,7 @@ class ListenerStatsTest {
                     // An adapter's connection that never became an input.
                     l.adapter().countSetupFailure();
                     ListenerStats s = l.stats();
-                    assertEquals(new ListenerStats(1, 0, 1, 2, 1, 2, new AdmissionStats(0, 0, 0, 0, 0, 0, 0, 0)), s);
+                    assertEquals(new ListenerStats(1, 0, 1, 2, 1, 2, new AdmissionStats(0, 0, 0, 0, 0, 0, 0, 0, 0)), s);
                     assertEquals(inputs, sum(s), "every input once");
                     client.close(); server.close(); client.awaitClosed(); server.awaitClosed();
                 }
@@ -128,7 +130,7 @@ class ListenerStatsTest {
     @Test void aFirstRecordThatIsNoHelloIsRejectedAndLeavesTheSessionAlone() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = ZmuxConfig.builder().eventLoops(loops)
-                    .sessionPolicy(new SessionPolicy(new CapacityLimits(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
             var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(Duration.ofSeconds(10)).build();
             try (var l = Zmux.listener(lc)) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);

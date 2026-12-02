@@ -24,7 +24,7 @@ class LateAckSampleTest {
     LateAckSampleTest() {
         TransportParams none = new TransportParams();
         List<Pipe> pipes = List.of(pipe);
-        Pacer pacer = new Pacer(CoreConfig.defaults(), 65536, AckEngine.peerDelay(none), null);
+        Pacer pacer = new Pacer(CoreConfig.defaults(), 65536, AckEngine.peerDelay(none), null, true);
         engine = new AckEngine(none, none, pipes, pacer, new AckEngine.Port() {
             @Override public void activity() { }
             @Override public void rttSampled(Pipe pipe, long min) { sampled.add(min); }

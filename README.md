@@ -176,7 +176,7 @@ Multipath and resume are settings of `ZmuxConfig.Builder` like any other:
 
 ```java
 ZmuxConfig config = ZmuxConfig.builder()
-        .sessionPolicy(new SessionPolicy(new CapacityLimits(4)))            // four steady local attachments
+        .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))  // four steady local attachments
         .pipeAuth(PipeAuth.psk(secret).withEndToEnd())       // the join secret, and pipe 0 is end to end
         .build();
 ZmuxSession session = Zmux.connect(serverAddress, config);   // the server: Zmux.listen(address, ListenerConfig.of(config))
@@ -189,11 +189,9 @@ Multipath and resume need a secret source: `PipeAuth.psk(secret)` (or
 `PipeAuth.exporter()` (the exporter of the innermost end-to-end handshake, today
 a TLS 1.3 connection that this process terminates), or both (`PipeAuth.exporter().withPsk(secret)`);
 a session whose first pipe is on the secure carrier takes its secret from the
-Establish and leaves `pipeAuth` unset. Without a source the session fails to
-start with `IllegalArgumentException`, before any byte is written, and so does a
-key or the exporter on a secure first pipe (`PipeAuth.none().withEndToEnd()` is
-accepted there without effect, so that one configuration serves both kinds of
-first pipe). A session has no join keys until the host states that its first
+Establish and ignores any configured `PipeAuth` sources. Without a source the
+session fails to start with `IllegalArgumentException` before any byte is written.
+A session has no join keys until the host states that its first
 pipe is end to end: `PipeAuth.withEndToEnd()` when known before it starts, else
 `session.declareEndToEnd()` once proven; until then local joins fail with
 `JoinPendingException`, whose message names what is missing (the declaration,
@@ -298,9 +296,10 @@ its exporter into the handshake; `TRUSTED` leaves them to the deployment.
 `ZmuxConfig.Builder.recordPolicy` or `PipeOptions.Builder.recordMode` chooses the mode of a
 local join. The acceptor first calls the authorizer from its session policy for the authenticated Hello.
 Publish changes with the session's
-`setSessionPolicy` method. Increase both the policy revision and the authorization
-generation when permissions change. A Join authorized under an older generation
-is rejected if the change commits before its attachment does.
+`setSessionPolicy` method with a newer revision. A new authorizer applies to
+subsequent Joins. Commit the policy with `withRevokeJoinAuthorization(true)` to
+advance the session's authorization generation. A Join authorized under an older
+generation is rejected if revocation commits before its attachment does.
 
 Its `allowRecordMode` policy checks the mode and defaults to Sealed. An outgoing
 Join returns a pipe or an error. When returning on Reply, call `pipe.attached()`
@@ -570,16 +569,34 @@ packets.close();
 
 `Options` choose `PREFER_DATAGRAM` (the default), `STREAM_ONLY` or
 `DATAGRAM_ONLY`, and the largest accepted capsule payload (65535 by default).
-`PREFER_DATAGRAM` uses a capsule when the negotiated datagram representations
-cannot carry the packet. `STREAM_ONLY` paired with effective `REQUIRE_NATIVE`
-is an invalid configuration. A larger received capsule, or a stream ending
+`PREFER_DATAGRAM` uses a capsule when the stream has no datagrams or the packet
+exceeds the peer's negotiated structural limit; a packet above only the current
+path or record limit fails with `DatagramTooLargeException`. `STREAM_ONLY`
+paired with effective `REQUIRE_NATIVE` is an invalid configuration.
+`trySend(context, payload)` never waits for the stream's window: it returns
+`PacketForm.DATAGRAM`, `CAPSULE` (committed to the stream) or `CAPSULE_QUEUED`.
+Every capsule, from `send` and `trySend` alike, goes through the stream's one
+capsule queue and is committed whole, in order. Queued capsules share the
+stream's `datagramStreamBytes` and `datagramStreamQueue` budget with its queued
+datagrams, with or without negotiated datagrams; the oldest queued packets are
+dropped first and counted in `stats()`. A blocking `send` interrupted or timed
+out before its capsule was committed never sends it and leaves the stream usable. A larger received capsule, or a stream ending
 inside one, resets and stops the stream
 with `PacketStream.PACKET_ERROR`. `finishAsync()` sends the FIN after the queued
 capsules and keeps receiving; `close()` releases the stream. `Zmux.splicePackets(a, b)` relays two packet
-streams like `Zmux.splice`, writing a datagram the next hop cannot take as a
-capsule. Splice results count dropped datagrams in total and by cause
-(`datagramsTooLarge`, `datagramsLimited`) and the datagrams written as capsules
-(`datagramsAsCapsules`).
+streams like `Zmux.splice`, writing a datagram as a capsule when the next hop
+has no datagrams or the datagram exceeds the next hop's negotiated structural
+limit; one above only the path or record limit is dropped as too large. Splice
+results count dropped datagrams in total and by cause (`datagramsTooLarge`,
+`datagramsLimited`) and the datagrams written as capsules
+(`datagramsAsCapsules`). In a packet relay `bytes` counts only the Value of
+capsules other than DATAGRAM and `datagramBytes` the payload of every completed
+datagram, a forwarded or converted DATAGRAM capsule included; no capsule header
+counts. `SpliceOptions.builder().progress(observer)` receives each direction's
+cumulative `SpliceProgress(direction, bytes, datagramBytes, last)` as the
+target accepts the bytes, in order per direction and on that direction's
+callback context, ending with one notification marked `last` that carries the
+result values before the splice completes; it changes no relay path.
 
 `ListenerConfig` sets admission, instance-ID, memory and suspended-session
 limits, and the bounds of carriers before a session: `maxPending` (default
@@ -771,14 +788,10 @@ head (`Stage.HEAD`, no prefix) or on its body's start, and a request given back
 goes to that fallback, with the body bytes read replayed, for an HTTP answer.
 The required `writeHead` operation commits the acceptance response for `TAKEOVER`.
 A null step closes the supplied halves and throws `NullPointerException` before
-admission. An asynchronous step can implement `Upgrade.released()` to report
-when the actual write has finished. After withdrawal the source slot and
-`Handled.closed()` wait for that signal. For steps without one, the wait is
-bounded by one linger interval. For an accepted upgrade without a release signal,
-that bound starts when the adapter opens the carrier. A pending explicit signal
-logs once at DEBUG after one linger and continues to hold the attachment until
-the write is released.
-Its stage completes after the head write and flush succeed.
+admission. The step's `open()` stage completes after the head write and flush
+succeed. Its `released()` stage reports when the actual write and cleanup finish.
+After withdrawal the source slot and `Handled.closed()` wait for release.
+The listener logs once at DEBUG when release remains pending after one linger.
 An upgrade (WebSocket) goes to `listener.adapter().admitFirst(io, hint,
 upgrade, headFallback)` before it is answered: the head is decided first; on
 `ACCEPT` the listener runs `upgrade` (the 101) and takes the carrier, on `DEFER`
@@ -881,10 +894,9 @@ var route = new SessionController.Candidate("primary", "region-a", CarrierKind.S
                 new CarrierOpener.Opened(List.of(http.pipe(url, headers, PipeOptions.Direction.BIDIRECTIONAL,
                         request.credential()))));
 var target = new SessionTarget(1, List.of(new SessionTarget.Group("online", List.of(
-        new SessionTarget.Quota("primary", 1, Directions.BOTH, List.of("primary"))), SessionTarget.Rotation.NONE)), List.of());
+        SessionTarget.Quota.builder("primary").count(1).candidates("primary").build()), SessionTarget.Rotation.NONE)), List.of());
 var limits = SessionController.Limits.DEFAULT.withAttemptTimeout(Duration.ofSeconds(30));
-var options = new SessionController.Options("tenant-a", List.of(route),
-        SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(limits), null, null, java.util.Map.of());
+var options = SessionController.Options.of("tenant-a", List.of(route)).withLimits(limits);
 try (var controller = new SessionController(options)) {
     var opened = controller.open(config, target);
     try (var session = opened.session()) {
@@ -904,7 +916,7 @@ replacements with a minimum Join epoch. Update it with `control.setTarget`
 and an increased revision. Each batch handles one logical member, and the
 controller rotates among ready groups. The controller can rank candidates by registration
 order or by the `CarrierCache` score within the candidate's tier and
-standby level. The cache supports v2 export and import.
+standby level. The cache supports snapshot export and import.
 
 ## HTTP carriers
 
@@ -1190,12 +1202,15 @@ before the old member drains. A quota can override each candidate's local send
 preference and the tier and standby state it requests for local receive.
 
 A `SessionPolicy` topology entry restricts the directions a named candidate may
-serve. Raising the Join authorization generation drains older peer-joined
-attachments. A controller, its cache, and each managed session share a
+serve. A policy commit requesting Join authorization revocation drains older
+peer-joined attachments. A controller, its cache, and each managed session share a
 `ClockDomain`; the process clock is used by default.
 
 To collect completed record counts by physical carrier half, enable `AccountingPolicy`
 on the session config and set the half identities with `PipeIo.withAccountingSources`.
+Zero allows any number of distinct sources per attachment. A positive source limit
+rejects carriers that exceed it. Strict accounting also requires a source for each
+attached direction.
 Keep the `PipeAccounting.Ticket` from `pipe.accounting()` to read totals after the
 attachment and its lane I/O are released.
 

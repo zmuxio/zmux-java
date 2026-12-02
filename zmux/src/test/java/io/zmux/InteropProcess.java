@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicReference;
 final class InteropProcess implements AutoCloseable {
     private static final String EOF = "\u0000";
     private final Process process;
-    private final BlockingQueue<String> lines = new ArrayBlockingQueue<>(64);
+    private final BlockingQueue<String> lines = new ArrayBlockingQueue<>(65); // One slot is reserved for EOF.
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final Thread reader;
     private volatile boolean closing;
@@ -29,23 +29,29 @@ final class InteropProcess implements AutoCloseable {
                 var line = new StringBuilder();
                 for (int ch; (ch = input.read()) != -1;) {
                     if (ch == '\n') {
-                        if (!lines.offer(line.toString())) throw new IOException("peer output queue exceeded its bound");
+                        enqueue(line.toString());
                         line.setLength(0);
                     } else {
                         if (line.length() == 65536) throw new IOException("peer output line exceeded its bound");
                         line.append((char) ch);
                     }
                 }
-                if (!line.isEmpty() && !lines.offer(line.toString())) throw new IOException("peer output queue exceeded its bound");
+                if (!line.isEmpty()) enqueue(line.toString());
             } catch (IOException error) { if (!closing) { failure.set(error); process.destroyForcibly(); } }
-            finally { lines.offer(EOF); }
+            finally { lines.add(EOF); }
         });
+    }
+    private void enqueue(String line) throws IOException {
+        // The reader is the only producer; consumers can only increase the available space.
+        if (lines.remainingCapacity() <= 1) throw new IOException("peer output queue exceeded its bound");
+        lines.add(line);
     }
     String expect(String prefix) throws Exception {
         for (int skipped = 0; skipped < 2; skipped++) {
             String line = lines.poll(15, TimeUnit.SECONDS);
             if (failure.get() != null) throw new IOException("peer output failed", failure.get());
-            if (line == null || line.equals(EOF)) throw new IOException("peer ended before " + prefix);
+            if (line == null) throw new IOException("timed out waiting for " + prefix);
+            if (line.equals(EOF)) throw new EOFException("peer ended before " + prefix);
             if (prefix.stripTrailing().equals("CLOSED") && line.startsWith("RTT ")) continue;
             if (!line.startsWith(prefix)) throw new IOException("expected " + prefix + ", got " + line);
             return line.substring(prefix.length()).trim();

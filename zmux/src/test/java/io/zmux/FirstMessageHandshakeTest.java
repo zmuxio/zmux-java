@@ -97,8 +97,7 @@ class FirstMessageHandshakeTest {
     }
 
     private static InboundTransform.Context context() {
-        return new InboundTransform.Context(JoinHint.inBand(TestAddr.peer("client")), Optional.empty(),
-                new Admission.Deadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(15)));
+        return new InboundTransform.Context(JoinHint.inBand(TestAddr.peer("client")), Optional.empty(), new Admission.Deadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(15)), InboundTransform.Presenter.NONE);
     }
 
     private static void write(PipeIo pipe, byte[] bytes) {
@@ -256,16 +255,9 @@ class FirstMessageHandshakeTest {
                 if (scenario.get("prefix") instanceof String tokenName) {
                     var ticket = ((List<?>) frames.get("prefix")).stream().map(Map.class::cast)
                             .filter(row -> tokenName.equals(row.get("name"))).findFirst().orElseThrow();
-                    var generation = new PrefixStore.Generation(SpecFixtures.hex(ticket.get("outer")), 0, -1);
-                    var slot = Duration.ofSeconds(((Number) ticket.get("slot_seconds")).longValue());
-                    var store = new MemoryPrefixStore(new PrefixStore.Window(slot, 1), List.of(generation));
-                    store.addTicket(new PrefixStore.Ticket(PrefixStore.Id.of(SpecFixtures.hex(ticket.get("id"))),
-                            SpecFixtures.hex(ticket.get("ticket_key")), 1, 0, -1, true));
+                    var store = prefixStore(ticket);
                     byte[] binding = SpecFixtures.hex(ticket.get("binding"));
-                    var time = java.time.Instant.ofEpochSecond(((Number) ticket.get("unix_seconds")).longValue());
-                    var verifier = new PrefixAuth.Verifier(new PrefixAuth.CarrierOptions(binding.length != 0, false),
-                            store, 2, java.time.Clock.fixed(time, java.time.ZoneOffset.UTC));
-                    config.admission(verifier.admission().build());
+                    config.admission(verifier(ticket, store).admission().build());
                     pipe[1] = pipe[1].withOuterSecurity(Admission.OuterSecurity.TLS_1_3)
                             .withExporter((label, context, size) -> binding.clone());
                     hello = append(SpecFixtures.hex(ticket.get("token")), hello);
@@ -296,6 +288,83 @@ class FirstMessageHandshakeTest {
                     pipe[0].reader().close();
                 }
             }
+        }
+    }
+
+    void verifyProtectedPlainPrefix(String firstRecord, boolean eof, String expectedOutput) throws Exception {
+        var frames = Json.object(Files.readString(SpecFixtures.root().resolve("secure-carrier/vectors/first_message.json")));
+        var token = ((List<?>) frames.get("prefix")).stream().map(Map.class::cast)
+                .filter(row -> "unbound".equals(row.get("name"))).findFirst().orElseThrow();
+        try (var store = prefixStore(token)) {
+            var ver = verifier(token, store);
+            var config = ListenerConfig.builder().session(ZmuxConfig.defaults()).admission(ver.admission().build())
+                    .inboundTransform(Seal.server(server(Profile.XXHFS_CHACHA).build())).build();
+            var bytes = append(SpecFixtures.hex(token.get("token")), SpecFixtures.hex(firstRecord));
+            assertArrayEquals(SpecFixtures.hex(expectedOutput), listenerResponse(config, bytes, eof, true));
+        }
+    }
+
+    void verifyPrefixFallback(String invalid, boolean eof, String hostOutput, String expectedOutput) throws Exception {
+        var frames = Json.object(Files.readString(SpecFixtures.root().resolve("secure-carrier/vectors/first_message.json")));
+        var token = ((List<?>) frames.get("prefix")).stream().map(Map.class::cast)
+                .filter(row -> "unbound".equals(row.get("name"))).findFirst().orElseThrow();
+        var visited = new CompletableFuture<Void>();
+        try (var store = prefixStore(token)) {
+            var config = ListenerConfig.builder().session(ZmuxConfig.defaults())
+                    .admission(verifier(token, store).admission().refusal(AdmissionVerdict.FALLBACK).build())
+                    .fallback(takeover -> {
+                        var writer = takeover.pipe().writer();
+                        writer.write(OutboundBatch.of(ByteBuffer.wrap(SpecFixtures.hex(hostOutput))), new PipeWriter.Completion() {
+                            @Override public void completed() { visited.complete(null); }
+                            @Override public void failed(Throwable error) { visited.completeExceptionally(error); }
+                        });
+                        return visited;
+                    }).build();
+            assertArrayEquals(SpecFixtures.hex(expectedOutput), listenerResponse(config, SpecFixtures.hex(invalid), eof, false));
+            visited.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static MemoryPrefixStore prefixStore(Map<?, ?> token) {
+        var generation = new PrefixStore.Generation(SpecFixtures.hex(token.get("outer")), 0, -1);
+        var slot = Duration.ofSeconds(((Number) token.get("slot_seconds")).longValue());
+        var store = new MemoryPrefixStore(new PrefixStore.Window(slot, 1), List.of(generation));
+        store.addTicket(new PrefixStore.Ticket(PrefixStore.Id.of(SpecFixtures.hex(token.get("id"))),
+                SpecFixtures.hex(token.get("ticket_key")), 1, 0, -1, true));
+        return store;
+    }
+
+    private static PrefixAuth.Verifier verifier(Map<?, ?> token, MemoryPrefixStore store) {
+        var time = java.time.Instant.ofEpochSecond(((Number) token.get("unix_seconds")).longValue());
+        return new PrefixAuth.Verifier(new PrefixAuth.CarrierOptions(SpecFixtures.hex(token.get("binding")).length != 0, false),
+                store, 2, java.time.Clock.fixed(time, java.time.ZoneOffset.UTC));
+    }
+
+    private static byte[] listenerResponse(ListenerConfig config, byte[] input, boolean eof, boolean admitted) throws Exception {
+        var pipe = MemoryPipe.pair(Framing.BYTE_STREAM);
+        var output = new java.io.ByteArrayOutputStream();
+        var ended = new CompletableFuture<Void>();
+        pipe[0].reader().start(new PipeReader.Sink() {
+            @Override public void onChunk(Chunk chunk, Runnable consumed) {
+                try (chunk) { output.writeBytes(chunk.copy()); }
+                finally { consumed.run(); }
+            }
+            @Override public void onEnd() { ended.complete(null); }
+            @Override public void onError(Throwable cause) { ended.complete(null); }
+        });
+        try (var listener = Zmux.listener(config)) {
+            var secured = pipe[1].withOuterSecurity(Admission.OuterSecurity.TLS_1_3);
+            var handled = listener.adapter().handle(secured, JoinHint.inBand(TestAddr.peer("client")));
+            write(pipe[0], input);
+            if (eof) pipe[0].writer().close();
+            handled.closed().get(5, TimeUnit.SECONDS);
+            ended.get(5, TimeUnit.SECONDS);
+            assertEquals(admitted ? 1 : 0, listener.stats().admission().accepted());
+            assertEquals(0, listener.stats().sessions());
+            return output.toByteArray();
+        } finally {
+            pipe[0].writer().close();
+            pipe[0].reader().close();
         }
     }
 

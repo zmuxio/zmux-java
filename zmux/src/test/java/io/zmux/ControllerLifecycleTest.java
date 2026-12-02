@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -31,11 +32,10 @@ class ControllerLifecycleTest {
                     new java.util.Random(0) { @Override public double nextDouble() { return 1; } });
             var layout = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
             CarrierOpener unused = (c, r) -> { throw new AssertionError("unexpected opener"); };
-            var candidates = List.of("a", "b", "c", "d", "e", "f", "standby-a", "standby-b").stream().map(id ->
+            var candidates = Stream.of("a", "b", "c", "d", "e", "f", "standby-a", "standby-b").map(id ->
                     new SessionController.Candidate(id, id, KIND, "", id.equals("f") ? 1 : 0,
                             id.startsWith("standby-"), false, layout, unused)).toList();
-            var options = new SessionController.Options("ordering-" + choice, candidates, choice,
-                    SessionController.Limits.DEFAULT, cache, domain, Map.of());
+            var options = SessionController.Options.of("ordering-" + choice, candidates).withChoice(choice).withCache(cache).withClockDomain(domain);
             try (var controller = new SessionController(options)) {
                 cache.report("c", KIND, "", CarrierCache.Outcome.USABLE);
                 cache.report("e", KIND, "", CarrierCache.Outcome.FAILED);
@@ -46,7 +46,7 @@ class ControllerLifecycleTest {
                 clock.advance(Duration.ofNanos(1));
                 cache.report("standby-a", KIND, "", CarrierCache.Outcome.FAILED);
                 cache.report("standby-a", KIND, "", CarrierCache.Outcome.PERFORMANCE,
-                        new CarrierCache.Observation(null, Duration.ZERO, Duration.ofMillis(1), 10_000_000L));
+                        CarrierCache.Observation.NOW.withRtt(Duration.ofMillis(1)).withRate(10_000_000L));
                 var ranks = controller.ranked(List.of("standby-b", "standby-a", "f", "e", "d", "c", "b", "a"), true, clock.nanoTime());
                 assertEquals(List.of("c", "a", "b", "e", "d", "f", "standby-a", "standby-b"),
                         ranks.stream().map(SessionController.Candidate::id).toList());
@@ -62,8 +62,7 @@ class ControllerLifecycleTest {
         CarrierOpener unused = (c, r) -> { throw new AssertionError("unexpected opener"); };
         var a = new SessionController.Candidate("a", KEY, KIND, "", 0, false, false, layout, unused);
         var b = new SessionController.Candidate("b", KEY, KIND, "", 0, false, false, layout, unused);
-        var options = new SessionController.Options("aliases", List.of(a, b), SessionController.Choice.STATIC,
-                SessionController.Limits.DEFAULT, cache, domain, Map.of());
+        var options = SessionController.Options.of("aliases", List.of(a, b)).withCache(cache).withClockDomain(domain);
         try (var controller = new SessionController(options)) {
             var old = controller.new Owner();
             var next = controller.new Owner();
@@ -125,8 +124,8 @@ class ControllerLifecycleTest {
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 4)
                      .resumeTimeout(Duration.ofMinutes(2)).build());
-             var first = new SessionController(new SessionController.Options("obsolete-probe", candidates, choice, SessionController.Limits.DEFAULT.withMaximumOpeners(1), cache, domain, java.util.Map.of()));
-             var second = new SessionController(new SessionController.Options("available-probe", candidates, choice, SessionController.Limits.DEFAULT.withMaximumOpeners(1), cache, domain, java.util.Map.of()))) {
+             var first = new SessionController(SessionController.Options.of("obsolete-probe", candidates).withChoice(choice).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)).withCache(cache).withClockDomain(domain));
+             var second = new SessionController(SessionController.Options.of("available-probe", candidates).withChoice(choice).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)).withCache(cache).withClockDomain(domain))) {
             SessionTestSupport.leaveReceiveOnly(fixture);
             var observed = fixture.client.capacity();
             var request = new ChangeRequest(observed.policyRevision(), observed.observed(),
@@ -185,8 +184,7 @@ class ControllerLifecycleTest {
         var candidate = new SessionController.Candidate(KEY, KEY, KIND, "", 0, false, false,
                 List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())),
                 (setup, request) -> { throw new AssertionError("fixture holds the lease directly"); });
-        var options = new SessionController.Options("cache-listener-removal", List.of(candidate),
-                SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(1), cache, null, java.util.Map.of());
+        var options = SessionController.Options.of("cache-listener-removal", List.of(candidate)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)).withCache(cache);
         var controller = new SessionController(options);
         try (var lease = controller.new Owner().acquire(candidate, false, candidate.attachments().size(), false, () -> 0, Long.MAX_VALUE).lease()) {
             assertNotNull(lease);
@@ -219,14 +217,32 @@ class ControllerLifecycleTest {
                 assertEquals(CapacityChange.Status.COMMITTED, change.commit().status());
                 PipeId id = result.pipes().getFirst();
                 var local = session.pipes().stream().filter(p -> p.id().equals(id)).findFirst().orElseThrow();
-                session.setSessionPolicy(new SessionPolicy(1, 0, null, before.limits(), Map.of(KEY, Directions.RECEIVE)));
+                session.setSessionPolicy(session.sessionPolicy().withRevision(1).withTopology(Map.of(KEY, Directions.RECEIVE)));
                 assertEquals(DirectionHealth.Reason.TOPOLOGY_EXCLUDED, local.health().orElseThrow().send().reason());
                 assertEquals(Directions.RECEIVE, session.capacity().members().stream()
                         .filter(member -> member.id().equals(result.member())).findFirst().orElseThrow().covered());
-                var remote = f.server.capacity();
-                f.server.setSessionPolicy(new SessionPolicy(1, 1, null, remote.limits()));
+                var request = new CompletableFuture<AuthorizeJoin.Request>();
+                var policy = f.server.sessionPolicy().withRevision(1).withAuthorizeJoin(join -> {
+                    request.complete(join);
+                    return false;
+                });
+                f.server.setSessionPolicy(policy);
+                assertEquals(0, f.server.capacity().authGeneration());
+                assertFalse(f.server.capacity().members().stream().filter(member -> member.pipes().contains(id))
+                        .findFirst().orElseThrow().draining());
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                f.listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                assertThrows(java.io.IOException.class, () -> session.addPipe(pair[0], PipeOptions.defaults()));
+                assertEquals(0, request.get(5, TimeUnit.SECONDS).authGeneration());
+
+                assertThrows(IllegalArgumentException.class,
+                        () -> f.server.setSessionPolicy(policy.withRevokeJoinAuthorization(true)));
+                assertEquals(0, f.server.capacity().authGeneration());
+                f.server.setSessionPolicy(policy.withRevision(2).withRevokeJoinAuthorization(true));
+                assertEquals(1, f.server.capacity().authGeneration());
+                assertFalse(f.server.sessionPolicy().revokeJoinAuthorization());
                 assertTrue(f.server.capacity().members().stream().filter(member -> member.pipes().contains(id))
-                        .allMatch(CapacitySnapshot.Member::draining));
+                        .findFirst().orElseThrow().draining());
                 assertEquals(Directions.BOTH, f.server.capacity().covered());
             }
         }
@@ -275,9 +291,16 @@ class ControllerLifecycleTest {
         var release = new CompletableFuture<Void>();
         var source = new CarrierHalfSource("spare", KIND, "test", "");
         try (var loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(3)))
-                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).accounting(new AccountingPolicy(true, 1, true)).build();
+            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)))
+                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).accounting(new AccountingPolicy(true, 1, false)).build();
             try (var fixture = new SessionTestSupport.Fixture(config)) {
+                var excess = MemoryPipe.pair(Framing.BYTE_STREAM);
+                var other = new CarrierHalfSource("other", KIND, "test", "");
+                var handled = fixture.listener.adapter().handle(excess[1], JoinHint.inBand(null));
+                assertThrows(PipeRefusedException.class, () -> fixture.client.addPipe(
+                        excess[0].withAccountingSources(source, other), PipeOptions.defaults()));
+                handled.closed().get(5, TimeUnit.SECONDS);
+
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var writer = new PipeWriter() {
                     @Override public void write(OutboundBatch batch, Completion done) { pair[0].writer().write(batch, done); }

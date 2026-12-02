@@ -123,6 +123,7 @@ class ChannelDatagramTest {
     /** Whether any of the records a sent carries a DATAGRAM frame. */
     static boolean datagramInRecords(List<byte[]> records) {
         FrameDecoder d = new FrameDecoder();
+        d.ackTime(true); // two endpoints with the defaults use zmux_ack_time
         Frame f = new Frame();
         for (byte[] batch : records) {
             ByteBuffer b = ByteBuffer.wrap(batch);
@@ -226,7 +227,7 @@ class ChannelDatagramTest {
         p.pump();
         assertEquals(1, p.fromA.size());
         assertFalse(datagramInRecords(p.recordsA));
-        byte[] d = p.fromA.get(0);
+        byte[] d = p.fromA.getFirst();
         assertEquals(0, d[0]); // Pipe Stream ID 0
         assertEquals(0x30, d[1]);
         assertEquals(0, d[2]); // sequence 0
@@ -286,7 +287,7 @@ class ChannelDatagramTest {
         p.a.sendDatagram(null, 0, bytes(1196, 3)); // ID, type, sequence and flow each take one byte.
         p.pump();
         assertEquals(1, p.fromA.size());
-        assertEquals(1200, p.fromA.get(0).length);
+        assertEquals(1200, p.fromA.getFirst().length);
     }
 
     /** The path datagram payloads a reported, in order. */

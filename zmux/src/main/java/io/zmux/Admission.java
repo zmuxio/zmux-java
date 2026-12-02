@@ -255,15 +255,8 @@ public final class Admission {
     }
 
     /** The counts of one {@link Decision#variant()} ({@link ZmuxListener#variantStats()}). */
-    public record VariantStat(String name, boolean overflow, long accepted, long fallback, long takeover, long stalled, long closed) {
-        /** A variant snapshot with no carrier takeovers. */
-        public VariantStat(String name, boolean overflow, long accepted, long fallback, long stalled, long closed) {
-            this(name, overflow, accepted, fallback, 0, stalled, closed);
-        }
+    public record VariantStat(String name, long accepted, long fallback, long takeover, long stalled, long closed) {
     }
-
-    /** How many labels are counted apart; further ones share one bucket, listed last. */
-    public static final int MAX_VARIANTS = 64;
 
     /**
      * The host's byte-stream handler. TAKEOVER selects this handler for every carrier kind.
@@ -323,26 +316,20 @@ public final class Admission {
         private final Stage stage;
         private final io.zmux.carrier.Framing framing;
         private final OuterSecurity outerSecurity;
-
-        /** A byte stream decided on its start, using {@link OuterSecurity#CLEAR} initially. */
-        public CarrierInfo(InetSocketAddress source, InetSocketAddress peer, String applicationProtocol, String serverName,
-                           io.zmux.carrier.PipeIo.Exporter exporter, RequestHead request) {
-            this(source, peer, applicationProtocol, serverName, exporter, request, exporter != null,
-                    Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, OuterSecurity.CLEAR);
-        }
+        private final byte[] sealPskIdentity;
 
         /** Creates metadata for a carrier adapter. */
         public CarrierInfo(InetSocketAddress source, InetSocketAddress peer, String applicationProtocol, String serverName,
                            io.zmux.carrier.PipeIo.Exporter exporter, RequestHead request, boolean terminatedTls,
                            Stage stage, io.zmux.carrier.Framing framing, boolean upgrade, OuterSecurity outerSecurity) {
             this(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity, false);
+                    upgrade, outerSecurity, false, null);
         }
 
         private CarrierInfo(InetSocketAddress source, InetSocketAddress peer, String applicationProtocol, String serverName,
                             io.zmux.carrier.PipeIo.Exporter exporter, RequestHead request, boolean terminatedTls,
                             Stage stage, io.zmux.carrier.Framing framing, boolean upgrade, OuterSecurity outerSecurity,
-                            boolean authenticatedEnvelope) {
+                            boolean authenticatedEnvelope, byte[] sealPskIdentity) {
             this.source = source;
             this.peer = peer;
             this.applicationProtocol = Objects.requireNonNull(applicationProtocol, "applicationProtocol");
@@ -355,6 +342,7 @@ public final class Admission {
             this.upgrade = upgrade;
             this.outerSecurity = Objects.requireNonNull(outerSecurity, "outerSecurity");
             this.authenticatedEnvelope = authenticatedEnvelope;
+            this.sealPskIdentity = sealPskIdentity;
         }
 
         /** Source used for per-source limits, which may be reported by a trusted intermediary. */
@@ -380,23 +368,37 @@ public final class Admission {
         /** The adapter's evidence of encryption, version and early data. */
         public OuterSecurity outerSecurity() { return outerSecurity; }
 
+        /**
+         * The PSK identity (Handle) of a secure-carrier Establish on the carrier, known once its
+         * message 1 is read (Profiles 1 and 3); empty without a pre-shared key or an Establish.
+         */
+        public java.util.Optional<byte[]> sealPskIdentity() {
+            return sealPskIdentity == null ? java.util.Optional.empty() : java.util.Optional.of(sealPskIdentity.clone());
+        }
+
+        /** This metadata with the PSK identity of the carrier's Establish ({@link #sealPskIdentity()}). */
+        public CarrierInfo withSealPskIdentity(byte[] identity) {
+            return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
+                    upgrade, outerSecurity, authenticatedEnvelope, identity == null ? null : identity.clone());
+        }
+
         boolean authenticatedEnvelope() { return authenticatedEnvelope; }
 
         private CarrierInfo verifiedExchange() {
             return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity, true);
+                    upgrade, outerSecurity, true, sealPskIdentity);
         }
 
         /** This metadata at stage, of a carrier of framing, upgrade as {@link #upgrade()}. */
         public CarrierInfo at(Stage stage, io.zmux.carrier.Framing framing, boolean upgrade) {
             return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity);
+                    upgrade, outerSecurity, authenticatedEnvelope, sealPskIdentity);
         }
 
         /** This metadata with explicit evidence from the adapter's actual outer connection. */
         public CarrierInfo withOuterSecurity(OuterSecurity security) {
             return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, security);
+                    upgrade, security, authenticatedEnvelope, sealPskIdentity);
         }
 
         /** Whether this process terminated the carrier's completed TLS or QUIC handshake. */

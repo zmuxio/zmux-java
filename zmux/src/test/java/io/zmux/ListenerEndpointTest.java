@@ -264,24 +264,31 @@ class ListenerEndpointTest {
         }
     }
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
-    @Test void inboundClosedLoopAndAlpnRejectionReturnBothHalvesEvenIfReaderCloseFails() throws Exception {
+    @Test void inboundCloseReturnsBothHalvesEvenIfReaderCloseFails() throws Exception {
         for (boolean stopped : new boolean[] {false,true}) try (EventLoops loops = EventLoops.create(1)) {
             var cfg = config(loops);
             try (var endpoint = Zmux.listener(ListenerConfig.of(cfg))) {
                 if (stopped) loops.close();
+                var started = new CompletableFuture<Void>();
                 var reads = new java.util.concurrent.atomic.AtomicInteger(); var writes = new java.util.concurrent.atomic.AtomicInteger();
                 PipeReader reader = new PipeReader() {
-                    @Override public void start(Sink sink) { fail("reader must not start"); }
+                    @Override public void start(Sink sink) { started.complete(null); }
                     @Override public void close() { reads.incrementAndGet(); throw new IllegalStateException("adapter close failed"); }
                 };
                 PipeWriter writer = new PipeWriter() {
-                    @Override public void write(io.zmux.carrier.OutboundBatch bytes, Completion done) { fail("writer must not start"); }
+                    @Override public void write(io.zmux.carrier.OutboundBatch bytes, Completion done) { done.completed(); }
                     @Override public void close() { writes.incrementAndGet(); }
                 };
-                PipeIo carrier = PipeIo.of(reader,writer).withProtocol(stopped ? "qmux-02" : "another-protocol");
+                PipeIo carrier = PipeIo.of(reader, writer);
                 var rejected = endpoint.adapter().handle(carrier, JoinHint.inBand(TestAddr.peer("rejected"))).closed().toCompletableFuture();
-                if (stopped) assertThrows(ExecutionException.class,() -> rejected.get(2,TimeUnit.SECONDS));
-                else rejected.get(2,TimeUnit.SECONDS);
+                if (stopped) {
+                    assertThrows(ExecutionException.class, () -> rejected.get(5, TimeUnit.SECONDS));
+                    assertFalse(started.isDone());
+                } else {
+                    started.get(5, TimeUnit.SECONDS);
+                    endpoint.close();
+                    rejected.get(5, TimeUnit.SECONDS);
+                }
                 assertEquals(1,reads.get()); assertEquals(1,writes.get()); empty(endpoint);
             }
         }

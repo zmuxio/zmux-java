@@ -43,14 +43,6 @@ public final class QuicClient implements AutoCloseable {
     /** One owned endpoint per address family; a pending future is the sole bind reservation. */
     private final ConcurrentHashMap<SocketProtocolFamily, CompletableFuture<Channel>> datagrams = new ConcurrentHashMap<>();
 
-    /**
-     * The TLS builder supplies trust and ALPN. Host verification is required; transport early
-     * data is disabled, so a credential always travels in 1-RTT data.
-     */
-    public QuicClient(QuicSslContextBuilder tlsBuilder, QuicOptions options) throws IOException {
-        this(tlsBuilder, options, null);
-    }
-
     /** Binds incoming join/lane routing and session configuration to an application-owned listener. */
     public QuicClient(QuicSslContextBuilder tlsBuilder, QuicOptions options, ZmuxListener listener) throws IOException {
         this.options = options; this.listener = listener;
@@ -73,10 +65,7 @@ public final class QuicClient implements AutoCloseable {
     public ZmuxFuture<ZmuxSession> connectAsync(InetSocketAddress address, String serverName, ZmuxConfig config) {
         if (listener != null) return future(CompletableFuture.failedFuture(new IllegalStateException("listener-backed clients use connect(address, serverName)")));
         java.util.Objects.requireNonNull(config);
-        return future(start(address, serverName, config.carrierCredential().orElse(null), pipe -> {
-            if (!config.alpn().contains(pipe.capabilities().applicationProtocol())) throw new javax.net.ssl.SSLHandshakeException("unexpected ALPN");
-            return Zmux.open(pipe, Role.CLIENT, config);
-        }));
+        return future(start(address, serverName, config.carrierCredential().orElse(null), pipe -> Zmux.open(pipe, Role.CLIENT, config)));
     }
 
     /**

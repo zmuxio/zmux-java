@@ -4,9 +4,13 @@ import io.zmux.CapacityLimits;
 import io.zmux.internal.buffer.ReadBuf;
 
 import static org.junit.jupiter.api.Assertions.*;
+import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportParams;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 /** penalties, bytes_opportunistic and pings_answered follow what the core does. */
 class CounterSemanticsTest {
@@ -62,10 +66,14 @@ class CounterSemanticsTest {
     }
 
     static Session established(java.util.function.Consumer<CoreConfig.Builder> configure) throws Exception {
+        return establishedPair(configure)[0];
+    }
+
+    static Session[] establishedPair(java.util.function.Consumer<CoreConfig.Builder> configure) throws Exception {
         Session[] ends = new Session[2];
         for (int i = 0; i < 2; i++) {
             CoreConfig.Role role = i == 0 ? CoreConfig.Role.INITIATOR : CoreConfig.Role.RESPONDER;
-            CoreConfig.Builder c = CoreConfig.builder().role(role).transportRole(role).sessionPolicy(new CoreSessionPolicy(new CapacityLimits(2, 8)));
+            CoreConfig.Builder c = CoreConfig.builder().role(role).transportRole(role).sessionPolicy(new CoreSessionPolicy(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(8)));
             c.local().present |= TransportParams.MULTIPATH;
             c.local().secretFlags |= TransportParams.SECRET_PSK;
             c.local().present |= TransportParams.SESSION_CRYPTO;
@@ -89,7 +97,49 @@ class CounterSemanticsTest {
             }
         }
         assertNotNull(ends[0].mp(), "multipath negotiated");
-        return ends[0];
+        return ends;
+    }
+
+    @Test @Timeout(30)
+    void aPingReceivedDuringAWriteIsAnsweredWhenTheWriterBecomesAvailable() throws Exception {
+        var ends = establishedPair(config -> config.keepAlive(CoreConfig.OFF));
+        var joiner = ends[0];
+        var acceptor = ends[1];
+        var joinerPipe = joiner.pipes().get(0);
+        var acceptorPipe = acceptor.pipes().get(0);
+        var shared = new AtomicBoolean();
+        var granted = new AtomicBoolean();
+        acceptor.pipes().sharedWriter(() -> shared.set(true));
+        try (var writer = acceptor.pipes().writer(0, 0, () -> granted.set(true), null)) {
+            assertTrue(writer.current());
+            long now = Time.SECOND;
+            var outgoing = new Batch();
+            var ping = new Batch();
+            acceptor.mp().health.requestPing(acceptorPipe, now);
+            joiner.mp().health.requestPing(joinerPipe, now);
+            assertTrue(acceptor.pollTransmit(0, 0, outgoing, Session.DEFAULT_BATCH, now));
+            assertTrue(joiner.pollTransmit(0, 0, ping, Session.DEFAULT_BATCH, now));
+            var wire = ByteBuffer.wrap(BatchFixture.flat(ping));
+            joiner.writeDone(ping, null, now);
+            assertEquals(wire.remaining(), acceptor.receive(0, 0, new ReadBuf(wire, null), wire, 0, wire.limit(), now));
+
+            assertTrue(shared.getAndSet(false), "the peer's ping wakes shared output");
+            acceptor.routeOutput();
+            assertFalse(granted.get(), "the previous write is still in flight");
+
+            acceptor.writeDone(outgoing, null, now);
+            assertTrue(shared.getAndSet(false), "write completion must reschedule the pending ACK");
+            acceptor.routeOutput();
+            assertTrue(granted.get(), "the writer can now answer the peer's ping");
+            assertTrue(acceptor.pollTransmit(0, 0, outgoing, Session.DEFAULT_BATCH, now));
+            var frames = new ArrayList<HeldControlTest.Sent>();
+            HeldControlTest.decode(BatchFixture.flat(outgoing), frames, acceptor.features().ackTime());
+            acceptor.writeDone(outgoing, null, now);
+            assertTrue(frames.stream().anyMatch(frame -> frame.kind() == FrameKind.PIPE_ACK));
+        } finally {
+            acceptor.finishClose();
+            joiner.finishClose();
+        }
     }
 
     @Test void aPingIsAnsweredOnceItsRecordIsAcknowledgedEachOnce() throws Exception {

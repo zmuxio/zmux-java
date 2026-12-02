@@ -15,14 +15,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 final class PipeLedger implements PipeAccounting.Ticket {
-    private record Bucket(CarrierHalfSource source, boolean overflow) {}
-
     private static final class Totals {
-        private long active, retired, records, partial;
+        private long active, retired, records, partial, authenticationFailed;
         private boolean imprecise;
 
-        PipeAccounting.Half snapshot(Bucket bucket) {
-            return new PipeAccounting.Half(bucket.source(), active, retired, records, partial, imprecise, bucket.overflow());
+        PipeAccounting.Half snapshot(CarrierHalfSource source) {
+            return new PipeAccounting.Half(source, active, retired, records, partial, imprecise, authenticationFailed);
         }
     }
 
@@ -33,7 +31,12 @@ final class PipeLedger implements PipeAccounting.Ticket {
 
         private Segment(Totals totals) { this.totals = totals; }
 
-        void add(long n, int count, long tail, boolean uncertain) {
+        void add(long n, int count, long tail, boolean uncertain) { add(n, count, tail, uncertain, 0); }
+
+        /** A whole record of n framed bytes failed authentication: complete I/O, attributed to the failure. */
+        void authenticationFailed(long n) { add(n, 1, 0, false, 1); }
+
+        private void add(long n, int count, long tail, boolean uncertain, long failed) {
             synchronized (lock) {
                 if (retired) totals.retired = Time.add(totals.retired, n);
                 else {
@@ -43,6 +46,7 @@ final class PipeLedger implements PipeAccounting.Ticket {
                 totals.records = Time.add(totals.records, count);
                 totals.partial = Time.add(totals.partial, tail);
                 totals.imprecise |= uncertain;
+                totals.authenticationFailed = Time.add(totals.authenticationFailed, failed);
             }
         }
 
@@ -59,20 +63,24 @@ final class PipeLedger implements PipeAccounting.Ticket {
     private final Object lock = new Object();
     private final PipeId pipe;
     private final AccountingPolicy policy;
-    private final Set<CarrierHalfSource> sources = new HashSet<>();
-    private final SequencedMap<Bucket, Totals> send = new LinkedHashMap<>(), receive = new LinkedHashMap<>();
+    private final Set<CarrierHalfSource> sources;
+    private final SequencedMap<CarrierHalfSource, Totals> send = new LinkedHashMap<>(), receive = new LinkedHashMap<>();
     private final CompletableFuture<PipeAccounting> done = new CompletableFuture<>();
 
     PipeLedger(long pipe, AccountingPolicy policy) {
         this.pipe = PipeId.of(pipe);
         this.policy = policy;
+        sources = policy.sourceLimit() > 0 ? new HashSet<>() : null;
     }
 
     boolean admits(Transport carrier, int directions) {
+        boolean receiving = (directions & Action.DIR_IN) != 0;
+        boolean sending = (directions & Action.DIR_OUT) != 0;
+        var read = receiving ? carrier.receiveSource() : null;
+        var write = sending ? carrier.sendSource() : null;
+        if (policy.strict() && ((receiving && read == null) || (sending && write == null))) return false;
+        if (sources == null) return true;
         synchronized (lock) {
-            if (!policy.strict()) return true;
-            var read = (directions & Action.DIR_IN) == 0 ? null : carrier.receiveSource();
-            var write = (directions & Action.DIR_OUT) == 0 ? null : carrier.sendSource();
             int extra = read != null && !sources.contains(read) ? 1 : 0;
             if (write != null && !write.equals(read) && !sources.contains(write)) extra++;
             return extra <= policy.sourceLimit() - sources.size();
@@ -81,10 +89,8 @@ final class PipeLedger implements PipeAccounting.Ticket {
 
     Segment half(CarrierHalfSource source, boolean sending) {
         synchronized (lock) {
-            boolean overflow = source != null && !sources.contains(source) && sources.size() >= policy.sourceLimit();
-            if (!overflow && source != null) sources.add(source);
-            var bucket = new Bucket(overflow ? null : source, overflow);
-            return new Segment((sending ? send : receive).computeIfAbsent(bucket, ignored -> new Totals()));
+            if (sources != null && source != null) sources.add(source);
+            return new Segment((sending ? send : receive).computeIfAbsent(source, ignored -> new Totals()));
         }
     }
 
@@ -98,7 +104,7 @@ final class PipeLedger implements PipeAccounting.Ticket {
         }
     }
 
-    private static List<PipeAccounting.Half> snapshot(SequencedMap<Bucket, Totals> halves) {
+    private static List<PipeAccounting.Half> snapshot(SequencedMap<CarrierHalfSource, Totals> halves) {
         return halves.entrySet().stream().map(e -> e.getValue().snapshot(e.getKey())).toList();
     }
 

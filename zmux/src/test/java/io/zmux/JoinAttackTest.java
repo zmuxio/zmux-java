@@ -40,7 +40,7 @@ class JoinAttackTest {
 
     private static ZmuxConfig.Builder config(EventLoops loops) {
         return ZmuxConfig.builder().eventLoops(loops)
-                .sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
+                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
                 .allowRecordMode((c, m, p) -> true);
     }
 
@@ -112,7 +112,6 @@ class JoinAttackTest {
                         }
                     }
                     alive(c, s);
-                    far.close();
                 }
                 adder.join(5000);
                 assertEquals(1, s.pipes().size(), what + ": a pipe at the server");
@@ -142,7 +141,7 @@ class JoinAttackTest {
             try {
                 while (from.read(b.clear()) >= 0) {
                     b.flip();
-                    synchronized (keep) { keep.write(b.array(), 0, b.limit()); }
+                    keep.write(b.array(), 0, b.limit());
                     while (b.hasRemaining()) to.write(b);
                 }
                 to.shutdownOutput();
@@ -153,8 +152,8 @@ class JoinAttackTest {
 
         InetSocketAddress address() throws Exception { return (InetSocketAddress) server.getLocalAddress(); }
 
-        byte[] client() { synchronized (fromClient) { return fromClient.toByteArray(); } }
-        byte[] backward() { synchronized (fromServer) { return fromServer.toByteArray(); } }
+        byte[] client() { return fromClient.toByteArray(); }
+        byte[] backward() { return fromServer.toByteArray(); }
         @Override public void close() throws IOException { server.close(); }
     }
 
@@ -238,7 +237,7 @@ class JoinAttackTest {
                 if (fin.get()) {
                     to.shutdownOutput();
                     from.configureBlocking(true);
-                    while (from.read(ByteBuffer.allocate(1 << 16)) >= 0) { }
+                    while (from.read(buf.clear()) >= 0) { /* Drain the input after forwarding FIN. */ }
                     return;
                 }
                 int n = from.read(buf);
@@ -347,6 +346,7 @@ class JoinAttackTest {
                  SocketChannel near = SocketChannel.open(l.localAddress())) {
                 long auth = s.stats().joinAuthFailures();
                 near.write(ByteBuffer.wrap(helloFor(c, 40, Mode.BOUND, new byte[32], null)));
+                LeadingParameters.skip(near);
                 assertEquals(-1, near.read(ByteBuffer.allocate(64)), "nothing is answered");
                 until("the refusal", () -> reasons.equals(List.of("binding_unavailable")));
                 until("the count", () -> s.stats().joinAuthFailures() == auth + 1);
@@ -390,11 +390,10 @@ class JoinAttackTest {
                     try (SocketChannel again = SocketChannel.open(l.localAddress())) {
                         again.write(ByteBuffer.wrap(sent, 0, helloLen));
                         ByteBuffer b = ByteBuffer.allocate(4096);
-                        int got = 0;
                         try {
-                            for (int n; (n = again.read(b)) >= 0; b.clear()) got += n;
+                            while (b.hasRemaining() && again.read(b) >= 0) { /* read to the end */ }
                         } catch (java.io.IOException reset) { /* An abortive end is an end. */ }
-                        assertEquals(0, got, m + ": a replay gets nothing");
+                        assertEquals(0, LeadingParameters.after(b.array(), b.position()), m + ": a replay gets nothing but the parameters");
                     }
                     for (long end = System.nanoTime() + 5_000_000_000L; s.stats().joinReplays() == replays && System.nanoTime() < end; ) Thread.sleep(5);
                     assertEquals(replays + 1, s.stats().joinReplays(), m + ": counted by the session");
@@ -421,6 +420,7 @@ class JoinAttackTest {
                         JoinHint.inBand(new InetSocketAddress("127.0.0.1", 1)));
                 PipeChannel near = PipeChannel.of(pair[0]);
                 near.write(ByteBuffer.wrap(hello));
+                LeadingParameters.skip(near);
                 assertEquals(-1, near.read(ByteBuffer.allocate(64)), "nothing is answered");
                 until("the count", () -> s.stats().joinAuthFailures() == auth + 1);
                 assertEquals(replays, s.stats().joinReplays());
@@ -437,7 +437,7 @@ class JoinAttackTest {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CompletableFuture<Void>();
         try (var loops = EventLoops.create(2)) {
-            var cfg = config(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).handshakeShaper(view -> {
+            var cfg = config(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).handshakeShaper(view -> {
                 if (arm.get() && view.message().equals("reply")) { entered.countDown(); release.join(); }
                 return null;
             }).build();
@@ -452,6 +452,7 @@ class JoinAttackTest {
                     assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
                     l.close();
                 } finally { release.complete(null); }
+                LeadingParameters.skip(near);
                 assertEquals(-1, near.read(ByteBuffer.allocate(256)));
                 var marker = new SessionEvent.CapacityRestored(23);
                 s.driver.executeCarrier(() -> s.driver.addApplicationEvent(marker, marker));
@@ -477,7 +478,14 @@ class JoinAttackTest {
                      var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT);
                      SocketChannel near = SocketChannel.open(l.localAddress())) {
                     near.write(ByteBuffer.wrap(helloFor(c, 20, Mode.SEALED, new byte[0], null)));
-                    assertTrue(near.read(ByteBuffer.allocate(4096)) > 0, "a Reply");
+                    LeadingParameters.skip(near);
+                    var in = near.socket().getInputStream();
+                    int lengthOffset = 1 + Suite.AES.nonceLen();
+                    byte[] header = in.readNBytes(lengthOffset + Short.BYTES);
+                    assertEquals(lengthOffset + Short.BYTES, header.length, "the Reply header");
+                    assertEquals(io.zmux.internal.join.Frames.REPLY_TYPE, header[0]);
+                    int length = Short.toUnsignedInt(ByteBuffer.wrap(header).getShort(lengthOffset));
+                    assertEquals(length, in.readNBytes(length).length, "the Reply ciphertext");
                     long rejected = l.stats().rejected();
                     if (what.equals("session")) s.close(); else l.close();
                     assertEquals(-1, near.read(ByteBuffer.allocate(64)), what);
@@ -519,6 +527,7 @@ class JoinAttackTest {
                     long rejected = l.stats().rejected();
                     long refused = l.stats().refused();
                     s.close();
+                    LeadingParameters.skip(near);
                     assertEquals(-1, near.read(ByteBuffer.allocate(64)));
                     SessionTestSupport.await(loops, () -> l.stats().refused() > refused);
                     assertEquals(rejected, l.stats().rejected());
@@ -540,6 +549,7 @@ class JoinAttackTest {
                      var near = SocketChannel.open(l.localAddress())) {
                     long timedOut = l.stats().timedOut();
                     near.write(ByteBuffer.wrap(helloFor(c, 20, Mode.SEALED, new byte[0], null)));
+                    LeadingParameters.skip(near);
                     try {
                         gate.entered.get(30, java.util.concurrent.TimeUnit.SECONDS);
                         if (reply) {
@@ -711,14 +721,12 @@ class JoinAttackTest {
     @Test void aFirstBatchBeyondTheHellosCiphertextStillJoins() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).joinEarlyHello(70_000)
-                    .sessionPolicy(new SessionPolicy(new CapacityLimits(2))).resumeTimeout(Duration.ofSeconds(30)).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).resumeTimeout(Duration.ofSeconds(30)).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).build());
                  var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
                 ZmuxStream st = c.openStream();
                 for (ZmuxPipe q : c.pipes()) q.abort();
-                while (!(c.nextEvent(WAIT) instanceof SessionEvent.SessionSuspended)) {
-                    // Wait for suspension before buffering the early data.
-                }
+                SessionTestSupport.awaitEvent(SessionEvent.SessionSuspended.class, () -> c.nextEvent(WAIT));
                 st.write(new byte[64 << 10]);
                 assertTrue(c.addPipe(l.localAddress(), PipeOptions.defaults()).id().value() > 0);
                 st.write(new byte[64 << 10]);
@@ -769,14 +777,14 @@ class JoinAttackTest {
         byte[] suites = io.zmux.internal.join.SessionCrypto.session(local.sessionCrypto, peer.sessionCrypto);
         byte[] psk = Kdf.joinPsk(Suite.AES, secret, true, suites);
         var j = Joiner.create(Suite.AES, m, io.zmux.internal.join.Framing.STREAM, peer.locator, psk, binding);
-        return j.writeHello(new HelloPayload(new JoinPipe(id, 2, 0, 0, false), batch, 0));
+        return j.writeHello(new HelloPayload(new JoinPipe(id, 2, 0, 0, 0), batch, 0));
     }
 
     /** Unconfirmed attachments hold no capacity: full of them, a real join still fits, and none ends a suspension. */
     @Test void unconfirmedCarriersDoNotCrowdOutAJoinOrEndASuspension() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).allowRecordMode((c, m, p) -> true)
-                    .sessionPolicy(new SessionPolicy(new CapacityLimits(2))).resumeTimeout(Duration.ofSeconds(30)).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).resumeTimeout(Duration.ofSeconds(30)).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).build());
                  var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
                 SocketChannel[] held = new SocketChannel[4];
@@ -869,7 +877,7 @@ class JoinAttackTest {
         try (EventLoops loops = EventLoops.create(1)) {
             PipeAuth both = PipeAuth.psk(PSK).withExporter().withEndToEnd();
             ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).handshakeTimeout(Duration.ofSeconds(2))
-                    .sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(both).build();
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(both).build();
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).build())) {
                 PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 PipeIo.Exporter same = (x, y, n) -> new byte[n];
@@ -957,11 +965,13 @@ class JoinAttackTest {
     /** Milliseconds until the carrier ends, asserting that nothing is read before. */
     private static long silentFor(SocketChannel ch) throws Exception {
         long start = System.nanoTime();
-        int got = 0;
+        var got = new java.io.ByteArrayOutputStream();
         try {
-            for (int n; (n = ch.read(ByteBuffer.allocate(4096))) >= 0; ) got += n;
+            ByteBuffer b = ByteBuffer.allocate(4096);
+            for (int n; (n = ch.read(b)) >= 0; b.clear()) got.write(b.array(), 0, n);
         } catch (java.io.IOException reset) { /* An abortive end is an end. */ }
-        assertEquals(0, got, "a refused Join gets nothing");
+        byte[] all = got.toByteArray();
+        assertEquals(0, LeadingParameters.after(all, all.length), "a refused Join gets nothing but the listener's parameters");
         return (System.nanoTime() - start) / 1_000_000;
     }
 
@@ -1040,25 +1050,37 @@ class JoinAttackTest {
     /** A known Locator declined under memory pressure goes to OnReject as memory_pressure. */
     @Test void aJoinDeclinedUnderPressureIsARejection() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            Duration stall = Duration.ofMinutes(1);
-            ZmuxConfig cfg = config(loops).joinTimeout(stall).noMaxIdleTimeout().build();
+            ZmuxConfig cfg = config(loops).noMaxIdleTimeout().build();
             var pressure = new java.util.concurrent.CompletableFuture<Void>();
             var rejected = new java.util.concurrent.CompletableFuture<String>();
             var lc = ListenerConfig.builder().session(cfg).noMemoryBudget()
                     .memoryPressureListener((used, budget) -> { if (used >= budget) pressure.complete(null); })
-                    .onReject(i -> rejected.complete(i.reason())).rejection(RejectInfo.Action.STALL).build();
+                    .onReject(i -> rejected.complete(i.reason())).rejection(RejectInfo.Action.CLOSE).build();
             try (var l = Zmux.listen(NetworkTest.any(), lc);
-                 var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT); var writer = c.openStream()) {
-                writer.write(new byte[96 << 10]);
-                try (var incoming = s.acceptStream(WAIT); var lease = incoming.readChunk(1);
-                     var ch = SocketChannel.open(l.localAddress())) {
-                    assertEquals(1, lease.remaining());
-                    l.setLimits(l.limits().toBuilder().memoryBudget(l.adapter().memoryUsed()).build());
-                    pressure.get(20, java.util.concurrent.TimeUnit.SECONDS);
+                 var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
+                // Take the sample on the loop that owns the only session, before any
+                // new carrier or stream can change the reservation.
+                var limited = new java.util.concurrent.CompletableFuture<Void>();
+                assertTrue(s.driver.post(() -> {
+                    try {
+                        var budget = s.core.sharedBudget();
+                        assertTrue(budget.tryCharge(4096));
+                        var stale = l.limits().toBuilder().memoryBudget(budget.used()).build();
+                        budget.release(4096);
+                        l.setLimits(stale);
+                        assertFalse(budget.pressure(), "released backing makes the earlier sample stale");
+                        l.setLimits(l.limits().toBuilder().memoryBudget(l.adapter().memoryUsed()).build());
+                        limited.complete(null);
+                    } catch (RuntimeException | AssertionError error) {
+                        limited.completeExceptionally(error);
+                    }
+                }));
+                limited.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                pressure.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                try (var ch = SocketChannel.open(l.localAddress())) {
                     ByteBuffer hello = ByteBuffer.wrap(helloFor(c, 20, Mode.SEALED, new byte[0], null));
                     while (hello.hasRemaining()) ch.write(hello);
-                    assertEquals("memory_pressure", rejected.get(20, java.util.concurrent.TimeUnit.SECONDS));
-                    s.driver.loop().advanceTimersForTests(stall.toNanos()).get(20, java.util.concurrent.TimeUnit.SECONDS);
+                    assertEquals("memory_pressure", rejected.get(5, java.util.concurrent.TimeUnit.SECONDS));
                     assertEquals(-1, ch.read(ByteBuffer.allocate(1)));
                 }
             }
@@ -1071,7 +1093,7 @@ class JoinAttackTest {
         assertEquals(4, CapacityLimits.defaults().pendingPeerJoins());
         assertThrows(IllegalArgumentException.class, () -> new CapacityLimits(4, null, 0, -1));
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = config(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4, null, 0, 2))).build();
+            ZmuxConfig cfg = config(loops).sessionPolicy(SessionPolicy.defaults().withLimits(new CapacityLimits(4, null, 0, 2))).build();
             var lc = ListenerConfig.builder().session(cfg).build();
             try (var l = Zmux.listen(NetworkTest.any(), lc);
                  var c = Zmux.connect(l.localAddress(), cfg); var _ = l.accept(WAIT)) {
@@ -1080,6 +1102,7 @@ class JoinAttackTest {
                     for (int i = 0; i < held.length; i++) {
                         held[i] = SocketChannel.open(l.localAddress());
                         held[i].write(ByteBuffer.wrap(helloFor(c, 20 + 2L * i, Mode.SEALED, new byte[0], null)));
+                        LeadingParameters.skip(held[i]);
                         assertTrue(held[i].read(ByteBuffer.allocate(4096)) > 0, "a Reply");
                     }
                     assertEquals(-1, held[0].read(ByteBuffer.allocate(64)), "the oldest is evicted");

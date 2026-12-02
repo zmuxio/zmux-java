@@ -16,6 +16,9 @@ import java.util.Objects;
  *       direction. Set, a PIPE_STATUS goes when the value differs from the request in force;
  *       cleared, the default (0, available) is requested again, a PIPE_STATUS going only when a
  *       non-default request was sent before.
+ *   <li>{@code hold}: whether the local endpoint holds the attachment for probes. Clearing releases
+ *       the local hold. Holding the last serving direction suspends the session if resumption was
+ *       negotiated, or closes it with NO_VIABLE_PATH.
  *   <li>{@code weight}: set, that share (0 excludes the pipe); cleared, the default 1.
  *   <li>{@code probation}: set to a duration or off ({@link Builder#noProbation()}); cleared, the
  *       session's.
@@ -38,15 +41,16 @@ public final class PipeUpdate {
     /** The update that changes nothing. */
     static final PipeUpdate KEEP_ALL = builder().build();
 
-    final Change sendPriority, receivePriority, sendStandby, receiveStandby, weight, probation, liveness, qualityBand;
+    final Change hold, sendPriority, receivePriority, sendStandby, receiveStandby, weight, probation, liveness, qualityBand;
     final long sendPriorityValue, receivePriorityValue, weightValue;
-    final boolean sendStandbyValue, receiveStandbyValue;
+    final boolean holdValue, sendStandbyValue, receiveStandbyValue;
     /** Set probation; null with {@link Change#SET}: off. */
     final Duration probationValue;
     final PipeLiveness livenessValue;
     final QualityBand qualityBandValue;
 
     private PipeUpdate(Builder b) {
+        hold = b.hold; holdValue = b.holdValue;
         sendPriority = b.sendPriority; receivePriority = b.receivePriority; sendStandby = b.sendStandby;
         receiveStandby = b.receiveStandby; weight = b.weight; probation = b.probation; liveness = b.liveness;
         sendPriorityValue = b.sendPriorityValue; receivePriorityValue = b.receivePriorityValue; weightValue = b.weightValue;
@@ -57,13 +61,14 @@ public final class PipeUpdate {
 
     /** Whether no setting but the quality band changes. */
     boolean onlyBand() {
-        return sendPriority == Change.KEEP && sendStandby == Change.KEEP && receivePriority == Change.KEEP
+        return hold == Change.KEEP && sendPriority == Change.KEEP && sendStandby == Change.KEEP && receivePriority == Change.KEEP
                 && receiveStandby == Change.KEEP && weight == Change.KEEP && probation == Change.KEEP && liveness == Change.KEEP;
     }
 
     /** This update with every clear taken as keep: the form options are held in, where clearing and keeping both mean the default. */
     PipeUpdate asHeld() {
         Builder b = toBuilder();
+        b.hold = held(hold);
         b.sendPriority = held(sendPriority); b.receivePriority = held(receivePriority); b.sendStandby = held(sendStandby);
         b.receiveStandby = held(receiveStandby); b.weight = held(weight); b.probation = held(probation);
         b.liveness = held(liveness); b.qualityBand = held(qualityBand);
@@ -78,6 +83,7 @@ public final class PipeUpdate {
      */
     PipeUpdate applied(PipeUpdate u) {
         Builder b = toBuilder();
+        if (u.hold != Change.KEEP) { b.hold = held(u.hold); b.holdValue = u.holdValue; }
         if (u.sendPriority != Change.KEEP) { b.sendPriority = held(u.sendPriority); b.sendPriorityValue = u.sendPriorityValue; }
         if (u.receivePriority != Change.KEEP) { b.receivePriority = held(u.receivePriority); b.receivePriorityValue = u.receivePriorityValue; }
         if (u.sendStandby != Change.KEEP) { b.sendStandby = held(u.sendStandby); b.sendStandbyValue = u.sendStandbyValue; }
@@ -92,6 +98,7 @@ public final class PipeUpdate {
     /** Equal when every setting is in the same state and the set ones have the same value. */
     @Override public boolean equals(Object o) {
         return o instanceof PipeUpdate u
+                && hold == u.hold && (hold != Change.SET || holdValue == u.holdValue)
                 && sendPriority == u.sendPriority && receivePriority == u.receivePriority && sendStandby == u.sendStandby
                 && receiveStandby == u.receiveStandby && weight == u.weight && probation == u.probation
                 && liveness == u.liveness && qualityBand == u.qualityBand
@@ -106,7 +113,7 @@ public final class PipeUpdate {
     }
 
     @Override public int hashCode() {
-        return Objects.hash(sendPriority, receivePriority, sendStandby, receiveStandby, weight, probation, liveness, qualityBand,
+        return Objects.hash(hold, hold == Change.SET && holdValue, sendPriority, receivePriority, sendStandby, receiveStandby, weight, probation, liveness, qualityBand,
                 sendPriority == Change.SET ? sendPriorityValue : 0, receivePriority == Change.SET ? receivePriorityValue : 0,
                 sendStandby == Change.SET && sendStandbyValue, receiveStandby == Change.SET && receiveStandbyValue,
                 weight == Change.SET ? weightValue : 0, probation == Change.SET ? probationValue : null,
@@ -116,6 +123,7 @@ public final class PipeUpdate {
     /** A builder holding this update. */
     Builder toBuilder() {
         Builder b = new Builder();
+        b.hold = hold; b.holdValue = holdValue;
         b.sendPriority = sendPriority; b.receivePriority = receivePriority; b.sendStandby = sendStandby;
         b.receiveStandby = receiveStandby; b.weight = weight; b.probation = probation; b.liveness = liveness;
         b.sendPriorityValue = sendPriorityValue; b.receivePriorityValue = receivePriorityValue; b.weightValue = weightValue;
@@ -133,12 +141,20 @@ public final class PipeUpdate {
                 receiveStandby = Change.KEEP, weight = Change.KEEP, probation = Change.KEEP, liveness = Change.KEEP,
                 qualityBand = Change.KEEP;
         private long sendPriorityValue, receivePriorityValue, weightValue = 1;
+        private Change hold = Change.KEEP;
+        private boolean holdValue;
         private boolean sendStandbyValue, receiveStandbyValue;
         private Duration probationValue;
         private PipeLiveness livenessValue;
         private QualityBand qualityBandValue;
 
         private Builder() {}
+
+        /** Holds or releases this endpoint's hold on both directions of the attachment. */
+        public Builder hold(boolean on) { holdValue = on; hold = Change.SET; return this; }
+
+        /** Releases this endpoint's hold, leaving any peer hold in force. */
+        public Builder clearHold() { hold = Change.CLEAR; return this; }
 
         /** The tier of the local outbound direction (lower is preferred), from 0 to 2^62 - 1. */
         public Builder sendPriority(long tier) { sendPriorityValue = tier(tier); sendPriority = Change.SET; return this; }

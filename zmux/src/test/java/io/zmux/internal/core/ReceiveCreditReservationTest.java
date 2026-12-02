@@ -160,14 +160,16 @@ class ReceiveCreditReservationTest {
 
     @Test void growthReservesBeforeChangingCreditAndKeepsOpenHolesCommitted() {
         long initial = ConnFlow.MIN_INITIAL_WINDOW;
-        var budget = new MemoryBudget(ReceiveLayout.WORKING + (initial + 64) * ConnFlow.RECEIVE_COST, null);
+        // Window growth leaves one local direction's funding unused.
+        long keep = ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
+        var budget = new MemoryBudget(ReceiveLayout.WORKING + (initial + 64) * ConnFlow.RECEIVE_COST + keep, null);
         var reservation = ConnFlow.reserveInitial(budget, initial, false, false);
         var conn = new ConnFlow(initial, () -> {}, reservation, false, () -> {});
         assertTrue(conn.received(initial)); // The peer can fill all but the four arrived bytes later.
         conn.buffer(4, initial, false);
         conn.grow(initial + 1000);
         assertEquals(initial + 64, conn.window());
-        assertEquals(budget.limit(), budget.used());
+        assertEquals(budget.limit() - keep, budget.used());
         assertEquals(initial + 64, conn.maxDataValue());
         assertThrows(IllegalArgumentException.class, () -> budget.limit(budget.used() - 1));
         conn.releaseReservation();

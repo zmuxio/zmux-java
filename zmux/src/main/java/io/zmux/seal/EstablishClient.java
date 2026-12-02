@@ -29,6 +29,9 @@ final class EstablishClient {
     private VerifyInput known;
     private boolean replied;
     private byte[] peerFirstBytes;
+
+    /** The carrier first bytes message 2 carried, held until the server is judged; for tests of that order. */
+    byte[] heldFirstBytes() { return peerFirstBytes == null ? null : peerFirstBytes.clone(); }
     private Verification.Judged judgedPeer;
     private boolean judged;
 

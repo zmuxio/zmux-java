@@ -26,6 +26,7 @@ public final class StreamTable {
 
         /** Whether the peer's parameters arrived. */
         boolean established();
+        boolean earlySending();
 
         /** The peer's parameters once established. */
         TransportParams peer();
@@ -273,15 +274,20 @@ public final class StreamTable {
 
     /** Sets every live stream's initial credit and window once parameters are known. */
     void applyPeerParamsAll() {
-        for (Stream st : streams.values()) applyPeerParams(st);
+        for (Stream st : streams.values()) {
+            applyPeerParams(st);
+            if (port.features().preamble() && st.local && st.hasSend && !st.tab.opened && st.snd.preLen() == 0)
+                prependPreamble(st);
+        }
     }
 
     /** Sets the initial credit from the peer's parameters and the receive window from the local ones. */
     void applyPeerParams(Stream st) {
-        if (!port.established() || !st.tab.idSet) return;
+        if ((!port.established() && !port.earlySending()) || !st.tab.idSet) return;
         TransportParams peer = port.peer();
-        if (st.hasSend && st.snd.maxData() == 0) {
-            StreamSend.raiseCredit(st, !st.bidi ? peer.maxStreamDataUni : st.local ? peer.maxStreamDataBidiRemote : peer.maxStreamDataBidiLocal);
+        if (st.hasSend) {
+            if (StreamSend.raiseCredit(st, !st.bidi ? peer.maxStreamDataUni : st.local ? peer.maxStreamDataBidiRemote : peer.maxStreamDataBidiLocal))
+                sched.ensure(st);
         }
         if (st.hasRecv && st.rcv.window() == 0) {
             StreamRecv.initWindow(st, configuredInitialWindow(st));
@@ -343,16 +349,18 @@ public final class StreamTable {
 
     /**
      * Opens a local stream. Once established it reserves stream-count credit and fails
-     * with STREAM_LIMIT without it; before establishment the stream is provisional.
+     * with STREAM_LIMIT without it; before establishment the stream is provisional. It fails with MEMORY_BUDGET
+     * when the memory budget cannot fund the stream now.
      */
     public Stream openStream(boolean bidi) throws CoreException {
         openCheck();
         int t = Stream.typeIndex(bidi);
-        if (port.established() && !openRoom(t)) {
+        if ((port.established() || port.earlySending()) && !openRoom(t)) {
             markStreamsBlocked(t);
             throw CoreException.of(CoreException.Reason.STREAM_LIMIT);
         }
-        if (conn.reserveStreams(1, bidi, true) == 0) throw CoreException.of(CoreException.Reason.STREAM_LIMIT);
+        // The budget's next release wakes a waiting opener (receiveRoom).
+        if (conn.reserveStreams(1, bidi, true) == 0) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
         loc[t].reserved++;
         Stream st = newStream(bidi, true);
         provisional.add(st);
@@ -449,19 +457,21 @@ public final class StreamTable {
         streams.put(st.tab.id, st);
         port.opened(st);
         applyPeerParams(st);
-        if (port.features().preamble()) {
-            Preamble.Tlv grease = null;
-            if (greaseFirst) {
-                greaseFirst = false;
-                grease = grease();
-            }
-            Preamble pre = st.tab.pre != null ? st.tab.pre.toPreamble(grease) : new Preamble(0, null, -1, false, false, List.of(), grease);
-            java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(pre.encodedSize());
-            pre.encode(b);
-            long h = st.heldClass();
-            StreamSend.prependPreamble(st, b.array());
-            conn.held(h, st.heldAfter());
+        if (port.features().preamble()) prependPreamble(st);
+    }
+
+    private void prependPreamble(Stream st) {
+        Preamble.Tlv grease = null;
+        if (greaseFirst) {
+            greaseFirst = false;
+            grease = grease();
         }
+        Preamble pre = st.tab.pre != null ? st.tab.pre.toPreamble(grease) : new Preamble(0, null, -1, false, false, List.of(), grease);
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(pre.encodedSize());
+        pre.encode(b);
+        long h = st.heldClass();
+        StreamSend.prependPreamble(st, b.array());
+        conn.held(h, st.heldAfter());
         st.tab.pre = null;
         ctl.allocated(st);
     }
@@ -1009,6 +1019,12 @@ public final class StreamTable {
     void markOpened(Stream st) {
         if (st.tab.opened) return;
         st.tab.opened = true;
+    }
+
+    /** The carrier discarded the opening frame; the stream keeps its identifier. */
+    void reopenAfterEarlyData(Stream st) {
+        st.tab.openWant |= st.tab.opened;
+        st.tab.opened = false;
     }
 
     /** The priority the peer put in st's preamble. */

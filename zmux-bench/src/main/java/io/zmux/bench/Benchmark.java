@@ -293,7 +293,7 @@ public final class Benchmark {
     private static void loadedCase(EventLoops loops, ExecutorService workers, int pipes,
                                    Scheduler scheduler, int round, boolean reverse) throws Exception {
         var builder = ZmuxConfig.builder().eventLoops(loops).scheduler(scheduler);
-        if (pipes > 1) builder.sessionPolicy(new SessionPolicy(new CapacityLimits(pipes))).pipeAuth(PipeAuth.psk(new byte[32])).probation(Duration.ZERO);
+        if (pipes > 1) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(pipes))).pipeAuth(PipeAuth.psk(new byte[32])).probation(Duration.ZERO);
         var config = builder.build();
         String key = "rr_tcp" + pipes + "_" + scheduler + (reverse ? "_reverse" : "_forward") + "_round" + round;
         System.out.println("BENCH_PROGRESS," + key);
@@ -403,7 +403,7 @@ public final class Benchmark {
     private static void footprint(EventLoops loops, ExecutorService workers, boolean multipath) throws Exception {
         int count = quick ? 20 : 200;
         var builder = ZmuxConfig.builder().eventLoops(loops);
-        if (multipath) builder.sessionPolicy(new SessionPolicy(new CapacityLimits(8))).pipeAuth(PipeAuth.psk(new byte[32]));
+        if (multipath) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]));
         var config = builder.build();
         warmFootprint(workers, config);
         String prefix = multipath ? "mp_bootstrap_" : "";

@@ -136,7 +136,7 @@ class PairingShutdownTest {
                 assertTrue(paused.await(5, TimeUnit.SECONDS));
                 Thread.currentThread().interrupt();
                 try { assertThrows(java.io.InterruptedIOException.class, first::await); }
-                finally { Thread.interrupted(); }
+                finally { boolean _ = Thread.interrupted(); }
                 var later = reserved(hub);
                 hub.external(up, PipeIo.of(halves[1].reader(), null), io.zmux.JoinHint.pair(key, true, null),
                         false, null, ListenerHub.Entry.Stream.CARRIER, null, later);

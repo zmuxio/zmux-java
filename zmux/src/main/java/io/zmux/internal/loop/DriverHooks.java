@@ -49,6 +49,15 @@ public record DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth,
 
         default io.zmux.AuthorizeJoin initialAuthorizer() { return null; }
 
+        /** The acceptor's activation hook; null: no hold. */
+        default io.zmux.BeforeActive beforeActive() { return null; }
+
+        /** The bound of one activation call in nanoseconds; {@code Time.NEVER}: unbounded. */
+        default long beforeActiveNanos() { return io.zmux.internal.core.Time.NEVER; }
+
+        /** The receiver of authorized inbound Join results; null: none. */
+        default io.zmux.InboundJoinHook inboundJoin() { return null; }
+
         default Throwable publicError(io.zmux.internal.core.CoreException terminal) { return terminal; }
 
         /** The record mode of a carrier the local endpoint joins, when its options name none. */

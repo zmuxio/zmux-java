@@ -6,7 +6,8 @@ import io.zmux.carrier.*;
 import io.zmux.seal.Seal;
 import io.zmux.seal.ServerConfig;
 import java.time.Duration;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -36,33 +37,25 @@ class SealedBelowFloorTest {
 
     /** A listener over a sealing transform refuses the carrier below the floor and keeps taking others. */
     @Test void aListenerRefusesTheCarrierAndKeepsListening() throws Exception {
-        var logged = new CopyOnWriteArrayList<String>();
+        var logged = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = SealTest.sessions(loops).build();
             InboundTransform seal = Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build());
             // The sealed carrier this listener gets takes records the floor does not fit in.
             InboundTransform capped = (carrier, ctx) -> seal.transform(carrier, ctx).thenApply(io -> io.withMaxRecord(CAP));
-            var lc = ListenerConfig.builder().session(cfg).logger(recorder(logged)).inboundTransform(capped).build();
+            var lc = ListenerConfig.builder().session(cfg).logger(SealTest.recorder(logged::add)).inboundTransform(capped).build();
             try (var l = Zmux.listen(NetworkTest.any(), lc)) {
                 var f = Seal.establish(SealTest.tcp(l.localAddress()), SealTest.client().handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 try { f.get(10, java.util.concurrent.TimeUnit.SECONDS); } catch (Exception expected) { /* Either end may report it. */ }
-                for (long end = System.nanoTime() + 5_000_000_000L; logged.isEmpty() && System.nanoTime() < end; ) Thread.sleep(10);
-                assertEquals("the transformed carrier takes records below the floor; refused", logged.get(0));
+                String refusal = "the transformed carrier takes records below the floor; refused";
+                assertEquals(refusal, logged.poll(5, TimeUnit.SECONDS));
                 // The listener lives on: the next carrier is taken up and refused the same way.
                 var again = Seal.establish(SealTest.tcp(l.localAddress()), SealTest.client().handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 try { again.get(10, java.util.concurrent.TimeUnit.SECONDS); } catch (Exception expected) { /* Either end may report it. */ }
-                for (long end = System.nanoTime() + 5_000_000_000L; logged.size() < 2 && System.nanoTime() < end; ) Thread.sleep(10);
-                assertEquals(2, logged.size(), logged.toString());
+                assertEquals(refusal, logged.poll(5, TimeUnit.SECONDS));
+                assertTrue(logged.isEmpty(), logged::toString);
             }
         }
     }
 
-    private static System.Logger recorder(java.util.List<String> into) {
-        return new System.Logger() {
-            @Override public String getName() { return "test"; }
-            @Override public boolean isLoggable(Level level) { return true; }
-            @Override public void log(Level level, java.util.ResourceBundle b, String msg, Throwable t) { into.add(msg); }
-            @Override public void log(Level level, java.util.ResourceBundle b, String format, Object... params) { into.add(format); }
-        };
-    }
 }

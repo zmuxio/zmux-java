@@ -120,7 +120,8 @@ final class BootstrapRace implements AutoCloseable {
 
     private CarrierOpener.Request request(Opening opening) {
         return new CarrierOpener.Request(opening.id, CarrierOpener.Stage.BOOTSTRAP, Directions.BOTH, BOOTSTRAP,
-                credential, Duration.ofNanos(Math.max(0, Time.sub(opening.deadline, clock.now()))), opening.lifetime);
+                credential, Duration.ofNanos(Math.max(0, Time.sub(opening.deadline, clock.now()))), opening.lifetime,
+                Attempt.Cause.BOOTSTRAP);
     }
 
     record Prepared(Opening opening, CarrierOpener.Opened resources, boolean returned) {

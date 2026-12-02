@@ -157,8 +157,7 @@ final class StreamingRequest {
     private Opened request(Channel ch, URI u, List<ByteBuf> replay) throws IOException {
         var address = Connections.address(u);
         var security = Requests.outerSecurity(ch);
-        var info = new Admission.CarrierInfo(address, address, "", security.encrypted() ? u.getHost() : "",
-                Requests.exporter(ch), RequestHead.of(Map.of()))
+        var info = new Admission.CarrierInfo(address, address, "", security.encrypted() ? u.getHost() : "", Requests.exporter(ch), RequestHead.of(Map.of()), Requests.exporter(ch) != null, io.zmux.Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, io.zmux.Admission.OuterSecurity.CLEAR)
                 .withOuterSecurity(security)
                 .at(get ? Admission.Stage.HEAD : Admission.Stage.CARRIER, Framing.BYTE_STREAM, false);
         byte[] prefix = null;

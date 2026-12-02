@@ -40,7 +40,7 @@ class CoreStructureTest {
     private static final java.util.Set<String> CORE_VALUES = java.util.Set.of(
             "CapacityLimits", "CapacitySnapshot", "Directions", "MemberId", "DatagramSendOptions", "DatagramSendOptions.Carriage", "Direction", "DirectionHealth",
             "DirectionHealth.ProofKind", "DirectionHealth.Reason", "DirectionHealth.State", "JoinTimeoutException", "PipeHealth",
-            "PipeHealthChange", "PipeId");
+            "PeerReceiveQuality", "PipeHealthChange", "PipeId", "QualityReference", "SessionTarget");
 
     // Existing qualified dependencies outside the shared protocol value imports.
     private static final java.util.Set<String> QUALIFIED_CORE_VALUES = java.util.Set.of(

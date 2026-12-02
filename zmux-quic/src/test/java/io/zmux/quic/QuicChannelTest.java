@@ -188,7 +188,7 @@ class QuicChannelTest {
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), listener);
                  var relay = new LossyRelay(server.address(), d);
-                 var endpoint = new QuicClient(TestTls.client, clientOptions)) {
+                 var endpoint = new QuicClient(TestTls.client, clientOptions, null)) {
                 ZmuxSession c = endpoint.connectAsync(relay.address(), "localhost", config).get(10, TimeUnit.SECONDS);
                 ZmuxSession s = listener.accept(Duration.ofSeconds(10));
                 assertNotNull(s);
@@ -259,7 +259,7 @@ class QuicChannelTest {
             for (QuicOptions clientOptions : List.of(serverOptions, serverOptions.toBuilder().datagrams(false).build())) {
                 try (var listener = Zmux.listener(listenerConfig.session(config).build());
                      var server = new QuicServer(QuicTest.any(), TestTls.server, serverOptions, listener);
-                     var endpoint = new QuicClient(TestTls.client, clientOptions)) {
+                     var endpoint = new QuicClient(TestTls.client, clientOptions, null)) {
                     ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", config).get();
                     ZmuxSession s = listener.accept();
                     try {
@@ -282,7 +282,7 @@ class QuicChannelTest {
             }
             try (var listener = Zmux.listener(listenerConfig.session(none).build());
                  var server = new QuicServer(QuicTest.any(), TestTls.server, serverOptions, listener);
-                 var endpoint = new QuicClient(TestTls.client, serverOptions)) {
+                 var endpoint = new QuicClient(TestTls.client, serverOptions, null)) {
                 ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", none).get();
                 ZmuxSession s = listener.accept();
                 try {
@@ -403,7 +403,7 @@ class QuicChannelTest {
             var config = config(loops);
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), listener);
-                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
                 ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
                 ZmuxSession s = listener.accept(Duration.ofSeconds(10));
                 try {

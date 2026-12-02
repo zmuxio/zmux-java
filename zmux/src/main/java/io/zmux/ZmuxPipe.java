@@ -21,6 +21,7 @@ public final class ZmuxPipe {
     private final long id;
     private final PipeId pipeId;
     private final CompletableFuture<Void> confirmation;
+    private final io.zmux.internal.core.FirstRtt firstRtt;
     private volatile PipeAccounting.Ticket accounting;
 
     /** An accounting receipt that can outlive this attachment. */
@@ -36,14 +37,15 @@ public final class ZmuxPipe {
     private volatile boolean aborted;
 
     ZmuxPipe(ZmuxSession session, long id) {
-        this(session, id, session.driver.confirmation(id));
+        this(session, id, session.driver.confirmation(id), session.driver.firstRtt(id));
     }
 
-    ZmuxPipe(ZmuxSession session, long id, CompletableFuture<Void> confirmation) {
+    ZmuxPipe(ZmuxSession session, long id, CompletableFuture<Void> confirmation, io.zmux.internal.core.FirstRtt firstRtt) {
         this.session = session;
         this.id = id;
         this.pipeId = PipeId.of(id);
         this.confirmation = confirmation;
+        this.firstRtt = firstRtt;
         accounting = session.driver.accounting(id);
         this.held = session.heldOptions.get(id); // a pipe held before this handle was made keeps its options after its end
     }
@@ -151,9 +153,17 @@ public final class ZmuxPipe {
         return Optional.ofNullable(snapshot.read());
     }
 
+    /** Whether either endpoint holds this attachment. A retired attachment raises {@link PipeGoneException}. */
+    public boolean held() throws IOException {
+        Boolean result = (Boolean) session.run(op -> session.core.pipeHeld(id));
+        if (result == null) throw new PipeGoneException(pipeId);
+        return result;
+    }
+
     /** The tier settings a {@link PipeUpdate} changes, every field other than the quality band and liveness. */
     private static Tiers.PipeSettings settingsOf(PipeUpdate u) {
         Tiers.PipeSettings.Builder b = Tiers.PipeSettings.builder();
+        change(u.hold, () -> b.hold(u.holdValue), () -> b.hold(false));
         change(u.sendPriority, () -> b.sendPriority(u.sendPriorityValue), () -> b.clearSendPriority(true));
         change(u.sendStandby, () -> b.sendStandby(u.sendStandbyValue), () -> b.clearSendStandby(true));
         change(u.receivePriority, () -> b.recvPriority(u.receivePriorityValue), () -> b.recvPriority(0L));
@@ -177,7 +187,9 @@ public final class ZmuxPipe {
      * Changes the pipe's runtime settings together ({@link PipeUpdate}): one call applies all its
      * settings at once, and one that changes both receive settings sends one PIPE_STATUS. A pipe
      * already suspect keeps the suspicion floor and dead timeout it turned suspect under. Changes
-     * apply from the next scheduling decision; the settings in force are in {@link #stats()}.
+     * apply from the next scheduling decision. Holding the last serving direction suspends a
+     * resumable session or closes it with NO_VIABLE_PATH. Setting or clearing hold requires
+     * negotiated pipe hold and otherwise throws {@link NotNegotiatedException}. After the call, the settings in force are in {@link #stats()}.
      */
     public void update(PipeUpdate u) throws IOException {
         java.util.Objects.requireNonNull(u, "u");
@@ -192,6 +204,7 @@ public final class ZmuxPipe {
         QualityBand bandValue = u.qualityBandValue;
         boolean[] noOut = new boolean[1];
         gone(() -> {
+            if (u.hold != PipeUpdate.Change.KEEP) core.requirePipeHold();
             // The band first: the only setting refused for the pipe's kind (no outbound direction), before anything changed.
             if (band == PipeUpdate.Change.SET) noOut[0] = bandValue == null ? !core.offQualityBand(id)
                     : !core.setQualityBand(id, bandValue.rttNanos(), bandValue.rawRateRatio(), bandValue.minIntervalNanos());
@@ -225,6 +238,54 @@ public final class ZmuxPipe {
             set[0] = core.setPipeShaper(id, shaper);
         });
         if (!set[0]) throw new IllegalStateException("pipe " + id + " has no outbound direction");
+    }
+
+    /**
+     * Publishes final outcomes attributed by a provider to original datagrams on this pipe's outbound path, for
+     * records or the carrier's native channel.
+     *
+     * @return false if the sample is invalid or inapplicable
+     * @throws DatagramLossSourceExpiredException if the engine replaced this path and the provider is still
+     * reporting the expired source generation
+     * @throws PipeGoneException once the pipe is retired
+     */
+    public boolean reportDatagramLoss(DatagramPathFeedback.Channel channel, DatagramLossSample sample) throws IOException {
+        Objects.requireNonNull(channel, "channel");
+        Objects.requireNonNull(sample, "sample");
+        Session core = session.core;
+        Session.DatagramLossReport[] outcome = new Session.DatagramLossReport[1];
+        gone(() -> {
+            if (core.pipeState(id) == null) throw CoreException.of(CoreException.Reason.INVALID);
+            outcome[0] = core.reportDatagramLoss(id, channel == DatagramPathFeedback.Channel.NATIVE,
+                    io.zmux.internal.core.Time.fromNanoTime(sample.observedAt()), sample.sourceGeneration(),
+                    sample.finalized(), sample.lost());
+        });
+        return switch (outcome[0]) {
+            case ACCEPTED -> true;
+            case IGNORED -> false;
+            case SOURCE_EXPIRED -> throw new DatagramLossSourceExpiredException(sample.sourceGeneration());
+        };
+    }
+
+    /**
+     * Replaces the provider's datagram source of this pipe's outbound path, for records or the carrier's native
+     * channel, with a strictly higher generation. This clears the path's loss and timing evidence, also when it
+     * installs generation 1; a zero-count {@link #reportDatagramLoss} declares the first source and keeps
+     * existing evidence instead.
+     *
+     * @return false if nothing was replaced: the generation is not higher than the current one, or the pipe has no
+     * such path
+     * @throws PipeGoneException once the pipe is retired
+     */
+    public boolean setDatagramSourceGeneration(DatagramPathFeedback.Channel channel, long generation) throws IOException {
+        Objects.requireNonNull(channel, "channel");
+        Session core = session.core;
+        boolean[] replaced = new boolean[1];
+        gone(() -> {
+            if (core.pipeState(id) == null) throw CoreException.of(CoreException.Reason.INVALID);
+            replaced[0] = core.setDatagramSourceGeneration(id, channel == DatagramPathFeedback.Channel.NATIVE, generation);
+        });
+        return replaced[0];
     }
 
     /**
@@ -265,6 +326,15 @@ public final class ZmuxPipe {
         if (r == MISSING) throw gone();
     }
 
+    /**
+     * Returns an independent wait for this attachment's first send-direction protocol RTT.
+     * Cancelling or timing out the stage leaves the attachment and its other waits alone.
+     */
+    public java.util.concurrent.CompletionStage<Void> waitFirstRtt() {
+        if (firstRtt == null) return CompletableFuture.failedFuture(gone());
+        return firstRtt.waitFor(io.zmux.internal.loop.SessionRuntime::publishIndependently, cause -> cause instanceof CoreException core ? Errors.io(core) : cause);
+    }
+
     /** Like {@link #awaitAttached()} without blocking; cancelling the future withdraws the wait. */
     public ZmuxFuture<Void> attached() {
         if (confirmation != null) return ZmuxFuture.of(confirmation.whenCompleteAsync((v, e) -> {}, session.driver::publishCompletion), null);
@@ -300,8 +370,8 @@ public final class ZmuxPipe {
     }
 
     /**
-     * Plans a graceful drain when other attachments cover both directions. Its data moves to
-     * those attachments and {@link #closed()} completes when removal finishes. Repeated calls,
+     * Plans a graceful drain when the attachment is held or other attachments cover both directions.
+     * Outstanding data can be reinjected on serving attachments and {@link #closed()} completes when removal finishes. Repeated calls,
      * coverage blocks and calls after session termination leave the attachment as it is.
      */
     public void close() {

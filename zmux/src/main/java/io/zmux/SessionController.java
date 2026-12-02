@@ -96,15 +96,37 @@ public final class SessionController implements AutoCloseable {
         }
     }
 
-    /** Fixed registrations, execution limits and cache for one isolation domain. */
+    /** The automatic upgrade ratio when none is set. */
+    public static final double DEFAULT_UPGRADE_RATIO = 1.25;
+
+    /**
+     * Fixed registrations, execution limits and cache for one isolation domain. A null cache or clock domain and
+     * zero upgrade ratio select the defaults; start from {@link #of} and change fields with the withers.
+     */
     public record Options(String domain, List<Candidate> candidates, Choice choice, Limits limits,
                           CarrierCache cache, ClockDomain clockDomain, Map<String, Long> dialAfter, double upgradeRatio) {
-        public Options(String domain, List<Candidate> candidates, Choice choice, Limits limits,
-                       CarrierCache cache, ClockDomain clockDomain, Map<String, Long> dialAfter) {
-            this(domain, candidates, choice, limits, cache, clockDomain, dialAfter, 1.25);
+
+        /** Static choice, default limits, a private cache, the system clock, no DialAfter and the default ratio. */
+        public static Options of(String domain, List<Candidate> candidates) {
+            return new Options(domain, candidates, Choice.STATIC, Limits.DEFAULT, null, null, Map.of(), DEFAULT_UPGRADE_RATIO);
+        }
+
+        public Options withChoice(Choice choice) { return new Options(domain, candidates, choice, limits, cache, clockDomain, dialAfter, upgradeRatio); }
+        public Options withLimits(Limits limits) { return new Options(domain, candidates, choice, limits, cache, clockDomain, dialAfter, upgradeRatio); }
+        public Options withCache(CarrierCache cache) { return new Options(domain, candidates, choice, limits, cache, clockDomain, dialAfter, upgradeRatio); }
+        public Options withClockDomain(ClockDomain clockDomain) {
+            return new Options(domain, candidates, choice, limits, cache, clockDomain, dialAfter, upgradeRatio);
+        }
+        public Options withDialAfter(Map<String, Long> dialAfter) {
+            return new Options(domain, candidates, choice, limits, cache, clockDomain, dialAfter, upgradeRatio);
+        }
+        /** The automatic upgrade ratio, above 1; zero selects {@link #DEFAULT_UPGRADE_RATIO}. */
+        public Options withUpgradeRatio(double upgradeRatio) {
+            return new Options(domain, candidates, choice, limits, cache, clockDomain, dialAfter, upgradeRatio);
         }
 
         public Options {
+            if (upgradeRatio == 0) upgradeRatio = DEFAULT_UPGRADE_RATIO;
             if (!Double.isFinite(upgradeRatio) || upgradeRatio <= 1) throw new IllegalArgumentException("invalid upgrade ratio");
             if (Objects.requireNonNull(domain).isEmpty()) throw new IllegalArgumentException("empty controller domain");
             candidates = List.copyOf(candidates);
@@ -125,6 +147,7 @@ public final class SessionController implements AutoCloseable {
     private final Runnable removeCacheListener;
     private final LinkedHashMap<String, Candidate> candidates = new LinkedHashMap<>();
     private final Map<String, Integer> order = new HashMap<>();
+    private final java.util.EnumMap<AffinityCause, Long> switches = new java.util.EnumMap<>(AffinityCause.class);
     private final Object budget = new Object();
     private final LinkedHashMap<Owner, Demand> pending = new LinkedHashMap<>();
     private int openers;
@@ -399,6 +422,11 @@ public final class SessionController implements AutoCloseable {
 
     void validate(SessionTarget target) {
         if (closing.get()) throw new IllegalStateException("controller closed");
+        for (var intent : target.replace()) for (var avoidance : intent.avoid()) {
+            if (!candidates.containsKey(avoidance.candidate())) {
+                throw new IllegalArgumentException("unknown avoided candidate " + avoidance.candidate());
+            }
+        }
         var groups = new java.util.HashSet<String>();
         var quotas = new java.util.HashSet<String>();
         for (var group : target.groups()) {
@@ -420,13 +448,34 @@ public final class SessionController implements AutoCloseable {
     List<Candidate> upgrades(Candidate current, SessionTarget.Quota quota, CapacitySnapshot capacity) {
         if (options.choice() != Choice.D160) return List.of();
         long now = clock().now();
-        double floor = cache.scoreAt(key(current), now).reliability() * options.upgradeRatio();
         return ranked(quota.candidates(), false, now).stream().filter(candidate -> {
             if (candidate == current || candidate.standby() || candidate.tier() > current.tier()
                     || !includes(capacity.topology().getOrDefault(candidate.id(), Directions.BOTH), candidate.member().directions())) return false;
-            var score = cache.scoreAt(key(candidate), now);
-            return score.attempts() >= 3 && retryDelay(candidate) == 0 && score.reliability() >= floor;
+            return retryDelay(candidate) == 0 && upgradeGate(candidate, current, now);
         }).toList();
+    }
+
+    /**
+     * The automatic upgrade gate: at least three settled handshakes and a reliability of at least the current
+     * candidate's times the upgrade ratio. Under {@link Choice#STATIC} every candidate passes.
+     */
+    boolean upgradeGate(Candidate candidate, Candidate current, long now) {
+        if (options.choice() != Choice.D160) return true;
+        var score = cache.scoreAt(key(candidate), now);
+        return score.attempts() >= 3 && score.reliability() >= cache.scoreAt(key(current), now).reliability() * options.upgradeRatio();
+    }
+
+    /**
+     * Process-local count of quota anchor switches across the domain's bindings: failover, return and removed.
+     * Initial and adopted anchors publish their event without counting.
+     */
+    public Map<AffinityCause, Long> affinitySwitches() {
+        synchronized (switches) { return Map.copyOf(switches); }
+    }
+
+    void countSwitch(AffinityCause cause) {
+        if (cause == AffinityCause.INITIAL || cause == AffinityCause.ADOPTED) return;
+        synchronized (switches) { switches.merge(cause, 1L, Long::sum); }
     }
 
     static CarrierCache.Key key(Candidate candidate) {
@@ -437,6 +486,10 @@ public final class SessionController implements AutoCloseable {
 
     Candidate candidate(String id) { return candidates.get(id); }
 
+    int registration(String id) { return order.get(id); }
+
+    Choice choice() { return options.choice(); }
+
     static boolean includes(Directions actual, Directions needed) {
         return (!needed.sends() || actual.sends()) && (!needed.receives() || actual.receives());
     }
@@ -446,6 +499,11 @@ public final class SessionController implements AutoCloseable {
     }
 
     List<Candidate> ranked(java.util.Collection<String> ids, boolean recovery, long now) {
+        return ranked(ids, recovery, now, java.util.Set.of());
+    }
+
+    /** {@code anchors} rank before score comparison within one stage and tier. */
+    List<Candidate> ranked(java.util.Collection<String> ids, boolean recovery, long now, java.util.Set<String> anchors) {
         record Rank(Candidate candidate, int stage, long waitNanos, double scoreBucket) {}
         return ids.stream().map(candidates::get).filter(Objects::nonNull).map(candidate -> {
             var sample = cache.scoreAt(key(candidate), now);
@@ -457,6 +515,7 @@ public final class SessionController implements AutoCloseable {
         }).sorted(java.util.Comparator.comparingInt(Rank::stage)
                 .thenComparingLong(rank -> rank.candidate().tier())
                 .thenComparingLong(Rank::waitNanos)
+                .thenComparing(rank -> !anchors.contains(rank.candidate().id()))
                 .thenComparing(Rank::scoreBucket, java.util.Comparator.reverseOrder())
                 .thenComparingInt(rank -> order.get(rank.candidate().id())))
                 .map(Rank::candidate).toList();
@@ -477,6 +536,8 @@ public final class SessionController implements AutoCloseable {
         return cache.admission(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff);
     }
 
+    void suppressStart(Candidate c, CarrierCache.Suppression reason) { suppress(c, reason); }
+
     private void suppress(Candidate c, CarrierCache.Suppression reason) {
         cache.suppress(c.cacheKey(), c.kind(), c.variant(), reason);
     }
@@ -494,7 +555,12 @@ public final class SessionController implements AutoCloseable {
 
     void report(Candidate c, CarrierCache.Outcome outcome, long at, long duration) {
         cache.report(c.cacheKey(), c.kind(), c.variant(), outcome,
-                new CarrierCache.Observation(clock().wallTime(at), Duration.ofNanos(duration), Duration.ZERO, 0));
+                CarrierCache.Observation.NOW.withAt(clock().wallTime(at)).withDuration(Duration.ofNanos(duration)));
+    }
+
+    /** The owners with an entry in the domain queue: ready, blocked or still being published. */
+    int pendingOwners() {
+        synchronized (budget) { return pending.size(); }
     }
 
     /** Synchronous rejection of a new pending owner in a saturated domain. */
@@ -594,13 +660,15 @@ public final class SessionController implements AutoCloseable {
             }
         }
 
-        void blocked() {
-            synchronized (budget) {
-                if (pending.get(this) == null) return;
-                pending.remove(this);
-                pending.put(this, null);
-            }
-            signalAvailability();
+        /**
+         * Work blocked by its own capacity, authorization, retry or deadline gives up its place in the domain
+         * queue; it queues again at the tail when it is ready.
+         *
+         * @return false when the controller no longer accepts work
+         */
+        boolean blocked() {
+            withdraw();
+            return !closing.get();
         }
 
         void withdraw() {

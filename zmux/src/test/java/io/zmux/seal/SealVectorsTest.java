@@ -28,6 +28,7 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import org.junit.jupiter.api.Test;
 
 /** handshake, negative, hello, config, credential and derive, and the Establish list of receiver. */
@@ -76,9 +77,8 @@ class SealVectorsTest {
                 .collect(java.util.stream.Collectors.toSet()), "every kind of bound is exercised");
         for (var v : all) {
             int n = maxAppData(v);
-            java.util.OptionalInt bound = configured(v).maxAppData();
-            if (n < 0) assertTrue(bound.isEmpty(), "noMaxAppData()");
-            else assertEquals(n == 0 ? 256 : n, bound.getAsInt(), "the default or the value");
+            OptionalInt expected = n < 0 ? OptionalInt.empty() : OptionalInt.of(n == 0 ? 256 : n);
+            assertEquals(expected, configured(v).maxAppData(), () -> "maxAppData for fixture bound " + n);
         }
     }
 

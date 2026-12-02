@@ -4,6 +4,7 @@ import io.zmux.carrier.PipeIo;
 import io.zmux.internal.buffer.CarrierCharge;
 import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Event;
+import io.zmux.internal.core.PacketSend;
 import io.zmux.internal.core.Session;
 import io.zmux.internal.core.Session.DatagramAdmission;
 import io.zmux.internal.core.Session.DatagramMode;
@@ -250,6 +251,31 @@ public final class ZmuxSession implements AutoCloseable {
         return core.pipeFixed(id) == null ? null : heldOptions.computeIfAbsent(id, k -> new HeldOptions());
     }
 
+    /** Test seam (package-private): a scripted ACK interval of an outbound pipe, in the session's clock domain. */
+    void recordDelivery(PipeId pipe, long startNanos, long endNanos, long bytes) throws IOException {
+        run(op -> {
+            core.recordDelivery(pipe.value(), startNanos, endNanos, bytes);
+            return null;
+        });
+    }
+
+    private final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch> openerStartGate =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** Test seam (package-private): pauses the next controller-granted attempt after its token reservation, before its opener starts, until {@code gate} opens. */
+    void holdNextOpenerStart(java.util.concurrent.CountDownLatch gate) { openerStartGate.set(gate); }
+
+    /** The pause point of {@link #holdNextOpenerStart}; free when no gate is set. */
+    void awaitOpenerStartGate() {
+        var gate = openerStartGate.getAndSet(null);
+        if (gate == null) return;
+        boolean interrupted = false;
+        for (;;) {
+            try { gate.await(); break; } catch (InterruptedException e) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+    }
+
     ZmuxSession(SessionRuntime driver, Session core, String applicationProtocol, CarrierCredential credential) {
         this.driver = driver;
         driver.pipeEnded(heldOptions::remove); // on the loop, like heldOf: no entry is made after this
@@ -339,15 +365,21 @@ public final class ZmuxSession implements AutoCloseable {
     }
 
     /**
-     * Installs a newer policy. Advance both the revision and the authorization generation
-     * when publishing changed Join permissions, including changes to an existing authorizer.
+     * Installs a newer policy. Changes to the authorizer apply to subsequent Joins.
+     * A policy requesting revocation also advances the authorization generation and drains
+     * earlier peer-joined attachments.
      */
     public void setSessionPolicy(SessionPolicy policy) throws IOException {
         var ownerPolicy = Objects.requireNonNull(policy, "sessionPolicy").core();
-        run(op -> {
-            driver.setSessionPolicy(ownerPolicy, policy.authorizeJoin());
-            return null;
+        var rejection = (IllegalArgumentException) run(op -> {
+            try {
+                driver.setSessionPolicy(ownerPolicy, policy.authorizeJoin(), policy.revokeJoinAuthorization());
+                return null;
+            } catch (IllegalArgumentException invalid) {
+                return invalid;
+            }
         });
+        if (rejection != null) throw rejection;
     }
 
     /** The weakest record mode of the session's unretired pipes and pipe 0, which counts for life. */
@@ -415,7 +447,14 @@ public final class ZmuxSession implements AutoCloseable {
 
     // ---- streams ----
 
-    /** Opens a bidirectional stream, waiting for peer credit and a local backing reservation. Nothing is sent until the first write. */
+    /**
+     * Opens a bidirectional stream, waiting for peer credit and a local backing reservation. Nothing is sent until the
+     * first write.
+     *
+     * <p>The peer can accept this stream only after its first frame is sent: data, FIN, or an explicit flush
+     * ({@link ZmuxSendStream#flush()} sends the opening frame even with nothing written; {@link ZmuxSendStream#id()}
+     * pins it the same way without waiting). A stream that is opened but never written stays invisible to the peer.
+     */
     public ZmuxStream openStream() throws IOException {
         return open(true, Preamble.EMPTY, true, Long.MAX_VALUE);
     }
@@ -452,7 +491,10 @@ public final class ZmuxSession implements AutoCloseable {
     /** {@link #openPipeStream(byte[], List)} without OPEN_INFO or application TLVs. */
     public io.zmux.carrier.PipeIo openPipeStream() throws IOException { return openPipeStream(null, List.of()); }
 
-    /** Opens a bidirectional stream without waiting; fails with {@link StreamLimitException} without credit. */
+    /**
+     * Opens a bidirectional stream without waiting; fails with {@link StreamLimitException} without credit and
+     * with {@link MemoryBudgetException} when the memory budget cannot fund it now.
+     */
     public ZmuxStream tryOpenStream(Preamble preamble) throws IOException {
         return open(true, preamble, false, Long.MAX_VALUE);
     }
@@ -462,7 +504,10 @@ public final class ZmuxSession implements AutoCloseable {
         return tryOpenStream(Preamble.EMPTY);
     }
 
-    /** Opens a unidirectional (send-only) stream without waiting; fails with {@link StreamLimitException} without credit. */
+    /**
+     * Opens a unidirectional (send-only) stream without waiting; fails with {@link StreamLimitException} without
+     * credit and with {@link MemoryBudgetException} when the memory budget cannot fund it now.
+     */
     public ZmuxSendStream tryOpenSendStream(Preamble preamble) throws IOException {
         return open(false, preamble, false, Long.MAX_VALUE);
     }
@@ -505,7 +550,9 @@ public final class ZmuxSession implements AutoCloseable {
             try {
                 s = core.streams().openStream(bidi);
             } catch (CoreException e) {
-                if (!wait || e.reason() != CoreException.Reason.STREAM_LIMIT) throw e;
+                // A transient memory shortage waits like missing credit: the budget's next release wakes it.
+                if (!wait || (e.reason() != CoreException.Reason.STREAM_LIMIT
+                        && e.reason() != CoreException.Reason.MEMORY_BUDGET)) throw e;
                 if (!waited[0]) {
                     waited[0] = true;
                     core.stats().streamCreditWait();
@@ -621,12 +668,89 @@ public final class ZmuxSession implements AutoCloseable {
         }
     }
 
-    ZmuxFuture<DatagramAdmission> submitPacketAsync(Stream stream, long context, ByteBuffer payload,
-                                                   DatagramSendOptions options, DatagramMode mode) {
-        var submission = new PacketSubmission(stream, context, payload, options, mode, false);
-        return submitDatagramAsync(submission::attempt, submission.permit, admission -> {
-            if (admission == DatagramAdmission.QUEUED) payload.position(payload.limit());
+    /**
+     * Sends one packet of a packet stream through the stream's core queue. The payload is copied at once and
+     * not consumed. The future resolves to
+     * {@link DatagramAdmission#QUEUED} for a datagram, or to the capsule's entry: with awaitCommit
+     * once the entry was committed (or fails with why it was removed), else at once, committed or
+     * queued. Cancelling withdraws a capsule not committed yet: it is then never sent.
+     */
+    ZmuxFuture<Object> sendPacket(Stream stream, int maxPacket, long context, ByteBuffer payload,
+                                  DatagramSendOptions options, DatagramMode mode, boolean evictable, boolean awaitCommit) {
+        java.util.Objects.requireNonNull(options);
+        var entry = PacketSend.Entry.packet(context, payload, evictable);
+        var permit = mode == DatagramMode.CAPSULE_ONLY ? null : reserveDatagram(entry.length(), false);
+        return queuePacket(stream, entry, new PacketStep(stream, maxPacket, entry, options, mode, awaitCommit, permit), permit);
+    }
+
+    /** Finishes the sending part of a packet stream once every packet queued before was committed. */
+    ZmuxFuture<Object> finishPackets(Stream stream) {
+        var marker = PacketSend.Entry.finish();
+        return queuePacket(stream, marker, new PacketStep(stream, 0, marker, DatagramSendOptions.INHERIT,
+                DatagramMode.CAPSULE_ONLY, true, null), null);
+    }
+
+    private ZmuxFuture<Object> queuePacket(Stream stream, PacketSend.Entry entry, PacketStep step, Permit permit) {
+        Operation<Object> operation = new Operation<>(driver, step::attempt, op -> {
+            entry.waiter(null);
+            if (entry.withdrawn()) core.withdrawPacket(stream, entry);
+        }, null, Long.MAX_VALUE);
+        // Withdrawing decides first: a capsule the owner committed cannot be cancelled any more.
+        ZmuxFuture<Object> f = new ZmuxFuture<>(() -> {
+            if (!entry.withdraw()) return false;
+            operation.cancel();
+            return true;
         });
+        Runnable publish = () -> {
+            if (permit != null) permit.close();
+            if (operation.isCancelled()) return;
+            Object reply = operation.outcome();
+            try {
+                if (reply instanceof Throwable) throw Errors.outcome(reply, 0);
+                f.publishOrDiscard(reply);
+            } catch (IOException | RuntimeException failure) {
+                f.publishFailure(failure);
+            }
+        };
+        if (!operation.onDone(publish)) publish.run();
+        operation.submit();
+        return f;
+    }
+
+    /** The owner's attempts of one packet-stream packet or finish marker. */
+    private final class PacketStep {
+        final Stream stream;
+        final int maxPacket;
+        final PacketSend.Entry entry;
+        final DatagramSendOptions options;
+        final DatagramMode mode;
+        final boolean awaitCommit;
+        final Permit permit;
+        final long at = driver.now();
+        boolean admitted;
+
+        PacketStep(Stream stream, int maxPacket, PacketSend.Entry entry, DatagramSendOptions options, DatagramMode mode,
+                   boolean awaitCommit, Permit permit) {
+            this.stream = stream; this.maxPacket = maxPacket; this.entry = entry; this.options = options;
+            this.mode = mode; this.awaitCommit = awaitCommit; this.permit = permit;
+        }
+
+        Object attempt(Operation<?> op) throws CoreException {
+            if (!admitted) {
+                if (entry.finishMarker()) core.finishPackets(stream, entry);
+                else {
+                    var admission = core.admitPacket(stream, entry, maxPacket, core.resolveDatagram(stream, options, at),
+                            at, mode, refused(permit));
+                    consumeDatagramPermit(permit, admission);
+                    if (admission == DatagramAdmission.QUEUED) { admitted = true; return admission; }
+                }
+                admitted = true;
+            }
+            if (entry.removed()) throw entry.error();
+            if (entry.committed() || !awaitCommit || entry.withdrawn()) return entry;
+            entry.waiter(op);
+            return Operation.PENDING;
+        }
     }
 
     private final class PacketSubmission {
@@ -754,29 +878,6 @@ public final class ZmuxSession implements AutoCloseable {
         run(op -> { core.datagramIndependence(snapshot); return null; });
     }
 
-    /**
-     * Publishes final outcomes attributed by a provider to original datagrams on this path.
-     * Returns false if the sample is invalid or inapplicable.
-     *
-     * @throws DatagramLossSourceExpiredException if the engine replaced this path and the
-     * provider is still reporting the expired source generation
-     */
-    public boolean reportDatagramLoss(PipeId pipe, DatagramPathFeedback.Channel channel, DatagramLossSample sample)
-            throws IOException {
-        java.util.Objects.requireNonNull(pipe);
-        java.util.Objects.requireNonNull(channel);
-        java.util.Objects.requireNonNull(sample);
-        var outcome = (Session.DatagramLossReport) run(op -> core.reportDatagramLoss(
-                pipe.value(), channel == DatagramPathFeedback.Channel.NATIVE,
-                io.zmux.internal.core.Time.fromNanoTime(sample.observedAt()), sample.sourceGeneration(),
-                sample.finalized(), sample.lost()));
-        return switch (outcome) {
-            case ACCEPTED -> true;
-            case IGNORED -> false;
-            case SOURCE_EXPIRED -> throw new DatagramLossSourceExpiredException(sample.sourceGeneration());
-        };
-    }
-
     /** Waits until deadline (System.nanoTime; Long.MAX_VALUE: none) for the next session datagram. */
     byte[] receiveSessionDatagram(long deadline) throws IOException {
         return (byte[]) call(op -> {
@@ -807,8 +908,7 @@ public final class ZmuxSession implements AutoCloseable {
      * Needs multipath ({@link NotNegotiatedException} otherwise).
      */
     public ZmuxPipe addPipe(InetSocketAddress address, PipeOptions o) throws IOException {
-        driver.checkBlocking();
-        long deadline = joinDeadline();
+        long deadline = prepareJoin(o);
         SocketChannel ch = Zmux.dial(address, remaining(deadline));
         Zmux.present(ch, credential, address);
         return joinCarrier(driver.addPipe(ch, o.join()), o, deadline, null);
@@ -820,8 +920,7 @@ public final class ZmuxSession implements AutoCloseable {
      * presents the session configuration's {@link ZmuxConfig#carrierCredential()}.
      */
     public ZmuxPipe addTlsPipe(InetSocketAddress address, TlsOptions tls, PipeOptions o) throws IOException {
-        driver.checkBlocking();
-        long deadline = joinDeadline();
+        long deadline = prepareJoin(o);
         SocketChannel ch = Zmux.dial(address, remaining(deadline));
         String alpn = applicationProtocol.isEmpty() ? ZmuxConfig.DEFAULT_ALPN : applicationProtocol;
         SSLEngine engine;
@@ -840,14 +939,25 @@ public final class ZmuxSession implements AutoCloseable {
      * on every failure, the caller never does.
      */
     public ZmuxPipe addPipe(PipeIo io, PipeOptions o) throws IOException {
-        long deadline = joinDeadline();
+        long deadline;
         try {
-            driver.checkBlocking();
-        } catch (RuntimeException e) {
+            deadline = prepareJoin(o);
+        } catch (IOException | RuntimeException e) {
             Bootstrap.discard(io, e);
             throw e;
         }
         return joinCarrier(driver.addPipe(io, o.join()), o, deadline, null);
+    }
+
+    /** Checks a held Join before opening its carrier or writing its credential. */
+    private long prepareJoin(PipeOptions options) throws IOException {
+        driver.checkBlocking();
+        long deadline = joinDeadline();
+        if (options.hold()) call(op -> {
+            core.requirePipeHold();
+            return null;
+        }, null, deadline);
+        return deadline;
     }
 
     ZmuxPipe joinCarrier(SessionRuntime.JoinAttempt attempt, PipeOptions options, long deadline, ZmuxFuture.WorkerStop stop) throws IOException {
@@ -969,7 +1079,7 @@ public final class ZmuxSession implements AutoCloseable {
         }
         if (!Boolean.TRUE.equals(r)) throw new PipeGoneException(PipeId.of(id));
         return f instanceof SessionRuntime.JoinAttempt attempt
-                ? new ZmuxPipe(this, id, attempt.confirmation()) : new ZmuxPipe(this, id);
+                ? new ZmuxPipe(this, id, attempt.confirmation(), attempt.firstRtt()) : new ZmuxPipe(this, id);
     }
 
     /**
@@ -1016,6 +1126,12 @@ public final class ZmuxSession implements AutoCloseable {
         } catch (CoreException ignored) {
             // Already gone.
         }
+    }
+
+    /** The current handle for an attachment, including bootstrap pipe 0. Null if absent. */
+    public ZmuxPipe pipe(long id) {
+        var receipt = driver.firstRtt(id);
+        return receipt == null ? null : new ZmuxPipe(this, id, driver.confirmation(id), receipt);
     }
 
     /** The attachments as of the loop's last round; no I/O. Works on every session. */
@@ -1560,6 +1676,23 @@ public final class ZmuxSession implements AutoCloseable {
         } catch (SessionClosedException e) {
             return true;
         }
+    }
+
+    /**
+     * Returns the encoded limits of an established plain QMux peer, for storage with
+     * that carrier's resumption context. An empty result means no plain QMux limits
+     * are available.
+     */
+    public Optional<byte[]> rememberedPlainParameters() throws IOException {
+        return Optional.ofNullable((byte[]) run(op -> {
+            var peer = core.peerParams();
+            return peer == null || peer.isZmux() ? null : peer.rememberedForEarlyData().toBytes();
+        }));
+    }
+
+    /** Waits for the current peer's parameters, for example after {@link Zmux#openEarly}. */
+    public void awaitEstablished(Duration timeout) throws IOException {
+        awaitEstablished(deadline(timeout));
     }
 
     /**

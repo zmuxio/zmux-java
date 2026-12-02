@@ -169,7 +169,7 @@ class AsyncApiTest {
         try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
             var admissionStopped = new CountDownLatch(1);
             var proceed = new CountDownLatch(1);
-            var outcome = new CompletableFuture<Object>();
+            CompletableFuture<Object> outcome = new CompletableFuture<>();
             ByteBuffer buffer = ByteBuffer.allocate(1);
             Thread caller = Thread.ofVirtual().start(() -> {
                 try {

@@ -16,11 +16,11 @@ import java.util.OptionalLong;
 /** Projects the protocol's direction state and records evidence of the current healthy interval. */
 final class HealthProjection {
     private static final long OBSERVE_FOR = 10 * Time.SECOND;
-    private final long settleFor;
+    private final java.util.function.LongSupplier settleFor;
     private final java.util.function.Consumer<Pipe> refresh;
     private final TimerHeap timers = new TimerHeap();
 
-    HealthProjection(long settleFor, java.util.function.Consumer<Pipe> refresh) {
+    HealthProjection(java.util.function.LongSupplier settleFor, java.util.function.Consumer<Pipe> refresh) {
         this.settleFor = settleFor;
         this.refresh = refresh;
     }
@@ -190,7 +190,7 @@ final class HealthProjection {
         } else {
             usable = !out || outboundUsable;
             boolean service = usable || (a.ret.penalized() && !a.prob.probOn());
-            settled = service && evidence.proven() && now >= evidence.settledAt(settleFor);
+            settled = service && evidence.proven() && now >= evidence.settledAt(settleFor.getAsLong());
             state = evidence.proven() && service ? State.USABLE : State.UNKNOWN;
             reason = out && a.prob.probOn() ? Reason.PROBATION
                     : evidence.proven() ? Reason.PROGRESS
@@ -228,9 +228,9 @@ final class HealthProjection {
         if (s.send().reason() == Reason.OBSERVE_JOIN || s.receive().reason() == Reason.OBSERVE_JOIN)
             deadline = Time.add(s.joinedAt().orElse(Time.NEVER), OBSERVE_FOR);
         if (slot.send.proven() && s.send().state() == State.USABLE && !s.send().settled())
-            deadline = Math.min(deadline, slot.send.settledAt(settleFor));
+            deadline = Math.min(deadline, slot.send.settledAt(settleFor.getAsLong()));
         if (slot.receive.proven() && s.receive().canCarry() && !s.receive().settled())
-            deadline = Math.min(deadline, slot.receive.settledAt(settleFor));
+            deadline = Math.min(deadline, slot.receive.settledAt(settleFor.getAsLong()));
         return deadline;
     }
 }

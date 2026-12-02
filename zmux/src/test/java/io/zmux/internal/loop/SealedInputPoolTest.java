@@ -6,10 +6,13 @@ import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.core.Action;
 import io.zmux.internal.join.Mode;
 import io.zmux.internal.join.Opener;
+import io.zmux.internal.join.RecordProtection;
 import io.zmux.internal.join.Result;
 import io.zmux.internal.join.Sealer;
 import io.zmux.internal.join.Suite;
+import io.zmux.seal.SecureCarrierException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -121,6 +124,91 @@ class SealedInputPoolTest {
             assertEquals(1, in.records);
             assertEquals(wire.capacity(), host.copiedInputBytes());
             assertEquals(2, host.pool.allocations());
+            assertEquals(0, host.pool.outstanding());
+        } finally {
+            encrypted.unref();
+        }
+    }
+
+    @Test void anEstablishRecordPrecedesTheFirstSealedMessage() throws Exception {
+        Host host = new Host();
+        var setup = new CarrierSetup();
+        var lower = setup.own(() -> new CarrierActionsTest.Carrier(host, Action.DIR_BIDI, null, 0));
+        Suite suite = Suite.AES;
+        byte[] key = new byte[suite.keyLen()];
+        var opener = Opener.create(suite, key, 0);
+        var receiver = new SealedTransport(lower, new RecordProtection() {
+            @Override public byte[] firstBytes() { return new byte[] {42}; }
+            @Override public int seal(ByteBuffer plain, ByteBuffer out) { throw new AssertionError(); }
+            @Override public int open(ByteBuffer ciphertext, ByteBuffer out) throws SecureCarrierException {
+                return opener.open(ciphertext, out);
+            }
+        }, null);
+        var received = new ArrayList<Byte>();
+        receiver.start(new Inbound() {
+            @Override public boolean session() { return true; }
+            @Override public int bytes(Transport t, ReadBuf buf, ByteBuffer data, int from, int end) {
+                return fail("expected a whole message");
+            }
+            @Override public void message(Transport t, ReadBuf buf, ByteBuffer data, int from, int end) {
+                assertEquals(1, end - from);
+                received.add(data.get(from));
+            }
+            @Override public void ended(Transport t, boolean graceful, boolean partial) { fail("unexpected end"); }
+        });
+        assertEquals(List.of((byte) 42), received);
+
+        // Establish carries the first record, a record body each to the session. The following record is its own AEAD message.
+        int ciphertextLength = 1 + Suite.TAG_LEN;
+        ByteBuffer wire = ByteBuffer.allocate(2 + ciphertextLength).putShort((short) ciphertextLength);
+        Sealer.create(suite, key, 0).seal(ByteBuffer.wrap(new byte[] {43}), wire);
+        wire.flip();
+        var owner = new ReadBuf(wire, null);
+        try {
+            assertEquals(wire.limit(), receiver.bytes(lower, owner, wire, 0, wire.limit()));
+            assertEquals(List.of((byte) 42, (byte) 43), received);
+            assertEquals(0, host.pool.outstanding());
+        } finally {
+            owner.unref();
+        }
+    }
+
+    @Test void pausedClassificationReceivesTheSameAuthenticatedRecordOnResume() throws Exception {
+        Host host = new Host();
+        var setup = new CarrierSetup();
+        var lower = setup.own(() -> new CarrierActionsTest.Carrier(host, Action.DIR_BIDI, null, 0));
+        Suite suite = Suite.AES;
+        byte[] key = new byte[suite.keyLen()];
+        var receiver = receiver(lower, suite, key);
+        var seen = new ArrayList<Byte>();
+        receiver.start(new Inbound() {
+            @Override public int bytes(Transport t, ReadBuf buf, ByteBuffer data, int from, int end) {
+                assertEquals(1, data.get(from));
+                seen.add(data.get(from + 1));
+                if (seen.size() == 1) {
+                    t.pauseInput();
+                    return 0;
+                }
+                return end - from;
+            }
+            @Override public void ended(Transport t, boolean graceful, boolean partial) { fail("unexpected end"); }
+        });
+        int record = 2 + 1 + Suite.TAG_LEN;
+        ByteBuffer wire = ByteBuffer.allocate(2 * record);
+        Sealer sender = Sealer.create(suite, key, 0);
+        for (byte value : new byte[] {42, 43}) {
+            wire.putShort((short) (1 + Suite.TAG_LEN));
+            sender.seal(ByteBuffer.wrap(new byte[] {value}), wire);
+        }
+        wire.flip();
+        var encrypted = new ReadBuf(wire, null);
+        try {
+            assertEquals(record, receiver.bytes(lower, encrypted, wire, 0, wire.limit()));
+            assertEquals(List.of((byte) 42), seen);
+            receiver.resumeInput();
+            assertEquals(List.of((byte) 42, (byte) 42), seen);
+            assertEquals(record, receiver.bytes(lower, encrypted, wire, record, wire.limit()));
+            assertEquals(List.of((byte) 42, (byte) 42, (byte) 43), seen);
             assertEquals(0, host.pool.outstanding());
         } finally {
             encrypted.unref();

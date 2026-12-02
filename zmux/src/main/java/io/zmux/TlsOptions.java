@@ -21,8 +21,8 @@ public record TlsOptions(SSLContext context, String serverName, boolean secure) 
     /**
      * These options declaring the Bound contract: the host states that the TLS
      * connection ends at the peer, with no proxy that terminates it. Only for a connection dialled or accepted
-     * directly. The handshake's version is judged afterwards: TLS 1.3, or TLS 1.2, whose export needs the
-     * extended master secret.
+     * directly. A completed TLS 1.3 handshake qualifies. The engine API cannot establish whether
+     * TLS 1.2 used a full handshake.
      */
     public TlsOptions withSecure() { return new TlsOptions(context, serverName, true); }
 

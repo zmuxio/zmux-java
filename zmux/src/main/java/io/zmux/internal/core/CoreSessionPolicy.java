@@ -4,8 +4,9 @@ import io.zmux.CapacityLimits;
 import java.util.Objects;
 
 /** The immutable facts the protocol owner needs to commit session policy. */
-public record CoreSessionPolicy(long revision, long authGeneration, CapacityLimits limits,
-                                java.util.Map<String, io.zmux.Directions> topology) {
+public record CoreSessionPolicy(long revision, CapacityLimits limits,
+                                java.util.Map<String, io.zmux.Directions> topology, long stabilityHold) {
+    public static final long DEFAULT_STABILITY_HOLD = 5 * Time.SECOND;
     public static final CoreSessionPolicy DEFAULT = new CoreSessionPolicy(CapacityLimits.defaults());
 
     public CoreSessionPolicy {
@@ -13,11 +14,16 @@ public record CoreSessionPolicy(long revision, long authGeneration, CapacityLimi
         topology = java.util.Map.copyOf(topology);
     }
 
-    public CoreSessionPolicy(long revision, long authGeneration, CapacityLimits limits) {
-        this(revision, authGeneration, limits, java.util.Map.of());
+    public CoreSessionPolicy(long revision, CapacityLimits limits,
+                             java.util.Map<String, io.zmux.Directions> topology) {
+        this(revision, limits, topology, DEFAULT_STABILITY_HOLD);
     }
 
-    public CoreSessionPolicy(CapacityLimits limits) { this(0, 0, limits, java.util.Map.of()); }
+    public CoreSessionPolicy(long revision, CapacityLimits limits) {
+        this(revision, limits, java.util.Map.of());
+    }
+
+    public CoreSessionPolicy(CapacityLimits limits) { this(0, limits, java.util.Map.of()); }
 
     public boolean allows(String candidate, int mask) {
         var allowed = topology.get(candidate);

@@ -18,13 +18,21 @@ import static io.zmux.SessionTestSupport.awaitCapacity;
 
 @Timeout(60)
 class SessionControllerTest {
+    /** Every failed recovery start advances the cadence, whatever its attribution; confirmation, cancellation and an end of need do not. */
+    @Test void everyFailureOfARecoveryStartAdvancesTheCadence() {
+        var failures = java.util.EnumSet.of(Attempt.Disposition.DIAL_FAILED, Attempt.Disposition.HOOK_FAILED,
+                Attempt.Disposition.DEADLINE, Attempt.Disposition.JOIN_REFUSED, Attempt.Disposition.CONFIRMATION_FAILED);
+        for (var disposition : Attempt.Disposition.values()) {
+            assertEquals(failures.contains(disposition), SessionControl.recoveryFailed(disposition), disposition.name());
+        }
+    }
+
     @Test void qualityDecisionRequiresTheObservedGeneration() throws Exception {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = domain(clock);
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).build());
-             var controller = new SessionController(new SessionController.Options("quality-input", List.of(),
-                     SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, null, domain, Map.of()));
+             var controller = new SessionController(SessionController.Options.of("quality-input", List.of()).withClockDomain(domain));
              var control = controller.manage(fixture.client, SessionTarget.empty())) {
             var cap = fixture.client.capacity();
             var member = cap.members().getFirst();
@@ -42,10 +50,8 @@ class SessionControllerTest {
 
     @Test void releaseAndTakeoverCompareTheExactHandle() throws Exception {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 4));
-             var first = new SessionController(new SessionController.Options("handoff-a", List.of(), SessionController.Choice.STATIC,
-                     SessionController.Limits.DEFAULT, null, null, Map.of()));
-             var second = new SessionController(new SessionController.Options("handoff-b", List.of(), SessionController.Choice.STATIC,
-                     SessionController.Limits.DEFAULT, null, null, Map.of()))) {
+             var first = new SessionController(SessionController.Options.of("handoff-a", List.of()));
+             var second = new SessionController(SessionController.Options.of("handoff-b", List.of()))) {
             var target = SessionTarget.empty();
             var original = first.manage(fixture.client, target);
             assertThrows(IllegalArgumentException.class, () -> first.takeOver(original, target));
@@ -66,17 +72,14 @@ class SessionControllerTest {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = domain(clock);
         var defaults = CarrierCache.Config.DEFAULT;
-        var cache = new CarrierCache(new CarrierCache.Config(defaults.halfLife(), defaults.dropWindow(),
-                defaults.performanceWindow(), Duration.ofMillis(10), defaults.backoff(), defaults.maxImportBytes(),
-                defaults.maxImportEntries()), domain);
+        var cache = new CarrierCache(defaults.withHealthReset(Duration.ofMillis(10)), domain);
         String key = "stable";
         var kind = CarrierKind.STREAMING;
         var candidate = new SessionController.Candidate(key, key, kind, "", 0, false, false, List.of(DUPLEX),
                 (setup, request) -> { throw new AssertionError("unexpected opener"); });
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).noMaxIdleTimeout().build());
-             var controller = new SessionController(new SessionController.Options("health-reset", List.of(candidate),
-                     SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, cache, domain, Map.of()))) {
+             var controller = new SessionController(SessionController.Options.of("health-reset", List.of(candidate)).withCache(cache).withClockDomain(domain))) {
             var feedback = new MemberFeedback(controller, fixture.client);
             var id = new MemberId(17);
             cache.report(key, kind, "", CarrierCache.Outcome.FAILED);
@@ -119,10 +122,8 @@ class SessionControllerTest {
                         0, false, false, List.of(DUPLEX), unused);
                 var other = new SessionController.Candidate("other", "other", CarrierKind.STREAMING, "original",
                         0, false, false, List.of(DUPLEX), unused);
-                try (var first = new SessionController(new SessionController.Options(UUID.randomUUID().toString(),
-                            List.of(primary), SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(1), null, null, java.util.Map.of()));
-                     var second = new SessionController(new SessionController.Options(UUID.randomUUID().toString(),
-                            List.of(primary, other), SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(1), null, null, java.util.Map.of()))) {
+                try (var first = new SessionController(SessionController.Options.of(UUID.randomUUID().toString(), List.of(primary)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)));
+                     var second = new SessionController(SessionController.Options.of(UUID.randomUUID().toString(), List.of(primary, other)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)))) {
                     var target = SessionTarget.empty();
                     try (var control = first.manage(session, target)) {
                         assertThrows(IllegalStateException.class, () -> second.manage(session, target, primary.id()));
@@ -175,8 +176,7 @@ class SessionControllerTest {
                             listener.adapter().handle(pair[1], JoinHint.inBand(null));
                             return new CarrierOpener.Opened(List.of(pair[0]));
                         });
-                var options = new SessionController.Options(UUID.randomUUID().toString(), List.of(first, backup),
-                        SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(2).withAttemptTimeout(Duration.ofSeconds(45)), null, null, java.util.Map.of());
+                var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(first, backup)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(2).withAttemptTimeout(Duration.ofSeconds(45)));
                 var controller = new SessionController(options);
                 try {
                     try (var session = controller.open(config, SessionTarget.empty()).session();
@@ -200,7 +200,7 @@ class SessionControllerTest {
 
     @Test void aNewTargetDiscardsLateCarriersAndPreservesTheOnlyReceiveDirection() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(3)))
+            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)))
                     .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofMinutes(2)).build();
             try (var fixture = new SessionTestSupport.Fixture(config)) {
                 var session = fixture.client;
@@ -248,17 +248,15 @@ class SessionControllerTest {
                             returnRecovery.join();
                             return new CarrierOpener.Opened(List.of(recoveryDiscarded.carrier()));
                         });
-                var options = new SessionController.Options(UUID.randomUUID().toString(), List.of(old, replacement),
-                        SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofMinutes(1)), null, null, java.util.Map.of());
-                var desired = new SessionTarget(1, target(1, 1).groups(), List.of(new SessionTarget.Replacement("replace",
-                        Set.of(original), 0)));
+                var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(old, replacement)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofMinutes(1)));
+                var desired = new SessionTarget(1, target(1, 1).groups(), List.of(new SessionTarget.Replacement("replace", Set.of(original), 0, List.of())));
                 var controller = new SessionController(options);
                 try (controller) {
                     try (var control = controller.manage(session, desired)) {
                         try {
                             entered.get(30, TimeUnit.SECONDS);
                             control.setTarget(new SessionTarget(2, List.of(new SessionTarget.Group("group",
-                                    List.of(new SessionTarget.Quota("quota", 1, Directions.RECEIVE, List.of("old"))), SessionTarget.Rotation.NONE)), List.of()));
+                                    List.of(SessionTarget.Quota.builder("quota").count(1).directions(Directions.RECEIVE).candidates(List.of("old")).build()), SessionTarget.Rotation.NONE)), List.of()));
                             cancelled.get(30, TimeUnit.SECONDS);
                         } finally {
                             returnCarrier.complete(null);
@@ -285,7 +283,7 @@ class SessionControllerTest {
 
     @Test void theOwnerDeadlineFinishesTheAttemptBeforeItsOpenerAndIoLifetime() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2)))
+            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2)))
                     .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noMaxIdleTimeout()
                     .liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build();
             try (var fixture = new SessionTestSupport.Fixture(config)) {
@@ -343,10 +341,9 @@ class SessionControllerTest {
                             registration.close();
                         }
                     });
-            var quota = new SessionTarget.Quota("recovery", 1, Directions.BOTH, List.of(first.id(), alternate.id()));
+            var quota = SessionTarget.Quota.builder("recovery").count(1).directions(Directions.BOTH).candidates(List.of(first.id(), alternate.id())).build();
             var target = new SessionTarget(1, List.of(new SessionTarget.Group("recovery", List.of(quota), SessionTarget.Rotation.NONE)), List.of());
-            var options = new SessionController.Options(UUID.randomUUID().toString(), List.of(first, alternate),
-                    SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, null, null, java.util.Map.of());
+            var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(first, alternate));
             fixture.client.pipes().getFirst().abort();
             awaitCapacity(fixture.client, capacity -> capacity.covered() == Directions.NONE);
             try (var controller = new SessionController(options); var control = controller.manage(fixture.client, target)) {
@@ -392,7 +389,7 @@ class SessionControllerTest {
                     entered.complete(request);
                     returned.join();
                     return new CarrierOpener.Opened(List.of(carrier.carrier()));
-                }, Directions.SEND);
+                }, Directions.SEND, Attempt.Cause.RECOVERY);
                 try {
                     assertEquals(Directions.SEND, entered.get(30, TimeUnit.SECONDS).need());
                     SessionTestSupport.add(fixture, member("backup", Directions.SEND));
@@ -410,8 +407,8 @@ class SessionControllerTest {
     @Test void aNewTopologyRevisionAdmitsRecoveryWithoutChargingTheExcludedCandidate() throws Exception {
         String key = "route";
         var cache = new CarrierCache();
-        var limits = new CapacityLimits(4);
-        var denied = new SessionPolicy(1, 0, null, limits, Map.of(key, Directions.NONE));
+        var limits = CapacityLimits.defaults().withSteadyAttachments(4);
+        var denied = SessionPolicy.defaults().withRevision(1).withLimits(limits).withTopology(Map.of(key, Directions.NONE));
         var entered = new CompletableFuture<CarrierOpener.Request>();
         var release = new CompletableFuture<Void>();
         var candidate = new SessionController.Candidate(key, key, CarrierKind.STREAMING, "", 0, false, false,
@@ -420,8 +417,7 @@ class SessionControllerTest {
                     release.join();
                     return new CarrierOpener.Opened(List.of(), new java.io.IOException("fixture stopped"));
                 });
-        var options = new SessionController.Options(UUID.randomUUID().toString(), List.of(candidate),
-                SessionController.Choice.D160, SessionController.Limits.DEFAULT.withMaximumOpeners(1), cache, null, java.util.Map.of());
+        var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withChoice(SessionController.Choice.D160).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)).withCache(cache);
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, limits.steadyAttachments())
                      .resumeTimeout(Duration.ofMinutes(2)).sessionPolicy(denied).build());
@@ -437,7 +433,7 @@ class SessionControllerTest {
                 assertEquals(0, score.attempts());
                 assertTrue(score.cooling().isEmpty());
 
-                fixture.client.setSessionPolicy(new SessionPolicy(2, 0, null, limits, Map.of(key, Directions.SEND)));
+                fixture.client.setSessionPolicy(denied.withRevision(2).withTopology(Map.of(key, Directions.SEND)));
                 var request = entered.get(30, TimeUnit.SECONDS);
                 assertEquals(CarrierOpener.Stage.JOIN, request.stage());
                 assertEquals(Directions.SEND, request.need());
@@ -455,16 +451,7 @@ class SessionControllerTest {
     }
 
     static ClockDomain domain(SpliceHooksTest.ManualClock clock, java.util.function.LongConsumer scheduled) {
-        return new ClockDomain(new ClockDomain.Source() {
-            @Override public long nanoTime() { return clock.now(); }
-            @Override public java.time.Instant wallTime() { return java.time.Instant.EPOCH.plusNanos(clock.now()); }
-            @Override public Runnable schedule(long delay, Runnable task) {
-                long at = clock.now() + delay;
-                var cancel = clock.schedule(at, task);
-                scheduled.accept(at);
-                return cancel;
-            }
-        });
+        return clock.domain(scheduled);
     }
 
     @Test void aRoundOfHookFailuresRetriesOnTheCadence() throws Exception {
@@ -478,12 +465,11 @@ class SessionControllerTest {
             paths.add(new SessionController.Candidate(key, key, CarrierKind.STREAMING, "", 0, false, false, layout,
                     (setup, request) -> { calls.add(key); throw new IllegalStateException("host callback"); }));
         }
-        var quota = new SessionTarget.Quota("both", 1, Directions.BOTH, List.of("p", "q"));
+        var quota = SessionTarget.Quota.builder("both").count(1).directions(Directions.BOTH).candidates(List.of("p", "q")).build();
         var group = new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE);
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).resumeTimeout(Duration.ofMinutes(2)).build());
-             var controller = new SessionController(new SessionController.Options("neutral-round", paths,
-                     SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, cache, domain, Map.of()))) {
+             var controller = new SessionController(SessionController.Options.of("neutral-round", paths).withCache(cache).withClockDomain(domain))) {
             fixture.client.pipes().getFirst().abort();
             awaitCapacity(fixture.client, c -> c.covered() == Directions.NONE);
             try (var control = controller.manage(fixture.client, new SessionTarget(1, List.of(group), List.of()))) {
@@ -524,14 +510,14 @@ class SessionControllerTest {
                 });
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).resumeTimeout(Duration.ofMinutes(2)).build());
-             var controller = new SessionController(new SessionController.Options("single-cadence", List.of(candidate),
-                     SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, cache, domain, Map.of()))) {
+             var controller = new SessionController(SessionController.Options.of("single-cadence", List.of(candidate)).withCache(cache).withClockDomain(domain))) {
             fixture.client.pipes().getFirst().abort();
             awaitCapacity(fixture.client, c -> c.covered() == Directions.NONE);
-            var quota = new SessionTarget.Quota("repair", 1, Directions.BOTH, List.of(candidate.id()));
+            var quota = SessionTarget.Quota.builder("repair").count(1).directions(Directions.BOTH).candidates(List.of(candidate.id())).build();
             var target = new SessionTarget(1, List.of(new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE)), List.of());
             try (var control = controller.manage(fixture.client, target)) {
-                long at = calls.poll(5, TimeUnit.SECONDS);
+                Long at = calls.poll(5, TimeUnit.SECONDS);
+                assertNotNull(at, "the initial recovery attempt reached the opener");
                 long due = at + Duration.ofSeconds(1).toNanos();
                 SessionTestSupport.observe(control, view -> Long.valueOf(due).equals(view.nextRetry()));
                 clock.advance(Duration.ofSeconds(1).minusNanos(1));
@@ -556,8 +542,7 @@ class SessionControllerTest {
                     return new CarrierOpener.Opened(List.of());
                 });
         cache.report(candidate.cacheKey(), kind, "", CarrierCache.Outcome.FAILED);
-        var options = new SessionController.Options("single-recovery-cooldown", List.of(candidate),
-                SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, cache, domain, Map.of());
+        var options = SessionController.Options.of("single-recovery-cooldown", List.of(candidate)).withCache(cache).withClockDomain(domain);
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 4)
                      .clockDomain(domain).resumeTimeout(Duration.ofMinutes(2)).build());
@@ -591,8 +576,7 @@ class SessionControllerTest {
             };
             var candidate = new SessionController.Candidate("attempt", "attempt", CarrierKind.STREAMING, "", 0, false, false,
                     List.of(DUPLEX), opener);
-            var options = new SessionController.Options("shorten-running-attempt", List.of(candidate),
-                    SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, null, domain, Map.of());
+            var options = SessionController.Options.of("shorten-running-attempt", List.of(candidate)).withClockDomain(domain);
             try (var controller = new SessionController(options)) {
                 var session = fixture.client;
                 var snapshot = session.capacity();
@@ -602,7 +586,7 @@ class SessionControllerTest {
                 var admitted = CapacityChange.begin(session, request, controller.new Owner(), candidate, false, () -> 0, null, null);
                 try (var change = admitted.change()) {
                     try {
-                        var attempt = change.startControllerMember(0, opener, null);
+                        var attempt = change.startControllerMember(0, opener, null, Attempt.Cause.GROWTH);
                         assertEquals(timeout, entered.get(5, TimeUnit.SECONDS).timeout());
                         session.pipes().getFirst().abort();
                         awaitCapacity(session, capacity -> capacity.covered() == Directions.NONE);
@@ -653,8 +637,7 @@ class SessionControllerTest {
                     return new CarrierOpener.Opened(List.of(), new java.io.IOException("authenticated refusal",
                             new CarrierRetryException(Duration.ofMinutes(5))));
                 });
-        var options = new SessionController.Options(UUID.randomUUID().toString(), List.of(candidate),
-                SessionController.Choice.D160, SessionController.Limits.DEFAULT.withMaximumOpeners(1), cache, domain, Map.of(id, initial));
+        var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withChoice(SessionController.Choice.D160).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)).withCache(cache).withClockDomain(domain).withDialAfter(Map.of(id, initial));
 
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 4)
@@ -711,6 +694,69 @@ class SessionControllerTest {
         return new MemberSpec(name, List.of(new AttachmentSpec(direction, PipeOptions.defaults())));
     }
 
+    @Test void runtimeStabilityHoldStillRequiresRoundTrip() throws Exception {
+        var domain = domain(new SpliceHooksTest.ManualClock());
+        var policy = SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3));
+        assertEquals(Duration.ofSeconds(5), policy.stabilityHold());
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+                SessionTestSupport.configBuilder(loops, 3).clockDomain(domain).sessionPolicy(policy).build())) {
+            var session = fixture.client;
+            session.setSessionPolicy(policy.withRevision(1).withStabilityHold(Duration.ZERO));
+            session.run(op -> {
+                session.core.revalidatePipes(0, false);
+                assertFalse(session.core.pipeHealth(0).send().settled());
+                return null;
+            });
+            SessionTestSupport.await(session, () -> session.pipes().getFirst().health().orElseThrow().send().settled());
+        }
+    }
+
+    @Test void replacementBatchObeysHeadroom() throws Exception {
+        assertReplacementBatch(1, 2, 1);
+        assertReplacementBatch(2, 2, 2);
+        assertReplacementBatch(2, 1, 1);
+        assertReplacementBatch(2, 0, 0);
+        assertReplacementBatch(3, 3, 2);
+    }
+
+    private static void assertReplacementBatch(int batch, int headroom, int expected) throws Exception {
+        var clock = new SpliceHooksTest.ManualClock();
+        var domain = domain(clock);
+        var limits = CapacityLimits.defaults().withSteadyAttachments(4).withJoinHeadroom(headroom);
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+                SessionTestSupport.configBuilder(loops, 4).clockDomain(domain)
+                        .sessionPolicy(SessionPolicy.defaults().withLimits(limits)).build())) {
+            var candidate = new SessionController.Candidate("extra", "extra", CarrierKind.STREAMING, "", 0, false, false,
+                    List.of(DUPLEX), (setup, request) -> {
+                        var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                        fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                        return new CarrierOpener.Opened(List.of(pair[0]));
+                    });
+            var quota = SessionTarget.Quota.builder("service").count(3).candidates("extra").build();
+            var group = batch == 1 ? new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE)
+                    : new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE, batch);
+            var options = SessionController.Options.of("batch-headroom", List.of(candidate)).withClockDomain(domain);
+            try (var controller = new SessionController(options);
+                 var control = controller.manage(fixture.client, new SessionTarget(1, List.of(group), List.of()))) {
+                var current = control.snapshot();
+                while (current.blocked() != SessionControl.Blocking.NONE || !current.attempts().isEmpty()
+                        || current.capacity().localAttachments() != 4) {
+                    current = control.awaitSnapshotChange(current).get(5, TimeUnit.SECONDS);
+                }
+                var old = new java.util.LinkedHashSet<MemberId>();
+                current.capacity().members().stream().filter(member -> member.candidate().equals("extra"))
+                        .forEach(member -> old.add(member.id()));
+                control.setTarget(new SessionTarget(2, List.of(group),
+                        List.of(new SessionTarget.Replacement("move", old, 0, List.of()))));
+                var block = expected == 0 ? SessionControl.Blocking.NO_JOIN_CAPACITY : SessionControl.Blocking.STABILITY;
+                while (current.targetRevision() != 2 || current.blocked() != block) {
+                    current = control.awaitSnapshotChange(current).get(5, TimeUnit.SECONDS);
+                }
+                assertEquals(4 + expected, current.capacity().localAttachments());
+            }
+        }
+    }
+
     @Test void reconcilesARegisteredQuotaAndDrainsOnlyItsMembers() throws Exception {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3))) {
             var opened = new CompletableFuture<CarrierOpener.Request>();
@@ -721,8 +767,7 @@ class SessionControllerTest {
                         opened.complete(request);
                         return new CarrierOpener.Opened(List.of(io[0]));
                     });
-            var options = new SessionController.Options(UUID.randomUUID().toString(), List.of(candidate), SessionController.Choice.STATIC,
-                    SessionController.Limits.DEFAULT.withMaximumOpeners(2).withAttemptTimeout(Duration.ofSeconds(45)), null, null, java.util.Map.of());
+            var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(2).withAttemptTimeout(Duration.ofSeconds(45)));
             try (var controller = new SessionController(options);
                  var control = controller.manage(fixture.client, target(1, 1))) {
                 assertEquals(CarrierOpener.Stage.JOIN, opened.get(30, TimeUnit.SECONDS).stage());
@@ -752,10 +797,8 @@ class SessionControllerTest {
                         .noneMatch(member -> member.candidate().equals("extra") && member.covered() != Directions.NONE));
                 assertEquals(Directions.BOTH, drained.covered());
                 assertEquals(1, drained.members().stream().filter(m -> m.candidate().isEmpty()).count());
-                SessionEvent drainedEvent;
-                do { drainedEvent = fixture.client.nextEvent(Duration.ofSeconds(5)); }
-                while (!(drainedEvent instanceof SessionEvent.DrainCommitted));
-                var committed = (SessionEvent.DrainCommitted) drainedEvent;
+                var committed = SessionTestSupport.awaitEvent(SessionEvent.DrainCommitted.class,
+                        () -> fixture.client.nextEvent(Duration.ofSeconds(5)));
                 assertEquals(control.generation(), committed.generation());
                 assertEquals(2, committed.revision());
                 assertEquals(Set.of(added.members().stream().filter(m -> m.candidate().equals("extra")).findFirst().orElseThrow().id()),
@@ -766,9 +809,59 @@ class SessionControllerTest {
         }
     }
 
+    @Test void replacementWaitsForAvoidanceExpiryAndSettlesOnceTheOldMemberRetires() throws Exception {
+        var clock = new SpliceHooksTest.ManualClock();
+        var domain = domain(clock);
+        var opens = new java.util.concurrent.atomic.AtomicInteger();
+        var settle = Duration.ofSeconds(5);
+        var policy = SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)).withStabilityHold(settle);
+        try (var loops = EventLoops.create(2);
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3)
+                     .sessionPolicy(policy).clockDomain(domain).build())) {
+            var fixtureOpener = SessionTestSupport.memoryOpener(fixture.listener, (spec, io) -> io);
+            var candidate = new SessionController.Candidate("extra", "extra", CarrierKind.STREAMING, "", 0, false, false,
+                    List.of(DUPLEX), (setup, request) -> {
+                        opens.incrementAndGet();
+                        return fixtureOpener.open(setup, request);
+                    });
+            var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withClockDomain(domain);
+            try (var controller = new SessionController(options);
+                 var control = controller.manage(fixture.client, target(1, 1))) {
+                var initial = SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.NONE
+                        && view.capacity().members().stream().anyMatch(m -> m.candidate().equals("extra") && m.complete()));
+                var member = initial.capacity().members().stream().filter(m -> m.candidate().equals("extra")).findFirst().orElseThrow().id();
+                var duration = Duration.ofSeconds(1);
+                long expires = clock.now() + duration.toNanos();
+                var intent = new SessionTarget.Replacement("rotation", Set.of(member), 0, List.of(),
+                        List.of(new SessionTarget.CandidateAvoidance("extra", java.util.OptionalLong.of(expires))));
+                control.setTarget(new SessionTarget(2, target(2, 1).groups(), List.of(intent)));
+                var blocked = SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.CANDIDATE_AVOIDED);
+                assertEquals(expires, blocked.nextRetry());
+                assertEquals(List.of(new SessionControl.ReplacementState("rotation", member,
+                        SessionControl.ReplacementOutcome.PENDING, SessionControl.ReplacementReason.PRESENT)), blocked.replacements());
+                assertEquals(1, opens.get());
+                clock.whenScheduled(expires).get(5, TimeUnit.SECONDS);
+                clock.advance(duration);
+                var settling = SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.STABILITY);
+                control.setTarget(new SessionTarget(3, target(3, 1).groups(), List.of(intent)));
+                var renewed = SessionTestSupport.observe(control, view -> view.targetRevision() == 3
+                        && view.blocked() == SessionControl.Blocking.STABILITY);
+                assertEquals(settling.attempts(), renewed.attempts());
+                assertEquals(2, opens.get());
+                clock.advance(settle);
+                var done = SessionTestSupport.observe(control, view -> view.replacements().stream()
+                        .anyMatch(r -> r.state() == SessionControl.ReplacementOutcome.DONE));
+                assertEquals(List.of(new SessionControl.ReplacementState("rotation", member,
+                        SessionControl.ReplacementOutcome.DONE, SessionControl.ReplacementReason.RETIRED)), done.replacements());
+                assertEquals(Directions.BOTH, done.capacity().covered());
+                assertEquals(2, opens.get());
+            }
+        }
+    }
+
     private static SessionTarget target(long revision, int members) {
         return new SessionTarget(revision, List.of(new SessionTarget.Group("group",
-                List.of(new SessionTarget.Quota("quota", members, Directions.BOTH, List.of("extra"))), SessionTarget.Rotation.NONE)), List.of());
+                List.of(SessionTarget.Quota.builder("quota").count(members).directions(Directions.BOTH).candidates(List.of("extra")).build()), SessionTarget.Rotation.NONE)), List.of());
     }
 
 }

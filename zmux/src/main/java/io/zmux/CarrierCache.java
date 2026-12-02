@@ -24,26 +24,77 @@ public final class CarrierCache {
     private static final Instant UNSET = Instant.parse("0001-01-01T00:00:00Z");
     private static final Duration SHORT_WINDOW = Duration.ofMinutes(10);
     private static final double RATE_REFERENCE = 1_250_000;
-    private static final int VERSION = 2;
 
-    /** Scoring, retry and snapshot bounds for one carrier cache. */
+    /**
+     * Scoring, retry and snapshot bounds for one carrier cache. {@code maxImportBytes} and {@code maxImportEntries} bound imported documents ({@link Integer#MAX_VALUE} is
+     * unlimited). {@code maxEntries} bounds resident entries: the least recently used unpinned entries are evicted
+     * ({@link Integer#MAX_VALUE} is unlimited). Entries with an in-flight attempt, recovery demand or a healthy
+     * member are pinned and never evicted, so the count can exceed the bound by at most the pinned entries.
+     * {@code maxAge} removes an entry whose newest evidence is at least that old, and {@code minWeight} one whose
+     * decayed outcome weight is below it without fresh performance evidence, when a report or import applies
+     * retention. Pinned, cooling and peer-retry entries are always kept. {@link Duration#ZERO} and {@code 0}
+     * disable the rules.
+     */
     public record Config(Duration halfLife, Duration dropWindow, Duration performanceWindow, Duration healthReset,
-                         Backoff backoff, int maxImportBytes, int maxImportEntries, boolean shortDropResilient) {
+                         Backoff backoff, int maxImportBytes, int maxImportEntries, boolean shortDropResilient,
+                         int maxEntries, Duration maxAge, double minWeight) {
+        /** Default resident entry bound. */
+        public static final int DEFAULT_MAX_ENTRIES = 4096;
         private static final Backoff SHORT_DROP_BACKOFF = new Backoff(Duration.ofSeconds(30), Duration.ofMinutes(30),
                 Backoff.DEFAULT_JITTER, Backoff.DEFAULT_JITTER);
         public static final Config DEFAULT = new Config(Duration.ofHours(6), Duration.ofSeconds(60),
-                Duration.ofSeconds(60), Duration.ofMinutes(10), new Backoff(Duration.ofMinutes(1), Duration.ofHours(6)),
-                16 << 20, 65536);
+                Duration.ofSeconds(60), Duration.ofMinutes(10), Backoff.defaults().withRange(Duration.ofMinutes(1), Duration.ofHours(6)),
+                16 << 20, 65536, false, DEFAULT_MAX_ENTRIES, Duration.ZERO, 0);
 
-        public Config(Duration halfLife, Duration dropWindow, Duration performanceWindow, Duration healthReset,
-                      Backoff backoff, int maxImportBytes, int maxImportEntries) {
-            this(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes, maxImportEntries, false);
+        /** Replaces the scoring and retry backoff. */
+        public Config withBackoff(Backoff backoff) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
         }
+
+        /** Replaces the late-drop frequency window. */
+        public Config withDropWindow(Duration dropWindow) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+        }
+
+        /** Replaces the healthy interval that resets cooldown. */
+        public Config withHealthReset(Duration healthReset) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+        }
+
+        /** Bounds imported documents; {@link Integer#MAX_VALUE} is unlimited. */
+        public Config withImportBounds(int maxImportBytes, int maxImportEntries) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+        }
+
+        /** Bounds resident entries; {@code maxEntries} must be positive. */
+        public Config withMaxEntries(int maxEntries) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+        }
+
+        /** Removes entries whose newest evidence is at least {@code maxAge} old; {@link Duration#ZERO} disables it. */
+        public Config withMaxAge(Duration maxAge) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+        }
+
+        /** Removes entries whose decayed outcome weight is below {@code minWeight}; {@code 0} disables it. */
+        public Config withMinWeight(double minWeight) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+        }
+
+        /** Keeps every resident entry. */
+        public Config withUnlimitedEntries() { return withMaxEntries(Integer.MAX_VALUE); }
 
         /** Selects the deployment profile that raises the nominal wait after repeated short drops. */
         public Config withShortDropResilience() {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, SHORT_DROP_BACKOFF,
-                    maxImportBytes, maxImportEntries, true);
+                    maxImportBytes, maxImportEntries, true, maxEntries, maxAge, minWeight);
         }
 
         public Config {
@@ -55,19 +106,34 @@ public final class CarrierCache {
             if (shortDropResilient && !backoff.equals(SHORT_DROP_BACKOFF))
                 throw new IllegalArgumentException("cannot override the short-drop-resilient backoff");
             if (maxImportBytes <= 0 || maxImportEntries <= 0) throw new IllegalArgumentException("invalid snapshot bounds");
+            if (maxEntries <= 0) throw new IllegalArgumentException("maxEntries must be positive");
+            if (Objects.requireNonNull(maxAge).isNegative()) throw new IllegalArgumentException("maxAge must not be negative");
+            if (!(minWeight >= 0) || Double.isInfinite(minWeight)) throw new IllegalArgumentException("minWeight must be finite and non-negative");
         }
     }
 
     /** The kind of evidence contributed by an observation. */
     public enum Outcome { USABLE, FAILED, REJECTED, SURVIVED, SHORT_DROP, LATE_DROP, LIFETIME, PERFORMANCE, RECOVERED }
 
-    /** Original observation time, healthy interval, RTT and rate in bytes per second. Zero indicates absent performance evidence. */
+    /**
+     * Original observation time, healthy interval, RTT and rate in bytes per second. Zero indicates absent performance
+     * evidence. A positive validFor is how long the RTT and rate stay evidence; zero takes the performance window.
+     */
     public record Observation(Instant at, Duration duration, Duration rtt, long rate, Duration validFor, MeasurementSource source) {
-        public Observation(Instant at, Duration duration, Duration rtt, long rate, Duration validFor) {
-            this(at, duration, rtt, rate, validFor, MeasurementSource.HOST_REPORT);
-        }
-        public Observation(Instant at, Duration duration, Duration rtt, long rate) { this(at, duration, rtt, rate, Duration.ZERO); }
-        public static final Observation NOW = new Observation(null, Duration.ZERO, Duration.ZERO, 0);
+        public static final Observation NOW = new Observation(null, Duration.ZERO, Duration.ZERO, 0, Duration.ZERO, MeasurementSource.HOST_REPORT);
+
+        /** This observation at the given original time; null is the time of the report. */
+        public Observation withAt(Instant at) { return new Observation(at, duration, rtt, rate, validFor, source); }
+        /** This observation with the given healthy interval. */
+        public Observation withDuration(Duration duration) { return new Observation(at, duration, rtt, rate, validFor, source); }
+        /** This observation with the given RTT; zero is absent. */
+        public Observation withRtt(Duration rtt) { return new Observation(at, duration, rtt, rate, validFor, source); }
+        /** This observation with the given rate in bytes per second; zero is absent. */
+        public Observation withRate(long rate) { return new Observation(at, duration, rtt, rate, validFor, source); }
+        /** This observation with the given validity of its performance readings. */
+        public Observation withValidFor(Duration validFor) { return new Observation(at, duration, rtt, rate, validFor, source); }
+        /** This observation from the given measurement source. */
+        public Observation withSource(MeasurementSource source) { return new Observation(at, duration, rtt, rate, validFor, source); }
 
         public Observation {
             if (Objects.requireNonNull(validFor).isNegative() || Objects.requireNonNull(duration).isNegative() || Objects.requireNonNull(rtt).isNegative() || rate < 0)
@@ -78,7 +144,10 @@ public final class CarrierCache {
     /** The origin of a performance observation. */
     public enum MeasurementSource { PROTOCOL, HOST_REPORT }
 
-    /** Latest observed value with its original age, effective validity and provenance where known. */
+    /**
+     * Latest observed value with its original age, effective validity and provenance where known. Absent once the age
+     * reaches the validity: an expired sample is neither scored nor reported.
+     */
     public record Measurement(double value, Duration age, Duration validFor, Optional<MeasurementSource> source) {}
 
     /** The carrier's scoring evidence and remaining retry delay at lookup. */
@@ -87,13 +156,16 @@ public final class CarrierCache {
                         double handshake, double stability, Optional<Measurement> rttSeconds, Optional<Measurement> rateBytesPerSecond) {}
 
     /** Reason a start opportunity did not invoke an opener. */
-    public enum Suppression { ALREADY_IN_FLIGHT, RECOVERY_WAIT, COOLING, RETRY_AFTER, DIAL_AFTER, COVERAGE, UNAUTHORIZED, CAPACITY, DEADLINE, STALE }
+    public enum Suppression { ALREADY_IN_FLIGHT, RECOVERY_WAIT, COOLING, RETRY_AFTER, DIAL_AFTER, COVERAGE, UNAUTHORIZED, CAPACITY, DEADLINE, STALE, CANDIDATE_AVOIDED }
 
     /** Why a fault committed a local cooldown. */
     public enum CooldownReason { ATTEMPT, REJECTED, SHORT_DROP, LATE_DROP }
 
-    /** An ordered local cooldown commit. Timestamps are readings of the cache's clock domain. */
-    public sealed interface CooldownEvent permits CooldownStarted, CooldownReset, CooldownRetracted {
+    /**
+     * An ordered local cooldown commit. Timestamps are readings of the cache's clock domain. Later releases can add
+     * variants; a {@code switch} over events should have a {@code default} branch.
+     */
+    public sealed interface CooldownEvent permits CooldownStarted, CooldownReset, CooldownRetracted, CarrierEvicted {
         Key key();
     }
 
@@ -111,6 +183,18 @@ public final class CarrierCache {
      */
     public record CooldownRetracted(Key key, long episode, long level, Long retryAt, long retractedAt) implements CooldownEvent {}
 
+    /**
+     * A cooling entry was evicted by the resident bound: its cooldown is dropped silently. The level and retry time
+     * are its state before eviction; the retry time is null when no wait remained.
+     */
+    public record CarrierEvicted(Key key, long evictedAt, long level, Long retryAt) implements CooldownEvent {}
+
+    /**
+     * Resident entries, how many of them are pinned, entries removed by the resident bound or the retention rules and imported rows
+     * skipped because the bound would evict them at once.
+     */
+    public record Stats(int entries, int pinned, long evictions, long importTruncated) {}
+
     /** Process-local counters and current local cooldown, excluding hard restrictions. */
     public record RetryMetrics(long attemptedStarts, long faults, Duration recoveryNominal, Duration recoverySampled, Long recoveryRetryAt,
                                Map<Suppression, Long> suppressions, Optional<Duration> elapsed, Duration remaining) {
@@ -118,7 +202,7 @@ public final class CarrierCache {
     }
 
     /** Why an imported snapshot could not be read. */
-    public enum SnapshotError { VERSION, FORMAT, VALUE }
+    public enum SnapshotError { FORMAT, VALUE, LIMIT }
 
     /** A snapshot failed validation and was discarded. */
     public static final class InvalidSnapshotException extends IllegalArgumentException {
@@ -177,6 +261,11 @@ public final class CarrierCache {
         private Anchor anchor = Anchor.EMPTY;
         private long nominal, level, episode;
         private long until, peerUntil;
+        // The start of the latest committed fault in this process (after a health reset, the later of it and the
+        // retry it drew); NEVER without one.
+        private long faultAt = Time.NEVER;
+        // The current round is a protocol refusal backoff. Process-local; never exported.
+        private boolean refused;
         private final ArrayList<Anchor> shortDrops = new ArrayList<>(3);
 
         Cooling copy() {
@@ -187,6 +276,8 @@ public final class CarrierCache {
             c.episode = episode;
             c.until = until;
             c.peerUntil = peerUntil;
+            c.faultAt = faultAt;
+            c.refused = refused;
             c.shortDrops.addAll(shortDrops);
             return c;
         }
@@ -271,11 +362,21 @@ public final class CarrierCache {
         /** This journal, or null once finished. Callers hold the cache monitor. */
         Outage live() { return finished ? null : this; }
 
-        private Undo undo(Key key) { return keys.computeIfAbsent(key, ignored -> new Undo()); }
+        /** The key's undo record for {@code entry}; a record of an evicted predecessor is discarded. */
+        private Undo undo(Key key, Entry entry) {
+            var u = keys.get(key);
+            if (u != null && u.entry == entry) return u;
+            var fresh = new Undo(entry);
+            keys.put(key, fresh);
+            return fresh;
+        }
     }
 
     /** History weights are decayed to the anchor. Cooling and recovery restore only if still ours. */
     private static final class Undo {
+        /** The entry this journal touched; settlement skips a re-created key. */
+        final Entry entry;
+        Undo(Entry entry) { this.entry = entry; }
         long anchor = Time.NEVER, attempts;
         double failure, shortDrop, lateDrop;
         Cooling cooling;
@@ -298,7 +399,7 @@ public final class CarrierCache {
             Key key = row.getKey();
             Undo u = row.getValue();
             Entry e = entries.get(key);
-            if (e == null) continue;
+            if (e == null || e != u.entry) continue;
             if (u.anchor != Time.NEVER) {
                 double factor = decay(Math.max(0, nano - u.anchor));
                 e.history.advance(now, decay(e.history.anchor.age(nano)));
@@ -332,7 +433,7 @@ public final class CarrierCache {
         for (var row : outage.keys.entrySet()) {
             Undo u = row.getValue();
             Entry e = entries.get(row.getKey());
-            if (u.cooling != null && u.episode != 0 && e != null && e.cooling.episode == u.episode) {
+            if (u.cooling != null && u.episode != 0 && e != null && e == u.entry && e.cooling.episode == u.episode) {
                 restore(row.getKey(), e, u, nano);
                 for (var outcome : u.rounds) u.defer(outcome);
             }
@@ -345,7 +446,7 @@ public final class CarrierCache {
         Anchor now = new Anchor(now(), clock.getAsLong(), 0);
         for (var row : outage.keys.entrySet()) {
             Entry e = entries.get(row.getKey());
-            if (e == null) continue;
+            if (e == null || e != row.getValue().entry) continue;
             for (var outcome : row.getValue().deferred) cool(row.getKey(), e, now, outcome, null, null);
         }
     }
@@ -404,7 +505,11 @@ public final class CarrierCache {
     private final io.zmux.internal.loop.SerialCallbacks sampler = new io.zmux.internal.loop.SerialCallbacks();
     private final HashMap<Key, Entry> entries = new HashMap<>();
     private final Map<io.zmux.carrier.CarrierFaultException.Episode, java.util.Set<Key>> physicalFaults = new java.util.WeakHashMap<>();
-    private final java.util.HashSet<Key> inFlight = new java.util.HashSet<>();
+    // Pinning state: written only by the setters below, which relink the entry.
+    private final HashMap<Key, Attempt> inFlight = new HashMap<>();
+    /** Unpinned resident keys, least recently used first. */
+    private final java.util.LinkedHashSet<Key> evictable = new java.util.LinkedHashSet<>();
+    private long evictions, importTruncated;
     private final java.util.concurrent.CopyOnWriteArrayList<Runnable> changeListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.concurrent.SubmissionPublisher<CooldownEvent> cooldownEvents = new java.util.concurrent.SubmissionPublisher<>();
     private final java.util.concurrent.atomic.AtomicLong droppedCooldownEvents = new java.util.concurrent.atomic.AtomicLong();
@@ -432,9 +537,10 @@ public final class CarrierCache {
             synchronized (CarrierCache.this) {
                 var entry = entries.get(candidate);
                 long now = clock.getAsLong();
+                if (closed || started) return Suppression.STALE;
+                use(candidate, entry);
                 var cooling = entry.cooling;
                 long after = dialAfter.getAsLong();
-                if (closed || started) return Suppression.STALE;
                 if (now < after) {
                     blockedUntil = after;
                     return Suppression.DIAL_AFTER;
@@ -461,14 +567,17 @@ public final class CarrierCache {
         void report(Outcome outcome, long at, boolean cooldown) { report(outcome, at, cooldown, null); }
 
         void report(Outcome outcome, long at, boolean cooldown, Outage outage) {
-            update(candidate, outcome, new Observation(domain.wallTime(at), Duration.ZERO, Duration.ZERO, 0),
+            update(candidate, outcome, Observation.NOW.withAt(domain.wallTime(at)),
                     null, cooldown && outcome == Outcome.FAILED, true, outage);
         }
 
         void cooldownOnly(long at, Outage outage) {
             synchronized (CarrierCache.this) {
                 var anchor = new Anchor(domain.wallTime(at), at, 0);
-                cool(candidate, entries.get(candidate), anchor, Outcome.FAILED, null, outage);
+                Entry entry = entry(candidate);
+                use(candidate, entry);
+                cool(candidate, entry, anchor, Outcome.FAILED, null, outage);
+                evict(candidate);
             }
             signalChange();
         }
@@ -490,7 +599,7 @@ public final class CarrierCache {
                 }
                 nominal = Math.clamp(entry.recoveryNominal * 2, Time.SECOND, 60 * Time.SECOND);
                 if (outage != null && outage.live() != null) {
-                    var u = outage.undo(candidate);
+                    var u = outage.undo(candidate, entry);
                     if (!u.recovered) {
                         u.recovered = true;
                         u.recoveryNominal = entry.recoveryNominal;
@@ -509,7 +618,7 @@ public final class CarrierCache {
                 long sampled = sample(nominal, 1, 0);
                 synchronized (CarrierCache.this) {
                     Entry entry = entries.get(candidate);
-                    if (entry.recoveryDraw == draw) {
+                    if (entry != null && entry.recoveryDraw == draw) {
                         entry.recoverySampled = sampled;
                         entry.recoveryAt = Time.add(at, sampled);
                         entry.recoveryDraw = null;
@@ -529,10 +638,127 @@ public final class CarrierCache {
             synchronized (CarrierCache.this) {
                 if (closed) return;
                 closed = true;
-                inFlight.remove(candidate);
+                inFlight.remove(candidate, this);
+                var entry = entries.get(candidate);
+                if (entry != null) use(candidate, entry);
+                evict(candidate);
             }
             signalChange();
         }
+    }
+
+    /** The resident entry for a key, created at the most recently used end. Callers hold the monitor. */
+    private Entry entry(Key key) {
+        var e = entries.get(key);
+        if (e != null) return e;
+        var created = new Entry();
+        entries.put(key, created);
+        evictable.add(key);
+        return created;
+    }
+
+    private boolean pinned(Key key, Entry e) {
+        return inFlight.containsKey(key) || !e.recoveryOwners.isEmpty() || !e.healthy.isEmpty();
+    }
+
+    /** Keeps the evictable order equal to the unpinned entries without moving an unpinned one. */
+    private void relink(Key key, Entry e) {
+        if (pinned(key, e)) evictable.remove(key);
+        else evictable.add(key);
+    }
+
+    /** An operation named the key: an unpinned entry moves to the most recently used end. */
+    private void use(Key key, Entry e) {
+        evictable.remove(key);
+        if (!pinned(key, e)) evictable.add(key);
+    }
+
+    private void addOwner(Key key, Entry e, Object owner) {
+        e.recoveryOwners.add(owner);
+        relink(key, e);
+    }
+
+    private boolean removeOwner(Key key, Entry e, Object owner) {
+        boolean removed = e.recoveryOwners.remove(owner);
+        relink(key, e);
+        return removed;
+    }
+
+    private void addHealthy(Key key, Entry e, Object member, long since) {
+        e.healthy.putIfAbsent(member, new HealthySince(since));
+        relink(key, e);
+    }
+
+    private void removeHealthy(Key key, Entry e, Object member) {
+        e.healthy.remove(member);
+        relink(key, e);
+    }
+
+    /**
+     * Evicts least recently used unpinned entries until the bound holds. The key the operation named is never
+     * evicted by it. Callers hold the monitor.
+     */
+    private void evict(Key named) {
+        while (entries.size() > config.maxEntries() && !evictable.isEmpty()) {
+            Key oldest = evictable.getFirst();
+            if (oldest.equals(named)) return;
+            remove(oldest);
+        }
+    }
+
+    /** Whether the optional {@code maxAge} and {@code minWeight} rules keep the entry. */
+    private boolean keep(Key key, Entry e, long now) {
+        if (pinned(key, e) || e.cooling.until > now || e.cooling.peerUntil > now) return true;
+        long maxAge = config.maxAge().toNanos();
+        if (maxAge > 0) {
+            boolean young = false;
+            for (Anchor a : List.of(e.history.anchor, e.cooling.anchor, e.rtt.anchor, e.rate.anchor)) {
+                if (!a.at.equals(UNSET) && a.age(now) < maxAge) {
+                    young = true;
+                    break;
+                }
+            }
+            if (!young) return false;
+        }
+        History h = e.history;
+        double weight = (h.get(Metric.SUCCESS) + h.get(Metric.FAILURE) + h.get(Metric.SURVIVED) + h.get(Metric.SHORT)
+                + h.get(Metric.LATE)) * decay(h.anchor.age(now));
+        return weight >= config.minWeight() || fresh(e.rtt, now) || fresh(e.rate, now);
+    }
+
+    /** Removes entries the retention rules no longer keep through the single removal path. */
+    private void prune(long now) {
+        if (config.maxAge().isZero() && config.minWeight() == 0) return;
+        var doomed = new ArrayList<Key>();
+        for (var row : entries.entrySet()) if (!keep(row.getKey(), row.getValue(), now)) doomed.add(row.getKey());
+        for (Key key : doomed) remove(key);
+    }
+
+    /** The only removal path. */
+    private void remove(Key key) {
+        Entry e = entries.remove(key);
+        evictable.remove(key);
+        if (e.cancelHealth != null) e.cancelHealth.run();
+        e.cancelHealth = null;
+        e.healthDeadline = Time.NEVER;
+        evictions = increment(evictions);
+        long now = clock.getAsLong();
+        if (e.cooling.level > 0 || e.cooling.until > now) {
+            publish(new CarrierEvicted(key, now, e.cooling.level, e.cooling.until > now ? e.cooling.until : null));
+        }
+    }
+
+    /** Resident entries, pinned entries and the removal counters. */
+    public synchronized Stats stats() {
+        return new Stats(entries.size(), entries.size() - evictable.size(), evictions, importTruncated);
+    }
+
+    /** Test hook: the evictable order holds exactly the unpinned resident entries. */
+    synchronized boolean pinInvariant() {
+        for (var row : entries.entrySet()) {
+            if (evictable.contains(row.getKey()) == pinned(row.getKey(), row.getValue())) return false;
+        }
+        return evictable.size() <= entries.size() && entries.keySet().containsAll(evictable);
     }
 
     Runnable observeChanges(Runnable listener) {
@@ -548,16 +774,29 @@ public final class CarrierCache {
     synchronized Reservation acquire(String key, CarrierKind kind, String variant, boolean recovery, LongSupplier dialAfter,
                                      long cutoff) {
         Key candidate = key(key, kind, variant);
-        var entry = entries.computeIfAbsent(candidate, ignored -> new Entry());
+        var entry = entry(candidate);
+        use(candidate, entry);
         long now = clock.getAsLong();
         var blocked = now < dialAfter.getAsLong() ? Suppression.DIAL_AFTER : admission(candidate, entry, now, recovery, cutoff);
-        if (blocked != null) return new Reservation(null, blocked);
-        inFlight.add(candidate);
-        return new Reservation(new Attempt(candidate, recovery, dialAfter, cutoff), null);
+        if (blocked != null) {
+            evict(candidate);
+            return new Reservation(null, blocked);
+        }
+        var attempt = new Attempt(candidate, recovery, dialAfter, cutoff);
+        // The acquiring caller owns the attempt after the reservation is returned.
+        try {
+            inFlight.put(candidate, attempt);
+            relink(candidate, entry);
+            evict(candidate);
+            return new Reservation(attempt, null);
+        } catch (RuntimeException | Error failure) {
+            attempt.close();
+            throw failure;
+        }
     }
 
     private Suppression admission(Key key, Entry entry, long now, boolean recovery, long cutoff) {
-        if (inFlight.contains(key)) return Suppression.ALREADY_IN_FLIGHT;
+        if (inFlight.containsKey(key)) return Suppression.ALREADY_IN_FLIGHT;
         if (entry == null) return null;
         if (now < entry.cooling.peerUntil) return Suppression.RETRY_AFTER;
         if (recovery) return now < entry.recoveryGate(cutoff) ? Suppression.RECOVERY_WAIT : null;
@@ -570,7 +809,17 @@ public final class CarrierCache {
 
     synchronized Suppression admission(String key, CarrierKind kind, String variant, boolean recovery, long cutoff) {
         Key id = key(key, kind, variant);
-        return admission(id, entries.get(id), clock.getAsLong(), recovery, cutoff);
+        var entry = entries.get(id);
+        if (entry != null) use(id, entry);
+        return admission(id, entry, clock.getAsLong(), recovery, cutoff);
+    }
+
+    /** Whether the key holds the shared token, and whether its holder has not yet started its opener. */
+    record KeyState(boolean inFlight, boolean reserved) {}
+
+    synchronized KeyState keyState(String key, CarrierKind kind, String variant) {
+        var holder = inFlight.get(key(key, kind, variant));
+        return new KeyState(holder != null, holder != null && !holder.started);
     }
 
     synchronized boolean recoveryDue(Key key) {
@@ -579,7 +828,11 @@ public final class CarrierCache {
     }
 
     synchronized void suppress(String key, CarrierKind kind, String variant, Suppression reason) {
-        entries.computeIfAbsent(key(key, kind, variant), ignored -> new Entry()).suppress(reason);
+        Key id = key(key, kind, variant);
+        var entry = entry(id);
+        entry.suppress(reason);
+        use(id, entry);
+        evict(id);
     }
 
     /** Observes future commits. Event delivery is asynchronous and can drop items for slow subscribers. */
@@ -616,10 +869,19 @@ public final class CarrierCache {
                 clock.getAsLong()));
     }
 
+    /** The owners whose recovery demand holds the key's cadence. */
+    synchronized int recoveryDemands(String key, CarrierKind kind, String variant) {
+        var entry = entries.get(key(key, kind, variant));
+        return entry == null ? 0 : entry.recoveryOwners.size();
+    }
+
     synchronized void recoveryDemand(Key key, Object owner, boolean wanted) {
-        var entry = entries.computeIfAbsent(key, ignored -> new Entry());
-        if (wanted) entry.recoveryOwners.add(owner);
-        else if (entry.recoveryOwners.remove(owner) && entry.recoveryOwners.isEmpty()) entry.resetRecovery();
+        var entry = wanted ? entry(key) : entries.get(key);
+        if (entry == null) return;
+        if (wanted) addOwner(key, entry, owner);
+        else if (removeOwner(key, entry, owner) && entry.recoveryOwners.isEmpty()) entry.resetRecovery();
+        use(key, entry);
+        evict(key);
     }
 
     public CarrierCache() { this(Config.DEFAULT); }
@@ -671,18 +933,24 @@ public final class CarrierCache {
         return Math.pow(2, -(double) age / config.halfLife().toNanos());
     }
 
+    /** A sample's own validity, else the performance window. */
+    private long validity(Performance sample) {
+        return sample.validity > 0 ? sample.validity : config.performanceWindow().toNanos();
+    }
+
+    /** A sample is evidence while its age is below its validity; at the boundary it is gone. */
+    private boolean fresh(Performance sample, long now) {
+        return sample.value != 0 && sample.anchor.age(now) < validity(sample);
+    }
+
     private double performance(Performance sample, long now, double reference, boolean inverse) {
-        long window = config.performanceWindow().toNanos();
-        if (sample.validity > 0) window = Math.min(window, sample.validity);
-        if (sample.value == 0 || sample.anchor.age(now) >= window) return 1;
+        if (!fresh(sample, now)) return 1;
         return Math.clamp(inverse ? reference / sample.value : sample.value / reference, .5, 2);
     }
 
     private Optional<Measurement> measurement(Performance sample, long now) {
-        if (sample.value == 0) return Optional.empty();
-        long validity = config.performanceWindow().toNanos();
-        if (sample.validity > 0) validity = Math.min(validity, sample.validity);
-        return Optional.of(new Measurement(sample.value, Duration.ofNanos(sample.anchor.age(now)), Duration.ofNanos(validity),
+        if (!fresh(sample, now)) return Optional.empty();
+        return Optional.of(new Measurement(sample.value, Duration.ofNanos(sample.anchor.age(now)), Duration.ofNanos(validity(sample)),
                 Optional.ofNullable(sample.source)));
     }
 
@@ -692,6 +960,8 @@ public final class CarrierCache {
 
     synchronized Score scoreAt(Key key, long now) {
         var entry = entries.get(key);
+        if (entry != null) use(key, entry);
+        if (entry != null && !keep(key, entry, now)) entry = null;
         if (entry == null) return new Score(.125, .125, 0, 0, 0, Duration.ZERO, Optional.empty(), Duration.ZERO, 0, .5, .5, Optional.empty(), Optional.empty());
         History h = entry.history;
         long age = h.anchor.age(now);
@@ -727,6 +997,29 @@ public final class CarrierCache {
         return entry == null ? 0 : remaining(entry.cooling, clock.getAsLong());
     }
 
+    /**
+     * The time from which a quota return hold counts: the later of the latest committed fault and the ordinary
+     * retry time, {@code null} without either, or {@link Time#NEVER} while a retry time is still being drawn.
+     */
+    synchronized Long returnSince(Key key) {
+        Entry entry = entries.get(key);
+        if (entry == null) return null;
+        if (entry.cooling.until == Time.NEVER) return Time.NEVER;
+        long since = since(entry.cooling);
+        return since == Long.MIN_VALUE ? null : since;
+    }
+
+    /** Whether the key's ordinary wait is a protocol refusal backoff. */
+    synchronized boolean refusalBackoff(Key key) {
+        Entry entry = entries.get(key);
+        return entry != null && entry.cooling.refused && clock.getAsLong() < entry.cooling.until;
+    }
+
+    private static long since(Cooling c) {
+        long since = c.faultAt == Time.NEVER ? Long.MIN_VALUE : c.faultAt;
+        return c.until == 0 || c.until == Time.NEVER ? since : Math.max(since, c.until);
+    }
+
     synchronized String url(String key, CarrierKind kind, String variant) {
         Entry entry = entries.get(key(key, kind, variant));
         return entry == null ? "" : entry.url;
@@ -749,19 +1042,27 @@ public final class CarrierCache {
         update(key(key, kind, variant), outcome, observation, null, true);
     }
 
+    /** Scoring evidence without a cooldown round, for host-contract drivers. */
+    void reportScore(Key key, Outcome outcome) { update(key, outcome, Observation.NOW, null, false); }
+
     void reportFault(String key, CarrierKind kind, String variant, Outcome outcome, Instant at,
                      io.zmux.carrier.CarrierFaultException.Episode episode, Outage outage) {
         synchronized (this) {
             Key id = key(key, kind, variant);
             boolean sample = episode == null || physicalFaults.computeIfAbsent(episode, ignored -> new java.util.HashSet<>()).add(id);
-            commit(id, outcome, new Observation(at, Duration.ZERO, Duration.ZERO, 0), null, sample, null, outage);
+            commit(id, outcome, Observation.NOW.withAt(at), null, sample, null, outage);
+            evict(id);
         }
         signalChange();
     }
 
     void retryAfter(String key, CarrierKind kind, String variant, Duration retry) {
         synchronized (this) {
-            var cooling = entries.computeIfAbsent(key(key, kind, variant), ignored -> new Entry()).cooling;
+            Key id = key(key, kind, variant);
+            var entry = entry(id);
+            use(id, entry);
+            var cooling = entry.cooling;
+            evict(id);
             cooling.peerUntil = Math.max(cooling.peerUntil, Time.add(clock.getAsLong(), Time.nanos(retry)));
         }
         signalChange();
@@ -787,7 +1088,10 @@ public final class CarrierCache {
                 draw = sampled.join();
             }
         }
-        synchronized (this) { commit(key, outcome, observation, redirect, startCooldown, draw, outage); }
+        synchronized (this) {
+            commit(key, outcome, observation, redirect, startCooldown, draw, outage);
+            evict(key);
+        }
         signalChange();
     }
 
@@ -812,14 +1116,16 @@ public final class CarrierCache {
         if (at.isAfter(wall)) throw new IllegalArgumentException("future observation");
         Anchor now = new Anchor(wall, nano, 0);
         long observationAge = wallAge(at, wall);
-        Entry e = entries.computeIfAbsent(key, ignored -> new Entry());
+        prune(nano);
+        Entry e = entry(key);
+        use(key, e);
         switch (outcome) {
             case USABLE, FAILED, REJECTED, SURVIVED, SHORT_DROP, LATE_DROP, LIFETIME -> e.history.advance(now, decay(e.history.anchor.age(nano)));
             case PERFORMANCE, RECOVERED -> { }
         }
         double w = decay(observationAge);
         if (outage != null) outage = outage.live();
-        if (outage != null) journal(outage.undo(key), outcome, w, nano);
+        if (outage != null) journal(outage.undo(key, e), outcome, w, nano);
         switch (outcome) {
             case USABLE -> {
                 if (e.history.attempts < Long.MAX_VALUE) e.history.attempts++;
@@ -857,10 +1163,14 @@ public final class CarrierCache {
     }
 
     synchronized void memberHealth(Key key, Object member, Long since) {
-        Entry entry = entries.computeIfAbsent(key, ignored -> new Entry());
-        if (since == null) entry.healthy.remove(member);
-        else entry.healthy.putIfAbsent(member, new HealthySince(since));
+        // An unhealthy observation of an absent key creates nothing.
+        Entry entry = since == null ? entries.get(key) : entry(key);
+        if (entry == null) return;
+        if (since == null) removeHealthy(key, entry, member);
+        else addHealthy(key, entry, member, since);
+        use(key, entry);
         armHealth(key, entry);
+        evict(key);
     }
 
     private void armHealth(Key key, Entry entry) {
@@ -932,6 +1242,8 @@ public final class CarrierCache {
         entry.cooling = new Cooling();
         entry.cooling.anchor = now;
         entry.cooling.peerUntil = previous.peerUntil;
+        long since = since(previous);
+        entry.cooling.faultAt = since == Long.MIN_VALUE ? Time.NEVER : since;
         armHealth(key, entry);
         if (previous.level != 0 || previous.nominal != 0) publish(new CooldownReset(key, previous.episode, now.nano));
     }
@@ -957,7 +1269,7 @@ public final class CarrierCache {
 
     private void cool(Key key, Entry entry, Anchor now, Outcome outcome, Double draw, Outage outage) {
         if (outage != null) outage = outage.live();
-        Undo undo = outage == null ? null : outage.undo(key);
+        Undo undo = outage == null ? null : outage.undo(key, entry);
         if (undo != null && outage.active) {
             undo.defer(outcome);
             return;
@@ -979,6 +1291,8 @@ public final class CarrierCache {
         if (outcome == Outcome.REJECTED) nominal = max;
         lastEpisode = Math.incrementExact(lastEpisode);
         c.anchor = now;
+        c.faultAt = now.nano;
+        c.refused = outcome == Outcome.REJECTED;
         c.nominal = nominal;
         c.level = increment(c.level);
         c.episode = lastEpisode;
@@ -1017,19 +1331,18 @@ public final class CarrierCache {
                 Duration.ofNanos(sampled), retry));
     }
 
-    /** Encodes the shared version 2 snapshot. Process-local redirects are not persisted. */
+    /** Encodes a snapshot for interchange. Process-local redirects are not persisted. */
     public synchronized byte[] export() {
-        var out = new StringBuilder("{\"version\":2,\"exported_at\":");
+        var out = new StringBuilder("{\"exported_at\":");
         time(out, now());
         out.append(",\"entries\":[");
         long nano = clock.getAsLong();
         var ordered = entries.entrySet().stream().filter(item -> {
             var e = item.getValue();
+            if (!keep(item.getKey(), e, nano)) return false;
             return !e.history.anchor.at.equals(UNSET) || !e.cooling.anchor.at.equals(UNSET)
                     || !e.rtt.anchor.at.equals(UNSET) || !e.rate.anchor.at.equals(UNSET);
-        }).sorted(Comparator
-                .comparing((Map.Entry<Key, Entry> e) -> e.getKey().key)
-                .thenComparing(e -> e.getKey().kind.toString()).thenComparing(e -> e.getKey().variant)).toList();
+        }).sorted(Map.Entry.comparingByKey(KEY_ORDER)).toList();
         for (var item : ordered) {
             if (out.charAt(out.length() - 1) != '[') out.append(',');
             Key key = item.getKey();
@@ -1043,7 +1356,7 @@ public final class CarrierCache {
             out.append("},\"cooling\":{"); anchor(out, e.cooling.anchor, nano);
             out.append(",\"level\":").append(e.cooling.level)
                     .append(",\"nominal_ms\":").append(e.cooling.nominal / Time.MILLISECOND)
-                    .append(",\"remaining_ms\":").append(Math.max(0, Time.sub(e.cooling.until, nano)) / Time.MILLISECOND);
+                    .append(",\"remaining_ms\":").append(exportedWait(e.cooling, nano) / Time.MILLISECOND);
             if (!e.cooling.shortDrops.isEmpty()) {
                 out.append(",\"short\":[");
                 for (Anchor t : e.cooling.shortDrops) {
@@ -1059,6 +1372,35 @@ public final class CarrierCache {
             out.append('}');
         }
         return out.append("]}").toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The exported wait. While the jitter draw of a new round is still pending its wait is unknown; the snapshot
+     * then carries the longest wait the round can draw, never an unbounded one that the import rejects.
+     */
+    private long exportedWait(Cooling cooling, long nano) {
+        long until = cooling.until;
+        if (until == Time.NEVER) {
+            var backoff = config.backoff();
+            until = Time.add(cooling.anchor.nano(), RetryTiming.sample(cooling.nominal, backoff.jitter(), backoff.upwardJitter(), 1.0));
+        }
+        return Math.max(0, Time.sub(until, nano));
+    }
+
+    /** UTF-8 byte order (code point order) of key, kind and variant. */
+    private static final Comparator<Key> KEY_ORDER = Comparator.comparing(Key::key, CarrierCache::compareUtf8)
+            .thenComparing(k -> k.kind().toString(), CarrierCache::compareUtf8)
+            .thenComparing(Key::variant, CarrierCache::compareUtf8);
+
+    private static int compareUtf8(String a, String b) {
+        int i = 0, j = 0;
+        while (i < a.length() && j < b.length()) {
+            int x = a.codePointAt(i), y = b.codePointAt(j);
+            if (x != y) return Integer.compare(x, y);
+            i += Character.charCount(x);
+            j += Character.charCount(y);
+        }
+        return Integer.compare(a.length() - i, b.length() - j);
     }
 
     private static void time(StringBuilder out, Instant time) { out.append('"').append(SnapshotJson.formatTime(time)).append('"'); }
@@ -1078,18 +1420,19 @@ public final class CarrierCache {
 
     /** Validates the entire interchange document before updating the cache. */
     public void importSnapshot(byte[] bytes) {
-        if (bytes.length > config.maxImportBytes()) throw invalid(SnapshotError.VALUE, "snapshot exceeds byte bound");
+        if (bytes.length > config.maxImportBytes()) throw invalid(SnapshotError.LIMIT, "snapshot exceeds byte bound");
         SnapshotJson.Obj root;
         try {
             root = object(SnapshotJson.parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()));
         } catch (java.nio.charset.CharacterCodingException | IllegalArgumentException e) {
             throw invalid(SnapshotError.FORMAT, "invalid snapshot JSON");
         }
-        if (integer(root.get("version")) != VERSION) throw invalid(SnapshotError.VERSION, "unsupported snapshot version");
-        Instant exported = instant(root.get("exported_at"));
+        var exportTime = root.get("exported_at");
+        if (exportTime == null) throw invalid(SnapshotError.FORMAT, "missing export time");
+        Instant exported = instant(exportTime);
         if (exported.equals(UNSET)) throw invalid(SnapshotError.VALUE, "absent export time");
         var input = root.get("entries") == null ? List.<SnapshotJson.Value>of() : array(root.get("entries"));
-        if (input.size() > config.maxImportEntries()) throw invalid(SnapshotError.VALUE, "snapshot exceeds entry bound");
+        if (input.size() > config.maxImportEntries()) throw invalid(SnapshotError.LIMIT, "snapshot exceeds entry bound");
         var decoded = new HashMap<Key, Entry>();
         for (var item : input) {
             var doc = object(item);
@@ -1133,8 +1476,24 @@ public final class CarrierCache {
     private synchronized void merge(Map<Key, Entry> incoming, Instant exported) {
         long elapsed = wallAge(exported, now());
         long nano = clock.getAsLong();
+        // New keys go to the cold end, oldest evidence first; rows the bound would evict at once are skipped.
+        var fresh = incoming.entrySet().stream().filter(item -> !entries.containsKey(item.getKey()))
+                .sorted(Comparator.comparing((Map.Entry<Key, Entry> item) -> newest(item.getValue()))
+                        .thenComparing(Map.Entry.comparingByKey(KEY_ORDER)))
+                .map(Map.Entry::getKey).toList();
+        long room = Math.max(0, (long) config.maxEntries() - entries.size());
+        int skip = (int) Math.max(0, fresh.size() - room);
+        importTruncated = Time.add(importTruncated, skip);
+        if (skip < fresh.size()) {
+            var order = new java.util.LinkedHashSet<>(fresh.subList(skip, fresh.size()));
+            order.addAll(evictable);
+            evictable.clear();
+            evictable.addAll(order);
+        }
+        for (int i = skip; i < fresh.size(); i++) entries.put(fresh.get(i), new Entry());
         for (var item : incoming.entrySet()) {
-            Entry s = item.getValue(), e = entries.computeIfAbsent(item.getKey(), ignored -> new Entry());
+            Entry s = item.getValue(), e = entries.get(item.getKey());
+            if (e == null) continue;
             if (s.history.anchor.newerThan(e.history.anchor)) {
                 s.history.anchor = s.history.anchor.reanchor(nano, elapsed);
                 e.history = s.history;
@@ -1150,6 +1509,13 @@ public final class CarrierCache {
             if (s.rtt.anchor.newerThan(e.rtt.anchor)) e.rtt = s.rtt.reanchor(nano, elapsed);
             if (s.rate.anchor.newerThan(e.rate.anchor)) e.rate = s.rate.reanchor(nano, elapsed);
         }
+        prune(nano);
+    }
+
+    private static Instant newest(Entry e) {
+        Instant at = e.history.anchor.at;
+        for (Instant t : List.of(e.cooling.anchor.at, e.rtt.anchor.at, e.rate.anchor.at)) if (t.isAfter(at)) at = t;
+        return at;
     }
 
     private static Anchor decodeAnchor(SnapshotJson.Obj doc, Instant exported) {

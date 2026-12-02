@@ -177,6 +177,8 @@ public final class Datagrams {
         final DatagramSendOptions options;
         final CarrierCharge charge;
         private long queuedAt;
+        /** The stream's admission order, shared with its queued capsules ({@link #nextOrder}). */
+        private long order;
         private Shaping.PipeShape reserved;
 
         Out(byte[] payload, Stream st, long context, long at, long deadline, DatagramSendOptions options, CarrierCharge charge) {
@@ -293,6 +295,8 @@ public final class Datagrams {
     private final LinkedHashMap<Stream, SendFlow> sending = new LinkedHashMap<>();
     private final IdentityHashMap<Stream, SendFlow> nativeFlows = new IdentityHashMap<>();
     private int sendCount, nativeInFlight;
+    /** The last admission order given to a stream's packet. */
+    private long nextOrder;
     private final ArrayDeque<Queued> recv = new ArrayDeque<>(0);
     private final CoDel recvCodel = new CoDel();
     private final WaitList recvW = new WaitList();
@@ -491,28 +495,55 @@ public final class Datagrams {
     /** Queues a validated original. The sequence and encoding are chosen at dispatch. */
     void enqueueSingle(Stream st, long context, byte[] payload, long submitted, long deadline,
                        DatagramSendOptions options, CarrierCharge charge) {
-        Out next = new Out(payload, st, context, submitted, deadline, options, charge);
-        long flowLimit = st == null ? -1 : cfg.datagramStreamBytes();
+        enqueueSingle(st, context, payload, 0, payload.length, submitted, deadline, options, charge);
+    }
+
+    /** {@link #enqueueSingle(Stream, long, byte[], long, long, DatagramSendOptions, CarrierCharge)} of payload[offset, offset+length). */
+    void enqueueSingle(Stream st, long context, byte[] payload, int offset, int length, long submitted, long deadline,
+                       DatagramSendOptions options, CarrierCharge charge) {
+        Out next = new Out(payload, offset, length, null, st, context, submitted, deadline, options, charge);
         if (sendQueueFull()) {
             // sendFits allows eviction only when a queued original can make room.
             var oldest = sending.values().iterator().next();
             for (var flow : sending.values()) if (flow.queue.getFirst().at < oldest.queue.getFirst().at) oldest = flow;
             dropHead(oldest);
         }
-        var flow = queuedFlow(st);
         if (st != null) {
-            while (flow.queue.size() + flow.nativeCount >= cfg.datagramStreamQueue()
-                    || (flowLimit >= 0 && payload.length > flowLimit - flow.bytes - flow.nativeBytes)) {
-                if (flow.hold != null) flow.hold.close();
-                var evicted = flow.queue.removeFirst();
-                evicted.cancelReservation(RuntimeReason.CANCELLED);
-                evicted.release();
-                flow.bytes -= evicted.length;
-                sendCount--;
-                droppedSend();
+            makeStreamRoom(st, length);
+            next.order = nextOrder();
+        }
+        enqueue(queuedFlow(st), next);
+    }
+
+    /** The next admission order of a stream's packets, datagrams and capsules alike. */
+    long nextOrder() { return ++nextOrder; }
+
+    /**
+     * Makes room for an incoming packet of st, of either form, in the stream's one send budget
+     * ({@code datagramStreamBytes} and {@code datagramStreamQueue}): drops the evictable entries,
+     * queued datagrams and queued try capsules, in ascending admission order until it fits, each
+     * counted as queue overflow. Native in-flight datagrams, blocking capsules and committed bytes
+     * are never dropped; when only they remain the packet is admitted anyway.
+     */
+    void makeStreamRoom(Stream st, long incoming) {
+        long limit = cfg.datagramStreamBytes();
+        PacketSend.Flow packets = st.packet();
+        while (true) {
+            SendFlow flow = sending.get(st);
+            if (flow == null) flow = nativeFlows.get(st);
+            long charge = (flow == null ? 0 : flow.bytes + flow.nativeBytes) + (packets == null ? 0 : packets.charge());
+            int count = (flow == null ? 0 : flow.queue.size() + flow.nativeCount) + (packets == null ? 0 : packets.entries());
+            if (count < cfg.datagramStreamQueue() && (limit < 0 || incoming <= limit - charge)) return;
+            Out datagram = flow == null || flow.queue.isEmpty() ? null : flow.queue.getFirst();
+            PacketSend.Entry capsule = packets == null ? null : packets.oldestEvictable();
+            if (datagram == null && capsule == null) return;
+            if (capsule == null || (datagram != null && datagram.order < capsule.order())) {
+                dropHead(flow);
+                if (packets != null) packets.count(PacketSend.OVERFLOW);
+            } else {
+                packets.owner.evict(packets, capsule);
             }
         }
-        enqueue(flow, next);
     }
 
     void enqueueGroup(Stream st, long context, StreamRecv.Chunk[] payloads, long submitted, long deadline,
@@ -534,15 +565,13 @@ public final class Datagrams {
     }
 
     boolean sendFits(Stream st, int count, long bytes, boolean group) {
+        // A single datagram makes its own room in the stream's budget (makeStreamRoom).
+        if (!group) return !sendQueueFull() || !sending.isEmpty();
         long limit = st == null ? -1 : cfg.datagramStreamBytes();
         SendFlow flow = sending.get(st);
         if (flow == null) flow = nativeFlows.get(st);
-        int slots = flow == null ? 0 : flow.nativeCount + (group ? flow.queue.size() : 0);
-        long occupied = flow == null ? 0 : flow.nativeBytes + (group ? flow.bytes : 0);
-        if (!group) {
-            return (!sendQueueFull() || !sending.isEmpty()) && (st == null || slots < cfg.datagramStreamQueue())
-                    && (limit < 0 || bytes <= limit - occupied);
-        }
+        int slots = flow == null ? 0 : flow.nativeCount + flow.queue.size();
+        long occupied = flow == null ? 0 : flow.nativeBytes + flow.bytes;
         return count <= cfg.datagramSendQueue() - sendOccupancy() && count <= cfg.datagramStreamQueue() - slots
                 && (limit < 0 || bytes <= limit - occupied);
     }
@@ -552,7 +581,7 @@ public final class Datagrams {
             case DEADLINE -> { stats.datagramDeadline(); stats.datagramDroppedSend(); }
             case LIMITER -> limitedSend();
             case NO_NATIVE_PATH -> stats.datagramNativeUnavailable();
-            case QUEUE_OVERFLOW, SEQUENCE_EXHAUSTED -> stats.datagramDroppedSend();
+            case QUEUE_OVERFLOW, SEQUENCE_EXHAUSTED, FLOW_CLOSED -> stats.datagramDroppedSend();
         }
         return CoreException.datagramDropped(reason);
     }
@@ -978,9 +1007,9 @@ public final class Datagrams {
         OverheadLedger.Reservation receipt = null;
         boolean tracked = false;
         try {
-            if (shaping != null) receipt = shaping.submit(padding);
+            if (shaping != null) receipt = shaping.submit(padding, pipe);
             sent.add(new ChannelSent(out.st, out.length, pipe.id, sequence, flow, out.deadline, bytes.length,
-                    shape, out.charge, receipt, padding));
+                    shape, out.charge, receipt, padding, pipe.wireObservation().submit(bytes.length)));
             nativeInFlight++;
             if (flow != null) {
                 flow.nativeCount++;
@@ -1011,12 +1040,15 @@ public final class Datagrams {
         private final SendFlow flow;
         private final OverheadLedger.Reservation overhead;
         private final int padding;
+        private final OutputObservation.Dispatch output;
         private boolean settled;
 
         ChannelSent(Stream stream, int payload, long pipe, long sequence, SendFlow flow, long expiry,
-                    int length, Shaping.PipeShape shape, CarrierCharge charge, OverheadLedger.Reservation overhead, int padding) {
+                    int length, Shaping.PipeShape shape, CarrierCharge charge, OverheadLedger.Reservation overhead, int padding,
+                    OutputObservation.Dispatch output) {
             this.overhead = overhead;
             this.padding = padding;
+            this.output = output;
             this.stream = stream;
             this.payload = payload;
             this.pipe = pipe;
@@ -1052,6 +1084,7 @@ public final class Datagrams {
         boolean accepted = outcome == io.zmux.carrier.CarrierChannel.Outcome.ACCEPTED;
         if (ticket.settled) return false;
         ticket.settled = true;
+        ticket.output.progress(accepted ? ticket.length : 0, true);
         try {
             if (ticket.overhead != null) ticket.overhead.settle(accepted ? ticket.length - ticket.padding : 0,
                     accepted ? ticket.padding : 0, outcome == io.zmux.carrier.CarrierChannel.Outcome.UNKNOWN);

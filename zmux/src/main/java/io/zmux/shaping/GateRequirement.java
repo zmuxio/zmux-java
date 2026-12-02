@@ -1,5 +1,7 @@
 package io.zmux.shaping;
 
+import io.zmux.internal.wire.TransportParams;
+
 /** Worst recovery over the reachable rate/burst pairs before preamble negotiation. */
 public record GateRequirement(long waitMicros, long slowestRate) {
     public static final GateRequirement NONE = new GateRequirement(0, 0);
@@ -25,8 +27,16 @@ public record GateRequirement(long waitMicros, long slowestRate) {
         return new GateRequirement(Math.max(waitMicros, other.waitMicros), slow);
     }
 
+    private long requiredWait(int preamble) {
+        return slowestRate == 0 ? waitMicros : Math.max(waitMicros, Math.ceilDiv(preamble * 1_000_000L, slowestRate));
+    }
+
+    /** The bundle admission certificate, valid for any negotiated preamble. */
+    public GateRequirement withMaxPreamble() {
+        return new GateRequirement(requiredWait(TransportParams.MAX_PREAMBLE_SIZE), slowestRate);
+    }
+
     public boolean fits(long delayMicros, int preamble) {
-        if (waitMicros > delayMicros) return false;
-        return slowestRate == 0 || Math.ceilDiv(preamble * 1_000_000L, slowestRate) <= delayMicros;
+        return requiredWait(preamble) <= delayMicros;
     }
 }

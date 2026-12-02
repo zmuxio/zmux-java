@@ -71,7 +71,7 @@ class ReviewRegressionTest {
     @Test void aPauseWithoutEligibleDataCostsNoTime() {
         Session s = HeldControlTest.session(CoreConfig.Role.INITIATOR);
         s.setShaper(null, new io.zmux.shaping.ShapingBudget(null, new io.zmux.shaping.ProfileLimits(10, 0, 0, Duration.ofMillis(10)), true));
-        s.setShaper(pipe -> new Planner() { @Override public void plan(RecordView v, RecordPlan p) { } });
+        s.setShaper(pipe -> new Planner() {});
         var ps = s.pipes.get(0).shape();
         long now = Time.SECOND;
         s.setNow(now);
@@ -92,7 +92,9 @@ class ReviewRegressionTest {
         int over = 7, target = 300;
         Session a = withOverhead(CoreConfig.Role.INITIATOR, over);
         a.setShaper(pipe -> new Planner() {
-            @Override public void plan(RecordView v, RecordPlan p) { p.padTo(target).delayNanos(5 * Time.MILLISECOND); }
+            @Override public RecordCursor beginRecords() {
+                return _ -> new RecordPlan().padTo(target).delayNanos(5 * Time.MILLISECOND);
+            }
         });
         var ps = a.pipes.get(0).shape();
         RecordWriter w = new RecordWriter();

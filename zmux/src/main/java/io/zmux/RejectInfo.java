@@ -16,9 +16,6 @@ import java.net.InetSocketAddress;
  */
 public record RejectInfo(int profile, RecordMode recordMode, String reason, InetSocketAddress source,
                          CarrierRejectedException error) {
-    public RejectInfo(int profile, RecordMode recordMode, String reason, InetSocketAddress source) {
-        this(profile, recordMode, reason, source, null);
-    }
 
     /** What the listener does with a rejected carrier: nothing is written either way. */
     public enum Action { CLOSE, STALL }

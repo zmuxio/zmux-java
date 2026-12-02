@@ -44,6 +44,12 @@ public interface Inbound {
         throw new UnsupportedOperationException("not a session attachment");
     }
 
+    /**
+     * A whole record failed authentication before it was published: {@code length} is the payload it would have had,
+     * so that the receiver can count it as complete I/O. Called before the input ends.
+     */
+    default void authenticationFailed(Transport t, int length) {}
+
     /** The input half ended: gracefully (the peer ended it) or not, partial with unconsumed bytes. */
     void ended(Transport t, boolean graceful, boolean partial);
 

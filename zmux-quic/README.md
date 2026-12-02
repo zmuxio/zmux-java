@@ -1,5 +1,9 @@
 # zmux-quic
 
+For raw QUIC, configure TLS on both peers with `ZmuxConfig.nextProtos("")`
+(convert the list to a `String[]` for Netty). This uses `qmux-02` and accepts
+its draft-01 alias `qmux-01`. Use `h3` for zmux over HTTP/3 or WebTransport.
+
 Netty 4.2 QUIC streams as reliable carriers for zmux. A bidirectional QUIC
 stream carries the bootstrap or a joined pipe; extra unidirectional QUIC
 streams carry zmux lanes. Logical streams still use the zmux protocol and API.
@@ -20,8 +24,8 @@ import io.zmux.*;
 import io.zmux.quic.*;
 import java.net.InetSocketAddress;
 
-var tls = QuicSslContextBuilder.forClient().applicationProtocols("qmux-02");
-try (var endpoint = new QuicClient(tls, QuicOptions.defaults());
+var tls = QuicSslContextBuilder.forClient().applicationProtocols(ZmuxConfig.nextProtos("").toArray(String[]::new));
+try (var endpoint = new QuicClient(tls, QuicOptions.defaults(), null);
      var session = endpoint.connect(new InetSocketAddress("example.com", 9000),
              "example.com", ZmuxConfig.defaults())) {
     try (var stream = session.openStream()) {
@@ -128,7 +132,7 @@ an interrupted wait races a completed future, reclaim the completed carrier too.
 ```java
 // keys is a configured javax.net.ssl.KeyManagerFactory.
 var tls = QuicSslContextBuilder.forServer(keys, keyPassword)
-        .applicationProtocols("qmux-02");
+        .applicationProtocols(ZmuxConfig.nextProtos("").toArray(String[]::new));
 try (var listener = Zmux.listener(ListenerConfig.of(config));
      var endpoint = new QuicServer(new InetSocketAddress("0.0.0.0", 9000),
              tls, QuicOptions.defaults(), listener)) {

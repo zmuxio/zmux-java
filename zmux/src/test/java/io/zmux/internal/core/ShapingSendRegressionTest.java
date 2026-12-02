@@ -6,13 +6,13 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.carrier.CarrierChannel.Outcome;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
+import io.zmux.shaping.RecordCursor;
 import io.zmux.shaping.Capability;
 import io.zmux.shaping.DatagramView;
 import io.zmux.shaping.Effects;
 import io.zmux.shaping.Event;
 import io.zmux.shaping.EventKind;
 import io.zmux.shaping.RecordPlan;
-import io.zmux.shaping.RecordView;
 import io.zmux.shaping.Shaper;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.UnitPlan;
@@ -33,13 +33,15 @@ class ShapingSendRegressionTest {
     private abstract static class Policy implements Shaper {
         @Override public Set<Capability> capabilities() { return Set.of(); }
         @Override public void onEvent(Event event, Effects effects) {}
-        @Override public void plan(RecordView view, RecordPlan plan) {}
+
     }
 
     private static Shaper delayingPlans() {
         return new Policy() {
             @Override public Set<Capability> capabilities() { return Set.of(Capability.PLAN, Capability.DATAGRAM_PLAN); }
-            @Override public void plan(RecordView view, RecordPlan plan) { plan.delayNanos(BUDGET); }
+            @Override public RecordCursor beginRecords() {
+                return _ -> new RecordPlan().delayNanos(BUDGET);
+            }
             @Override public void planDatagram(DatagramView view, UnitPlan plan, Effects effects) { plan.delayNanos(BUDGET); }
         };
     }
@@ -114,7 +116,7 @@ class ShapingSendRegressionTest {
         session.sendDatagram(null, 0, new byte[] {2});
         session.pollChannel(0, wire, tickets, 0);
         assertEquals(2, tickets.size());
-        session.channelDone(tickets.getLast(), Outcome.ACCEPTED, 1 * US);
+        session.channelDone(tickets.getLast(), Outcome.ACCEPTED, US);
         assertEquals(1, events.size());
         session.channelDone(tickets.getFirst(), Outcome.ACCEPTED, 10_000 * US);
         assertEquals(2, events.size());
@@ -144,7 +146,7 @@ class ShapingSendRegressionTest {
         assertFalse(session.datagrams().sendQueueFull());
     }
 
-    @Test void nativeTicketsKeepTheFlowSlotAndPayloadBytesUntilCompletion() throws Exception {
+    @Test void nativeTicketsAreNeverEvictedFromTheStreamBudget() throws Exception {
         for (boolean bytesOnly : new boolean[] {false, true}) {
             var pair = new ChannelDatagramTest.Pair(new ChannelDatagramTest.FakeChannel(0, 1400),
                     new ChannelDatagramTest.FakeChannel(0, 1400), 1 << 20,
@@ -164,11 +166,11 @@ class ShapingSendRegressionTest {
             }
             assertEquals(limit, tickets.size());
             assertFalse(session.datagrams().sendQueueFull());
-            var full = assertThrows(CoreException.class, () -> session.sendDatagram(stream, 0, payload));
-            assertEquals(CoreException.DatagramDrop.QUEUE_OVERFLOW, full.datagramDrop());
-            session.channelDone(tickets.getFirst(), Outcome.ACCEPTED, 0);
-            session.channelDone(tickets.getFirst(), Outcome.ACCEPTED, 0);
+            // In-flight tickets fill the stream's budget and are never evicted; with nothing
+            // evictable left the next datagram is admitted anyway (datagram.md, Per-stream budget).
+            long dropped = session.statsSnapshot().datagramsDroppedSend();
             session.sendDatagram(stream, 0, payload);
+            assertEquals(dropped, session.statsSnapshot().datagramsDroppedSend());
             session.pollChannel(0, wire, tickets, 0);
             assertEquals(limit + 1, tickets.size());
             for (var ticket : tickets) session.channelDone(ticket, Outcome.ACCEPTED, 0);

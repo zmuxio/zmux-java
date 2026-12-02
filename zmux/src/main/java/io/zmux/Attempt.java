@@ -10,6 +10,12 @@ public final class Attempt {
     public enum Disposition { CONFIRMED, DIAL_FAILED, HOOK_FAILED, CANCELLED, NO_LONGER_NEEDED, SESSION_CLOSED, DEADLINE, DIAL_AFTER,
         JOIN_REFUSED, CONFIRMATION_FAILED }
 
+    /**
+     * Why the attempt was started: the session's first carrier, an addition while every direction is covered, a
+     * missing direction, a planned replacement (a drain), or a capacity change the host began.
+     */
+    public enum Cause { BOOTSTRAP, GROWTH, RECOVERY, REPLACE, MANUAL }
+
     /** The outcome committed for this attempt. */
     public record Result(long id, long generation, long batch, Disposition disposition, MemberId member, List<PipeId> pipes, Throwable error) {
         public Result { pipes = List.copyOf(pipes); }
@@ -20,8 +26,12 @@ public final class Attempt {
 
     /** An attempt's purpose, protocol phases and final result if it has finished. */
     public record Snapshot(long id, long generation, long batch, String candidate, MemberId member, Directions need, long startedAt, Long finishedAt,
-                           List<Attachment> attachments, Result result) {
-        public Snapshot { attachments = List.copyOf(attachments); }
+                           List<Attachment> attachments, Result result, Cause cause) {
+        public Snapshot {
+            attachments = List.copyOf(attachments);
+            java.util.Objects.requireNonNull(cause);
+        }
+
     }
 
     private record Terminal(Result result, long at) {}
@@ -29,6 +39,7 @@ public final class Attempt {
     private volatile long id;
     private final String candidate;
     private final Directions need;
+    private final Cause cause;
     private final MemberId member;
     private final ClockDomain clock;
     private final long reservedAt;
@@ -47,10 +58,11 @@ public final class Attempt {
     private volatile Terminal terminal;
     private volatile List<SessionRuntime.JoinAttempt> attachments = List.of();
 
-    Attempt(String candidate, Directions need, MemberId member, ClockDomain clock, long generation, long batch,
+    Attempt(String candidate, Directions need, Cause cause, MemberId member, ClockDomain clock, long generation, long batch,
             java.util.concurrent.Executor completionExecutor, Runnable cancel) {
         this.candidate = candidate;
         this.need = need;
+        this.cause = java.util.Objects.requireNonNull(cause);
         this.member = member;
         this.clock = clock;
         reservedAt = clock.now();
@@ -62,6 +74,9 @@ public final class Attempt {
 
     /** The attempt ID, or zero before the opener starts. */
     public long id() { return id; }
+
+    /** Why the attempt was started. */
+    public Cause cause() { return cause; }
 
     public CompletableFuture<Result> completion() { return outcome.copy(); }
 
@@ -76,7 +91,7 @@ public final class Attempt {
         var stages = attachments.stream().map(join -> new Attachment(join.assignedPipe(), replied(join), confirmed(join))).toList();
         Long started = openerStartedAt;
         return new Snapshot(id, generation, batch, candidate, member, need, started == null ? reservedAt : started, end == null ? null : end.at(), stages,
-                end == null ? null : end.result());
+                end == null ? null : end.result(), cause);
     }
 
     private static boolean replied(SessionRuntime.JoinAttempt join) { return join.verifiedReply().isDone() && !join.verifiedReply().isCompletedExceptionally(); }

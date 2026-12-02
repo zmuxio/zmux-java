@@ -121,7 +121,7 @@ class FallbackBodyTest {
                 long fallback = custom ? 1 : 0;
                 long stalled = custom ? 0 : 1;
                 assertEquals(new io.zmux.AdmissionStats(0, fallback, 0, stalled, 0, 0, 0, 0, 0), f.listener.stats().admission());
-                assertEquals(java.util.List.of(new Admission.VariantStat("request", false, 0, fallback, 0, stalled, 0)),
+                assertEquals(java.util.List.of(new Admission.VariantStat("request", 0, fallback, 0, stalled, 0)),
                         f.listener.variantStats());
             }
         }

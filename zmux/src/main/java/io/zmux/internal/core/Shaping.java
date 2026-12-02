@@ -3,12 +3,15 @@ package io.zmux.internal.core;
 import java.time.Duration;
 
 import io.zmux.shaping.Capability;
+import io.zmux.shaping.CoverIntent;
+import io.zmux.shaping.CoverIntent.Placement;
 import io.zmux.shaping.DatagramView;
 import io.zmux.shaping.RuntimeReason;
 import io.zmux.shaping.UnitPlan;
 import java.util.EnumMap;
 import io.zmux.shaping.Event;
 import io.zmux.shaping.EventKind;
+import io.zmux.shaping.RecordCursor;
 import io.zmux.shaping.RecordPlan;
 import io.zmux.shaping.RecordView;
 import io.zmux.shaping.Effects;
@@ -19,6 +22,7 @@ import io.zmux.shaping.ShapingMeters;
 import io.zmux.shaping.ShapingStats;
 import io.zmux.shaping.WireAccount;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Record shaping: a {@link Shaper} per outbound pipe proposes record sizes and timing; this
@@ -56,6 +60,7 @@ final class Shaping {
     private final Port port;
     private final PipeTable pipes;
     private final WireMeter account;
+    private final WireMeter grantAccount;
     /** Effective policy and host restrictions. Delay is measured in nanoseconds. */
     private boolean noPadding, noPause, noInjection;
     private long maxDelay;
@@ -68,18 +73,24 @@ final class Shaping {
     private java.util.function.Consumer<Event> observation;
     /** Bumped by setShaper: a pipe's instance of an older generation is replaced. */
     private long gen;
+    private long turn;
+    private final java.util.ArrayDeque<CoverFeedback> feedback = new java.util.ArrayDeque<>();
+    private record CoverFeedback(PipeShape shape, Event event) {}
     // Counters.
-    private long stallSpent, maxAddedDelay, injectionAccepted, injectionRejected, acceptedBytes, sentBytes, clamped, faults, reasonChanges;
-    private final EnumMap<RuntimeReason, Long> rejections = new EnumMap<>(RuntimeReason.class);
+    private long stallSpent, maxAddedDelay, injectionChanges, acceptedBytes, sentBytes, clamped, faults, reasonChanges;
+    private long reservedCover;
+    private final InjectionTally injection = new InjectionTally();
     private final EnumMap<RuntimeReason, Long> reasons = new EnumMap<>(RuntimeReason.class);
     /** The account starts accruing when its first parameters take effect. */
     Shaping(Port port, PipeTable pipes, ShapingLimits.Effective inForce, long origin, long start) {
         this.port = port;
         this.pipes = pipes;
         account = new WireMeter(us(start));
+        grantAccount = new WireMeter(us(start));
         ledger = new OverheadLedger(origin, port::now, inForce);
         take(inForce);
         account.set(us(start), inForce.wire());
+        grantAccount.set(us(start), inForce.grant());
     }
 
     private void take(ShapingLimits.Effective l) {
@@ -103,6 +114,7 @@ final class Shaping {
         }
         take(inForce);
         account.set(us(changedAt), inForce.wire());
+        grantAccount.set(us(changedAt), inForce.grant());
         handshakeHolds.replaceAll((key, h) -> {
             long updated = Math.max(changedAt, Time.add(h.start, noPause ? 0 : maxDelay));
             // A policy change can shorten a hold, even after its original deadline.
@@ -111,6 +123,7 @@ final class Shaping {
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
             if (ps == null || !ps.active()) continue;
+            if (noPadding || noInjection || reservedCover > account.left(us(changedAt))) ps.withdrawParkedCover();
             if (noPause) {
                 ps.hold = Long.MIN_VALUE;
                 ps.rateAsked = 0;
@@ -127,8 +140,6 @@ final class Shaping {
                 ps.nativeReady = Math.min(ps.nativeReady, Time.add(now,
                         boundedDelay(Long.MAX_VALUE, ps.nativeItem.delay.spent)));
             }
-            ps.releaseCoverReservation();
-            if (ps.injLen > 0) ps.reserveCover(0);
         }
         pipes.wakeWriters();
     }
@@ -144,7 +155,6 @@ final class Shaping {
             PipeShape ps = p.shape();
             if (ps == null) continue;
             ps.settleHeld();
-            ps.releaseCoverReservation();
             if (ps.nativeReservation != null) {
                 ps.nativeReservation.release();
                 ps.nativeReservation = null;
@@ -155,20 +165,39 @@ final class Shaping {
         pipes.wakeWriters();
     }
 
-    OverheadLedger.Reservation reserve(long extra) { return ledger.reserve(extra); }
+    OverheadLedger.Reservation reserve(long extra, Pipe pipe) { return ledger.reserve(extra, pipe); }
 
-    OverheadLedger.Reservation submit(long extra) {
-        var receipt = reserve(extra);
+    OverheadLedger.Reservation submit(long extra, Pipe pipe) {
+        var receipt = ledger.reserve(extra, pipe);
         receipt.commit();
         return receipt;
     }
 
-    OverheadLedger.HandshakeReservation submitHandshake(int size, int fixed, HandshakePlans.Padding padding, boolean atomic) {
-        return ledger.new HandshakeReservation(size, fixed, padding, atomic);
+    OverheadLedger.HandshakeReservation submitHandshake(int size, int fixed, HandshakePlans.Padding padding, boolean atomic,
+                                                         OutputObservation output) {
+        return ledger.new HandshakeReservation(size, fixed, padding, atomic, output);
     }
 
     void earn(long bytes) {
-        if (bytes != 0) account.accrue(us(port.now()), bytes);
+        if (bytes == 0) return;
+        long now = us(port.now());
+        account.accrue(now, bytes);
+        grantAccount.accrue(now, bytes);
+    }
+
+    private void grant(Pipe pipe, Effects effects) {
+        long now = us(port.now());
+        for (var requested : effects.grants()) {
+            long taken = Math.min(requested, grantAccount.left(now));
+            if (taken == 0) break;
+            grantAccount.charge(now, taken);
+            ledger.grant(pipe, taken);
+        }
+    }
+
+    io.zmux.shaping.GrantStats pipeGrantStats(Pipe pipe) {
+        ledger.expireGrants();
+        return pipe.grantStats();
     }
 
     /** Microseconds of the session clock. */
@@ -192,20 +221,26 @@ final class Shaping {
 
     ShapingMeters snapshotMeters() { return meters(maxConsumedDelay()); }
 
-    private ShapingMeters meters(long delay) {
+    private ShapingMeters meters(long delay) { return meters(delay, null); }
+
+    private ShapingMeters meters(long delay, OutputObservation output) {
         return new ShapingMeters(account.left(us(port.now())), -1L, account.spent(), stallSpent / 1000,
-                port.earnBytes(), ledger.snapshot(), Duration.ofNanos(delay), gen);
+                port.earnBytes(), ledger.snapshot(), Duration.ofNanos(delay), gen,
+                output == null ? 0 : output.proved(), output == null ? owner -> 0 : output.snapshotWindows());
     }
 
     long signature() {
-        return account.spent() + acceptedBytes + sentBytes + injectionRejected + clamped + stallSpent
-                + faults + maxAddedDelay + port.earnBytes() + ledger.revision() + reasonChanges;
+        return account.spent() + acceptedBytes + sentBytes + injectionChanges + clamped + stallSpent
+                + faults + recordSplits + recordSplitRejectedOverheadLimit + maxAddedDelay + port.earnBytes() + ledger.revision() + reasonChanges;
     }
+
+    private long recordSplits, recordSplitRejectedOverheadLimit;
 
     ShapingStats stats(long handshakeFaults, long handshakeUnplanned) {
         return new ShapingStats(account.spent(), Duration.ofNanos(stallSpent), Duration.ofNanos(maxConsumedDelay()),
-                port.earnBytes(), ledger.snapshot(), acceptedBytes, sentBytes, injectionAccepted, injectionRejected, rejections, reasons, clamped,
-                WireMeter.addSat(faults, handshakeFaults), handshakeUnplanned);
+                port.earnBytes(), ledger.snapshot(), acceptedBytes, sentBytes, injection.snapshot(), reasons, clamped,
+                WireMeter.addSat(faults, handshakeFaults), handshakeUnplanned,
+                recordSplits, recordSplitRejectedOverheadLimit, ledger.grants());
     }
 
     private long maxConsumedDelay() {
@@ -340,8 +375,10 @@ final class Shaping {
                 && (!noPause || unit.addedDelayNanos() == 0) && (!noPadding || unit.extraBytes() == 0));
     }
 
-    void transferHandshake(io.zmux.carrier.HandshakeCost cost, long observedNanoTime) {
+    void transferHandshake(OutputObservation output, io.zmux.carrier.HandshakeCost cost, long observedNanoTime) {
+        if (output == null) return;
         for (var unit : cost.units()) {
+            if (!output.transfer(unit)) continue;
             long age = Math.max(0, observedNanoTime - unit.dispatchNanoTime());
             ledger.transferHandshake(unit.baselineBytes(), unit.extraBytes(), age);
             addStall(unit.addedDelayNanos());
@@ -428,7 +465,10 @@ final class Shaping {
         publish.run();
         factory = f;
         gen++;
-        for (Pipe p : pipes.all()) retire(p);
+        for (Pipe p : pipes.all()) {
+            retire(p);
+            p.wireObservation().resetWindows();
+        }
         limits(bounds);
         for (PipeShape ps : prepared) activate(ps);
         pipes.wakeWriters();
@@ -440,6 +480,7 @@ final class Shaping {
         PipeShape ps = prepare(p, x, gen, effective);
         publish.run();
         retire(p);
+        p.wireObservation().resetWindows();
         activate(ps);
         pipes.wakeWriters(id);
         return true;
@@ -480,6 +521,7 @@ final class Shaping {
     }
 
     private static void activate(PipeShape ps) {
+        ps.output = ps.p.wireObservation();
         ps.p.shape(ps);
         if (ps.active()) ps.event(EventKind.START, 0);
     }
@@ -524,51 +566,91 @@ final class Shaping {
         return ps != null && ps.sh != null && ps.delaying(now);
     }
 
-    /** A due injection may be placed on the pipe's reliable lane 0. */
+    /** A due standalone or opportunistic request can wake the reliable writer. */
     boolean wants(Pipe p, long lane) {
         PipeShape ps = p.shape();
-        return lane == 0 && ps != null && ps.injDue && port.coverEligible(p);
+        return lane == 0 && ps != null && ps.standaloneDue() && port.coverEligible(p);
     }
-
-    static boolean deferred(PipeShape ps) { return ps.injDeferred && ps.injDue; }
 
     void inject(RecordWriter w) {
         PipeShape ps = w.shape();
-        if (ps == null || !wants(ps.p, w.b().lane()) || !w.canCover()) return;
-        ps.releaseCoverReservation();
-        if (w.cover()) return;
-        ps.reserveCover(w.added());
-        ps.injDeferred = true;
+        if (ps != null && wants(ps.p, w.b().lane()) && w.canStandaloneCover()) w.cover();
     }
 
-    RuntimeReason coverRejection(int bytes, int cost, long room, boolean limited, int earlier) {
-        if (noInjection || noPadding) return RuntimeReason.DISABLED;
-        if (limited && !port.standaloneRoom(earlier)) return RuntimeReason.RATE_LIMIT;
-        if (bytes <= 0) return RuntimeReason.CLIPPED_ROOM;
-        if (cost > room) return RuntimeReason.OVERHEAD_LIMIT;
-        if (cost > account.left(us(port.now()))) return RuntimeReason.INSUFFICIENT_COVER_CREDIT;
-        return null;
+    CoverAdmission admit(PipeShape ps, CoverIntent request, int capacity, java.util.function.IntUnaryOperator cost,
+                         long candidate, long room, boolean limited, int earlier) {
+        return CoverAdmission.decide(request, capacity, 1, cost, ps.output.proved(request.owner(), request.window()),
+                ps.output.pending(request.owner(), request.window()), candidate, Math.max(0, account.left(us(port.now())) - reservedCover), room,
+                noInjection || noPadding, limited && !port.standaloneRoom(earlier));
     }
 
     void commit(RecordWriter w) {
-        if (w.b().bytes() != 0) w.b().overhead(submit(w.added()));
-        var result = w.coverResult();
-        if (result == null) return;
+        if (w.b().bytes() != 0) w.b().reserveWrites(this, w.pipe());
+        for (var result : w.coverResults()) if (result.rejection() != null) reportCover(result);
+    }
+
+    OverheadLedger.Reservation reserveCover(RecordWriter.CoverResult result, Pipe pipe) {
+        var reservation = reserve(result.cost(), pipe);
+        reservedCover += result.cost();
+        return reservation;
+    }
+
+    void finishCover(RecordWriter.CoverResult result, RuntimeReason rejection) {
+        reservedCover -= result.cost();
+        if (rejection == null) reportCover(result);
+        else reportCover(new RecordWriter.CoverResult(result.shape(), result.request(), 0, 0,
+                result.standalone(), rejection));
+    }
+
+    private void reportCover(RecordWriter.CoverResult result) {
         PipeShape ps = result.shape();
+        RuntimeReason rejection = result.rejection();
+        // Both tallies see every adjudication, even when the attachment later retires.
+        ps.p.recordInjection(rejection);
+        injection.record(rejection);
+        injectionChanges++;
         EventKind kind;
-        if (result.rejection() == null) {
+        if (rejection == null) {
             account.charge(us(port.now()), result.cost());
             if (result.standalone() && !port.peerZmux()) port.markStandalone();
-            injectionAccepted = WireMeter.addSat(injectionAccepted, 1);
             acceptedBytes = WireMeter.addSat(acceptedBytes, result.bytes());
             kind = EventKind.INJECTION_ACCEPTED;
         } else {
-            injectionRejected = WireMeter.addSat(injectionRejected, 1);
-            rejections.merge(result.rejection(), 1L, WireMeter::addSat);
-            reason(result.rejection());
+            if (rejection != RuntimeReason.TARGET_MET) reason(rejection);
             kind = EventKind.INJECTION_REJECTED;
         }
-        ps.deliver(kind, 0, result.bytes(), 0, null, false, false, result.id(), result.cost(), result.rejection());
+        Event event = ps.snapshot(kind, 0, result.bytes(), 0, null, false, false,
+                result.request().id(), result.cost(), result.rejection(), result.request().owner());
+        feedback.addLast(new CoverFeedback(ps, event));
+        if (observation != null) observation.accept(event);
+    }
+
+    boolean feedbackPending() {
+        if (!feedback.isEmpty()) return true;
+        for (Pipe p : pipes.all()) {
+            PipeShape ps = p.shape();
+            if (ps == null || !port.coverEligible(p)) continue;
+            var lane = p.out().lane(0);
+            if (lane != null && lane.tx.hasParked() && lane.tx.hasParkedCover(ps::targetMet)) return true;
+            if (!ps.due()) continue;
+            if (ps.measuredTargetDue() || (ps.startTurn == turn && ps.requestsStandalone())) return true;
+        }
+        return false;
+    }
+
+    void beginTurn() {
+        turn++;
+        int ready = feedback.size();
+        for (int i = 0; i < ready; i++) {
+            var entry = feedback.removeFirst();
+            if (entry.shape().current()) entry.shape().deliverFeedback(entry.event());
+        }
+        for (Pipe p : pipes.all()) {
+            PipeShape ps = p.shape();
+            if (ps == null || !ps.active()) continue;
+            ps.resolveMeasuredTarget();
+            if (ps.due() && ps.startTurn == turn - 1 && ps.standaloneDue()) pipes.wakeWriters(p.id);
+        }
     }
 
     void observe(java.util.function.Consumer<Event> observer) { observation = observer; }
@@ -585,8 +667,22 @@ final class Shaping {
 
     void outbound(PipeShape ps, long lane, int length, Event.Unit unit, boolean data, boolean control) {
         if (ps == null || !ps.wantsOutbound() || (!data && !(control && ps.includeControl))
-                || ps.p.shape() != ps || pipes.get(ps.p.id) != ps.p || !port.coverEligible(ps.p)) return;
+                || !ps.current()) return;
         ps.deliver(EventKind.OUTBOUND, lane, length, 0, unit, data, control, 0, 0, null);
+    }
+
+    long parkedDeadline(Pipe pipe, Pipe.OutLane lane) {
+        var tx = lane.tx;
+        return Math.min(port.ackRelease(pipe), Math.min(tx.parkedReadyAt(), Time.add(tx.parkedSince(), boundedDelay(Long.MAX_VALUE, lane.shapeDelay.spent))));
+    }
+
+    void accountParkedWait(Pipe pipe, Pipe.OutLane lane, long now) {
+        accountWait(lane.shapeDelay, lane.tx.parkedSince(), Math.min(now, parkedDeadline(pipe, lane)));
+    }
+
+    void finishParkedWait(Pipe pipe, Pipe.OutLane lane, long now) {
+        accountParkedWait(pipe, lane, now);
+        lane.shapeDelay.reset();
     }
 
     /** The earliest shaping timer. */
@@ -595,11 +691,16 @@ final class Shaping {
         for (JoinHold hold : handshakeHolds.values()) t = Math.min(t, releaseAt(hold));
         boolean waiting = port.dataWaiting();
         for (Pipe p : pipes.all()) {
+            if (p.out() != null) for (var lane : p.out().lanes) {
+                if (!lane.tx.hasParked() || lane.tx.writing() || lane.tx.notWritable()) continue;
+                long ready = parkedDeadline(p, lane);
+                if (lane.tx.parkedWakePending()) t = Math.min(t, ready);
+            }
             PipeShape ps = p.shape();
             if (ps == null || ps.sh == null) continue;
             t = Math.min(t, ps.wakeAt);
             if (ps.nativeWake) t = Math.min(t, ps.nativeReady());
-            if (ps.injLen > 0 && !ps.injDue) t = Math.min(t, ps.injAt);
+            t = Math.min(t, ps.coverWake);
             if (ps.recordWake) t = Math.min(t, ps.recordDeadline());
             if (ps.wake && waiting) {
                 t = Math.min(t, ps.gateCheck);
@@ -614,6 +715,13 @@ final class Shaping {
     void timeout(long now) {
         releaseJoins(now);
         for (Pipe p : pipes.all()) {
+            if (p.out() != null) for (var lane : p.out().lanes) {
+                if (lane.tx.parkedWakePending() && lane.tx.hasParked() && !lane.tx.writing() && !lane.tx.notWritable()
+                        && now >= parkedDeadline(p, lane)) {
+                    lane.tx.clearParkedWake();
+                    pipes.wakeWriters(p.id);
+                }
+            }
             PipeShape ps = p.shape();
             if (ps == null || ps.sh == null) continue;
             long at = ps.wakeAt;
@@ -626,9 +734,10 @@ final class Shaping {
                 ps.event(EventKind.TIMER, 0);
                 if (!ps.active()) continue;
             }
-            if (ps.injLen > 0 && !ps.injDue && ps.injAt <= now) {
-                ps.injDue = true;
-                pipes.wakeWriters(p.id);
+            if (ps.coverWake <= now) {
+                ps.coverWake = Time.NEVER;
+                ps.resolveMeasuredTarget();
+                if (ps.standaloneDue()) pipes.wakeWriters(p.id);
             }
             if (ps.recordWake && ps.recordDeadline() <= now) {
                 ps.recordWake = false;
@@ -650,15 +759,40 @@ final class Shaping {
         }
     }
 
-    /** Reports a stream event to the pipes that asked for it. */
-    void stream(EventKind k, long id) {
+    void endStreamCover(long id) {
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
-            if (ps != null && ps.sh != null && ps.streams) ps.event(k, id);
+            if (ps != null && ps.firstFrameFor(id)) ps.reject(RuntimeReason.CLIPPED_ROOM);
         }
     }
 
-    /** The frames bytes of a record of n frames bytes planned to these lengths on the carrier. */
+    /** Reports a stream event to the pipes that asked for it. */
+    void stream(EventKind k, long id) { stream(k, id, true); }
+
+    /** Reports a stream event. The peer's unidirectional streams have no local first frame. */
+    void stream(EventKind k, long id, boolean cover) {
+        if (k == EventKind.STREAM_END) endStreamCover(id);
+        for (Pipe p : pipes.all()) {
+            PipeShape ps = of(p);
+            if (ps != null && ps.streams) {
+                ps.deliver(ps.snapshot(k, 0, 0, id, null, false, false, 0, 0, null, 0, !cover));
+            }
+        }
+    }
+
+    void firstFrame(RecordWriter writer, long id, int record) {
+        for (Pipe p : pipes.all()) {
+            PipeShape ps = p.shape();
+            if (ps == null || !ps.firstFrameFor(id)) continue;
+            if (p != writer.pipe() || writer.b().lane() != 0 || !port.coverEligible(p) || !ps.due()) {
+                ps.reject(RuntimeReason.CLIPPED_ROOM);
+            } else {
+                ps.firstWriter = writer;
+                ps.firstRecord = record;
+            }
+        }
+    }
+
     static int framesFor(int n, boolean sizeField, int over, int padTo, int padMultiple, int pad) {
         int l = WireLength.wireOf(n, sizeField, over);
         int t = UnitPlan.target(l, padTo, padMultiple, pad);
@@ -676,7 +810,11 @@ final class Shaping {
         private long seq;
         /** The plan applies to the next record. */
         private boolean planned;
-        final RecordPlan rp = new RecordPlan();
+        private RecordPlan rp = new RecordPlan();
+
+        RecordPlan recordPlan() { return rp; }
+        private RecordCursor cursor;
+        private int acceptedBeforeEvent, validSamples;
         private final Effects effects = new Effects();
         private final UnitPlan nativePlan = new UnitPlan();
         private Datagrams.NativeWork nativeItem;
@@ -706,13 +844,12 @@ final class Shaping {
         private boolean wake;
         /** The minimum check time for the current wait. */
         private long gateCheck;
-        private long injAt = Time.NEVER;
-        private long injId;
-        private OverheadLedger.Reservation coverReservation;
-        private int injLen; // frame bytes, zero when no injection is pending
-        private boolean injDue;
-        /** The due injection waits for the next batch. */
-        private boolean injDeferred;
+        private OutputObservation output;
+        private CoverIntent intent;
+        private long startTurn = -1;
+        private long coverWake = Time.NEVER;
+        private RecordWriter firstWriter;
+        private int firstRecord;
         private long wakeAt = Time.NEVER;
         /** The pipe's weight in scheduler views; 0: none. */
         private long weight;
@@ -732,9 +869,11 @@ final class Shaping {
 
         /** Drops the instance and every pending item. */
         void reset() {
+            withdrawParkedCover();
             settleHeld();
             cancelNative(RuntimeReason.CANCELLED);
             finishRecordDelay();
+            finishSamples(0);
             sh = null;
             planned = false;
             hold = Long.MIN_VALUE;
@@ -763,74 +902,172 @@ final class Shaping {
             deliver(kind, 0, 0, stream, null, false, false, 0, 0, null);
         }
 
+        boolean current() { return active() && p.shape() == this && pipes.get(p.id) == p; }
+
+        ShapingMeters pipeMeters() { return meters(maxAddedDelay, output); }
+
+        Event snapshot(EventKind kind, long lane, int length, long stream, Event.Unit unit, boolean data,
+                       boolean control, long id, int cost, RuntimeReason reason, int requestOwner) {
+            return snapshot(kind, lane, length, stream, unit, data, control, id, cost, reason, requestOwner, false);
+        }
+
+        Event snapshot(EventKind kind, long lane, int length, long stream, Event.Unit unit, boolean data,
+                       boolean control, long id, int cost, RuntimeReason reason, int requestOwner, boolean peerUni) {
+            return new Event(kind, pid, lane, port.now(), length, stream, budget ? pipeMeters() : ShapingMeters.ZERO,
+                    unit, data, control, id, cost, reason, kind == EventKind.STREAM_OPEN || kind == EventKind.STREAM_END,
+                    peerUni, requestOwner);
+        }
+
         void deliver(EventKind kind, long lane, int length, long stream, Event.Unit unit, boolean data,
                      boolean control, long id, int cost, RuntimeReason rejection) {
+            deliver(snapshot(kind, lane, length, stream, unit, data, control, id, cost, rejection, 0));
+        }
+
+        private void deliverFeedback(Event event) {
+            deliver(new Event(event.kind(), pid, 0, event.nowNanos(), event.length(), 0,
+                    budget ? pipeMeters() : ShapingMeters.ZERO, null, false, false, event.requestId(),
+                    event.wireCost(), event.reason(), false, false, event.requestOwner()), false);
+        }
+
+        private void deliver(Event event) { deliver(event, true); }
+
+        private void deliver(Event event, boolean observe) {
             Shaper x = sh;
             if (x == null) return;
-            Effects e = effects;
-            e.clear();
+            effects.clear();
             try {
-                Event event = new Event(kind, pid, lane, port.now(), length, stream,
-                        budget ? meters() : ShapingMeters.ZERO, unit, data, control, id, cost, rejection);
-                if (observation != null) observation.accept(event);
-                x.onEvent(event, e);
+                if (observe && observation != null) observation.accept(event);
+                if (event.kind() == EventKind.REPLACED || event.kind() == EventKind.PIPE_FAILED)
+                    finishSamples(0);
+                else beforeEvent();
+                x.onEvent(event, effects);
             } catch (RuntimeException | AssertionError failed) {
                 fault();
                 return;
             }
-            if (kind == EventKind.REPLACED || kind == EventKind.STOPPED || kind == EventKind.PIPE_FAILED) return;
-            apply(e, kind);
+            if (event.kind().mayInject()) apply(effects, event);
         }
 
-        void releaseCoverReservation() {
-            if (coverReservation != null) coverReservation.release();
-            coverReservation = null;
+        CoverIntent intent() { return intent; }
+        boolean due() { return intent != null && intent.notBeforeNanos() <= port.now(); }
+
+        boolean hasDueWork() {
+            return intent.target() || requestsStandalone();
         }
 
-        void reserveCover(int encodingExtra) {
-            var lane = p.out().lane(0);
-            if (lane == null || noPadding || noInjection || !port.coverEligible(p)) return;
-            var info = lane.st.info();
-            int frames = Math.min(injLen, port.peerRecordLimit());
-            long cost = (long) frames + info.overhead(true)
-                    + (info.framing() == Framing.BYTES ? io.zmux.internal.wire.VarInt.length(frames) : 0);
-            if (cost <= profileRoom() - encodingExtra && cost <= account.left(us(port.now()))) coverReservation = ledger.reserve(cost);
+        boolean requestsStandalone() {
+            return intent.placement() == Placement.STANDALONE || intent.placement() == Placement.MERGE_OPPORTUNISTIC;
+        }
+
+        boolean standaloneDue() { return due() && startTurn != turn && requestsStandalone(); }
+
+        private boolean standaloneFallback;
+
+        void deferCoverToStandalone() {
+            standaloneFallback = true;
+            pipes.wakeWriters(p.id);
+        }
+
+        boolean firstFrameFor(long id) {
+            return intent != null && intent.placement() == Placement.MERGE_STREAM_FIRST_FRAME
+                    && intent.streamId() != null && intent.streamId() == id;
+        }
+
+        boolean mergeTarget(RecordWriter writer, int record) {
+            if (!due() || !port.coverEligible(p) || writer.b().lane() != 0) return false;
+            return switch (intent.placement()) {
+                case STANDALONE -> false;
+                case MERGE_OPPORTUNISTIC -> !standaloneFallback;
+                case MERGE_NEXT -> true;
+                case MERGE_STREAM_FIRST_FRAME -> firstWriter == writer && firstRecord == record;
+            };
+        }
+
+        boolean firstLayout(RecordWriter writer, int record) { return firstWriter == writer && firstRecord == record; }
+
+        boolean measuredTargetDue() {
+            return due() && targetMet(intent);
+        }
+
+        boolean targetMet(CoverIntent request) {
+            return request.target() && Long.compareUnsigned(output.proved(request.owner(), request.window()), request.amount()) >= 0;
+        }
+
+        void resolveMeasuredTarget() {
+            withdrawParkedCover(this::targetMet, RuntimeReason.TARGET_MET);
+            if (measuredTargetDue() && port.coverEligible(p)) {
+                reject(admit(this, intent, 0, i -> 0, 0, 0, false, 0).reason());
+            }
         }
 
         void clearInjection() {
-            releaseCoverReservation();
-            injId = 0;
-            injLen = 0;
-            injAt = Time.NEVER;
-            injDue = injDeferred = false;
+            intent = null;
+            standaloneFallback = false;
+            firstWriter = null;
+            startTurn = -1;
+            coverWake = Time.NEVER;
         }
 
-        int injectionLength() { return injLen; }
-        long injectionId() { return injId; }
+        void reject(RuntimeReason reason) {
+            CoverIntent request = intent;
+            clearInjection();
+            reportCover(new RecordWriter.CoverResult(this, request, 0, 0, false, reason));
+        }
 
         boolean wantsOutbound() { return active() && outbound; }
         boolean serialNative() { return active() && (datagram || outbound); }
 
+        private void withdrawParkedCover() {
+            withdrawParkedCover(_ -> true, RuntimeReason.CANCELLED);
+        }
+
+        private void withdrawParkedCover(Predicate<CoverIntent> selected, RuntimeReason reason) {
+            var lane = p.out() == null ? null : p.out().lane(0);
+            if (lane != null && lane.tx.hasParked()) lane.tx.withdrawParkedCover(lane.st.info().framing(), selected, reason);
+        }
+
         void cancelIntents() {
+            withdrawParkedCover();
             cancelNative(RuntimeReason.CANCELLED);
             clearInjection();
             wakeAt = Time.NEVER;
         }
 
-        void apply(Effects e, EventKind origin) {
+        void apply(Effects e, Event origin) {
             if (e.isEmpty()) return;
+            grant(p, e);
+            if (e.isStopRequested()) {
+                stop(true);
+                return;
+            }
             long now = port.now();
-            if (e.isInjectSet()) {
-                if (e.isInjectNone() || e.injectId() == 0 || e.injectLength() <= 0) {
-                    clearInjection();
-                } else if ((origin == EventKind.OUTBOUND || origin == EventKind.TIMER) && port.coverEligible(p)) {
-                    clearInjection();
-                    injId = e.injectId();
-                    injLen = e.injectLength();
-                    injAt = e.injectAtNanos();
-                    injDue = injAt <= now;
-                    injDeferred = false;
-                    reserveCover(0);
+            for (var reset : e.windowResets()) {
+                withdrawParkedCover(request -> request.target() && request.owner() == reset.owner(), RuntimeReason.CANCELLED);
+                if (intent != null && intent.target() && intent.owner() == reset.owner()) reject(RuntimeReason.CANCELLED);
+                output.reset(reset.owner(), reset.window());
+            }
+            CoverIntent next = e.isInjectNone() ? null : e.coverIntent();
+            boolean peerUniFirst = origin != null && origin.peerUnidirectional() && next != null
+                    && next.placement() == Placement.MERGE_STREAM_FIRST_FRAME;
+            if (e.isInjectSet() && !peerUniFirst) {
+                withdrawParkedCover(_ -> true, RuntimeReason.CLIPPED_ROOM);
+                if (intent != null) reject(RuntimeReason.CLIPPED_ROOM);
+                if (next != null) {
+                    if (next.id() != 0) {
+                        if (next.placement() != Placement.MERGE_STREAM_FIRST_FRAME) {
+                            intent = next;
+                        } else if (origin == null || origin.kind() != EventKind.STREAM_OPEN || !origin.hasStream()
+                                || next.streamId() == null || next.streamId() != origin.stream()) {
+                            intent = next;
+                            reject(RuntimeReason.CLIPPED_ROOM);
+                        } else {
+                            intent = next;
+                        }
+                        if (intent != null) {
+                            if (origin != null && origin.kind() == EventKind.START) startTurn = turn;
+                            if (hasDueWork() && !due()) coverWake = intent.notBeforeNanos();
+                        }
+                    }
                 }
             }
             if (e.isGateSet() && !noPause) {
@@ -849,10 +1086,9 @@ final class Shaping {
             }
             if (e.isWakeSet()) {
                 wakeAt = e.isWakeNone() ? Time.NEVER : e.wakeAtNanos();
-                if (wakeAt <= now) wakeAt = Time.add(now, GRANULARITY);
+
             }
             if (e.isWeightSet() && e.weight() >= 0) weight = e.weight();
-            if (e.isStopRequested()) stop(true);
             pipes.wakeWriters(p.id);
         }
 
@@ -924,26 +1160,11 @@ final class Shaping {
         boolean prep(RecordWriter w) {
             if (sh == null) return false;
             if (!planned) {
-                rp.clear();
-                if (plan) {
-                    try {
-                        sh.plan(new RecordView(pid, w.b().lane(), seq, w.recMax(), writeStart(w), port.now(), budget ? meters() : ShapingMeters.ZERO), rp);
-                    } catch (RuntimeException | AssertionError e) {
-                        fault();
-                        return false;
-                    }
-                }
-                if (rp.maxLength() > 0 || rp.isFlush()) clip(RuntimeReason.UNSUPPORTED_CAPABILITY);
-                planned = true;
-                wirePadTo = rp.padTo();
-                fit(w, true);
-                int r = WireLength.wireOf(w.recMax(), sizeField, over);
-                if (rp.padMultiple() > r) { rp.padMultiple(r); clamp(); }
-                if (rp.pad() > r) { rp.pad(r); clamp(); }
-                if (!rp.effects().isEmpty()) {
-                    apply(rp.effects(), null);
-                    if (sh == null) return false;
-                }
+                acceptedBeforeEvent = 0;
+                rp = sample(w, 0, writeStart(w));
+                if (!active()) return false;
+                install(w, rp);
+                if (!active()) return false;
                 if (rp.delayNanos() > 0) {
                     long now = port.now();
                     Pipe.OutLane lane = writerLane(w);
@@ -966,11 +1187,92 @@ final class Shaping {
             return true;
         }
 
+        RecordPlan sample(RecordWriter w, int index, boolean start) {
+            if (!plan || sh == null) return new RecordPlan();
+            try {
+                if (cursor == null) {
+                    cursor = java.util.Objects.requireNonNull(sh.beginRecords());
+                    validSamples = 0;
+                }
+                var result = java.util.Objects.requireNonNull(cursor.sample(new RecordView(pid, w.b().lane(), seq + index,
+                        w.recMax(), start, port.now(), budget ? pipeMeters() : ShapingMeters.ZERO)));
+                validSamples++;
+                return result;
+            } catch (RuntimeException | AssertionError e) {
+                fault();
+                return new RecordPlan();
+            }
+        }
+
+        void finishSamples(int accepted) {
+            var current = cursor;
+            cursor = null;
+            if (current == null) return;
+            try {
+                current.finish(Math.clamp(accepted - acceptedBeforeEvent, 0, validSamples));
+            } catch (RuntimeException | AssertionError e) {
+                fault();
+            }
+        }
+
+        // A timer, stream notification or native send can intervene while the mandatory first plan waits.
+        // Publish that prefix before delivering the event. A suffix then samples the updated machine.
+        private void beforeEvent() {
+            if (cursor != null && planned) {
+                finishSamples(1);
+                acceptedBeforeEvent = 1;
+            }
+        }
+
+        void install(RecordWriter w, RecordPlan next) {
+            planned = true;
+            rp = next;
+            wirePadTo = rp.padTo();
+            fit(w, true);
+            int r = WireLength.wireOf(w.recMax(), sizeField, over);
+            if (rp.padMultiple() > r) { rp.padMultiple(r); clamp(); }
+            if (rp.pad() > r) { rp.pad(r); clamp(); }
+            if (rp.isStop()) {
+                grant(p, rp.effects());
+                clearInjection();
+            } else apply(rp.effects(), null);
+        }
+
+        int maxFrames(int recordOverhead) { return maxFrames(rp, recordOverhead); }
+
+        int maxFrames(RecordPlan next, int overhead) {
+            if (next.maxLength() <= 0) return Integer.MAX_VALUE;
+            int frames = WireLength.framesOf(next.maxLength(), sizeField, overhead);
+            if (WireLength.wireOf(frames, sizeField, overhead) > next.maxLength()) frames--;
+            return Math.max(RecordPlan.MIN_MAX_LENGTH, frames);
+        }
+
+        long readyAfter(long wait) { return Time.add(port.now(), wait); }
+
+        long suffixWait(RecordWriter w, RecordPlan next) {
+            return boundedDelay(next.delayNanos(), writerLane(w).shapeDelay.spent);
+        }
+
+        void countBoundaries(int boundaries, boolean accepted) {
+            if (accepted) recordSplits = WireMeter.addSat(recordSplits, boundaries);
+            else recordSplitRejectedOverheadLimit = WireMeter.addSat(recordSplitRejectedOverheadLimit, boundaries);
+            p.recordSplits(boundaries, accepted);
+        }
+
         /** The write overhead of a record w opens now. */
-        int overHere(RecordWriter w) { return laneInfo(w).overhead(w.recs() == 0); }
+        int overHere(RecordWriter w) { return laneInfo(w).overhead(w.writeStart()); }
+
+        CarrierInfo carrierInfo(RecordWriter w) { return laneInfo(w); }
+
+        long framingBytes(RecordWriter w) {
+            if (w.recs() == 0) return 0;
+            CarrierInfo info = laneInfo(w);
+            return (long) info.overhead(true) + (long) (w.recs() - 1) * info.overhead(false)
+                    + (long) w.b().priorWriteStarts(w.recs()) * info.writeOverhead();
+        }
 
         private boolean writeStart(RecordWriter w) {
-            return w.recs() == 0 || laneInfo(w).writesEachRecord();
+            return w.writeStart() || laneInfo(w).writesEachRecord();
         }
 
         private Pipe.OutLane writerLane(RecordWriter w) {
@@ -982,6 +1284,8 @@ final class Shaping {
         private CarrierInfo laneInfo(RecordWriter w) {
             return writerLane(w).st.info();
         }
+
+        void refit(RecordWriter w) { fit(w, false); }
 
         /** Reads the plan's lengths for a record w opens now; count: its clamps are counted, once for a record. */
         private void fit(RecordWriter w, boolean count) {
@@ -1049,8 +1353,9 @@ final class Shaping {
                 nativePlan.clear();
                 effects.clear();
                 try {
+                    beforeEvent();
                     sh.planDatagram(new DatagramView(pid, now, base, channel.limit(), channel.room(), padding, replica,
-                            budget ? meters() : ShapingMeters.ZERO), nativePlan, effects);
+                            budget ? pipeMeters() : ShapingMeters.ZERO), nativePlan, effects);
                 } catch (RuntimeException | AssertionError failed) {
                     fault();
                     return 0;
@@ -1068,7 +1373,7 @@ final class Shaping {
                     if (padding) {
                         int target = UnitPlan.target(base, nativePlan.padTo(), nativePlan.padMultiple(), nativePlan.pad());
                         long extra = Math.min(profileRoom(), Math.min(room, target) - base);
-                        if (extra > 0) nativeReservation = ledger.reserve(extra);
+                        if (extra > 0) nativeReservation = ledger.reserve(extra, p);
                     }
                     nativeReady = Time.add(now, wait);
                     nativeHold = new DatagramHold(item, flow, candidate ->
@@ -1126,6 +1431,7 @@ final class Shaping {
 
         /** The record was closed with the plan applied. */
         void ended(RecordWriter w) {
+            finishSamples(1);
             planned = false;
             finishRecordDelay();
             if (heldSince == Time.NEVER && !port.dataWaiting()) writerLane(w).shapeDelay.reset();

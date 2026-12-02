@@ -44,6 +44,8 @@ public final class ZmuxConfig {
     public static final long DEFAULT_MEMORY_BUDGET = CoreConfig.DEFAULT_MEMORY_BUDGET;
     /** The default join timeout. */
     public static final Duration DEFAULT_JOIN_TIMEOUT = Duration.ofNanos(CoreConfig.DEFAULT_JOIN_TIMEOUT);
+    /** The default bound of a {@link BeforeActive} call. */
+    public static final Duration DEFAULT_BEFORE_ACTIVE_TIMEOUT = Duration.ofSeconds(10);
     /** The longest join deadline: no {@link Builder#joinTimeout join timeout} is longer. */
     public static final Duration MAX_JOIN_DEADLINE = Duration.ofNanos(CoreConfig.MAX_JOIN_DEADLINE);
 
@@ -51,6 +53,10 @@ public final class ZmuxConfig {
     public static final long DEFAULT_MAX_LANES = 258;
     /** The default size of a Hello's first batch. */
     public static final int DEFAULT_JOIN_EARLY_HELLO = 8 << 10;
+    /** The default {@link Builder#datagramStreamBytes}: 512 KiB per stream and direction. */
+    public static final long DEFAULT_DATAGRAM_STREAM_BYTES = CoreConfig.DEFAULT_DATAGRAM_STREAM_BYTES;
+    /** The default {@link Builder#datagramStreamQueue}: 32 datagrams per stream and direction. */
+    public static final int DEFAULT_DATAGRAM_STREAM_QUEUE = CoreConfig.DEFAULT_STREAM_DATAGRAMS;
 
     private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
     private static final ZmuxConfig DEFAULTS = builder().build();
@@ -66,7 +72,8 @@ public final class ZmuxConfig {
     final long maxLanes;
     final boolean datagrams;
     final int datagramWindow;
-    final Duration stabilityHold;
+    private final boolean peerQuality;
+    private final Duration rttEvidenceValidity, minRttEvidenceValidity, queueDelayWindow, peerQualityMaxAge;
     final DatagramSendOptions datagramDefaults;
     final DatagramCopyPolicy datagramCopyPolicy;
     final int datagramSendQueue, datagramReceiveQueue, datagramStreamQueue;
@@ -113,7 +120,11 @@ public final class ZmuxConfig {
         datagrams = b.datagrams;
         datagramCopyPolicy = b.datagramCopyPolicy;
         datagramWindow = b.datagramWindow;
-        stabilityHold = b.stabilityHold;
+        peerQuality = b.peerQuality;
+        rttEvidenceValidity = b.rttEvidenceValidity;
+        minRttEvidenceValidity = b.minRttEvidenceValidity;
+        queueDelayWindow = b.queueDelayWindow;
+        peerQualityMaxAge = b.peerQualityMaxAge;
         datagramDefaults = b.datagramDefaults; alpn = List.copyOf(b.alpn); eventLoops = b.eventLoops;
         shapingLimits = b.shapingLimits;
         shapingBudget = b.shapingBudget;
@@ -131,21 +142,44 @@ public final class ZmuxConfig {
         hooks = new io.zmux.internal.loop.DriverHooks(tracer == null ? null : new io.zmux.internal.loop.DriverHooks.TraceSink() {
             @Override public SessionEvent view(io.zmux.internal.core.Event e) { return Events.traceEvent(e); }
             @Override public void established(SessionId session) { tracer.established(session); }
-            @Override public void event(SessionId session, SessionEvent event) { tracer.event(session, event); }
+            @Override public void event(SessionId session, SessionEvent event) {
+                if (event instanceof SessionEvent.PipeHold change) tracer.onPipeHold(session, change);
+                else tracer.event(session, event);
+            }
             @Override public void dropped(SessionId session, long count) { tracer.dropped(session, count); }
             @Override public void closed(SessionId session, io.zmux.internal.core.SessionError error) { tracer.closed(session, Errors.session(error)); }
         }, b.allowWindowGrowth,
                 b.datagramSend, b.datagramReceive, Scheduling.picker(scheduler), scheduler, joinPolicy(b), b.handshakeShaper, b.logger,
                 clockDomain == null ? ClockDomain.system() : clockDomain, b.accounting);
         joinEarlyHello = b.joinEarlyHello;
+        beforeActive = b.beforeActive;
+        beforeActiveTimeout = b.beforeActiveTimeout;
+        inboundJoin = b.inboundJoin;
     }
+
+    private final BeforeActive beforeActive;
+    private final Duration beforeActiveTimeout;
+    private final InboundJoinHook inboundJoin;
+
+    /** The acceptor's activation hook; empty: none. */
+    public Optional<BeforeActive> beforeActive() { return Optional.ofNullable(beforeActive); }
+    /** The bound of one activation call; empty: unbounded. */
+    public Optional<Duration> beforeActiveTimeout() { return Optional.ofNullable(beforeActiveTimeout); }
+    /** The receiver of inbound Join results; empty: none. */
+    public Optional<InboundJoinHook> inboundJoin() { return Optional.ofNullable(inboundJoin); }
 
     private static io.zmux.internal.loop.DriverHooks.JoinPolicy joinPolicy(Builder b) {
         RecordPolicy policy = b.recordPolicy;
         AllowRecordMode allow = b.allowRecordMode;
         AuthorizeJoin authorizer = b.sessionPolicy.authorizeJoin();
+        BeforeActive before = b.beforeActive;
+        long beforeBound = b.beforeActiveTimeout == null ? Time.NEVER : nanos(b.beforeActiveTimeout);
+        InboundJoinHook inbound = b.inboundJoin;
         return new io.zmux.internal.loop.DriverHooks.JoinPolicy() {
             @Override public AuthorizeJoin initialAuthorizer() { return authorizer; }
+            @Override public BeforeActive beforeActive() { return before; }
+            @Override public long beforeActiveNanos() { return beforeBound; }
+            @Override public InboundJoinHook inboundJoin() { return inbound; }
             @Override public Throwable publicError(io.zmux.internal.core.CoreException terminal) { return Errors.io(terminal); }
 
             private RecordPolicyInput carrier(io.zmux.internal.loop.Transport c) {
@@ -195,6 +229,16 @@ public final class ZmuxConfig {
     public long sendBuffer() { return sendBuffer; }
     /** The fixed maximum the send buffer grows to in multipath sessions; empty: automatic. */
     public OptionalLong sendBufferMax() { return sendBufferMax == 0 ? OptionalLong.empty() : OptionalLong.of(sendBufferMax); }
+
+    /** The configured budget supplier, else the shaper's for the direction {@code role} sends. */
+    private java.util.function.Supplier<io.zmux.shaping.ShapingBudget> budgetSource(CoreConfig.Role role) {
+        if (shapingBudget != null || shaper == null) return shapingBudget;
+        return shaper.budget(switch (role) {
+            case INITIATOR -> Role.CLIENT;
+            case RESPONDER -> Role.SERVER;
+            case AUTO -> Role.AUTO;
+        });
+    }
 
     /** Resolves the direction budget. An absent supplier selects Lightweight with no cover account. */
     static io.zmux.shaping.ShapingBudget askBudget(java.util.function.Supplier<io.zmux.shaping.ShapingBudget> s) {
@@ -266,6 +310,14 @@ public final class ZmuxConfig {
     /** A loop of the configured group for a new session; the group's owner closes it. */
     io.zmux.internal.loop.EventLoop nextLoop() {
         return eventLoops.next();
+    }
+
+    /**
+     * TLS ALPN identifiers for a raw QUIC client or server. An empty identifier uses
+     * {@link #DEFAULT_ALPN}. The configured identifier precedes its draft-01 alias, if any.
+     */
+    public static List<String> nextProtos(String identifier) {
+        return List.copyOf(withAliases(List.of(identifier.isEmpty() ? DEFAULT_ALPN : identifier)));
     }
 
     /**
@@ -354,20 +406,25 @@ public final class ZmuxConfig {
         c.memoryBudget(memoryBudget < 0 ? CoreConfig.UNLIMITED : memoryBudget);
         c.windowPredicate(hooks.allowWindowGrowth() != null);
         c.datagramReceiveLimited(hooks.datagramReceive() != null);
-        if (stabilityHold != null) c.settleFor(nanos(stabilityHold));
+        c.peerQuality(peerQuality);
+        if (rttEvidenceValidity != null) c.rttEvidenceValidity(nanos(rttEvidenceValidity));
+        if (minRttEvidenceValidity != null) c.minRttEvidenceValidity(nanos(minRttEvidenceValidity));
+        if (queueDelayWindow != null) c.queueDelayWindow(nanos(queueDelayWindow));
+        if (peerQualityMaxAge != null) c.peerQualityMaxAge(nanos(peerQualityMaxAge));
         c.datagramWindow(datagramWindow).datagramDefaults(datagramDefaults);
         c.datagramCopyPolicy(datagramCopyPolicy);
         c.sendBuffer(sendBuffer);
         c.sendBufferMax(sendBufferMax);
+        // The per-stream packet budget also bounds a packet stream's capsules, with or without datagrams.
+        c.datagramStreamQueue(datagramStreamQueue);
+        c.datagramStreamBytes(datagramStreamBytes);
         if (datagrams) {
             c.datagrams(true);
             p.present |= TransportParams.DATAGRAM;
             p.maxDatagramFrameSize = TransportParams.DEFAULT_DATAGRAM_FRAME_CAP;
             c.datagramSendQueue(datagramSendQueue);
             c.datagramReceiveQueue(datagramReceiveQueue);
-            c.datagramStreamQueue(datagramStreamQueue);
             c.datagramReceiveBytes(datagramReceiveBytes);
-            c.datagramStreamBytes(datagramStreamBytes);
             c.datagramQueueDelay(datagramQueueDelay);
         }
         p.maxLanes = maxLanes;
@@ -381,7 +438,7 @@ public final class ZmuxConfig {
         p.greaseId = 31 * g + 27;
         p.greaseValue = randomBytes(RANDOM.nextInt(17));
         c.shapingLimits(shapingLimits);
-        c.shapingBudget(askBudget(shapingBudget));
+        c.shapingBudget(askBudget(budgetSource(role)));
         c.shaper(shaper);
         c.sessionPolicy(sessionPolicy.core());
         c.policy(Scheduling.policy(scheduler));
@@ -394,7 +451,7 @@ public final class ZmuxConfig {
         if (probation != null) c.probation(nanos(probation));
         if (isMultipath()) {
             c.resume(resumeTimeout == null ? 0 : nanos(resumeTimeout));
-            p.present |= TransportParams.MULTIPATH;
+            p.present |= TransportParams.MULTIPATH | TransportParams.PIPE_HOLD;
             if (pipeAuth != null && pipeAuth.useExporter()) p.secretFlags |= TransportParams.SECRET_EXPORTER;
             if (pipeAuth != null && pipeAuth.deferredPsk()) {
                 p.secretFlags |= TransportParams.SECRET_PSK;
@@ -436,7 +493,41 @@ public final class ZmuxConfig {
         private long maxIncomingStreams = CoreConfig.DEFAULT_BIDI_STREAMS, maxIncomingUniStreams = -1, maxLanes = DEFAULT_MAX_LANES;
         private DatagramCopyPolicy datagramCopyPolicy = DatagramCopyPolicy.DEFAULT;
         private int datagramWindow = CoreConfig.DEFAULT_DATAGRAM_WINDOW;
-        private Duration stabilityHold;
+        private boolean peerQuality;
+
+        /** Offers peer-reported receive quality for sessions that negotiate PIPE_ACK. */
+        public Builder peerQuality(boolean enabled) {
+            peerQuality = enabled;
+            return this;
+        }
+
+        private Duration rttEvidenceValidity, minRttEvidenceValidity, queueDelayWindow, peerQualityMaxAge;
+
+        /** Window for relative downlink timing. Zero selects 30 seconds. */
+        public Builder queueDelayWindow(Duration window) {
+            queueDelayWindow = nonNegative(window, "queueDelayWindow");
+            return this;
+        }
+
+        /** Validity of reports measured from their reconstructed interval end. Zero selects 60 seconds. */
+        public Builder peerQualityMaxAge(Duration age) {
+            peerQualityMaxAge = nonNegative(age, "peerQualityMaxAge");
+            return this;
+        }
+
+        /** Sets how long current protocol RTT evidence is valid. The default is 30 seconds. */
+        public Builder rttEvidenceValidity(Duration validity) {
+            nonNegative(validity, "rttEvidenceValidity");
+            rttEvidenceValidity = validity;
+            return this;
+        }
+
+        /** Sets how long minimum protocol RTT evidence is valid. The default is 300 seconds. */
+        public Builder minRttEvidenceValidity(Duration validity) {
+            nonNegative(validity, "minRttEvidenceValidity");
+            minRttEvidenceValidity = validity;
+            return this;
+        }
         private DatagramSendOptions datagramDefaults = DatagramSendOptions.INHERIT;
         private boolean datagrams;
         private int datagramSendQueue = CoreConfig.DEFAULT_SEND_DATAGRAMS, datagramReceiveQueue = CoreConfig.DEFAULT_RECEIVE_DATAGRAMS,
@@ -472,6 +563,9 @@ public final class ZmuxConfig {
         private AllowRecordMode allowRecordMode;
         private int joinEarlyHello = DEFAULT_JOIN_EARLY_HELLO;
         private io.zmux.carrier.HandshakeShaper handshakeShaper;
+        private BeforeActive beforeActive;
+        private Duration beforeActiveTimeout = DEFAULT_BEFORE_ACTIVE_TIMEOUT;
+        private InboundJoinHook inboundJoin;
         private SessionPolicy sessionPolicy = SessionPolicy.defaults();
         private PipeAuth pipeAuth;
         private Duration resumeTimeout;
@@ -512,6 +606,22 @@ public final class ZmuxConfig {
 
         /** Plans the Hello, Reply and Confirm of this session's joins; null: none. */
         public Builder handshakeShaper(io.zmux.carrier.HandshakeShaper shaper) { handshakeShaper = shaper; return this; }
+
+        /** The acceptor's activation hook (see {@link BeforeActive}); null (the default): none, no hold. */
+        public Builder beforeActive(BeforeActive hook) { beforeActive = hook; return this; }
+
+        /**
+         * Bounds one {@link BeforeActive} call: its cancellation fires when the bound passes, and the pipe still
+         * waits for the return. Zero selects {@link #DEFAULT_BEFORE_ACTIVE_TIMEOUT}; a negative duration is unbounded.
+         */
+        public Builder beforeActiveTimeout(Duration d) {
+            Objects.requireNonNull(d, "beforeActiveTimeout");
+            beforeActiveTimeout = d.isNegative() ? null : d.isZero() ? DEFAULT_BEFORE_ACTIVE_TIMEOUT : d;
+            return this;
+        }
+
+        /** Receives the terminal result of each authorized inbound Join; null (the default): none. */
+        public Builder inboundJoin(InboundJoinHook hook) { inboundJoin = hook; return this; }
 
         /** The carrier credential client dialers present to a server's admission ({@link ZmuxConfig#carrierCredential()}); not calling it: none. */
         public Builder carrierCredential(CarrierCredential c) { carrierCredential = Objects.requireNonNull(c, "carrierCredential"); return this; }
@@ -616,7 +726,10 @@ public final class ZmuxConfig {
         /** Queued incoming session datagrams, default 128, at least 1. */
         public Builder datagramReceiveQueue(int n) { datagramReceiveQueue = positive(n, "datagramReceiveQueue"); return this; }
 
-        /** Queued incoming datagrams per stream flow, default 32, at least 1. */
+        /**
+         * Queued packets per stream and direction, default {@link #DEFAULT_DATAGRAM_STREAM_QUEUE}, at
+         * least 1: incoming datagrams, and outgoing datagrams with a packet stream's queued capsules.
+         */
         public Builder datagramStreamQueue(int n) { datagramStreamQueue = positive(n, "datagramStreamQueue"); return this; }
 
         /**
@@ -630,10 +743,15 @@ public final class ZmuxConfig {
         }
 
         /**
-         * Queued incoming payload bytes per stream flow, default 512 KiB, at least 1. A datagram
-         * that would exceed this bound or {@link #datagramStreamQueue()} drops the oldest datagrams of
-         * that stream's queue until both hold, each counted as dropped; a single datagram larger
-         * than the bound is kept alone.
+         * Queued payload bytes per stream and direction, default {@link #DEFAULT_DATAGRAM_STREAM_BYTES},
+         * at least 1: the one per-stream budget of incoming datagrams, and of outgoing ones together
+         * with a packet stream's capsules not yet written. A packet that would exceed this bound or
+         * {@link #datagramStreamQueue()} drops the oldest droppable packets of that stream (queued
+         * datagrams and queued try capsules) until both hold, each counted as dropped; a single
+         * packet larger than the bound is kept alone. The default is 512 KiB; for no byte bound call
+         * {@link #noDatagramStreamBytes()}. 0 and negative values are rejected.
+         *
+         * @throws IllegalArgumentException if n is below 1
          */
         public Builder datagramStreamBytes(long n) {
             if (n < 1) throw new IllegalArgumentException("datagramStreamBytes below 1");
@@ -771,14 +889,6 @@ public final class ZmuxConfig {
         /** Datagrams and datagram flows on or off (default off). */
         public Builder enableDatagrams(boolean on) { datagrams = on; return this; }
 
-        /** Required continuous healthy interval before a path can replace an old one. Default five seconds. */
-        public Builder stabilityHold(Duration hold) {
-            nonNegative(hold, "stabilityHold");
-            if (Time.nanos(hold) == Time.NEVER) throw new IllegalArgumentException("stability hold exceeds clock range");
-            stabilityHold = hold;
-            return this;
-        }
-
         /** Hard local bounds for optional outbound copies. */
         public Builder datagramCopyPolicy(DatagramCopyPolicy policy) {
             datagramCopyPolicy = Objects.requireNonNull(policy);
@@ -811,8 +921,9 @@ public final class ZmuxConfig {
         public Builder shapingLimits(io.zmux.shaping.ShapingLimits limits) { shapingLimits = Objects.requireNonNull(limits); return this; }
 
         /**
-         * Gives the direction's shaping budget once per session. With no supplier, an enabled shaper uses Lightweight
-         * with no cover account. The budget cannot widen {@link #shapingLimits}. A supplier must return a budget.
+         * Gives the direction's shaping budget once per session. With no supplier, an enabled shaper uses its
+         * {@link io.zmux.shaping.ShaperFactory#budget} for the direction the session's role sends (a client up, a
+         * server down), else Lightweight with no cover account. The budget cannot widen {@link #shapingLimits}. A supplier must return a budget.
          */
         public Builder shapingBudget(java.util.function.Supplier<io.zmux.shaping.ShapingBudget> budget) { shapingBudget = budget; return this; }
 

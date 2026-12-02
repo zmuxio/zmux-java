@@ -93,8 +93,6 @@ class TraceTest {
     }
 
     static void run(Map<String, Object> h, Map<String, Object> profiles, List<String> lines) {
-        org.junit.jupiter.api.Assumptions.assumeFalse("compat.qmux.remembered_early_data".equals(h.get("id")),
-                "The Java carriers do not expose a resumption context for plain QMux 0-RTT");
         TraceRunner r = new TraceRunner(h, profiles);
         for (int i = 1; i < lines.size(); i++) {
             Map<String, Object> st = Json.object(lines.get(i));

@@ -25,6 +25,7 @@ public final class StreamSend {
 
         /** Whether the peer's parameters arrived. */
         boolean established();
+        boolean earlySending();
 
         /** The peer's parameters once established. */
         TransportParams peer();
@@ -41,6 +42,8 @@ public final class StreamSend {
         void wantWrite();
 
         void memoryCommand(Runnable command);
+
+        void endStreamCover(long id);
     }
 
     private final SessionStats stats;
@@ -70,7 +73,7 @@ public final class StreamSend {
         if (!st.hasSend || st.snd.cancelled || sp.errState != null || sp.finWritten || sp.reset || sp.stopped || port.error() != null) return 0;
         long unsent = st.unsent();
         long credit = sp.maxData - Math.min(sp.maxData, sp.sent);
-        if (!st.tab.idSet() && !port.established()) {
+        if (!st.tab.idSet() && !port.established() && !port.earlySending()) {
             credit = 0;
         } else if (!st.tab.idSet()) {
             TransportParams peer = port.peer();
@@ -201,6 +204,25 @@ public final class StreamSend {
         sp.writeDone = now;
         conn.held(h, st.heldAfter(), -used);
         if (n > 0) becomeSend(st);
+    }
+
+    /**
+     * Commits one whole capsule, taking over the entry's reference to root without a copy,
+     * whatever the send buffer's room: the packet queue decides when. Returns the end offset.
+     */
+    long commitCapsule(Stream st, ReadBuf root) {
+        StreamSend.SendPart sp = st.snd;
+        long hc = st.heldClass();
+        java.nio.ByteBuffer data = root.data();
+        int n = data.remaining();
+        if (st.unsent() == 0) sp.waitAt = port.now();
+        sp.q.writeRef(data, root, true, null);
+        root.unref(); // the send queue's reference replaces the entry's
+        stats.appWritten(n);
+        sp.appWritten += n;
+        conn.held(hc, st.heldAfter());
+        becomeSend(st);
+        return sp.q.end();
     }
 
     private void becomeSend(Stream st) {
@@ -353,6 +375,7 @@ public final class StreamSend {
         sp.trimResends();
         sp.q.keepReceipts(sp.resetRel);
         if (sp.resetRel == 0) sp.resetAt = false;
+        if (st.tab.idSet()) port.endStreamCover(st.tab.id());
         sp.finWritten = false;
         ctl.stream(st, ControlQueue.RESET);
         sched.ensure(st);
@@ -402,6 +425,27 @@ public final class StreamSend {
         sched.ensure(st);
         port.wantWrite();
         return true;
+    }
+
+    void settleEarlyData(Stream st, boolean accepted) {
+        var sp = st.snd;
+        if (accepted) {
+            release(st, sp.sent);
+            if (sp.finSent && !sp.reset) sendTerminal(st, Stream.SEND_DATA_RECVD);
+            return;
+        }
+        long held = st.heldClass();
+        st.payloadRewound(sp.sent);
+        sp.sent = 0;
+        sp.maxData = 0;
+        if (sp.finSent) {
+            sp.finSent = false;
+            if (!sp.reset) sp.state = Stream.SEND_SEND;
+        }
+        table.reopenAfterEarlyData(st);
+        if (sp.reset) ctl.stream(st, ControlQueue.RESET);
+        conn.held(held, st.heldAfter());
+        sched.ensure(st);
     }
 
     /** Releases the queue below upTo once nothing must be kept there, and wakes the writer. */
@@ -500,6 +544,8 @@ public final class StreamSend {
             sp.state = Stream.SEND_DATA_SENT;
         }
         wakeAll(outbox, st); // A waiting flush, also where the bytes are retained.
+        PacketSend.Flow packets = st.packet();
+        if (packets != null) packets.progress();
         return grown;
     }
 
@@ -544,6 +590,8 @@ public final class StreamSend {
     void changed(Stream st) {
         wakeAll(outbox, st);
         checkCapacity(st);
+        PacketSend.Flow packets = st.packet();
+        if (packets != null) packets.progress();
     }
 
     /** Marks st blocked at its current credit; false when already marked there. */
@@ -643,7 +691,7 @@ public final class StreamSend {
             }
         }
         java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(limit);
-        long own = 0;
+        var firstStreams = new java.util.ArrayList<Long>();
         int fragments = Batch.MAX_CODEC_ENTRIES;
         for (Stream st : live) {
             if (fragments == 0) break;
@@ -684,9 +732,9 @@ public final class StreamSend {
                         fragments--;
                         if (receipt != null) c.attachReceipt(receipt);
                     }
+                    if (off == 0) firstStreams.add(st.tab.id());
                     writing(st);
                     long grown = dataWritten(st, off + have, false);
-                    own += grown;
                     conn.consumed(grown);
                     path.retain(grown);
                     checkCapacity(st);
@@ -694,10 +742,10 @@ public final class StreamSend {
                 }
             }
         }
-        return out.position() == 0 ? null : new FirstBatch(java.util.Arrays.copyOf(out.array(), out.position()), own);
+        return out.position() == 0 ? null : new FirstBatch(java.util.Arrays.copyOf(out.array(), out.position()), java.util.List.copyOf(firstStreams));
     }
 
-    record FirstBatch(byte[] frames, long own) {}
+    record FirstBatch(byte[] frames, java.util.List<Long> firstStreams) {}
 
     static final class SendPart {
         private final Stream stream;

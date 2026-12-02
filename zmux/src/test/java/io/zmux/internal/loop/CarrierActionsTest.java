@@ -35,8 +35,12 @@ public class CarrierActionsTest {
     /** A fresh carrier whose settle callback gates the gap between the terminal transition and result delivery. */
     public static CarrierSetup beforeResultDelivery(Runnable settled) {
         var setup = new CarrierSetup();
-        setup.onSettled(settled);
+        beforeResultDelivery(setup, settled);
         return setup;
+    }
+
+    public static void beforeResultDelivery(CarrierSetup setup, Runnable settled) {
+        setup.onSettled(settled);
     }
 
     /** Advance the real timer heap of this listener's selected host without waiting for wall time. */
@@ -214,6 +218,11 @@ public class CarrierActionsTest {
     public static void resetInputLane(SessionRuntime driver, long lane) throws Exception {
         ExternalTransportTest.run((EventLoop) driver.loop(),
                 () -> driver.apply(new Action(Action.Kind.RESET_LANE, 0, lane, Action.DIR_IN)));
+    }
+
+    public static void openOutputLane(SessionRuntime driver) throws Exception {
+        ExternalTransportTest.run((EventLoop) driver.loop(),
+                () -> driver.apply(new Action(Action.Kind.OPEN_LANE, 0, 0, Action.DIR_OUT)));
     }
 
     /** Observe the physical pipe independently of the two public attachment signals. */

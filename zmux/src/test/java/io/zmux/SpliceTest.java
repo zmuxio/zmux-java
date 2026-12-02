@@ -141,7 +141,7 @@ class SpliceTest {
                 var limiter = new FixedBudget(4096);
                 var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
                 try (var peer = relay.destination()) {
-                    var sender = tasks.submit(() -> { try { relay.endpoint.write(new byte[32768]); } catch (IOException expected) {} return null; });
+                    var sender = tasks.submit(() -> { try { relay.endpoint.write(new byte[32768]); } catch (IOException expected) { /* The test ends the stream while the write is blocked. */ } return null; });
                     await(limiter.exhausted);
                     SessionTestSupport.await(relay.b.session, () -> relay.b.sendCapacity() == 0);
                     relay.endpoint.reset(73);
@@ -444,6 +444,8 @@ class SpliceTest {
             if (overlap) done.failed(new IOException("overlapping write"));
             else if (!held) delegate.write(buffers, done);
         }
+        synchronized boolean hasPendingWrite() { return pending != null; }
+
         void release() {
             Pending held;
             synchronized (this) { paused = false; held = pending; pending = null; }
@@ -492,7 +494,7 @@ class SpliceTest {
                         }
                         // Undelivered: still unsent, or in the batch the paused carrier holds (a batch can take all of it).
                         boolean unsent = (Boolean)relay.b.session.run(op -> relay.b.session.core.sending().holdsUnsent(relay.b.st));
-                        synchronized (gate) { assertTrue(unsent || gate.pending != null, mode); }
+                        assertTrue(unsent || gate.hasPendingWrite(), mode);
                         assertNull(relay.b.session.run(op -> relay.b.session.core.sending().writeError(relay.b.st)), "fallback must not reset before draining");
                         if (mode.equals("drain")) {
                             gate.release(); var received = new java.io.ByteArrayOutputStream();
@@ -660,7 +662,7 @@ class SpliceTest {
                     var splice = Zmux.splice(relay.a, relay.b, options.build()).toCompletableFuture();
                     try (var peer = relay.destination()) {
                         if (write) {
-                            tasks.submit(() -> { try { relay.endpoint.write(new byte[32768]); } catch (IOException expected) {} return null; });
+                            tasks.submit(() -> { try { relay.endpoint.write(new byte[32768]); } catch (IOException expected) { /* The test ends the stream while the write is blocked. */ } return null; });
                             await(limiter.exhausted);
                             SessionTestSupport.await(relay.b.session, () -> relay.b.sendCapacity() == 0);
                         } else assertEquals(7, peer.inputStream().read());

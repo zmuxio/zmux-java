@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(40)
 class ListenerResourcesTest {
     static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(30)).build();
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(30)).build();
     }
 
     @Test void maxSuspendedEvictsTheOldestAndReleasesResources() throws Exception {
@@ -39,11 +39,11 @@ class ListenerResourcesTest {
                 try (var held = s.acceptStream()) {
                     assertEquals(writer.id(), held.id());
                     c.pipes().getFirst().abort();
-                    while (!(s.nextEvent(Duration.ofSeconds(5)) instanceof SessionEvent.SessionSuspended)) { /* event barrier */ }
+                    SessionTestSupport.awaitEvent(SessionEvent.SessionSuspended.class, () -> s.nextEvent(Duration.ofSeconds(5)));
                     var evict = io.zmux.internal.loop.CarrierActionsTest.selectedEviction(l.hub, s.driver);
                     l.drain("resume allowed");
                     c.addPipe(l.localAddress(), PipeOptions.defaults());
-                    while (!(s.nextEvent(Duration.ofSeconds(5)) instanceof SessionEvent.SessionResumed)) { /* event barrier */ }
+                    SessionTestSupport.awaitEvent(SessionEvent.SessionResumed.class, () -> s.nextEvent(Duration.ofSeconds(5)));
                     assertTrue(l.adapter().memoryUsed() > 1);
                     l.setLimits(l.limits().toBuilder().memoryBudget(l.adapter().memoryUsed()).build());
                     var checked = new CompletableFuture<Void>();

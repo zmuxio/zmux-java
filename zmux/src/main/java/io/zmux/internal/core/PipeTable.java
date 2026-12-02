@@ -61,7 +61,10 @@ public final class PipeTable {
         version++;
         list.add(p);
         Pipe previous = byId.get(p.id);
-        if (previous != null) retireOutbound(previous);
+        if (previous != null) {
+            Shaping.pipeDown(previous);
+            retireOutbound(previous);
+        }
         byId.put(p.id, p);
         if (shaping != null && p.out() != null) shaping.of(p);
     }
@@ -106,9 +109,14 @@ public final class PipeTable {
 
     /** Attaches pipe 0 in both directions; the driver then polls it for the first record. */
     public void attachBootstrap(CarrierInfo in, CarrierInfo out) {
+        attachBootstrap(in, out, null);
+    }
+
+    void attachBootstrap(CarrierInfo in, CarrierInfo out, OutputObservation observation) {
         Pipe p = new Pipe(0, bootstrapIn(), new Pipe.OutDir(out), null, out.kind());
         p.label(out.label() != null ? out.label() : in != null ? in.label() : null);
         p.variant(out.variant());
+        if (observation != null) p.wireObservation(observation);
         add(p);
     }
 
@@ -199,6 +207,25 @@ public final class PipeTable {
         for (Pipe.OutLane l : p.out().lanes) if (!l.st.refused()) dst.add(l.lane);
     }
 
+    /**
+     * Holds or releases a pipe before its first active record. A held pipe is not sendable for the scheduler or
+     * reinjection; a release wakes its writers.
+     */
+    public void holdActive(long pipeId, boolean held) {
+        Pipe p = get(pipeId);
+        if (p == null) return;
+        p.activeHeld(held);
+        if (!held && p.out() != null) wake(p);
+    }
+
+    /** Whether the pipe's lane 0 encoded its local transport parameters. */
+    public boolean paramsSent(long pipeId) {
+        Pipe p = get(pipeId);
+        if (p == null || p.out() == null) return false;
+        Pipe.OutLane lane = p.out().lane(0);
+        return lane != null && lane.tx.tpSent();
+    }
+
     /** Records the admission value of the carrier that joined a pipe (opaque to zmux). */
     public void setAdmitted(long pipeId, Object v) {
         Pipe p = get(pipeId);
@@ -216,6 +243,12 @@ public final class PipeTable {
         if (p == null) return;
         if (p.conn() != null && p.conn() != c) carrierReplaced.accept(pipeId);
         p.conn(c);
+    }
+
+    /** The physical carrier bindings of the two directions for loss accounting. */
+    public void setQualityCarriers(long pipeId, Object receive, Object send) {
+        Pipe pipe = get(pipeId);
+        if (pipe != null) pipe.qualityCarriers(receive, send);
     }
 
     /** The kind of a pipe's carrier, null when undeclared or the pipe is gone. */

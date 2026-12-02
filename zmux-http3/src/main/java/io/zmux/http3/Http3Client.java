@@ -35,11 +35,11 @@ public final class Http3Client {
     }
 
     /**
-     * Binds requests to an established HTTP/3 client connection and one HTTPS origin. The
-     * caller authorizes that origin and owns the connection and its UDP socket. Invoke from
-     * the QUIC connection's loop when the handshake completes, before peer control streams
-     * arrive, with no existing HTTP/3 handler. Repeated bindings to the same origin share the
-     * HTTP/3 state. Closing a client ends its requests.
+     * Binds requests to a host-owned HTTP/3 client connection and one HTTPS origin. The
+     * caller authorizes that origin and owns the connection and its UDP socket. Bind before
+     * peer control streams arrive, with no existing HTTP/3 handler. The connection's event
+     * loop installs HTTP/3 after the QUIC handshake. Repeated bindings to the same origin
+     * share the HTTP/3 state. Closing a client ends its requests.
      */
     public static HttpCarrierClient.Builder builder(QuicChannel connection, URI origin) {
         var transport = new Http3ClientTransport(connection, origin, false);

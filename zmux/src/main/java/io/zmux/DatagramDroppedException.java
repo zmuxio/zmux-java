@@ -4,7 +4,7 @@ import io.zmux.internal.core.CoreException.DatagramDrop;
 import java.io.IOException;
 import java.util.Objects;
 
-/** A local refusal before a datagram entered the send queue. */
+/** A local refusal before a datagram entered the send queue, or a packet-stream packet dropped before it was sent. */
 public final class DatagramDroppedException extends IOException {
     @java.io.Serial
     private static final long serialVersionUID = 1L;
@@ -15,7 +15,9 @@ public final class DatagramDroppedException extends IOException {
         NO_NATIVE_PATH(DatagramDrop.NO_NATIVE_PATH),
         LIMITER(DatagramDrop.LIMITER),
         QUEUE_OVERFLOW(DatagramDrop.QUEUE_OVERFLOW),
-        SEQUENCE_EXHAUSTED(DatagramDrop.SEQUENCE_EXHAUSTED);
+        SEQUENCE_EXHAUSTED(DatagramDrop.SEQUENCE_EXHAUSTED),
+        /** A queued packet's stream or session ended before it was sent; the same cause as {@code Splice}'s closed flow. */
+        FLOW_CLOSED(DatagramDrop.FLOW_CLOSED);
 
         private final DatagramDrop outcome;
 
@@ -31,6 +33,7 @@ public final class DatagramDroppedException extends IOException {
                 case LIMITER -> LIMITER;
                 case QUEUE_OVERFLOW -> QUEUE_OVERFLOW;
                 case SEQUENCE_EXHAUSTED -> SEQUENCE_EXHAUSTED;
+                case FLOW_CLOSED -> FLOW_CLOSED;
             };
         }
     }

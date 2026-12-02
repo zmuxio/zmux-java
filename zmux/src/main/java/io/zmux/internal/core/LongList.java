@@ -30,6 +30,10 @@ final class LongList {
         else a[n - 1] = v;
     }
 
+    void shortenFrom(long end, int removed) {
+        for (int i = n - 1; i >= head && a[i] >= end; i--) a[i] -= removed;
+    }
+
     void removeFirst(int k) {
         head += k;
         if (head == n) head = n = 0;

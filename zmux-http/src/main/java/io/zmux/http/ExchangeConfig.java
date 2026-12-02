@@ -135,7 +135,7 @@ public final class ExchangeConfig {
         private final byte[] psk;
         private boolean base64, cacheBust = true;
         private Map<String, List<String>> headers = Map.of();
-        private io.zmux.Backoff backoff = new io.zmux.Backoff(Duration.ofMillis(20), Duration.ofSeconds(2), 0.5);
+        private io.zmux.Backoff backoff = io.zmux.Backoff.defaults().withRange(Duration.ofMillis(20), Duration.ofSeconds(2)).withJitter(0.5);
         private String downUrl = "", instance = "", nonceParam = "";
         private int downRequests, upRequests, upPieceSize, downPieceSize, downWindow, upStoreLimit, nonceCacheSize;
         private Duration requestTimeout, deadline, holdTime, coalesce, idleTimeout, goneMemory, maxClockSkew;

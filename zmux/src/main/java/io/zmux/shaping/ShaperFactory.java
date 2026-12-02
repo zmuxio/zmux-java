@@ -12,5 +12,12 @@ public interface ShaperFactory {
     /** Join handshake plans installed with this selection. */
     default io.zmux.carrier.HandshakeShaper handshakeShaper() { return null; }
 
+    /**
+     * The budget of the direction an end of {@code role} sends, for a session configured without
+     * {@link io.zmux.ZmuxConfig.Builder#shapingBudget}; null (the default) keeps Lightweight with no
+     * cover account. {@link io.zmux.Role#AUTO} must give null.
+     */
+    default java.util.function.Supplier<ShapingBudget> budget(io.zmux.Role role) { return null; }
+
     Shaper create(ShapedPipe pipe);
 }

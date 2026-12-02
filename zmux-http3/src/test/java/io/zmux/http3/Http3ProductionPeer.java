@@ -27,6 +27,8 @@ import io.zmux.PipeOptions;
 import io.zmux.Role;
 import io.zmux.Zmux;
 import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxSession;
+import io.zmux.ZmuxStream;
 import io.zmux.http.HttpCarrierClient;
 import io.zmux.http.HttpEndpoint;
 import io.zmux.http.internal.HttpTransport;
@@ -46,6 +48,8 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /** Reuses step 1's cross-language H3 wire commands with the production Java request transport. */
@@ -85,23 +89,26 @@ public final class Http3ProductionPeer {
                  var server = Http3Server.bind(new InetSocketAddress("127.0.0.1", port),
                          QuicSslContextBuilder.forServer(key, null, cert), QUIC, endpoint, () -> observeConnect(connect, peerClose))) {
                 System.out.println("READY " + server.address().getPort());
-                try (var session = listener.accept(TIMEOUT); var probe = listener.accept(TIMEOUT)) {
-                    if (probe == null) {
+                try (var first = listener.accept(TIMEOUT); var second = listener.accept(TIMEOUT)) {
+                    if (first == null || second == null) {
                         throw new IOException("cancellation probe did not bootstrap");
                     }
                     var request = connect.get(5, TimeUnit.SECONDS);
                     var wt = request.eventLoop().submit(() -> WebTransportConnection.get(request.parent())
                             .session(request.streamId())).get(5, TimeUnit.SECONDS);
-                    var removed = probe.pipes().getFirst().closed();
-                    try (var ready = probe.acceptStream(TIMEOUT)) {
-                        if (ready == null || !Arrays.equals(armed, ready.readAll(armed.length))) {
+                    // Independent bootstraps may finish in either order. Only the probe opens a stream.
+                    var probe = acceptProbe(first, second);
+                    var removed = probe.session().pipes().getFirst().closed();
+                    try (var ready = probe.stream()) {
+                        if (!Arrays.equals(armed, ready.readAll(armed.length))) {
                             throw new IOException("cancellation probe did not send its marker");
                         }
                         ready.write(ByteBuffer.wrap(armed));
                         ready.finish();
                     }
                     removed.get(5, TimeUnit.SECONDS);
-                    if (session == null || !Arrays.equals(marker, session.datagrams().receive(TIMEOUT))
+                    var session = probe.session() == first ? second : first;
+                    if (!Arrays.equals(marker, session.datagrams().receive(TIMEOUT))
                             || session.stats().datagramsReceivedChannel() != 1) {
                         throw new IOException("first WebTransport datagram exchange failed");
                     }
@@ -148,6 +155,24 @@ public final class Http3ProductionPeer {
             }
             System.out.println("PASS wt client bootstrap=1 datagram=1 cancel=1 close=42");
         } else throw new IllegalArgumentException("expected server or client");
+    }
+
+    private record Probe(ZmuxSession session, ZmuxStream stream) { }
+
+    private static Probe acceptProbe(ZmuxSession first, ZmuxSession second) throws Exception {
+        try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var completed = new ExecutorCompletionService<Probe>(workers);
+            var a = completed.submit(() -> new Probe(first, first.acceptStream()));
+            var b = completed.submit(() -> new Probe(second, second.acceptStream()));
+            try {
+                var result = completed.poll(TIMEOUT.toNanos(), TimeUnit.NANOSECONDS);
+                if (result == null) throw new IOException("cancellation probe did not open a stream");
+                return result.get();
+            } finally {
+                a.cancel(true);
+                b.cancel(true);
+            }
+        }
     }
 
     private static ChannelInitializer<QuicStreamChannel> observeConnect(

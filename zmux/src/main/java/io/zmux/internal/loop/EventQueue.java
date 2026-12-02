@@ -37,7 +37,7 @@ final class EventQueue {
     /** The kinds keyed by pipe and direction, and by pipe alone: the keys a retirement removes. */
     private static final int[] DIRECTIONS = {Action.DIR_OUT, Action.DIR_IN};
     private static final Event.Kind[] PIPE_DIRECTED = {Event.Kind.PIPE_SUSPECT, Event.Kind.PIPE_RECOVERED, Event.Kind.PIPE_FAILED, Event.Kind.PIPE_CLOSED};
-    private static final Event.Kind[] PIPE_UNDIRECTED = {Event.Kind.PIPE_ADDED, Event.Kind.PIPE_JOINED, Event.Kind.PIPE_QUALITY, Event.Kind.PIPE_PRIORITY};
+    private static final Event.Kind[] PIPE_UNDIRECTED = {Event.Kind.PIPE_ADDED, Event.Kind.PIPE_JOINED, Event.Kind.PIPE_QUALITY, Event.Kind.PIPE_PRIORITY, Event.Kind.PIPE_HOLD};
 
     private final LinkedHashMap<Key, Object> pending = new LinkedHashMap<>();
     private final List<Waiter> waiters = new ArrayList<>(1);
@@ -62,7 +62,7 @@ final class EventQueue {
                         default -> Rule.REPLACE;
                     });
             case TARGET_CHANGED -> put(new Key(kind, 0, e.initiator() ? 1 : 0, null), e, Rule.REPLACE);
-            case PIPE_QUALITY, PIPE_PRIORITY -> put(new Key(kind, e.pipe(), 0, null), e, Rule.REPLACE);
+            case PIPE_QUALITY, PIPE_PRIORITY, PIPE_HOLD -> put(new Key(kind, e.pipe(), 0, null), e, Rule.REPLACE);
             case TIER_SATURATION -> put(new Key(kind, -1, 0, e.code()), e, Rule.REPLACE);
             // Suspended and Resumed are two keys, so an interruption is never swallowed by the resumption after it.
             case CAPACITY_BELOW, CAPACITY_RESTORED, SUSPENDED, RESUME_UNATTENDED, GOAWAY_RECEIVED, EPOCH_COMMITTED, EPOCH_DELETED, DATAGRAM_PATH ->

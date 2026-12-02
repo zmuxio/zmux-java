@@ -12,6 +12,11 @@ final class Tuner {
 
     private final double[] rates = new double[4];
     private final long[] rttSeen = new long[4];
+    /**
+     * Per interval, the smallest blocked credit-loop sample (-1 when absent): a round trip with none of
+     * the scope's data queued at the sender, so a queue cannot raise it.
+     */
+    private final long[] loopSeen = {-1, -1, -1, -1};
     private int idx;
     private int n;
     private long t0;
@@ -40,17 +45,30 @@ final class Tuner {
         return m;
     }
 
+    /** The smallest blocked credit-loop sample of the last intervals; -1 when none. */
+    long minLoopSeen() {
+        long m = -1;
+        for (long v : loopSeen) if (v >= 0 && (m < 0 || v < m)) m = v;
+        return m;
+    }
+
     /** Multipath: the minimum RTT of the input pipes during the current interval. */
     void seenRtt(long d) {
         if (d > rttSeen[idx]) rttSeen[idx] = d;
     }
 
+    /** The scope RTT a rate interval spans, as the scope's samples give it. */
+    interface Span {
+        long interval(Tuner t);
+    }
+
     /**
      * Data up to off arrived: settles the credit-loop samples it passed, feeding loopMin (null:
      * not measured, multipath) from blocked ones, then measures the arrival rate over intervals
-     * of at least iv.
+     * of at least span's interval, taken after those samples: one taken before them would end an
+     * interval early when a sample just lengthened it.
      */
-    void arrived(long off, long now, MinFilter loopMin, long iv) {
+    void arrived(long off, long now, MinFilter loopMin, Span span) {
         while (pn > 0) {
             int k = ph;
             if (off < pendLimit[k]) break;
@@ -58,7 +76,11 @@ final class Tuner {
                 pendBlocked[k] = true;
                 break;
             }
-            if (pendBlocked[k] && loopMin != null) loopMin.update(Time.sub(now, pendSentAt[k]), now);
+            if (pendBlocked[k] && now >= pendSentAt[k]) {
+                long d = Time.sub(now, pendSentAt[k]);
+                if (loopMin != null) loopMin.update(d, now);
+                if (loopSeen[idx] < 0 || d < loopSeen[idx]) loopSeen[idx] = d;
+            }
             ph = (ph + 1) % PENDING_MAX;
             pn--;
         }
@@ -69,10 +91,11 @@ final class Tuner {
             return;
         }
         long el = Time.sub(now, t0);
-        if (el >= iv) {
+        if (el >= span.interval(this)) {
             idx = (idx + 1) % rates.length;
             rates[idx] = (off - off0) * 1e9 / el;
             rttSeen[idx] = 0;
+            loopSeen[idx] = -1;
             n++;
             t0 = now;
             off0 = off;

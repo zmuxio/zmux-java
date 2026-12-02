@@ -11,10 +11,11 @@ public record SessionError(Kind kind, long code, long frameType, String reason, 
                            boolean remote) {
 
     public static final String HANDSHAKE_TIMEOUT_MESSAGE = "handshake timeout";
+    public static final String HANDSHAKE_FAILED_MESSAGE = "carrier handshake failed";
     public static final String RESUME_TIMEOUT_MESSAGE = "resume timeout";
 
     /** Termination kinds. */
-    public enum Kind { APPLICATION, TRANSPORT, IDLE, HANDSHAKE_TIMEOUT, RESUME_TIMEOUT, PIPES_LOST }
+    public enum Kind { APPLICATION, TRANSPORT, IDLE, HANDSHAKE_TIMEOUT, HANDSHAKE_FAILED, RESUME_TIMEOUT, PIPES_LOST }
 
     public static SessionError of(Kind kind, boolean remote) {
         return new SessionError(kind, 0, 0, "", "", null, remote);
@@ -39,6 +40,7 @@ public record SessionError(Kind kind, long code, long frameType, String reason, 
                     : transportMessage(TransportError.name(code), reason, remote);
             case IDLE -> idleMessage(remote);
             case HANDSHAKE_TIMEOUT -> HANDSHAKE_TIMEOUT_MESSAGE;
+            case HANDSHAKE_FAILED -> HANDSHAKE_FAILED_MESSAGE;
             case RESUME_TIMEOUT -> RESUME_TIMEOUT_MESSAGE;
             case PIPES_LOST -> pipesLostMessage(cause);
         };

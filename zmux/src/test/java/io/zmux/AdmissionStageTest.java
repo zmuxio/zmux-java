@@ -2,6 +2,8 @@ package io.zmux;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
+
+import io.zmux.SessionTestSupport.TestUpgrade;
 import io.zmux.adapter.Handled;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
@@ -121,6 +123,7 @@ class AdmissionStageTest {
             entered.complete(null);
             return stage;
         }
+        @Override public CompletableFuture<Void> released() { return CompletableFuture.completedFuture(null); }
     }
 
     @Test void maxMessageDefaultsToTheLargestRecordAndIsBounded() {
@@ -151,7 +154,7 @@ class AdmissionStageTest {
                 slotBack(l, h);
 
                 var head = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var headHandled = l.adapter().handleRequest(head[1], request(), true, null, () -> { throw new AssertionError("unexpected acceptance head"); });
+                var headHandled = l.adapter().handleRequest(head[1], request(), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
                 assertEquals(AdmissionVerdict.CLOSE, verdict(headHandled));
                 assertEquals("HEAD BYTE_STREAM false 0", stages.poll(5, TimeUnit.SECONDS));
                 slotBack(l, headHandled);
@@ -185,7 +188,7 @@ class AdmissionStageTest {
             var calls = new AtomicInteger();
             try (var l = listener(loops, deciding(1, calls, (info, prefix) -> Admission.Decision.more(8)).maxPeek(16), null)) {
                 var head = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var headHandled = l.adapter().handleRequest(head[1], request(), true, null, () -> { throw new AssertionError("unexpected acceptance head"); });
+                var headHandled = l.adapter().handleRequest(head[1], request(), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
                 assertEquals(AdmissionVerdict.CLOSE, verdict(headHandled));
                 slotBack(l, headHandled);
                 var up = new Up();
@@ -396,10 +399,10 @@ class AdmissionStageTest {
                 return CompletableFuture.completedFuture(null);
             })) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var h = l.adapter().handleRequest(pair[1], request(), true, null, () -> {
+                var h = l.adapter().handleRequest(pair[1], request(), true, null, new TestUpgrade(() -> {
                     opened.complete(null);
                     return flush;
-                });
+                }));
                 opened.get(3, TimeUnit.SECONDS);
                 assertEquals(0, served.get());
                 addsUp(l.stats().admission(), 0);
@@ -448,9 +451,9 @@ class AdmissionStageTest {
         try (var loops = EventLoops.create(1);
              var l = listener(loops, deciding(0, new AtomicInteger(), (i,p) -> Admission.Decision.TAKEOVER),
                      _ -> { throw new AssertionError("unflushed carrier escaped"); })) {
-            var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, null, () -> {
+            var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, null, new TestUpgrade(() -> {
                 opened.complete(null); return flush;
-            });
+            }));
             try {
                 opened.get(3, TimeUnit.SECONDS);
                 io.zmux.internal.spi.AdapterPorts.setup(h).interrupt();
@@ -472,39 +475,6 @@ class AdmissionStageTest {
             returned.release();
             addsUp(l.stats().admission(), 1);
         } finally { release.complete(null); }
-    }
-
-    @Test void unacknowledgedHeadCannotHoldTheSlotPastLinger() throws Exception {
-        // HS-16a. A legacy host never confirms release and even its cancel call remains blocked.
-        var entered = new CompletableFuture<Void>();
-        var cancelling = new CompletableFuture<Void>();
-        var unblock = new CompletableFuture<Void>();
-        var exited = new CompletableFuture<Void>();
-        var stage = new CompletableFuture<Void>() {
-            @Override public boolean cancel(boolean interrupt) {
-                cancelling.complete(null);
-                unblock.join();
-                exited.complete(null);
-                return false;
-            }
-        };
-        try (var loops = EventLoops.create(1);
-             var l = listener(loops, deciding(0, new AtomicInteger(), (i,p) -> Admission.Decision.TAKEOVER),
-                     _ -> { throw new AssertionError("unflushed carrier escaped"); })) {
-            var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, null,
-                    () -> { entered.complete(null); return stage; });
-            entered.get(3, TimeUnit.SECONDS);
-            io.zmux.internal.spi.AdapterPorts.setup(h).interrupt();
-            cancelling.get(3, TimeUnit.SECONDS);
-            assertThrows(java.io.InterruptedIOException.class, h::awaitSetup);
-            io.zmux.internal.loop.CarrierActionsTest.advanceOpeningLinger(loops.group().next());
-            h.closed().get(3, TimeUnit.SECONDS);
-            assertFalse(exited.isDone());
-            var again = l.adapter().reserve(request().source(), null);
-            assertNotNull(again);
-            again.release();
-        } finally { unblock.complete(null); }
-        exited.get(3, TimeUnit.SECONDS);
     }
 
     @Test void cancelledTakeoverRetainsTheSourceUntilTheHeadWriteReleases() throws Exception {
@@ -649,7 +619,7 @@ class AdmissionStageTest {
                         long takeover = hasTarget && verdict == AdmissionVerdict.TAKEOVER ? 1 : 0;
                         long overflow = hasTarget ? 0 : 1;
                         assertEquals(new AdmissionStats(0, fallback, takeover, 0, 0, overflow, 0, 0, 0), l.stats().admission());
-                        assertEquals(java.util.List.of(new Admission.VariantStat("carrier", false, 0, fallback, takeover, overflow, 0)),
+                        assertEquals(java.util.List.of(new Admission.VariantStat("carrier", 0, fallback, takeover, overflow, 0)),
                                 l.variantStats());
                     }
                 }
@@ -689,7 +659,7 @@ class AdmissionStageTest {
                 return completion;
             });
             var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, fallback,
-                    () -> { throw new AssertionError("unexpected acceptance head"); });
+                    new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
             var handoff = dispatched.get(5, TimeUnit.SECONDS);
             addsUp(l.stats().admission(), 0);
             io.zmux.internal.spi.AdapterPorts.setup(h).interrupt();
@@ -697,7 +667,7 @@ class AdmissionStageTest {
             assertFalse(handoff.getAsBoolean());
             completion.complete(null);
             assertEquals(new AdmissionStats(0, 0, 0, 0, 1, 0, 0, 0, 0), l.stats().admission());
-            assertEquals(java.util.List.of(new Admission.VariantStat("request", false, 0, 0, 0, 0, 1)), l.variantStats());
+            assertEquals(java.util.List.of(new Admission.VariantStat("request", 0, 0, 0, 0, 1)), l.variantStats());
         }
     }
 
@@ -707,11 +677,11 @@ class AdmissionStageTest {
             var fallback = new io.zmux.internal.spi.AdapterPorts.RequestFallback(false,
                     (request, handoff) -> CompletableFuture.completedFuture(null));
             var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, fallback,
-                    () -> { throw new AssertionError("unexpected acceptance head"); });
+                    new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
             assertEquals(AdmissionVerdict.CLOSE, verdict(h));
             h.closed().get(5, TimeUnit.SECONDS);
             assertEquals(new AdmissionStats(0, 0, 0, 0, 1, 0, 0, 0, 0), l.stats().admission());
-            assertEquals(java.util.List.of(new Admission.VariantStat("request", false, 0, 0, 0, 0, 1)), l.variantStats());
+            assertEquals(java.util.List.of(new Admission.VariantStat("request", 0, 0, 0, 0, 1)), l.variantStats());
         }
     }
 
@@ -847,7 +817,7 @@ class AdmissionStageTest {
                 h.closed().get(5, TimeUnit.SECONDS);
                 assertEquals(1, l.stats().rejected());
                 assertEquals(new AdmissionStats(1, 0, 0, 0, 0, 0, 0, 0, 0), l.stats().admission());
-                assertEquals(java.util.List.of(new Admission.VariantStat("accepted", false, 1, 0, 0, 0, 0)), l.variantStats());
+                assertEquals(java.util.List.of(new Admission.VariantStat("accepted", 1, 0, 0, 0, 0)), l.variantStats());
             }
         }
     }
@@ -877,7 +847,7 @@ class AdmissionStageTest {
                 next.set(Admission.Decision.TAKEOVER);
                 var request = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var failed = l.adapter().handleRequest(request[1], request(), true, null,
-                        () -> CompletableFuture.failedFuture(new IOException("head write failed")));
+                        new TestUpgrade(() -> CompletableFuture.failedFuture(new IOException("head write failed"))));
                 assertThrows(IOException.class, failed::awaitSetup);
                 failed.closed().get(3, TimeUnit.SECONDS);
                 var st = l.stats().admission();

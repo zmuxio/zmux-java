@@ -14,6 +14,21 @@ class DatagramPipesTest {
     static final int CAP = PipeIo.MIN_RECORD;
     static final int SEAL = 16;
 
+    @Test void aReplacedDatagramSourceNeedsAHigherGenerationOnAKnownPath() throws Exception {
+        try (var pair = Pair.memory(ZmuxConfig.builder().enableDatagrams(true).build())) {
+            var client = pair.client();
+            var records = DatagramPathFeedback.Channel.RECORD;
+            var pipe = client.pipe(PipeId.BOOTSTRAP.value());
+            assertTrue(pipe.setDatagramSourceGeneration(records, 2));
+            assertFalse(pipe.setDatagramSourceGeneration(records, 2));
+            assertFalse(pipe.setDatagramSourceGeneration(records, 1));
+            assertFalse(pipe.setDatagramSourceGeneration(records, 0));
+            assertFalse(pipe.setDatagramSourceGeneration(DatagramPathFeedback.Channel.NATIVE, 1),
+                    "the carrier has no datagram channel");
+            assertTrue(pipe.setDatagramSourceGeneration(records, 3));
+        }
+    }
+
     @Test void aNarrowPipeDoesNotReduceTheLargestPath() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = MaxRecordTest.config(loops);

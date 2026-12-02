@@ -8,20 +8,36 @@ import io.zmux.internal.join.Mode;
 import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 
-/** The sans-IO client for a test that sends what no public interface sends: a Trusted one with first bytes. */
+/** Sans-IO helpers for tests that record or supply Establish handshake messages. */
 public final class SealTestAccess {
     private SealTestAccess() {}
+
+    /** The padding value length in a recorded, unbound PSK Hello on a byte stream. */
+    public static int recordedHelloPaddingLength(byte[] wire, HandlePsk key, StaticKey node)
+            throws SecureCarrierException {
+        var hello = EstablishHello.parseExact(wire, 0, wire.length, io.zmux.internal.join.Framing.STREAM);
+        var responder = new Handshake(hello.profile(), hello.mode(), false, hello.handle(), key.psk(),
+                null, node, StaticKey::generate);
+        return responder.readMessage(hello.message()).padding();
+    }
 
     private static EstablishClient client;
     private static Established done;
 
     /** Runs messages 1 and 2 over ch: the pipe input for what follows them. */
     public static synchronized PipeIo handshakeUpToFinish(SocketChannel ch) throws Exception {
+        return handshakeUpToFinish(ch, true);
+    }
+
+    public static synchronized PipeIo handshakeUpToFinish(SocketChannel ch, boolean acceptsFirstBytes) throws Exception {
         done = null;
         byte[] secret = new byte[32];
         HandlePsk hp = HandlePsk.derive(secret, "test".getBytes(java.nio.charset.StandardCharsets.UTF_8), null);
         client = EstablishClient.create(Profile.XXHFS_PSK0_AES, Mode.TRUSTED, io.zmux.internal.join.Framing.STREAM, hp.handle(), hp.psk(), null, StaticKey.generate());
-        ch.write(ByteBuffer.wrap(client.writeHello(EstablishPayload.padding(0, false))));
+        var hello = EstablishPayload.padding(0, false);
+        if (acceptsFirstBytes) hello = hello.offerFirstBytes();
+        ByteBuffer wire = ByteBuffer.wrap(client.writeHello(hello));
+        while (wire.hasRemaining()) ch.write(wire);
         ByteBuffer b = ByteBuffer.allocate(4096);
         while (true) {
             if (ch.read(b) < 0) throw new java.io.EOFException();
@@ -34,6 +50,28 @@ public final class SealTestAccess {
         }
         client.trustPskOnly(null);
         return PipeChannel.pipe(ch, ch, Framing.BYTE_STREAM, 1 << 16);
+    }
+
+    /** The carrier first bytes of the message 2 that {@link #handshakeUpToFinish} read: held until message 3. */
+    public static synchronized byte[] heldFirstBytes() { return client.heldFirstBytes(); }
+
+    /**
+     * Messages 1 and 2 of Profile 4 (XXhfs, no pre-shared key) over ch, Trusted: the carrier first
+     * bytes message 2 carried, which that Profile does not know there (secure-carrier 6.3).
+     */
+    public static byte[] profileFourReplyFirstBytes(SocketChannel ch) throws Exception {
+        var c = EstablishClient.create(Profile.XXHFS_AES, Mode.TRUSTED, io.zmux.internal.join.Framing.STREAM, null, null, null, StaticKey.generate());
+        ch.write(ByteBuffer.wrap(c.writeHello(EstablishPayload.padding(0, false))));
+        ByteBuffer b = ByteBuffer.allocate(8192);
+        while (true) {
+            if (ch.read(b) < 0) throw new java.io.EOFException();
+            try {
+                c.readReply(b.array(), 0, b.position());
+                return c.heldFirstBytes();
+            } catch (SecureCarrierException e) {
+                if (e.kind() != SecureCarrierException.Kind.INCOMPLETE) throw e;
+            }
+        }
     }
 
     /** Message 3 with first as its carrier first bytes. */
@@ -54,6 +92,15 @@ public final class SealTestAccess {
                 return null;
             }
         };
-        return io.zmux.internal.loop.PipeIoAccess.get().withEstablished(p, RecordMode.TRUSTED, e, null, null);
+        byte[] held = done == null ? client.heldFirstBytes() : done.firstBytes();
+        PipeIo in = held == null ? p : p.withHalves(new io.zmux.carrier.PipeReader() {
+            // The server's carrier first bytes of message 2 come before the carrier's later bytes.
+            @Override public void start(Sink s) {
+                s.onLent(ByteBuffer.wrap(held), () -> {});
+                p.reader().start(s);
+            }
+            @Override public void close() { p.reader().close(); }
+        }, p.writer());
+        return io.zmux.internal.loop.PipeIoAccess.get().withEstablished(in, RecordMode.TRUSTED, e, null, null);
     }
 }

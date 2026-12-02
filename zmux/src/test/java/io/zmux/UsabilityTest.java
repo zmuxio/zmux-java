@@ -70,9 +70,9 @@ class UsabilityTest {
 
     @Test void multipathOrResumeWithoutASourceFailsBeforeAnyByteAndClosesTheCarrier() throws Exception {
         for (ZmuxConfig cfg : new ZmuxConfig[] {
-                ZmuxConfig.builder().sessionPolicy(new SessionPolicy(new CapacityLimits(2))).build(),
+                ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).build(),
                 ZmuxConfig.builder().resumeTimeout(Duration.ofSeconds(5)).build(),
-                ZmuxConfig.builder().sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.none().withEndToEnd()).build()}) {
+                ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.none().withEndToEnd()).build()}) {
             var c = counting();
             var e = assertThrows(IllegalArgumentException.class, () -> Zmux.open(c.io, Role.CLIENT, cfg));
             assertTrue(e.getMessage().contains("secret source"), e.getMessage());
@@ -80,20 +80,8 @@ class UsabilityTest {
         }
     }
 
-    @Test void aSecureFirstPipeTakesNoOtherSource() throws Exception {
-        PipeIo.Exporter none = (label, context, n) -> null;
-        for (PipeAuth auth : new PipeAuth[] {PipeAuth.psk(PSK), PipeAuth.deferred(), PipeAuth.exporter(), PipeAuth.psk(PSK).withEndToEnd()}) {
-            var c = counting();
-            var cfg = ZmuxConfig.builder().sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(auth).build();
-            PipeIo secure = io.zmux.internal.loop.PipeIoAccess.get().withEstablished(c.io, RecordMode.TRUSTED, none, null, null);
-            var e = assertThrows(IllegalArgumentException.class, () -> Zmux.open(secure, Role.CLIENT, cfg));
-            assertTrue(e.getMessage().contains("secure first pipe"), e.getMessage());
-            c.closedUnwritten();
-        }
-    }
-
     @Test void aServerOrPeerWithoutAListenerRejectsJoinsAndResume() throws Exception {
-        var multipath = ZmuxConfig.builder().sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).build();
+        var multipath = ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).build();
         var resume = ZmuxConfig.builder().resumeTimeout(Duration.ofSeconds(5)).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).build();
         for (Role role : new Role[] {Role.SERVER, Role.AUTO}) {
             for (ZmuxConfig cfg : new ZmuxConfig[] {multipath, resume}) {
@@ -115,10 +103,10 @@ class UsabilityTest {
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinTimeout(Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinTimeout(Duration.ofSeconds(-1)));
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinTimeout(Duration.ofSeconds(61)));
-        assertThrows(IllegalArgumentException.class, () -> new CapacityLimits(Integer.MAX_VALUE, 1));
-        assertEquals(12, new CapacityLimits(4).attachmentLimit());
+        assertThrows(IllegalArgumentException.class, () -> CapacityLimits.defaults().withSteadyAttachments(Integer.MAX_VALUE).withJoinHeadroom(1));
+        assertEquals(12, CapacityLimits.defaults().withSteadyAttachments(4).attachmentLimit());
         assertThrows(IllegalArgumentException.class,
-                () -> new Backoff(Duration.ofSeconds(2), Duration.ofSeconds(1), 0));
+                () -> Backoff.defaults().withRange(Duration.ofSeconds(2), Duration.ofSeconds(1)).withJitter(0));
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().sendBufferMax(1 << 20).build(), "below the send buffer");
         assertEquals(OptionalLong.empty(), ZmuxConfig.defaults().maxIncomingUniStreams(), "unset: staged credit");
         assertEquals(OptionalLong.of(0), ZmuxConfig.builder().maxIncomingUniStreams(0).build().maxIncomingUniStreams(), "none");
@@ -130,7 +118,7 @@ class UsabilityTest {
     @Test void theJoinTimeoutBoundsAJoinWhileTheHandshakeHasNone() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout()
-                    .joinTimeout(Duration.ofMillis(400)).sessionPolicy(new SessionPolicy(new CapacityLimits(3))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
+                    .joinTimeout(Duration.ofMillis(400)).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
             try (var f = new SessionTestSupport.Fixture(cfg)) {
                 long t0 = System.nanoTime();
                 assertThrows(SocketTimeoutException.class, () -> PeerAttachedTest.lateJoin(f, 3_000, PipeOptions.defaults()));
@@ -143,7 +131,7 @@ class UsabilityTest {
     @Test void aFailingRecordPolicyClosesTheJoinsCarrier() throws Exception {
         var logger = new CapturingLogger();
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(3))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
+            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
                     .recordPolicy(c -> { throw new IllegalStateException("policy failed"); }).logger(logger).build();
             try (var f = new SessionTestSupport.Fixture(cfg)) {
                 var c = counting();
@@ -162,7 +150,7 @@ class UsabilityTest {
                     new Case(PipeAuth.psk(PSK), true, false, "end-to-end declaration"),
                     new Case(PipeAuth.deferred().withEndToEnd(), false, true, "deferred PSK"),
                     new Case(PipeAuth.deferred(), true, true, "and the deferred PSK")}) {
-                var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(3))).pipeAuth(k.auth()).build();
+                var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(k.auth()).build();
                 try (var f = new SessionTestSupport.Fixture(cfg)) {
                     var c = counting();
                     var e = assertThrows(JoinPendingException.class, () -> f.client.addPipe(c.io, PipeOptions.defaults()));
@@ -196,7 +184,7 @@ class UsabilityTest {
     }
 
     private static ZmuxConfig.Builder resuming(EventLoops loops, CapturingLogger logger) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
                 .resumeTimeout(Duration.ofSeconds(20)).logger(logger);
     }
 

@@ -86,8 +86,7 @@ final class WebSocketClient {
             headers.forEach((k, vs) -> { for (String v : vs) h.add(k, v); });
             if (credential != null) {
                 var e = Requests.tls(ch);
-                var info = new Admission.CarrierInfo(Connections.address(url), Connections.address(url), "", e == null ? "" : url.getHost(),
-                        Requests.exporter(ch), RequestHead.of(Map.of()))
+                var info = new Admission.CarrierInfo(Connections.address(url), Connections.address(url), "", e == null ? "" : url.getHost(), Requests.exporter(ch), RequestHead.of(Map.of()), Requests.exporter(ch) != null, io.zmux.Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, io.zmux.Admission.OuterSecurity.CLEAR)
                         .withOuterSecurity(Requests.outerSecurity(ch))
                         .at(Admission.Stage.HEAD, io.zmux.carrier.Framing.MESSAGES, true);
                 CarrierCredential.HeaderField f = credential.header(info);

@@ -17,7 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(30)
 class JoinReceiptTest {
     private static ZmuxConfig config(EventLoops loops, int cap) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(cap, 0)))
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(cap).withJoinHeadroom(0)))
                 .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
     }
 
@@ -25,7 +25,7 @@ class JoinReceiptTest {
         // HS-22.
         var release = new CompletableFuture<Runnable>();
         try (var loops = EventLoops.create(2)) {
-            var client = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
+            var client = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                     .joinTimeout(Duration.ofMillis(750)).build();
             try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(loops, 4)));
                  var c = Zmux.connect(listener.localAddress(), client); var s = listener.accept()) {
@@ -106,7 +106,7 @@ class JoinReceiptTest {
         for (boolean early : new boolean[]{false, true}) {
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
                  var listener = Zmux.listener(ListenerConfig.of(config(loops, 4)))) {
-                var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).joinTimeout(Duration.ofMinutes(1))
+                var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).joinTimeout(Duration.ofMinutes(1))
                         .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                         .build();
                 var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -198,7 +198,7 @@ class JoinReceiptTest {
         // HS-24.
         for (boolean timeout : new boolean[]{false, true}) {
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-                var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
+                var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                         .noMaxIdleTimeout().joinTimeout(Duration.ofSeconds(10)).build();
                 try (var f = new SessionTestSupport.Fixture(config)) {
                     var p = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -284,21 +284,20 @@ class JoinReceiptTest {
         }
     }
 
-    @Test void aModeRefusalAfterAuthorizationReportsItsAssignedId() throws Exception {
-        // HS-20.
+    @Test void aModeRefusalNeverReachesTheAuthorizer() throws Exception {
+        // HS-20: the local record-mode check precedes the host authorizer, so the refusal names no assigned id.
         var authorized = new CompletableFuture<PipeId>();
         try (var loops = EventLoops.create(2)) {
             var config = ZmuxConfig.builder().eventLoops(loops).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                    .sessionPolicy(new SessionPolicy(0, 0, request -> authorized.complete(request.pipe()), new CapacityLimits(4))).allowRecordMode((carrier, mode, peer) -> false)
+                    .sessionPolicy(SessionPolicy.defaults().withAuthorizeJoin(request -> authorized.complete(request.pipe())).withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).allowRecordMode((carrier, mode, peer) -> false)
                     .build();
             try (var f = new SessionTestSupport.Fixture(config)) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var handled = f.listener.adapter().handle(p[1], JoinHint.inBand(null));
                 assertThrows(IOException.class, () -> f.client.addPipe(p[0], PipeOptions.defaults()));
-                var inboundError = assertThrows(JoinRefusedException.class, handled::awaitSetup);
-                var id = authorized.get(3, TimeUnit.SECONDS);
-                assertNotEquals(PipeId.UNASSIGNED, id);
-                assertEquals(id, inboundError.pipeId());
+                var inboundError = assertThrows(IOException.class, handled::awaitSetup);
+                assertFalse(inboundError instanceof JoinRefusedException, inboundError::toString);
+                assertFalse(authorized.isDone(), "the authorizer ran for a mode refusal");
             }
         }
     }

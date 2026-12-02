@@ -90,7 +90,7 @@ class QuicChannelInteropTest {
             var config = QuicChannelTest.config(loops);
             Duration d = Duration.ofMillis(40);
             try (var relay = lossy ? new QuicChannelTest.LossyRelay(server, d) : null;
-                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
                 ZmuxSession c = endpoint.connectAsync(lossy ? relay.address() : server, "localhost", config).get(10, TimeUnit.SECONDS);
                 try {
                     int n = 20;

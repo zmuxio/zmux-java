@@ -190,7 +190,7 @@ final class Lifecycle {
         CloseFrame c = close;
         int n = FrameEncoder.closeLength(c.app(), c.code(), c.frameType(), c.reason().length);
         w.end();
-        if (!w.setupFrame(n, false, bb -> FrameEncoder.close(bb, c.app(), c.code(), c.frameType(), c.reason()))) return false;
+        if (!w.closeFrame(n, bb -> FrameEncoder.close(bb, c.app(), c.code(), c.frameType(), c.reason()))) return false;
         w.close();
         return true;
     }

@@ -21,7 +21,7 @@ public record Backoff(Duration min, Duration max, double jitter, double upwardJi
     /** The default max: the longest wait between failed attempts. */
     public static final Duration DEFAULT_MAX = Duration.ofSeconds(60);
 
-    private static final Backoff DEFAULTS = new Backoff(DEFAULT_MIN, DEFAULT_MAX, DEFAULT_JITTER);
+    private static final Backoff DEFAULTS = new Backoff(DEFAULT_MIN, DEFAULT_MAX, DEFAULT_JITTER, 0);
 
     public Backoff {
         long lower = positiveNanos(min, "min");
@@ -53,21 +53,20 @@ public record Backoff(Duration min, Duration max, double jitter, double upwardJi
         return value;
     }
 
-    /** A backoff with downward jitter and no upward jitter. */
-    public Backoff(Duration min, Duration max, double jitter) {
-        this(min, max, jitter, 0);
-    }
-
     long sample(long nominal, java.util.random.RandomGenerator random) {
         return io.zmux.internal.spi.RetryTiming.sample(nominal, jitter, upwardJitter, random);
     }
 
-    /** A backoff with the default jitter, {@link #DEFAULT_JITTER}. */
-    public Backoff(Duration min, Duration max) {
-        this(min, max, DEFAULT_JITTER);
-    }
+    /** This backoff with the given first and longest waits. */
+    public Backoff withRange(Duration min, Duration max) { return new Backoff(min, max, jitter, upwardJitter); }
 
-    /** {@link #DEFAULT_MIN}, {@link #DEFAULT_MAX} and {@link #DEFAULT_JITTER}. */
+    /** This backoff with the given downward jitter. */
+    public Backoff withJitter(double jitter) { return new Backoff(min, max, jitter, upwardJitter); }
+
+    /** This backoff with the given upward jitter. */
+    public Backoff withUpwardJitter(double upwardJitter) { return new Backoff(min, max, jitter, upwardJitter); }
+
+    /** {@link #DEFAULT_MIN}, {@link #DEFAULT_MAX}, {@link #DEFAULT_JITTER} and no upward jitter. */
     public static Backoff defaults() {
         return DEFAULTS;
     }

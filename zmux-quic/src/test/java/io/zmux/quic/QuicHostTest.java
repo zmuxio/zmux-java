@@ -23,7 +23,7 @@ class QuicHostTest {
             NettyHost serverHost, clientHost;
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 serverHost = server.host(); clientHost = endpoint.host();
                 var session = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
                 var accepted = listener.accept(Duration.ofSeconds(5));
@@ -68,11 +68,11 @@ class QuicHostTest {
 
     @Test void quicPipesJoinASessionHostedOnAnotherLoop() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
+            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listen(QuicTest.any(), ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options)) {
+                 var endpoint = new QuicClient(TestTls.client, options, null)) {
                 // A TCP session lives on a NIO loop; its QUIC pipes reach it through their halves.
                 var client = Zmux.connect(listener.localAddress(), config);
                 var accepted = listener.accept(Duration.ofSeconds(10));
@@ -95,7 +95,7 @@ class QuicHostTest {
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener)) {
                 ZmuxSession client, accepted;
-                try (var endpoint = new QuicClient(TestTls.client, options)) {
+                try (var endpoint = new QuicClient(TestTls.client, options, null)) {
                     host = endpoint.host();
                     client = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
                     accepted = listener.accept(Duration.ofSeconds(5));

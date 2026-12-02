@@ -11,7 +11,7 @@ package io.zmux;
  * <li>kept as they are (each occurs once per key): {@link PipeAdded} and {@link PipeJoined} by pipe,
  *     {@link PipeFailed} and {@link PipeClosed} by pipe and direction;
  * <li>replaced by the latest: {@link PipeSuspect} and {@link PipeRecovered} by pipe and direction,
- *     {@link PipePriorityChanged} and {@link PipeQualityChanged} by pipe, {@link TierSaturation} by
+ *     {@link PipePriorityChanged}, {@link PipeHold} and {@link PipeQualityChanged} by pipe, {@link TierSaturation} by
  *     priority, {@link CarrierCandidate} by carrier kind and variant, and by kind alone
  *     {@link CapacityBelow}, {@link CapacityRestored}, {@link EpochCommitted}, {@link EpochDeleted},
  *     {@link CarrierChosen}, {@link DatagramPathChanged}, {@link SessionSuspended}, {@link SessionResumed}, {@link ResumeUnattended}
@@ -47,6 +47,13 @@ public sealed interface SessionEvent {
                           java.util.Set<MemberId> draining) implements ControlEvent {
         public DrainCommitted { draining = java.util.Set.copyOf(draining); }
     }
+    /**
+     * The anchor candidate of a quota with affinity changed. An empty candidate is no anchor; the blocker is the
+     * anchor's unavailability for a failover.
+     */
+    record QuotaCarrierChanged(long generation, long revision, long batch, long at, String group, String quota,
+                               java.util.Optional<String> from, java.util.Optional<String> to, AffinityCause cause,
+                               java.util.Optional<AffinityBlocker> blocker) implements ControlEvent {}
     /** An opener started for a controller attempt. */
     record AttemptStarted(long generation, long revision, long batch, Attempt.Snapshot attempt,
                           long at) implements ControlEvent {}
@@ -62,6 +69,13 @@ public sealed interface SessionEvent {
      * declared it, null when undeclared, and direction the pipe direction the event is about,
      * from the local endpoint: SEND_ONLY for the outbound direction, RECEIVE_ONLY for the inbound.
      */
+
+    /** The endpoints holding one attachment after a local or peer hold changed. */
+    record PipeHold(PipeId pipe, java.util.EnumSet<HoldSource> heldBy) implements SessionEvent {
+        public PipeHold { heldBy = heldBy.clone(); }
+        @Override public java.util.EnumSet<HoldSource> heldBy() { return heldBy.clone(); }
+        public boolean held() { return !heldBy.isEmpty(); }
+    }
 
     /** One committed directional health transition. */
     record PipeHealthChanged(PipeHealthChange change) implements SessionEvent {}
@@ -115,8 +129,6 @@ public sealed interface SessionEvent {
 
     /** The carrier kind of the session was chosen, at the dial and again on every switch. */
     record CarrierChosen(CarrierKind kind, String variant) implements SessionEvent {
-        /** A chosen kind of no variant. */
-        public CarrierChosen(CarrierKind kind) { this(kind, ""); }
     }
 
     /**

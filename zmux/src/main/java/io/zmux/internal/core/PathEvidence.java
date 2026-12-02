@@ -17,14 +17,11 @@ public record PathEvidence(long generation, Optional<Timing> currentRtt, Optiona
     /** An RTT observation and its validity interval. */
     public record Timing(long sampledAt, long validUntil, Duration rtt) {}
 
-    /** The sender’s evidence about load during the delivery interval. */
-    public enum Load { BACKLOGGED, LIMITED, UNKNOWN }
-
     /** Measured delivery over an acknowledged interval. */
-    public record Delivery(long start, long end, long bytes, double bytesPerSecond, long validUntil, Load load) {}
+    public record Delivery(long start, long end, long bytes, double bytesPerSecond, long validUntil, io.zmux.PeerReceiveQuality.Load load) {}
 
     /** The directional health or measurement selected by a decision. */
-    public enum Field { HEALTH, CURRENT_RTT, BASELINE_RTT, DELIVERY, LOSS }
+    public enum Field { HEALTH, CURRENT_RTT, BASELINE_RTT, DELIVERY, LOSS, LOAD, QUEUE_DELAY }
 
     /** The identity and original validity of a specific observation. */
     public record Sample(Field field, long identity, long sampledAt, long validUntil,
@@ -36,5 +33,9 @@ public record PathEvidence(long generation, Optional<Timing> currentRtt, Optiona
         long validUntil();
         Object connection();
         long counterGeneration();
+        long start();
+        long sent();
+        long lost();
+        Object source();
     }
 }

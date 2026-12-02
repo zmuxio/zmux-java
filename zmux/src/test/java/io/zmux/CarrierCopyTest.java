@@ -93,7 +93,9 @@ class CarrierCopyTest {
             try (ZmuxStream s = client.openStream()) {
                 var reader = workers.submit(() -> {
                     ByteBuffer b = ByteBuffer.wrap(back);
-                    while (b.hasRemaining() && s.read(b) >= 0) { }
+                    while (b.hasRemaining()) {
+                        assertTrue(s.read(b) >= 0, "echo reached EOF before returning the full input");
+                    }
                     return null;
                 });
                 s.write(ByteBuffer.wrap(data));

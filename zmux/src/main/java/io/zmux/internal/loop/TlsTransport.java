@@ -25,6 +25,7 @@ final class TlsTransport extends NioTransport {
     /** Runs the engine's delegated tasks; the common pool is borrowed, never closed. */
     private static final java.util.concurrent.Executor DELEGATED_TASKS = ForkJoinPool.commonPool();
 
+    /** A TLS carrier over a raw socket declares no low-water mark and reports no unsent count: the core limiter paces it. */
     private static final CarrierInfo INFO = new CarrierInfo(Framing.BYTES, true, false, false, false).withKind(io.zmux.CarrierKind.RAW);
     private static final ByteBuffer[] NONE = new ByteBuffer[0];
 
@@ -169,8 +170,8 @@ final class TlsTransport extends NioTransport {
     public boolean isSecure() {
         // The host's word for the path; the version is judged here.
         if (!declaredSecure || handshaking) return false;
-        String v = engine.getSession().getProtocol();
-        return v.equals("TLSv1.3") || v.equals("TLSv1.2");
+        // SSLEngine does not expose TLS 1.2 resumption, which cannot satisfy Bound.
+        return "TLSv1.3".equals(engine.getSession().getProtocol());
     }
 
     String handshakeProtocol() {

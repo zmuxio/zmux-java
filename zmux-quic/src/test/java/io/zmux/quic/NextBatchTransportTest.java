@@ -44,7 +44,7 @@ class NextBatchTransportTest {
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var client = new QuicClient(TestTls.client, options)) {
+                 var client = new QuicClient(TestTls.client, options, null)) {
                 try (var outgoing = client.connectAsync(server.address(), "localhost", config).get(20, TimeUnit.SECONDS);
                      var incoming = listener.accept(WAIT)) {
                     var connection = server.connections().getFirst();
@@ -66,11 +66,11 @@ class NextBatchTransportTest {
     @Test void externalBoundPipeUsesCapturedDatagramCapacityInBothDirections() throws Exception {
         var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (var loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).noProbation()
+            var config = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).noProbation()
                     .pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((c, m, p) -> true).build();
             var options = QuicOptions.defaults();
             var services = new java.util.concurrent.LinkedBlockingQueue<QuicConnectionService>();
-            try (var listener = Zmux.listener(ListenerConfig.of(config)); var client = new QuicClient(TestTls.client, options)) {
+            try (var listener = Zmux.listener(ListenerConfig.of(config)); var client = new QuicClient(TestTls.client, options, null)) {
                 var codec = options.apply(new QuicServerCodecBuilder())
                         .sslContext(TestTls.server.keylog(QuicExporter.KEYLOG).build())
                         .handler(new ChannelInitializer<QuicChannel>() {

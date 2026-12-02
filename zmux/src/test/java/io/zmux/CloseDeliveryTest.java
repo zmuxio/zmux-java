@@ -8,7 +8,6 @@ import io.zmux.carrier.PipeReader;
 import io.zmux.carrier.PipeWriter;
 import java.io.IOException;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -60,7 +59,7 @@ class CloseDeliveryTest {
             assertEquals(mine, e.error());
             var why = assertInstanceOf(SessionError.ApplicationClosed.class, server.closed().get(5, TimeUnit.SECONDS));
             assertEquals(new SessionError.ApplicationClosed(code, reason, true), why);
-            assertTrue(Arrays.equals(data, read.get(5, TimeUnit.SECONDS)), "the peer read the whole 1 MiB in order");
+            assertArrayEquals(data, read.get(5, TimeUnit.SECONDS), "the peer read the whole 1 MiB in order");
         }
     }
 

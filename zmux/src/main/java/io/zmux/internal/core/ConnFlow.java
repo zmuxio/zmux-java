@@ -59,6 +59,9 @@ final class ConnFlow {
                 ReceiveLayout.WORKING, ReceiveLayout.LOAN_FLOOR,
                 bidi ? ReceiveLayout.STREAM_CHARGE : 0, bidi ? sendFloor(multipath) : 0);
         if (receive == null) throw new SharedMemory.Unavailable();
+        // Window growth is optional; opening a local bidirectional stream is not. Growth leaves one local
+        // direction funded, and a released one returns to that reserve.
+        receive.keepFree(ReceiveLayout.STREAM_CHARGE + sendFloor(multipath));
         return receive;
     }
 
@@ -311,6 +314,12 @@ final class ConnFlow {
     /** The peer's initial limit (or an assumed one). */
     void sendLimit(long v) {
         sendMax = v;
+    }
+
+    void restartEarly() {
+        sent = 0;
+        sendMax = 0;
+        blocked = 0;
     }
 
     /** A MAX_DATA from the peer; false when it raises nothing. */

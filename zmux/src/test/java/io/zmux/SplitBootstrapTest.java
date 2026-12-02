@@ -91,29 +91,41 @@ class SplitBootstrapTest {
                 var connection = new Object();
                 var up = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var down = MemoryPipe.pair(Framing.BYTE_STREAM);
+                var extra = MemoryPipe.pair(Framing.BYTE_STREAM);
                 String key = token(93);
                 var first = boot.adapter().handle(PipeIo.of(up[1].reader(), null).withCarrierConn(connection), JoinHint.pair(key, true, null));
                 var second = boot.adapter().handle(PipeIo.of(null, down[1].writer()).withCarrierConn(connection), JoinHint.pair(key, false, null));
-                var dialing = workers.submit(() -> Zmux.open(PipeIo.split(PipeIo.of(null, up[0].writer()), PipeIo.of(down[0].reader(), null)), Role.CLIENT, cfg));
+                var clientIo = PipeIo.split(PipeIo.of(null, up[0].writer()), PipeIo.of(down[0].reader(), null))
+                        .withLaneOpener(() -> CompletableFuture.completedFuture(extra[0].writer()));
+                var dialing = workers.submit(() -> Zmux.open(clientIo, Role.CLIENT, cfg));
                 try (var client = dialing.get(5, TimeUnit.SECONDS); var server = boot.accept(Duration.ofSeconds(5))) {
                     assertNotNull(server);
-                    var header = ByteBuffer.allocate(23).put((byte) 22);
-                    io.zmux.internal.wire.FrameEncoder.pipeLane(header, server.core.lanes().key(), 0, 1);
-                    header.flip();
+                    first.awaitSetup(); second.awaitSetup();
+                    var released = io.zmux.internal.loop.CarrierActionsTest.mainReleased(server.driver);
+                    var source = PipeChannel.of(PipeIo.of(extra[1].reader(), null));
                     var input = new java.nio.channels.ReadableByteChannel() {
-                        @Override public int read(ByteBuffer dst) {
-                            if (header.hasRemaining()) { int n = header.remaining(); dst.put(header); return n; }
+                        private boolean headerRead;
+
+                        @Override public int read(ByteBuffer dst) throws java.io.IOException {
+                            if (!headerRead) {
+                                int count = source.read(dst);
+                                headerRead = count > 0;
+                                return count;
+                            }
                             reading.countDown(); exit.join(); return -1;
                         }
                         @Override public boolean isOpen() { return closing.getCount() != 0; }
-                        @Override public void close() { closing.countDown(); }
+                        @Override public void close() { source.close(); closing.countDown(); }
                     };
+                    // The client emits the lane header and accounts for it before the
+                    // listener can acknowledge it. Only the underlying read worker is held.
                     var lane = boot.adapter().handle(PipeChannel.pipe(input, null, Framing.BYTE_STREAM, 64).withCarrierConn(connection), JoinHint.inBand(null));
+                    io.zmux.internal.loop.CarrierActionsTest.openOutputLane(client.driver);
                     lane.awaitSetup();
                     assertTrue(reading.await(5, TimeUnit.SECONDS));
+                    assertNotNull(client.ping(Duration.ofSeconds(5)));
                     io.zmux.internal.loop.CarrierActionsTest.resetInputLane(server.driver, 1);
                     assertTrue(closing.await(5, TimeUnit.SECONDS));
-                    var released = io.zmux.internal.loop.CarrierActionsTest.mainReleased(server.driver);
                     client.close(); server.close();
                     released.get(5, TimeUnit.SECONDS);
                     var retry = boot.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
@@ -211,7 +223,7 @@ class SplitBootstrapTest {
     @Test void refusalDrainKeepsBothSplitHandlesAndTheTokenUntilItsWriteCompletes() throws Exception {
         // HS-44.
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2, 0)))
+            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(0)))
                     .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).joinTimeout(Duration.ofSeconds(15)).build();
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
                  var c = Zmux.connect(l.localAddress(), ListenerEntryTest.config(loops)); var s = l.accept()) {
@@ -302,7 +314,7 @@ class SplitBootstrapTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void splitExporterBindsBothHalvesInUplinkDownlinkOrder() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var _ = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.exporter().withEndToEnd()).noProbation().build();
+            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.exporter().withEndToEnd()).noProbation().build();
             try (var listener = Zmux.listener(ListenerConfig.builder().session(config).maxPendingPerSource(2).build())) {
                 PipeIo.Exporter upKey = (label, context, length) -> { byte[] key = new byte[length]; java.util.Arrays.fill(key, (byte) 3); return key; };
                 PipeIo.Exporter downKey = (label, context, length) -> { byte[] key = new byte[length]; java.util.Arrays.fill(key, (byte) 9); return key; };
@@ -391,7 +403,7 @@ class SplitBootstrapTest {
                 var waiter = workers.submit(() -> {
                     Thread.currentThread().interrupt();
                     try { assertThrows(java.io.InterruptedIOException.class, output::awaitSetup); }
-                    finally { Thread.interrupted(); }
+                    finally { boolean _ = Thread.interrupted(); }
                 });
                 waiter.get(5, TimeUnit.SECONDS);
                 assertFalse(output.closed().isDone());

@@ -51,17 +51,19 @@ class PeerInterop {
             for (int i = 0; i < 8; i++) { long context = 5L * (i % 2); String payload = "small-" + i; small.add(context + "/" + payload); packets.send(context, ByteBuffer.wrap(payload.getBytes(StandardCharsets.UTF_8))); }
             for (int i = 0; i < 2; i++) { long context = 5L * i; String payload = String.valueOf((char) ('A' + i)).repeat(large + i); big.add(context + "/" + payload); packets.send(context, ByteBuffer.wrap(payload.getBytes(StandardCharsets.UTF_8))); }
             assertEquals(8, packets.stats().sentAsDatagrams()); assertEquals(2, packets.stats().sentAsCapsules());
-            packets.finishAsync().get(10, TimeUnit.SECONDS);
-            int smallBack = 0;
-            for (StreamDatagram packet; (packet = packets.receive(Duration.ofSeconds(10))) != null;) {
+            // FIN may take a faster pipe. Use the echoes as the application delivery barrier.
+            for (int i = 0; i < 10; i++) {
+                var packet = packets.receive(Duration.ofSeconds(10));
+                assertNotNull(packet);
                 String key = packet.context() + "/" + new String(packet.payload(), StandardCharsets.UTF_8);
                 if (big.remove(key)) continue;
                 assertTrue(small.remove(key), "unexpected packet of " + packet.payload().length + " bytes");
-                smallBack++;
             }
-            // The carrier is reliable and the datagrams precede the FIN on both directions' wires, so every one comes back as a datagram.
-            assertTrue(big.isEmpty(), "capsule packets lost"); assertEquals(8, smallBack, () -> "datagram packets lost: " + packets.stats());
+            assertTrue(big.isEmpty(), "capsule packets lost");
+            assertTrue(small.isEmpty(), () -> "datagram packets lost: " + packets.stats());
             assertTrue(packets.stats().receivedAsDatagrams() == 8 && packets.stats().receivedAsCapsules() == 2, packets.stats().toString());
+            packets.finishAsync().get(10, TimeUnit.SECONDS);
+            assertNull(packets.receive(Duration.ofSeconds(10)));
             packets.close();
         }
         // Capsules only, both ways, in order.
@@ -99,7 +101,7 @@ class PeerInterop {
         try (var loops = EventLoops.create(2); var jobs = Executors.newVirtualThreadPerTaskExecutor()) {
             var builder = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16);
             // The peer joins in Trusted mode, which an end admits only when told to.
-            if (multipath) builder.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true);
+            if (multipath) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true);
             var config = builder.build();
             try (var endpoint = initiating ? Zmux.listener(ListenerConfig.of(config)) : Zmux.listen(address("127.0.0.1:0"), ListenerConfig.of(config));
                  var child = initiating ? new InteropProcess(binary, multipath ? "mp-server" : "server", "127.0.0.1:0")

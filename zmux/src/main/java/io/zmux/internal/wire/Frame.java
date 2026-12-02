@@ -70,6 +70,9 @@ public final class Frame {
     /** PIPE_ACK entries, validated: [entriesPos, entriesEnd). */
     public int entriesPos;
     public int entriesEnd;
+    /** PIPE_ACK: the sender's clock when written, in microseconds; valid when hasAckTime. */
+    public long ackTime;
+    public boolean hasAckTime;
     /** SESSION_EPOCH: the phase (0 offer, 1 answer), the epoch in {@link #value}, the share in data, and the Locator. */
     public int phase;
     public int locatorPos;
@@ -86,6 +89,8 @@ public final class Frame {
         errorFrameType = maxBidi = maxUni = pipeId = lane = seq = status = priority = 0;
         urgency = 0;
         laneKeyPos = count = entriesPos = entriesEnd = 0;
+        ackTime = 0;
+        hasAckTime = false;
         phase = locatorPos = locatorLen = bodyPos = bodyEnd = 0;
         datagramChannel = 0;
         datagramAckDelay = firstDatagramRange = 0;
@@ -118,6 +123,37 @@ public final class Frame {
             destination.position(destination.position() + dataLen);
         } else {
             spans.write(dataPos, destination, dataLen);
+        }
+    }
+
+    /** Cursor over validated PIPE_QUALITY entries. */
+    public static final class QualityEntries {
+        private Frame frame;
+        private int position;
+        public long pipe, interval, delay, delivered, load, flags, sent, lost;
+
+        public void reset(Frame f) {
+            frame = f;
+            position = f.entriesPos;
+        }
+
+        private long field() {
+            long value = frame.varint(position, frame.entriesEnd);
+            position += VarInt.lengthOf(frame.get(position));
+            return value;
+        }
+
+        public boolean next() {
+            if (position == frame.entriesEnd) return false;
+            pipe = field();
+            interval = field();
+            delay = field();
+            delivered = field();
+            load = field();
+            flags = field();
+            sent = flags == 1 ? field() : 0;
+            lost = flags == 1 ? field() : 0;
+            return true;
         }
     }
 

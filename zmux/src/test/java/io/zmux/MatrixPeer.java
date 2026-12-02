@@ -62,7 +62,7 @@ public final class MatrixPeer {
 
     private MatrixPeer() {}
 
-    public static void main(String[] args) {
+    static void main(String[] args) {
         int rc;
         try {
             if (args.length < 2) throw new IllegalArgumentException("usage: matrix-server <scenario> | matrix-client <scenario> <addr> ...");
@@ -72,7 +72,7 @@ public final class MatrixPeer {
                 default -> throw new IllegalArgumentException("unknown role " + args[0]);
             };
         } catch (Throwable e) {
-            e.printStackTrace();
+            System.getLogger(MatrixPeer.class.getName()).log(System.Logger.Level.ERROR, "matrix peer failed", e);
             String why = String.valueOf(e).replace('\n', ' ');
             System.out.println("FAIL " + why);
             rc = 1;
@@ -266,7 +266,7 @@ public final class MatrixPeer {
 
     private static ZmuxConfig sessionConfig(Scenario s) {
         var b = ZmuxConfig.builder();
-        if (s.multipath) b.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).allowRecordMode(ANY_MODE);
+        if (s.multipath) b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).allowRecordMode(ANY_MODE);
         return b.build();
     }
 

@@ -30,10 +30,10 @@ public final class CapacityChange implements AutoCloseable {
     private final ZmuxSession session;
     private final ChangeRequest request;
     private final SessionController.Owner controllerOwner;
-    private final SessionControl.Fence fence;
+    private volatile SessionControl.Fence fence;
     private final SessionControl.RecoveryBatch recovery;
     private final long batch;
-    private final SessionController.Lease controllerLease;
+    private final SessionController.Lease[] controllerLeases;
     private final Joins.JoinReservation reservation;
     private final SessionCapacity.DrainClaim drain;
     private volatile long ownerDeadline;
@@ -43,9 +43,10 @@ public final class CapacityChange implements AutoCloseable {
     private final Runnable removeSuspensionObserver;
     private final Runnable removeCloseObserver;
     private final CompletableFuture<Void> done = new CompletableFuture<>();
-    private Status terminal;
+    private volatile Status terminal;
 
-    private record ControllerAttempt(Directions need) {}
+    private record ControllerAttempt(Directions need, Attempt.Cause cause, SessionController.Candidate candidate,
+                                     java.util.function.LongSupplier dialAfter) {}
 
     private CapacityChange(ZmuxSession session, ChangeRequest request, SessionController.Owner controllerOwner,
                            SessionController.Lease controllerLease, Joins.JoinReservation reservation,
@@ -54,7 +55,6 @@ public final class CapacityChange implements AutoCloseable {
         this.session = session;
         this.request = request;
         this.controllerOwner = controllerOwner;
-        this.controllerLease = controllerLease;
         this.reservation = reservation;
         this.drain = drain;
         this.fence = fence;
@@ -65,6 +65,8 @@ public final class CapacityChange implements AutoCloseable {
         ownerDeadline = deadline;
         attempts = new Attempt[request.add().size()];
         members = new SessionCapacity.Member[attempts.length];
+        controllerLeases = new SessionController.Lease[attempts.length];
+        if (controllerLease != null) controllerLeases[0] = controllerLease;
         removeCloseObserver = session.driver.watchEnding(error -> terminateOnOwner(Status.SESSION_CLOSED, null));
         removeSuspensionObserver = controllerLease == null ? () -> {}
                 : session.core.watchSuspension(grace -> onCurrent(() -> {
@@ -109,6 +111,11 @@ public final class CapacityChange implements AutoCloseable {
         int directions = mask;
         io.zmux.internal.loop.Operation.Step reserve = op -> {
             if (session.core.error() != null) return CoreException.session(session.core.error());
+            for (MemberSpec member : request.add()) {
+                for (AttachmentSpec attachment : member.attachments()) {
+                    if (attachment.options().hold()) session.core.requirePipeHold();
+                }
+            }
             var snapshot = session.capacityOnOwner();
             if (owner != null) {
                 try { owner.enqueue(); }
@@ -141,7 +148,7 @@ public final class CapacityChange implements AutoCloseable {
                 } else if (attachments > snapshot.limits().localCarriers() - snapshot.localCarriers()) {
                     granted[0] = new SessionController.Admission(null, SessionControl.Blocking.CAPACITY);
                 } else {
-                    granted[0] = owner.acquire(candidate, recovery, attachments, false, dialAfter,
+                    granted[0] = owner.acquire(candidate, recovery, request.add().getFirst().attachments().size(), false, dialAfter,
                             recovery ? session.core.recoveryCutoff(Time.nanos(request.timeout())) : Time.NEVER);
                 }
                 // The successful grant passes its lease to the capacity change below.
@@ -179,10 +186,15 @@ public final class CapacityChange implements AutoCloseable {
         return startMember(index, opener, null);
     }
 
-    SessionController.Lease controllerLease() { return controllerLease; }
+    SessionController.Lease controllerLease() { return controllerLeases[0]; }
 
-    Attempt startControllerMember(int index, CarrierOpener opener, Directions need) throws IOException {
-        return startMember(index, opener, new ControllerAttempt(need));
+    Attempt startControllerMember(int index, CarrierOpener opener, Directions need, Attempt.Cause cause) throws IOException {
+        return startControllerMember(index, opener, need, cause, null, () -> 0);
+    }
+
+    Attempt startControllerMember(int index, CarrierOpener opener, Directions need, Attempt.Cause cause,
+                                  SessionController.Candidate candidate, java.util.function.LongSupplier dialAfter) throws IOException {
+        return startMember(index, opener, new ControllerAttempt(need, cause, candidate, dialAfter));
     }
 
     private Attempt startMember(int index, CarrierOpener opener, ControllerAttempt controlled) throws IOException {
@@ -194,19 +206,43 @@ public final class CapacityChange implements AutoCloseable {
                 return new CapacityChangeException(CapacityChangeException.Reason.STALE_POLICY);
             }
             var spec = request.add().get(index);
-            var member = session.core.newMember(spec.candidate(), directions(spec.directions()), spec.attachments().size());
-            if (controllerLease != null) member.attribute(CapacityViews.identity(controllerLease.key(),
-                    spec.attachments().stream().map(AttachmentSpec::directions).toList()));
-            var need = controlled == null || controlled.need() == null ? spec.directions() : controlled.need();
-            var attempt = new Attempt(spec.candidate(), need, member.id(), session.driver.clockDomain(),
-                    fence == null ? 0 : fence.generation(), batch, session.driver::publishCompletion,
-                    () -> session.driver.post(() -> onCurrent(() -> cancelAttemptOnOwner(index))));
-            attempt.expectReplies(spec.attachments().size());
-            attempts[index] = attempt;
-            members[index] = member;
-            Thread.ofVirtual().name("zmux-capacity-attempt").start(() -> execute(attempt, member, spec, opener, controlled));
-            return attempt;
+            if (controlled == null || index == 0) {
+                return launchMember(index, spec, opener, controlled, controllerLeases[index]);
+            }
+            try {
+                controllerOwner.enqueue();
+            } catch (IllegalStateException closed) {
+                return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
+            }
+            var lease = controllerOwner.acquire(controlled.candidate(), false, spec.attachments().size(),
+                    false, controlled.dialAfter(), Time.NEVER).lease();
+            if (lease == null) return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
+            try {
+                return launchMember(index, spec, opener, controlled, lease);
+            } catch (CoreException | RuntimeException | Error failure) {
+                lease.close();
+                throw failure;
+            }
         }, new CapacityChangeException(CapacityChangeException.Reason.EXPIRED));
+    }
+
+    private Attempt launchMember(int index, MemberSpec spec, CarrierOpener opener, ControllerAttempt controlled,
+                                 SessionController.Lease lease) throws CoreException {
+        var member = session.core.newMember(spec.candidate(), directions(spec.directions()), spec.attachments().size());
+        if (lease != null) member.attribute(CapacityViews.identity(lease.key(),
+                spec.attachments().stream().map(AttachmentSpec::directions).toList()));
+        var need = controlled == null || controlled.need() == null ? spec.directions() : controlled.need();
+        var cause = controlled == null ? Attempt.Cause.MANUAL : controlled.cause();
+        var attempt = new Attempt(spec.candidate(), need, cause, member.id(), session.driver.clockDomain(),
+                fence == null ? 0 : fence.generation(), batch, session.driver::publishCompletion,
+                () -> session.driver.post(() -> onCurrent(() -> cancelAttemptOnOwner(index))));
+        attempt.expectReplies(spec.attachments().size());
+        // The worker submits its start back to this owner. Publish the slot only once launch succeeds.
+        Thread.ofVirtual().name("zmux-capacity-attempt").start(() -> execute(attempt, member, spec, opener, controlled, lease));
+        controllerLeases[index] = lease;
+        members[index] = member;
+        attempts[index] = attempt;
+        return attempt;
     }
 
     private Object submit(io.zmux.internal.loop.Operation.Step step, Object stale) throws IOException {
@@ -224,6 +260,9 @@ public final class CapacityChange implements AutoCloseable {
         finishOnOwner(attempts[index], members[index], Attempt.Disposition.CANCELLED, null);
     }
 
+    /** The attempt of the change's first member, or null before it starts. */
+    Attempt attempt() { return attempts[0]; }
+
     boolean owns(MemberId member) {
         return members[0] != null && members[0].id().equals(member);
     }
@@ -235,8 +274,7 @@ public final class CapacityChange implements AutoCloseable {
     }
 
     private void execute(Attempt attempt, SessionCapacity.Member member, MemberSpec spec, CarrierOpener opener,
-                         ControllerAttempt controlled) {
-        var lease = controllerLease;
+                         ControllerAttempt controlled, SessionController.Lease lease) {
         var opened = new ArrayList<PipeIo>();
         var joins = new ArrayList<SessionRuntime.JoinAttempt>();
         var lifetime = new Cancellation();
@@ -246,6 +284,7 @@ public final class CapacityChange implements AutoCloseable {
             try {
                 CarrierOpener.Opened result;
                 try {
+                    if (lease != null) session.awaitOpenerStartGate();
                     if (!startOpener(attempt, spec, controlled, lease)) {
                         long after = lease == null ? 0 : lease.blockedUntil();
                         if (after != 0) finish(attempt, member, Attempt.Disposition.DIAL_AFTER, new DialAfterException(spec.candidate(), after));
@@ -256,7 +295,8 @@ public final class CapacityChange implements AutoCloseable {
                     if (lease != null) lease.openerStarted();
                     result = Objects.requireNonNull(opener.open(setup, new CarrierOpener.Request(attempt.id(),
                             CarrierOpener.Stage.JOIN, attempt.snapshot().need(), spec.attachments(), session.credential(),
-                            Duration.ofNanos(Math.max(0, Time.sub(ownerDeadline, session.driver.now()))), lifetime)));
+                            Duration.ofNanos(Math.max(0, Time.sub(ownerDeadline, session.driver.now()))), lifetime,
+                            attempt.cause())));
                 } finally {
                     if (lease != null) lease.hostReturned();
                 }
@@ -281,9 +321,7 @@ public final class CapacityChange implements AutoCloseable {
                         for (int i = 0; i < opened.size(); i++) {
                             var io = opened.set(i, null);
                             var options = spec.attachments().get(i).joinOptions();
-                            joins.add(session.driver.addPipe(io, options.join(), reservation, member, admit, at -> {
-                                if (attempt.verifiedReply() && lease != null) lease.report(CarrierCache.Outcome.USABLE, at);
-                            }));
+                            joins.add(session.driver.addPipe(io, options.join(), reservation, member, admit, replyProof(attempt, lease)));
                         }
                     }
                     attempt.handoff(joins, session.driver);
@@ -319,6 +357,23 @@ public final class CapacityChange implements AutoCloseable {
                 }
             }
         }
+    }
+
+    /**
+     * The last verified Reply of an attempt is its handshake observation for the cache. A cancelled attempt with cache
+     * evidence still reads its carrier's Reply for it; the attempt keeps its outcome.
+     */
+    private static SessionRuntime.ReplyProof replyProof(Attempt attempt, SessionController.Lease lease) {
+        return new SessionRuntime.ReplyProof() {
+            @Override public void verified(long at) {
+                if (attempt.verifiedReply() && lease != null) lease.report(CarrierCache.Outcome.USABLE, at);
+            }
+
+            @Override public boolean cancelled() {
+                var result = attempt.result();
+                return lease != null && result != null && result.disposition() == Attempt.Disposition.CANCELLED;
+            }
+        };
     }
 
     private boolean startOpener(Attempt attempt, MemberSpec spec, ControllerAttempt controlled,
@@ -404,14 +459,15 @@ public final class CapacityChange implements AutoCloseable {
             session.driver.controlEvent(new SessionEvent.AttemptEnded(fence.generation(), fence.revision(),
                     batch, attempt.result(), finishedAt));
         }
-        if (controllerLease != null) {
+        var lease = controllerLeases[java.util.Arrays.asList(attempts).indexOf(attempt)];
+        if (lease != null) {
             if (fence != null && disposition != Attempt.Disposition.CONFIRMED) fence.demand();
             var control = session.control.get();
             var outage = control == null ? null : control.outageForAttempt();
-            controllerLease.settle(attempt.result(), attempt.hasVerifiedReplies(), member.faultReported(), finishedAt,
+            lease.settle(attempt.result(), attempt.hasVerifiedReplies(), member.faultReported(), finishedAt,
                     outage == null ? null : outage.forAttempt());
             if (disposition == Attempt.Disposition.CONFIRMED && outage != null) outage.connected();
-            if (disposition == Attempt.Disposition.CONFIRMED) controllerLease.cleanup.close();
+            if (disposition == Attempt.Disposition.CONFIRMED) lease.cleanup.close();
         }
         attempt.publishResult();
         return true;
@@ -424,33 +480,40 @@ public final class CapacityChange implements AutoCloseable {
         return (Result) submit(op -> {
             var snapshot = session.capacityOnOwner();
             if (terminal != null) return new Result(terminal, snapshot, terminal == Status.COMMITTED ? request.drain() : Set.of());
-            if (!request.drain().isEmpty() && !evidenceValid.test(request.drain()))
-                return rejected(Status.STALE_DECISION, snapshot);
             if (snapshot.policyRevision() != request.policyRevision()) return rejected(Status.STALE_POLICY, snapshot);
             if (session.core.now() >= ownerDeadline) return rejected(Status.EXPIRED, snapshot);
+            if (request.drain().stream().anyMatch(id -> snapshot.members().stream().noneMatch(member -> member.id().equals(id))))
+                return rejected(Status.STALE_DECISION, snapshot);
             if (snapshot.epoch() < request.minEpoch()) return new Result(Status.WAITING_EPOCH, snapshot, Set.of());
             boolean pending = false;
-            for (Attempt attempt : attempts) {
+            boolean drains = !request.drain().isEmpty();
+            boolean settled = true;
+            for (int i = 0; i < attempts.length; i++) {
+                var attempt = attempts[i];
                 var outcome = attempt == null ? null : attempt.result();
-                if (outcome == null) pending = true;
-                else if (outcome.disposition() != Attempt.Disposition.CONFIRMED) {
-                    return rejected(Status.ATTEMPT_FAILED, snapshot);
+                if (outcome == null) {
+                    pending = true;
+                    continue;
                 }
-            }
-            if (pending) return new Result(Status.WAITING_CONFIRMATION, snapshot, Set.of());
-            if (!request.drain().isEmpty()) {
-                boolean settled = true;
-                for (SessionCapacity.Member member : members) {
-                    var current = snapshot.members().stream().filter(m -> m.id().equals(member.id())).findFirst().orElse(null);
-                    // A confirmed member that was forgotten or holds a failed attachment never settles:
-                    // the batch ends now, not at its deadline, and the controller can recover.
-                    if (current == null || !session.core.pipeGroup(current.pipes().stream().mapToLong(PipeId::value).toArray()).alive())
-                        return rejected(Status.ATTEMPT_FAILED, snapshot);
-                    if (current.complete() && current.stable() == current.expected()) continue;
+                if (outcome.disposition() != Attempt.Disposition.CONFIRMED) return rejected(Status.ATTEMPT_FAILED, snapshot);
+                var id = members[i].id();
+                var current = snapshot.members().stream().filter(m -> m.id().equals(id)).findFirst().orElse(null);
+                if (current == null || !session.core.pipeGroup(outcome.pipes().stream().mapToLong(PipeId::value).toArray()).alive())
+                    return rejected(Status.ATTEMPT_FAILED, snapshot);
+                if (drains && (!current.complete() || current.stable() != current.expected())) {
                     settled = false;
                     for (var pipe : current.pipes()) session.core.observeStability(pipe.value());
                 }
-                if (!settled) return new Result(Status.WAITING_STABILITY, snapshot, Set.of());
+            }
+            if (pending) return new Result(Status.WAITING_CONFIRMATION, snapshot, Set.of());
+            if (drains && !evidenceValid.test(request.drain())) {
+                if (SessionControl.missing(snapshot) == Directions.NONE) {
+                    return new Result(Status.STALE_DECISION, snapshot, Set.of());
+                }
+                return rejected(Status.STALE_DECISION, snapshot);
+            }
+            if (!settled) return new Result(Status.WAITING_STABILITY, snapshot, Set.of());
+            if (drains) {
                 var cleanup = new Retirement(controllerOwner);
                 boolean committed = false;
                 try {
@@ -510,11 +573,26 @@ public final class CapacityChange implements AutoCloseable {
     /** Completes when the change can no longer take new work. */
     public CompletableFuture<Void> done() { return done.copy(); }
 
+    SessionControl.Fence controllerFence() { return fence; }
+    boolean terminated() { return terminal != null; }
+
+    /** The owner may renew the evidence of a fully confirmed replacement without restarting Settle. */
+    boolean renewReplacement(SessionControl.Fence next, Set<MemberId> explicitMembers) {
+        if (terminal != null || recovery != null || request.drain().isEmpty() || !explicitMembers.containsAll(request.drain())
+                || attempts.length == 0 || request.policyRevision() != session.core.sessionPolicy().revision()
+                || SessionControl.missing(session.capacityOnOwner()) != Directions.NONE) return false;
+        for (var attempt : attempts) {
+            var outcome = attempt == null ? null : attempt.result();
+            if (outcome == null || outcome.disposition() != Attempt.Disposition.CONFIRMED
+                    || !session.core.pipeGroup(outcome.pipes().stream().mapToLong(PipeId::value).toArray()).alive()) return false;
+        }
+        fence = next;
+        return true;
+    }
+
     public void cancel() { terminate(Status.CANCELLED, null); }
 
     void cancelUnneeded() { terminate(Status.CANCELLED, Attempt.Disposition.NO_LONGER_NEEDED); }
-
-    void staleTarget() { terminate(Status.STALE_TARGET, null); }
 
     @Override public void close() { cancel(); }
 
@@ -534,7 +612,9 @@ public final class CapacityChange implements AutoCloseable {
         removeDeadline.run();
         if (reservation != null) session.core.releaseJoins(reservation);
         if (drain != null) session.core.releaseDrain(drain);
-        if (controllerLease != null && attempts[0] == null) controllerLease.close();
+        for (int i = 0; i < attempts.length; i++) {
+            if (controllerLeases[i] != null && attempts[i] == null) controllerLeases[i].close();
+        }
         if (status != Status.COMMITTED) {
             Attempt.Disposition disposition = switch (status) {
                 case EXPIRED -> Attempt.Disposition.DEADLINE;

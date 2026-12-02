@@ -6,7 +6,7 @@ import java.time.Duration;
 import java.util.Objects;
 
 /** Capacity limits for a direction. A zero residence selects 30 seconds, a negative one disables the safety cap. */
-public record SpliceLimits(int maxHookSteps, int maxOutputs, int maxSegments, int maxGroupBytes,
+public record SpliceLimits(int maxSegments, int maxGroupBytes,
                           long maxBackingBytes, int maxQueuedUnits, long maxQueuedBytes, Duration maxResidence,
                           int reliableCleanupSlots, int datagramCleanupSlots) {
     public static final SpliceLimits DEFAULT = defaults(SpliceOptions.DEFAULT_CHUNK, Capsule.DEFAULT_MAX_DATAGRAM_PAYLOAD,
@@ -15,7 +15,7 @@ public record SpliceLimits(int maxHookSteps, int maxOutputs, int maxSegments, in
     static SpliceLimits defaults(int chunk, int packet, int opaque) {
         int unit = largestUnit(chunk, packet, opaque);
         int group = Math.max(256 << 10, unit);
-        return new SpliceLimits(16, 16, 256, group, Math.max(1 << 20, (long) unit + group),
+        return new SpliceLimits(256, group, Math.max(1 << 20, (long) unit + group),
                 64, Math.max(4L << 20, unit), Duration.ZERO, 1, 4);
     }
 
@@ -27,7 +27,7 @@ public record SpliceLimits(int maxHookSteps, int maxOutputs, int maxSegments, in
 
     public SpliceLimits {
         Objects.requireNonNull(maxResidence);
-        if (maxHookSteps <= 0 || maxOutputs <= 0 || maxSegments <= 0 || maxGroupBytes <= 0
+        if (maxSegments <= 0 || maxGroupBytes <= 0
                 || maxBackingBytes <= 0 || maxQueuedUnits <= 0 || maxQueuedBytes <= 0
                 || reliableCleanupSlots <= 0 || datagramCleanupSlots <= 0)
             throw new IllegalArgumentException("invalid splice limits");

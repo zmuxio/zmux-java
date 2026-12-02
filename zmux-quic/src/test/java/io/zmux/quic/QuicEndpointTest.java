@@ -13,7 +13,7 @@ class QuicEndpointTest {
     @BeforeAll static void tls() throws Exception { TestTls.init(); }
     static ZmuxConfig config(EventLoops loops) { return builder(loops).build(); }
     static ZmuxConfig.Builder builder(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(6))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().scheduler(Scheduler.SPREAD_ETA);
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(6))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().scheduler(Scheduler.SPREAD_ETA);
     }
     static void closed(ZmuxSession a, ZmuxSession b) throws Exception {
         a.close(); b.close(); a.awaitClosed(); b.awaitClosed();
@@ -142,18 +142,19 @@ class QuicEndpointTest {
             assertEquals(0,io.zmux.internal.diag.Diagnostics.outstandingBuffers(loops));
         }
     }
-    @Test void listenerRemainsTheConfigurationAuthorityAndRejectsMismatchedAlpn() throws Exception {
+    @Test void listenerUsesTheProtocolNegotiatedByTheHostTls() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = config(loops); var options = QuicOptions.defaults();
-            try (var listener = Zmux.listener(ListenerConfig.of(cfg)); var server = new QuicServer(QuicTest.any(),TestTls.server,options,listener);
-                 var backed = new QuicClient(TestTls.client,options,listener); var plain = new QuicClient(TestTls.client,options);
-                 var mismatched = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder().eventLoops(loops).alpn(java.util.List.of("another-protocol")).build()));
-                 var wrong = new QuicClient(TestTls.client,options,mismatched)) {
+            var cfg = ZmuxConfig.builder().eventLoops(loops).alpn(java.util.List.of("another-protocol")).build();
+            var options = QuicOptions.defaults();
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)); var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
+                 var backed = new QuicClient(TestTls.client, options, listener); var plain = new QuicClient(TestTls.client, options, null)) {
                 assertThrows(ExecutionException.class,() -> backed.connectAsync(server.address(),"localhost",cfg).get(3,TimeUnit.SECONDS));
                 assertThrows(ExecutionException.class,() -> plain.connectAsync(server.address(),"localhost").get(3,TimeUnit.SECONDS));
-                assertInstanceOf(javax.net.ssl.SSLHandshakeException.class,assertThrows(ExecutionException.class,() -> wrong.connectAsync(server.address(),"localhost")
-                        .toCompletableFuture().get(5,TimeUnit.SECONDS)).getCause());
-                assertThrows(java.net.SocketTimeoutException.class, () -> listener.accept(Duration.ofMillis(100)),"mismatched ALPN must not start a zmux session");
+                try (var client = backed.connectAsync(server.address(), "localhost").get(5, TimeUnit.SECONDS);
+                     var peer = listener.accept(Duration.ofSeconds(5))) {
+                    assertEquals("qmux-02", client.info().applicationProtocol());
+                    assertEquals("qmux-02", peer.info().applicationProtocol());
+                }
             }
         }
     }

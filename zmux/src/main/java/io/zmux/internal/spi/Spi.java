@@ -3,9 +3,9 @@ package io.zmux.internal.spi;
 import io.zmux.DatagramSendOptions;
 import io.zmux.ZmuxFuture;
 import io.zmux.ZmuxStream;
+import io.zmux.internal.core.PacketSend;
 import io.zmux.internal.core.Session.DatagramAdmission;
 import io.zmux.internal.core.Session.DatagramMode;
-import java.io.IOException;
 import java.nio.ByteBuffer;
 import io.zmux.helper.Permit;
 import java.util.concurrent.CompletableFuture;
@@ -21,10 +21,14 @@ public final class Spi {
     public interface Access {
 
         <T> ZmuxFuture<T> future(CompletionStage<T> stage, Runnable cancel);
-        DatagramAdmission submitPacketBlocking(ZmuxStream stream, long context, ByteBuffer payload,
-                                               DatagramSendOptions options, DatagramMode mode) throws IOException;
-        ZmuxFuture<DatagramAdmission> submitPacket(ZmuxStream stream, long context, ByteBuffer payload,
-                                                 DatagramSendOptions options, DatagramMode mode);
+        ZmuxFuture<Object> sendPacket(ZmuxStream stream, int maxPacket, long context, ByteBuffer payload,
+                                      DatagramSendOptions options, DatagramMode mode, boolean evictable, boolean awaitCommit);
+        ZmuxFuture<Object> finishPackets(ZmuxStream stream);
+        PacketSend.Counters packetCounters(ZmuxStream stream);
+        /** The stream's write deadline (System.nanoTime based, Long.MAX_VALUE: none). */
+        long sendDeadline(ZmuxStream stream);
+        /** Throws when the calling thread must not block on the stream's session. */
+        void checkBlocking(ZmuxStream stream);
     }
 
     private static volatile Access access;
@@ -60,17 +64,26 @@ public final class Spi {
     /** A future that completes as stage does; cancelling it runs cancel (null: nothing). */
     public static <T> ZmuxFuture<T> future(CompletionStage<T> stage, Runnable cancel) { return access().future(stage, cancel); }
 
-    /** Submits a packet and waits for the owner decision. */
-    public static DatagramAdmission submitPacketBlocking(ZmuxStream stream, long context, ByteBuffer payload,
-                                                         DatagramSendOptions options, DatagramMode mode) throws IOException {
-        return access().submitPacketBlocking(stream, context, payload, options, mode);
+    /**
+     * Sends one packet of a packet stream through the stream's core queue; the payload is copied,
+     * not consumed. Resolves to {@link DatagramAdmission#QUEUED} for a datagram or to the capsule's
+     * {@link PacketSend.Entry}; with awaitCommit only once it was committed.
+     */
+    public static ZmuxFuture<Object> sendPacket(ZmuxStream stream, int maxPacket, long context, ByteBuffer payload,
+                                                DatagramSendOptions options, DatagramMode mode, boolean evictable,
+                                                boolean awaitCommit) {
+        return access().sendPacket(stream, maxPacket, context, payload, options, mode, evictable, awaitCommit);
     }
 
-    /** Submits a packet to its session owner. */
-    public static ZmuxFuture<DatagramAdmission> submitPacket(ZmuxStream stream, long context, ByteBuffer payload,
-                                                            DatagramSendOptions options, DatagramMode mode) {
-        return access().submitPacket(stream, context, payload, options, mode);
-    }
+    /** Finishes a packet stream's sending part after the packets queued before. */
+    public static ZmuxFuture<Object> finishPackets(ZmuxStream stream) { return access().finishPackets(stream); }
+
+    /** The packet stream's send-side counters, owned by the core. */
+    public static PacketSend.Counters packetCounters(ZmuxStream stream) { return access().packetCounters(stream); }
+
+    public static long sendDeadline(ZmuxStream stream) { return access().sendDeadline(stream); }
+
+    public static void checkBlocking(ZmuxStream stream) { access().checkBlocking(stream); }
 
     /** Unwraps one completion boundary, preserving a wrapper without a cause. */
     public static Throwable completionCause(Throwable error) {

@@ -1,6 +1,7 @@
 package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.file.Path;
 import org.junit.jupiter.api.Test;
@@ -18,6 +19,13 @@ class InteropProcessTest {
             assertTrue(failure.getMessage().contains("output failed"));
         }
     }
+    @Test void aFullOutputQueueStillReportsEof() throws Exception {
+        try (var process = child("full")) {
+            process.awaitExit();
+            for (int i = 0; i < 64; i++) assertEquals(Integer.toString(i), process.expect("LINE "));
+            assertThrows(EOFException.class, () -> process.expect("LINE "));
+        }
+    }
     @Test void interruptedCloseStillReapsChild() throws Exception {
         var process = child("wait");
         try (process) {
@@ -28,17 +36,20 @@ class InteropProcessTest {
                 assertTrue(Thread.currentThread().isInterrupted(), "interrupt must be restored");
                 assertFalse(process.isAlive());
             } finally {
-                Thread.interrupted();
+                boolean _ = Thread.interrupted();
             }
         }
     }
     public static final class Child {
-        public static void main(String[] args) throws Exception {
+        static void main(String[] args) throws Exception {
             if (args[0].equals("oversize")) {
                 for (int i = 0; i < 128; i++) System.out.print("x".repeat(1024));
                 System.out.flush();
+            } else if (args[0].equals("full")) {
+                for (int i = 0; i < 64; i++) System.out.println("LINE " + i);
+                return;
             } else System.out.println("READY");
-            System.in.read();
+            int _ = System.in.read(); // Either a byte or EOF releases the child.
         }
     }
 }

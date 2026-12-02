@@ -60,8 +60,14 @@ class HeldControlTest {
     }
 
     static void decode(byte[] data, List<Sent> out) throws Exception {
+        decode(data, out, true);
+    }
+
+    /** ackTime: PIPE_ACK carries ACK Time (zmux_ack_time in use, as between two endpoints with the defaults). */
+    static void decode(byte[] data, List<Sent> out, boolean ackTime) throws Exception {
         ByteBuffer bb = ByteBuffer.wrap(data);
         FrameDecoder dec = new FrameDecoder();
+        dec.ackTime(ackTime);
         int i = 0;
         while (i < data.length) {
             long size = VarInt.get(bb, i, data.length);
@@ -99,7 +105,7 @@ class HeldControlTest {
         assertTrue(c > open, ctl + " after the opening frame: " + sent);
         for (int i = 0; i < open; i++) {
             Sent f = sent.get(i);
-            assertFalse(f.kind() == ctl, "no " + ctl + " before the opening frame: " + sent);
+            assertNotSame(ctl, f.kind(), "no " + ctl + " before the opening frame: " + sent);
         }
     }
 

@@ -155,7 +155,7 @@ class WriteReadyTest {
                 return java.util.Set.of(io.zmux.shaping.Capability.DATAGRAM_PLAN);
             }
             @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
-            @Override public void plan(io.zmux.shaping.RecordView view, io.zmux.shaping.RecordPlan plan) {}
+
             @Override public void planDatagram(io.zmux.shaping.DatagramView view, io.zmux.shaping.UnitPlan plan,
                                                io.zmux.shaping.Effects effects) { plan.pad(4); }
         });
@@ -714,7 +714,7 @@ class WriteReadyTest {
     }
 
     private static Session multipath(CoreConfig.Role role) {
-        var config = CoreConfig.builder().role(role).transportRole(role).sessionPolicy(new io.zmux.internal.core.CoreSessionPolicy(new io.zmux.CapacityLimits(2))).keepAlive(CoreConfig.OFF)
+        var config = CoreConfig.builder().role(role).transportRole(role).sessionPolicy(new io.zmux.internal.core.CoreSessionPolicy(io.zmux.CapacityLimits.defaults().withSteadyAttachments(2))).keepAlive(CoreConfig.OFF)
                 .psk(new byte[32]).declaredEndToEnd(true);
         var params = config.local();
         params.present |= TransportParams.MULTIPATH | TransportParams.SESSION_CRYPTO;

@@ -28,7 +28,6 @@ class OpeningDeadlineTest {
 
     private final Host host = new Host();
     private final CarrierSetup setup = new CarrierSetup();
-    private final Transport carrier = setup.own(() -> new CarrierActionsTest.Carrier(host, Action.DIR_BIDI, null, 0));
     private final LinkedBlockingQueue<System.Logger.Level> logs = new LinkedBlockingQueue<>();
     private final ListenerHub.Owner listener = new ListenerHub.Owner() {
         @Override public CoreConfig config() { return CoreConfig.defaults(); }
@@ -37,40 +36,15 @@ class OpeningDeadlineTest {
         @Override public void log(System.Logger.Level level, String message, Throwable error) { logs.add(level); }
     };
 
+    OpeningDeadlineTest() {
+        setup.own(() -> new CarrierActionsTest.Carrier(host, Action.DIR_BIDI, null, 0));
+    }
+
     private static Upgrade acknowledged(CompletableFuture<Void> released) {
         return new Upgrade() {
             @Override public CompletableFuture<Void> open() { return CompletableFuture.completedFuture(null); }
             @Override public CompletableFuture<Void> released() { return released; }
         };
-    }
-
-    @Test void anAcceptedLegacyStageHoldsOnlyOneLingerFromOpen() throws Exception {
-        var never = new CompletableFuture<Void>();
-        assertTrue(setup.acceptedUpgrade(carrier, () -> never, listener));
-        try (var claim = setup.claim()) { claim.commit(); }
-        assertEquals(host.timerNow() + Session.MAX_LINGER, host.earliestTimer());
-        host.advance(Session.MAX_LINGER - 1);
-        assertFalse(setup.closed().isDone());
-        host.advance(1);
-        setup.closed().get(1, TimeUnit.SECONDS);
-        assertFalse(never.isDone());
-        assertEquals(0, host.timerCount());
-    }
-
-    @Test void aWaitingLegacyHeadStartsItsLingerOnlyOnWithdrawal() throws Exception {
-        // HS-16a. Its original decision deadline has a different owner.
-        var write = new CompletableFuture<Void>();
-        var opening = setup.openUpgrade(() -> write, listener);
-        host.advance(5 * Session.MAX_LINGER);
-        assertEquals(0, host.timerCount());
-        opening.cancel(null);
-        setup.refused();
-        assertThrows(java.util.concurrent.CancellationException.class, () -> write.get(1, TimeUnit.SECONDS));
-        host.advance(Session.MAX_LINGER - 1);
-        assertFalse(setup.closed().isDone());
-        host.advance(1);
-        setup.closed().get(1, TimeUnit.SECONDS);
-        assertEquals(0, host.timerCount());
     }
 
     @Test void aLateExplicitSignalLogsOnceAndKeepsItsShareAfterTheDeadline() throws Exception {
@@ -114,9 +88,7 @@ class OpeningDeadlineTest {
         assertTrue(setup.closed().isDone());
     }
 
-    @Test void stoppingTheClockReleasesOnlyAnUnacknowledgedShare() {
-        var waiting = setup.openUpgrade(CompletableFuture::new, listener);
-        waiting.cancel(null);
+    @Test void loopShutdownDisarmsTheDiagnosticAndWaitsForRelease() {
         var released = new CompletableFuture<Void>();
         setup.openUpgrade(acknowledged(released), listener);
         setup.refused();

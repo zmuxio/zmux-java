@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.testutil.Watchdog;
 import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.carrier.*;
 import java.nio.ByteBuffer;
@@ -13,7 +14,7 @@ import org.junit.jupiter.api.Timeout;
 /** The listener-wide bound of carriers before a session ({@link ListenerConfig#maxPending()}), through its real entries. */
 @Timeout(60)
 class GlobalBoundTest {
-    private static final long WATCHDOG_SECONDS = 20;
+    private static final long WATCHDOG_SECONDS = Watchdog.DURATION.toSeconds();
 
     private interface ReleasedWriter extends PipeWriter, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {}
 

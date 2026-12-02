@@ -30,9 +30,4 @@ package io.zmux;
  */
 public record AdmissionStats(long accepted, long fallback, long takeover, long stalled, long closed, long stallOverflow,
                              long tooLarge, long peekTimedOut, long handshakeFailed) {
-    /** A snapshot with no carrier takeovers. */
-    public AdmissionStats(long accepted, long fallback, long stalled, long closed, long stallOverflow,
-                          long tooLarge, long peekTimedOut, long handshakeFailed) {
-        this(accepted, fallback, 0, stalled, closed, stallOverflow, tooLarge, peekTimedOut, handshakeFailed);
-    }
 }

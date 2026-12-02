@@ -37,7 +37,7 @@ class HandshakePlanTest {
                 PipeIo p = SealTest.establish(SealTest.tcp(at), SealTest.client().shaper(shaper).build());
                 try (var c = Zmux.open(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     c.addPipe(at, PipeOptions.defaults());
-                    assertTrue(Set.of("establish/hello", "establish/reply", "establish/finish", "join/reply", "join/confirm").stream().allMatch(asked::contains), asked.toString());
+                    assertTrue(asked.containsAll(Set.of("establish/hello", "establish/reply", "establish/finish", "join/reply", "join/confirm")), asked.toString());
                     assertTrue(asked.contains("join/hello") || asked.contains("join/hello_early"), asked.toString());
                     SealTest.echo(c, s);
                 }

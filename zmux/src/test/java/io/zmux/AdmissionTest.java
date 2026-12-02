@@ -1,11 +1,16 @@
 package io.zmux;
 
+import io.zmux.testutil.Watchdog;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
+
+import io.zmux.SessionTestSupport.TestUpgrade;
 
 import io.zmux.carrier.*;
 import io.zmux.adapter.Handled;
 import io.zmux.internal.loop.AdmissionCarrier;
+import io.zmux.seal.Seal;
+import io.zmux.seal.ServerConfig;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -20,7 +25,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class AdmissionTest {
     private static final Duration DEADLINE = Duration.ofMinutes(5);
-    private static final long WATCHDOG_SECONDS = 20;
+    private static final long WATCHDOG_SECONDS = Watchdog.DURATION.toSeconds();
     static final Duration SLOT = Duration.ofSeconds(30);
     static final PrefixStore.Id TICKET_ID = new PrefixStore.Id(1, 2);
     static final byte[] TICKET_KEY = filled(32, 0x6b);
@@ -82,8 +87,8 @@ class AdmissionTest {
         var stallFor = DEADLINE;
         try (EventLoops loops = EventLoops.create(1)) {
             var multipath = PipeAuth.psk(new byte[32]).withEndToEnd();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(multipath).build();
-            var dialer = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(multipath).carrierCredential(auth).build();
+            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).build();
+            var dialer = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).carrierCredential(auth).build();
             var lc = ListenerConfig.builder().session(cfg)
                     .admission(verifier(false).admission().refusal(AdmissionVerdict.STALL).peekTimeout(DEADLINE)
                             .stall(stallFor, stallFor).build()).build();
@@ -303,7 +308,7 @@ class AdmissionTest {
                 input.carrier().awaitResume();
                 elapse(loops, DEADLINE);
                 afterFallback(input, sources, "efgh");
-                assertEquals(java.util.List.of(new Admission.VariantStat("partial", false, 0, 1, 0, 0, 0)), l.variantStats());
+                assertEquals(java.util.List.of(new Admission.VariantStat("partial", 0, 1, 0, 0, 0)), l.variantStats());
                 assertEquals(new AdmissionStats(0, 1, 0, 0, 0, 0, 0, 0, 0), l.stats().admission());
             }
         }
@@ -352,6 +357,44 @@ class AdmissionTest {
         }
     }
 
+    @Test void sealLocatorIsPublishedOnlyAfterFinish() throws Exception {
+        try (var loops = EventLoops.create(1)) {
+            var clock = new SpliceHooksTest.ManualClock();
+            var cfg = SealTest.sessions(loops).clockDomain(clock.domain())
+                    .pipeAuth(PipeAuth.none().withEndToEnd()).build();
+            var listenerConfig = ListenerConfig.builder().session(cfg)
+                    .inboundTransform(Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build()))
+                    .build();
+            try (var listener = Zmux.listener(listenerConfig)) {
+                var pipe = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pipe[1], JoinHint.inBand(TestAddr.peer("seal")));
+                var finishReady = new CompletableFuture<Void>();
+                var sendFinish = new CompletableFuture<Void>();
+                var handshake = Seal.establish(pipe[0], SealTest.client().shaper(view -> {
+                    if (view.message().equals("finish")) {
+                        finishReady.complete(null);
+                        sendFinish.join();
+                    }
+                    return HandshakeShaper.UnitPlan.NONE;
+                }).build()).toCompletableFuture();
+                try {
+                    // The client verified Reply, but the server cannot yet have read message 3.
+                    finishReady.get(WATCHDOG_SECONDS, TimeUnit.SECONDS);
+                    assertEquals(0, ListenerEndpointTest.registered(listener, "sessions"));
+                } finally {
+                    sendFinish.complete(null);
+                }
+                try (var client = Zmux.open(handshake.get(WATCHDOG_SECONDS, TimeUnit.SECONDS), Role.CLIENT, cfg);
+                     var server = listener.accept(SealTest.WAIT)) {
+                    byte[] locator = (byte[]) server.run(op -> server.core.locator().clone());
+                    assertTrue(locator.length > 0);
+                    assertArrayEquals(locator, (byte[]) client.run(op -> client.core.peerParams().locator.clone()));
+                    assertTrue(listener.adapter().knownJoin(ByteBuffer.wrap(helloHead(locator, 1))).known());
+                }
+            }
+        }
+    }
+
     /** The clear head of a Join Hello: profile, suite, mode, locator and a nonce of 32 bytes. */
     private static byte[] helloHead(byte[] locator, int suite) {
         byte[] b = new byte[3 + 1 + locator.length + 32];
@@ -379,7 +422,7 @@ class AdmissionTest {
                 for (boolean request : new boolean[] {false, true}) {
                     var pipe = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM)[1];
                     var h = request ? port.handleRequest(pipe, JoinHint.of(RequestHead.of(java.util.Map.of()), false, source),
-                            false, t -> { routed.incrementAndGet(); return null; }, () -> CompletableFuture.completedFuture(null))
+                            false, t -> { routed.incrementAndGet(); return null; }, new TestUpgrade(() -> CompletableFuture.completedFuture(null)))
                             : port.handle(pipe, JoinHint.inBand(source));
                     elapse(loops, DEADLINE);
                     h.closed().get(WATCHDOG_SECONDS, TimeUnit.SECONDS);
@@ -481,9 +524,11 @@ class AdmissionTest {
         var opening = Thread.ofVirtual().start(() -> {
             try (var _ = Zmux.open(PipeIo.of(r, w), Role.CLIENT, cfg)) { } catch (Exception ignored) { }
         });
-        byte[] b = first.get(5, TimeUnit.SECONDS);
-        opening.interrupt();
-        return b;
+        try {
+            return first.get(5, TimeUnit.SECONDS);
+        } finally {
+            opening.interrupt();
+        }
     }
 
     static javax.net.ssl.SSLSocket dialTls(InetSocketAddress addr) throws Exception {
@@ -498,7 +543,7 @@ class AdmissionTest {
         var info = new Admission.CarrierInfo(null, null, "", "", (label, context, length) -> {
             try { return session.exportKeyingMaterialData(label, context, length); }
             catch (javax.net.ssl.SSLException e) { return null; }
-        }, RequestHead.NONE).withOuterSecurity(Admission.OuterSecurity.tls(session.getProtocol()));
+        }, RequestHead.NONE, true, Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, Admission.OuterSecurity.CLEAR).withOuterSecurity(Admission.OuterSecurity.tls(session.getProtocol()));
         return auth.prefix(info);
     }
 
@@ -599,8 +644,8 @@ class AdmissionTest {
         var seen = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2)) {
             var multipath = PipeAuth.psk(new byte[32]).withEndToEnd();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(multipath).build();
-            var dialer = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(multipath).carrierCredential(auth).build();
+            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).build();
+            var dialer = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).carrierCredential(auth).build();
             var lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()))
                     .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, (info, prefix, deadline) -> {
                         seen.add(info.serverName() + " " + info.tls() + " " + (info.stage() == Admission.Stage.HEAD) + " " + info.header(PrefixAuth.HEADER_FIELD));
@@ -638,7 +683,7 @@ class AdmissionTest {
                     .withOuterSecurity(Admission.OuterSecurity.ENCRYPTED);
             var hint = JoinHint.inBand(TestAddr.peer("client"));
             var handled = listener.adapter().handleRequest(tagged, hint, true, null,
-                    () -> { throw new AssertionError("unexpected takeover"); });
+                    new TestUpgrade(() -> { throw new AssertionError("unexpected takeover"); }));
             assertEquals(AdmissionVerdict.CLOSE, handled.verdict().get(5, TimeUnit.SECONDS));
             carriers[0].reader().close();
             carriers[0].writer().close();
@@ -680,14 +725,14 @@ class AdmissionTest {
                                 + " " + info.header("x-app"));
                         return verifier.decide(info, prefix, deadline);
                     }).peekTimeout(Duration.ofSeconds(30)).build()).build();
-            var client = new Admission.CarrierInfo(TestAddr.peer("server"), TestAddr.peer("server"), "", "", null, RequestHead.NONE)
+            var client = new Admission.CarrierInfo(TestAddr.peer("server"), TestAddr.peer("server"), "", "", null, RequestHead.NONE, false, Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, Admission.OuterSecurity.CLEAR)
                     .withOuterSecurity(Admission.OuterSecurity.ENCRYPTED);
             try (var l = Zmux.listener(lc)) {
                 var header = auth.header(client);
                 var request = RequestHead.of(java.util.Map.of(header.name(), java.util.List.of(header.value()),
                         "X-App", java.util.List.of("1")));
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var admitted = l.adapter().handleRequest(pair[1].withOuterSecurity(Admission.OuterSecurity.ENCRYPTED).withServerName("example.com"), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, () -> { throw new AssertionError("unexpected acceptance head"); });
+                var admitted = l.adapter().handleRequest(pair[1].withOuterSecurity(Admission.OuterSecurity.ENCRYPTED).withServerName("example.com"), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
                 // Decided before the client writes anything: a prefix read would wait out the peek timeout.
                 assertEquals(AdmissionVerdict.ACCEPT, admitted.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 assertEquals("peer example.com true 0 [1]", seen.poll(1, TimeUnit.SECONDS));
@@ -696,10 +741,10 @@ class AdmissionTest {
                 }
                 // The same token again, and none at all: both close.
                 var again = MemoryPipe.pair(Framing.BYTE_STREAM);
-                assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(again[1].withOuterSecurity(Admission.OuterSecurity.ENCRYPTED), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, () -> { throw new AssertionError("unexpected acceptance head"); })
+                assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(again[1].withOuterSecurity(Admission.OuterSecurity.ENCRYPTED), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }))
                         .verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 var none = MemoryPipe.pair(Framing.BYTE_STREAM);
-                assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(none[1], JoinHint.of(RequestHead.of(java.util.Map.of()), false, TestAddr.peer("peer")), true, null, () -> { throw new AssertionError("unexpected acceptance head"); })
+                assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(none[1], JoinHint.of(RequestHead.of(java.util.Map.of()), false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }))
                         .verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 for (var p : new PipeIo[] {again[0], none[0]}) { p.reader().close(); p.writer().abort(new IOException("done")); }
             }
@@ -751,7 +796,7 @@ class AdmissionTest {
                 var verifier = verifier(false, clock);
                 var cfg = ZmuxConfig.builder().eventLoops(loops)
                         .noHandshakeTimeout().joinTimeout(Duration.ofMinutes(1))
-                        .sessionPolicy(new SessionPolicy(new CapacityLimits(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
+                        .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
                 var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(carrierTimeout)
                         .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, verifier).peekTimeout(carrierTimeout).build()).build();
                 try (var l = Zmux.listener(lc)) {

@@ -38,7 +38,7 @@ class QuicPeerInterop {
     }
 
     private static ZmuxConfig config(EventLoops loops, boolean exporter) {
-        var b = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).maxIncomingUniStreams(16)
+        var b = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).maxIncomingUniStreams(16)
                 .allowRecordMode((carrier, mode, peer) -> true);
         return (exporter ? b.pipeAuth(PipeAuth.exporter().withEndToEnd()) : b.pipeAuth(PipeAuth.psk(PSK).withEndToEnd())).build();
     }
@@ -96,7 +96,7 @@ class QuicPeerInterop {
              var loops = EventLoops.create(2)) {
             var remote = address(peer.expect("LISTEN "));
             var tls = QuicSslContextBuilder.forClient().trustManager(InsecureTrustManagerFactory.INSTANCE).applicationProtocols("qmux-02");
-            try (var client = new QuicClient(tls, OPTIONS)) {
+            try (var client = new QuicClient(tls, OPTIONS, null)) {
                 ZmuxSession first = client.connectAsync(remote, "localhost", config(loops, exporter)).get(10, TimeUnit.SECONDS);
                 var firstReports = exporter ? reports(peer, "ESTABLISHED", "KEYS ") : reports(peer, "ESTABLISHED");
                 echo(first, 4 << 20);

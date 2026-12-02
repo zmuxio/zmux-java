@@ -7,6 +7,7 @@ import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeReader;
 import io.zmux.carrier.PipeWriter;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -18,11 +19,17 @@ class ExternalTransportCloseTest {
     @Test void closedWaitsForAWriterAShutdownIsStillClosing() throws Exception {
         var release = new CountDownLatch(1);
         var entered = new CountDownLatch(1);
+        CompletableFuture<Boolean> released = new CompletableFuture<>();
         PipeWriter w = new PipeWriter() {
             @Override public void write(OutboundBatch b, Completion d) { d.completed(); }
             @Override public void close() {
                 entered.countDown();
-                try { release.await(10, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                try {
+                    released.complete(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    released.completeExceptionally(e);
+                }
             }
         };
         PipeReader r = new PipeReader() {
@@ -34,17 +41,20 @@ class ExternalTransportCloseTest {
         assertNotNull(t);
         var closed = t.whenClosed().toCompletableFuture();
         var ran = new CountDownLatch(1);
-        assertTrue(loop.tryExecute(() -> {
-            t.shutdownOutput();
-            t.reject(null);
-            ran.countDown();
-        }));
-        assertTrue(ran.await(5, TimeUnit.SECONDS));
-        assertTrue(entered.await(5, TimeUnit.SECONDS));
-
-        assertFalse(closed.isDone(), "the writer's close has not returned");
-        release.countDown();
+        try {
+            assertTrue(loop.tryExecute(() -> {
+                t.shutdownOutput();
+                t.reject(null);
+                ran.countDown();
+            }));
+            assertTrue(ran.await(5, TimeUnit.SECONDS));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertFalse(closed.isDone(), "the writer's close has not returned");
+        } finally {
+            release.countDown();
+        }
         closed.get(5, TimeUnit.SECONDS);
+        assertTrue(released.get(5, TimeUnit.SECONDS), "the test must release the writer before its guard expires");
     }
     // A lane writer and a previously shut unused writer each require abort to leave close.
     @Test void blockingCloseAndEscalationMustBothExitBeforeRetirement() throws Exception {

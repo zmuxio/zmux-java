@@ -4,10 +4,13 @@ import io.zmux.internal.buffer.CarrierCharge;
 
 import io.zmux.internal.buffer.WriteWorkspace;
 import io.zmux.internal.wire.VarInt;
+import io.zmux.shaping.CoverIntent;
 import io.zmux.shaping.RuntimeReason;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * The output of one transmit poll: records for one outbound lane, as header bytes
@@ -54,17 +57,31 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
     private int[] receipt = new int[8];
     private record Charge(int record, CarrierCharge reservation, long start, long end) {}
     private ArrayList<Charge> charges;
+    private boolean stagedCharges;
     private record Span(int offset, int length) {}
     private ArrayList<Span> extras;
     private int standaloneRecord = -1;
+    private record Envelope(int transform, int outer) {}
+    private java.util.TreeMap<Integer, Envelope> splitFixed;
+    private java.util.TreeMap<Integer, Long> writeStarts;
+    private java.util.TreeMap<Integer, OverheadLedger.Reservation> reservations;
+    private java.util.TreeMap<Integer, WriteHandoff> handoffs;
+    private WriteHandoff preparedHandoff;
+    void handoff(int record, WriteHandoff value) {
+        if (handoffs == null) handoffs = new java.util.TreeMap<>();
+        handoffs.put(record, value);
+    }
+    WriteHandoff preparedHandoff() { return preparedHandoff; }
+
+    private long readyAt;
     private OverheadLedger.Reservation overhead;
     private HandshakePlans.Padding handshakePadding = HandshakePlans.Padding.NONE;
     private OverheadLedger.HandshakeReservation handshake;
 
     public void handshakePadding(HandshakePlans.Padding span) { handshakePadding = span; }
 
-    void submitHandshake(Shaping owner, int fixed, boolean atomic) {
-        handshake = owner.submitHandshake(bytes(), fixed, handshakePadding, atomic);
+    void submitHandshake(Shaping owner, int fixed, boolean atomic, OutputObservation observation) {
+        handshake = owner.submitHandshake(bytes(), fixed, handshakePadding, atomic, observation);
     }
 
     /** Applies the Join write's carrier prefix to its committed receipt. */
@@ -76,7 +93,9 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
     }
 
     private long measuredBase, measuredExtra;
-    private int deliveredRecords, measuredCover, progressPrefix;
+    private long measuredWire;
+    private OutputObservation.Dispatch output;
+    private int deliveredRecords, progressPrefix;
     private boolean unknownProgress;
 
     public void markProgressUnknown() { unknownProgress = true; }
@@ -84,7 +103,114 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
 
     private int sealedPayloadPrefix = -1, sealedWirePrefix, partialFraming;
 
-    void overhead(OverheadLedger.Reservation reservation) { overhead = reservation; }
+    void reserve(int record, OverheadLedger.Reservation amount) {
+        if (reservations == null) reservations = new java.util.TreeMap<>();
+        var earlier = reservations.putIfAbsent(record, amount);
+        if (earlier != null) earlier.absorb(amount);
+    }
+
+    void reserveWrites(Shaping owner, Pipe pipe) {
+        reserve(0, owner.reserve(0, pipe));
+        if (writeStarts != null) for (int r : writeStarts.keySet()) reserve(r, owner.reserve(0, pipe));
+    }
+
+    void splitRecord(int record, int transform, int outer) {
+        if (splitFixed == null) splitFixed = new java.util.TreeMap<>();
+        splitFixed.put(record, new Envelope(transform, outer));
+    }
+
+    boolean startsWrite(int record) { return writeStarts != null && writeStarts.containsKey(record); }
+
+    void startWrite(int record, long wait, int envelope) {
+        if (writeStarts == null) writeStarts = new java.util.TreeMap<>();
+        writeStarts.put(record, wait);
+        if (envelope != 0) splitRecord(record, 0, envelope);
+    }
+
+    int extraWrites() { return writeStarts == null ? 0 : writeStarts.size(); }
+    long readyAt() { return readyAt; }
+    int priorWriteStarts(int record) { return writeStarts == null ? 0 : writeStarts.headMap(record).size(); }
+
+    /** Partition the final encoding at actual write starts. All views share the original pinned payloads. */
+    void partition(java.util.ArrayDeque<Batch> parked) {
+        if (writeStarts == null || writeStarts.isEmpty()) return;
+        var starts = new ArrayList<>(writeStarts.keySet());
+        starts.addFirst(0);
+        starts.add(recs);
+        var held = pins.toArray(Pin[]::new);
+        pins.clear();
+        var backing = new io.zmux.internal.buffer.ReadBuf(arena, _ -> {
+            for (var pin : held) pin.unref();
+        });
+        // The original arena now belongs to the slices. The next encoder gets its own workspace.
+        int spanIndex = 0, coverIndex = 0, chargeIndex = 0;
+        for (int w = 0; w + 1 < starts.size(); w++) {
+            int from = starts.get(w), to = starts.get(w + 1);
+            int base = from == 0 ? 0 : wireEnd[from - 1], end = wireEnd[to - 1];
+            var part = new Batch();
+            part.preparedHandoff = handoffs.get(from);
+            part.pipe = pipe;
+            part.lane = lane;
+            part.readyAt = writeStarts.getOrDefault(from, 0L);
+            part.shutdown = shutdown && to == recs;
+            for (int r = from; r < to; r++) {
+                int first = part.segs;
+                for (int i = r == 0 ? 0 : recEnd[r - 1]; i < recEnd[r]; i++) part.refSeg(segment(i));
+                part.addRecord(first, part.segs, recSize[r]);
+                part.receipt[r - from] = receipt[r];
+                if (r == standaloneRecord) part.standalone(r - from);
+                if (splitFixed != null && splitFixed.containsKey(r)) {
+                    var fixed = splitFixed.get(r);
+                    part.splitRecord(r - from, fixed.transform(), fixed.outer());
+                }
+                if (reservations != null && reservations.containsKey(r)) part.reserve(r - from, reservations.remove(r));
+            }
+            while (extras != null && spanIndex < extras.size() && extras.get(spanIndex).offset < end) {
+                var span = extras.get(spanIndex++);
+                part.extraSpan(span.offset - base, span.length);
+            }
+            while (covers != null && coverIndex < covers.size() && covers.get(coverIndex).start < end) {
+                var c = covers.get(coverIndex++);
+                c.start -= base;
+                c.record -= from;
+                c.segment -= from == 0 ? 0 : recEnd[from - 1];
+                part.addCover(c);
+            }
+            while (charges != null && chargeIndex < charges.size() && charges.get(chargeIndex).record < to) {
+                var c = charges.get(chargeIndex++);
+                if (part.charges == null) part.charges = new ArrayList<>();
+                part.charges.add(new Charge(c.record - from, c.reservation, c.start, c.end));
+            }
+            backing.ref();
+            part.keepBacking(backing);
+            parked.addLast(part);
+        }
+        backing.unref();
+        if (charges != null) charges.clear();
+        arena = ByteBuffer.allocate(512);
+        arenaView = null;
+        reset(pipe, lane);
+        takePrepared(parked.removeFirst());
+    }
+
+    void takePrepared(Batch part) {
+        for (int r = 0, i = 0; r < part.recs; r++) {
+            int first = segs;
+            while (i < part.recEnd[r]) refSeg(part.segment(i++));
+            addRecord(first, segs, part.recSize[r]);
+            receipt[r] = part.receipt[r];
+        }
+        pins.addAll(part.pins);
+        part.pins.clear();
+        covers = part.covers;
+        charges = part.charges;
+        extras = part.extras;
+        standaloneRecord = part.standaloneRecord;
+        splitFixed = part.splitFixed;
+        shutdown = part.shutdown;
+        reservations = part.reservations;
+        preparedHandoff = part.preparedHandoff;
+    }
 
     void standalone(int record) { standaloneRecord = record; }
 
@@ -96,7 +222,7 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
 
     /** Map a byte-stream ciphertext prefix through fixed record headers and tags for shaping only. */
     public void sealedProgress(int confirmed, int header, int tag) {
-        if (confirmed < sealedWirePrefix || overhead == null) return;
+        if (confirmed < sealedWirePrefix || (overhead == null && output == null)) return;
         sealedWirePrefix = confirmed;
         partialFraming = 0;
         int payload = 0;
@@ -115,22 +241,41 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
     }
 
     private void settleOverhead(int proved, int records, boolean terminal) {
-        if (overhead == null) return;
+        if (overhead == null && output == null) return;
         long extra = 0;
         if (extras != null) {
             for (Span s : extras) extra += Math.clamp(proved - s.offset(), 0, s.length());
         }
         var info = owner.st.info();
         long total = proved + (long) partialFraming;
+        long unresolved = 0;
         for (int i = 0; i < records; i++) {
             int fixed = info.overhead(i == 0);
-            total += fixed;
+            var split = splitFixed == null ? null : splitFixed.get(i);
+            // The returned record prefix proves transform bytes. An additional outer write can be opaque.
+            int outer = split == null ? 0 : split.outer();
+            unresolved += outer;
+            total += fixed - outer;
             if (i == standaloneRecord) extra += fixed;
+            else if (split != null) extra += split.transform();
         }
+        var partial = splitFixed == null ? null : splitFixed.get(records);
         if (records == standaloneRecord) extra += partialFraming;
+        else if (partial != null) {
+            extra += Math.min(partialFraming, partial.transform());
+            if (partialFraming > 0 || proved > (records == 0 ? 0 : wireEnd[records - 1])) unresolved += partial.outer();
+        }
+        long unknownLimit = unknownProgress ? Long.MAX_VALUE : unresolved;
+        if (terminal && unresolved > 0) markProgressUnknown();
+        if (output != null) {
+            output.progress(Math.max(0, total - measuredWire), terminal);
+            measuredWire = Math.max(measuredWire, total);
+            if (terminal) output = null;
+        }
+        if (overhead == null) return;
         long base = total - extra;
         if (terminal) {
-            overhead.settle(base - measuredBase, extra - measuredExtra, unknownProgress);
+            overhead.settle(base - measuredBase, extra - measuredExtra, unknownProgress, unknownLimit);
             overhead = null;
         } else {
             overhead.progress(base - measuredBase, extra - measuredExtra);
@@ -141,29 +286,157 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
 
     private Batch unsealed;
     private int sealOverhead;
-    private int coverStart, coverLength;
-    private Shaping.PipeShape coverOwner;
-    private long coverId;
+    private ArrayList<CoverReceipt> covers;
+
+    private static final class CoverReceipt {
+        private int record, segment, start;
+        final RecordWriter.CoverResult result;
+        private OverheadLedger.Reservation reservation;
+        private int measured;
+
+        CoverReceipt(int record, int segment, int start, RecordWriter.CoverResult result, Pipe pipe) {
+            this.record = record;
+            this.segment = segment;
+            this.start = start;
+            this.result = result;
+            reservation = result.shape().owner().reserveCover(result, pipe);
+        }
+
+        void cancel(RuntimeReason reason) {
+            if (reservation == null) return;
+            reservation.release();
+            reservation = null;
+            result.shape().owner().finishCover(result, reason);
+        }
+    }
     private boolean pending;
     private Shaping.PipeShape shape;
     private Pipe.OutLane owner;
     private Framing framing;
 
-    void committed(Pipe.OutLane lane, Framing format, Shaping.PipeShape observer) {
+    void committed(Pipe.OutLane lane, Framing format, Shaping.PipeShape observer, OutputObservation observation) {
+        if (covers != null) for (var cover : covers) reserve(cover.record, cover.reservation);
+        if (reservations != null && !reservations.isEmpty()) {
+            overhead = reservations.pollFirstEntry().getValue();
+            for (var amount : reservations.values()) overhead.absorb(amount);
+            reservations.clear();
+            overhead.commit();
+        }
         owner = lane;
         framing = format;
         shape = observer;
         pending = true;
+        if (observation != null) {
+            var info = lane.st.info();
+            output = observation.submit(n + (long) info.overhead(true) + (long) (recs - 1) * info.overhead(false));
+        }
+        if (covers != null) for (var cover : covers) {
+            cover.reservation = null;
+            cover.result.shape().owner().finishCover(cover.result, null);
+        }
+        measuredWire = 0;
     }
 
     Pipe.OutLane owner() { return owner; }
 
-    void cover(int start, int length, Shaping.PipeShape origin, long request) {
-        coverOwner = origin;
-        coverId = request;
-        coverStart = start;
-        coverLength = length;
+    void cover(int record, int segment, int start, RecordWriter.CoverResult result, Pipe pipe) {
+        addCover(new CoverReceipt(record, segment, start, result, pipe));
     }
+
+    private void addCover(CoverReceipt cover) {
+        if (covers == null) covers = new ArrayList<>();
+        covers.add(cover);
+    }
+
+    boolean hasCover(Predicate<CoverIntent> selected) {
+        if (covers != null) for (var cover : covers) if (selected.test(cover.result.request())) return true;
+        return false;
+    }
+
+    void withdrawCover(Framing format, Predicate<CoverIntent> selected, RuntimeReason reason) {
+        removeCover(format, c -> selected.test(c.result.request()) ? reason : null);
+    }
+
+    void recheckCover(Framing format) {
+        removeCover(format, c -> {
+            var request = c.result.request();
+            if (c.result.shape().targetMet(request)) return RuntimeReason.TARGET_MET;
+            if (request.target()) return c.result.shape().owner().exact() ? null : RuntimeReason.OVERHEAD_LIMIT;
+            return c.reservation.reconcile() ? null : RuntimeReason.OVERHEAD_LIMIT;
+        });
+    }
+
+    /** Withdraw only invalidated receipts, in publication order, retaining ordinary frames and pins. */
+    private void removeCover(Framing format, Function<CoverReceipt, RuntimeReason> refusal) {
+        if (covers == null) return;
+        for (int index = 0; index < covers.size();) {
+            var cover = covers.get(index);
+            RuntimeReason reason = refusal.apply(cover);
+            if (reason == null) {
+                index++;
+                continue;
+            }
+            int r = cover.record;
+            int first = r == 0 ? 0 : recEnd[r - 1];
+            int start = r == 0 ? 0 : wireEnd[r - 1];
+            int oldSize = recSize[r];
+            int size = oldSize - cover.result.bytes();
+            int oldHead = format == Framing.BYTES ? VarInt.length(oldSize) : 0;
+            int head = format == Framing.BYTES && size != 0 ? VarInt.length(size) : 0;
+            int wireRemoved = cover.result.bytes() + oldHead - head;
+            int posRemoved = positionBytes(oldSize) - (size == 0 ? 0 : positionBytes(size));
+            long end = 0;
+            for (int i = 0; i <= r; i++) end += positionBytes(recSize[i]);
+            preparedHandoff.shorten(end, posRemoved, size == 0);
+
+            trimExtras(cover.start, cover.result.bytes());
+            trimExtras(start + head, oldHead - head);
+            // Standalone cover is appended after all ordinary records.
+            if (size == 0) {
+                if (r != recs - 1 || r != standaloneRecord) throw new IllegalStateException("unexpected cover-only record");
+                dropSegs(first);
+                standaloneRecord = -1;
+                recs--;
+            } else {
+                if (head != 0) {
+                    var prefix = ByteBuffer.allocate(head);
+                    VarInt.put(prefix, size);
+                    ext[first] = prefix.flip();
+                }
+                // Partitioned writes represent every segment as an external read-only view.
+                System.arraycopy(ext, cover.segment + 1, ext, cover.segment, segs - cover.segment - 1);
+                ext[--segs] = null;
+                n -= wireRemoved;
+                recSize[r] = size;
+                for (int i = r; i < recs; i++) {
+                    recEnd[i]--;
+                    wireEnd[i] -= wireRemoved;
+                }
+            }
+            covers.remove(index);
+            for (int i = index; i < covers.size(); i++) {
+                var later = covers.get(i);
+                later.start -= wireRemoved;
+                later.segment--;
+            }
+            cover.cancel(reason);
+        }
+    }
+
+    /** Map exact evidence spans through removal of bytes from the frozen encoding. */
+    private void trimExtras(int at, int count) {
+        if (count == 0 || extras == null) return;
+        extras.replaceAll(span -> {
+            int start = span.offset();
+            int end = start + span.length();
+            int left = start - Math.clamp(start - at, 0, count);
+            int right = end - Math.clamp(end - at, 0, count);
+            return new Span(left, right - left);
+        });
+        extras.removeIf(span -> span.length() == 0);
+    }
+
+    int coverStart() { return covers.getFirst().start; }
 
     void recordReceipt(int own, boolean data, boolean control) {
         receipt[recs - 1] = own << 2 | (data ? 1 : 0) | (control ? 2 : 0);
@@ -175,6 +448,24 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         reservation.retain();
         if (charges == null) charges = new ArrayList<>();
         charges.add(new Charge(recs, reservation, start, end));
+    }
+
+    /** Hold the splice owner until the final record ranges have their own receipts. */
+    void holdCharge(CarrierCharge reservation) {
+        stagedCharges = true;
+        reservation.retain();
+        if (charges == null) charges = new ArrayList<>();
+        charges.add(new Charge(Integer.MAX_VALUE, reservation, 0, 0));
+    }
+
+    void releaseStagedCharges() {
+        if (!stagedCharges) return;
+        stagedCharges = false;
+        charges.removeIf(c -> {
+            if (c.record != Integer.MAX_VALUE) return false;
+            c.reservation.release();
+            return true;
+        });
     }
 
     private void completeCharges(int records) {
@@ -226,16 +517,16 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         if (terminal && framing == Framing.RECORDS && sealedPayloadPrefix < 0 && proved < progressPrefix) markProgressUnknown();
         settleOverhead(proved, complete, terminal);
         if (terminal && unknownProgress && shaping != null) shaping.unknownProgress();
-        if (coverOwner != null) {
-            int covered = Math.clamp(proved - coverStart, 0, coverLength);
-            int delta = covered - measuredCover;
+        if (covers != null) for (CoverReceipt cover : covers) {
+            int covered = Math.clamp(proved - cover.start, 0, cover.result.bytes());
+            int delta = covered - cover.measured;
             assert shaping != null : "cover records require shaping";
             shaping.coverSent(delta);
-            measuredCover = covered;
-            if (delta != 0 || terminal) {
-                RuntimeReason result = !terminal || covered == coverLength ? null
+            cover.measured = covered;
+            if (delta != 0 || (terminal && covered < cover.result.bytes())) {
+                RuntimeReason result = !terminal || covered == cover.result.bytes() ? null
                         : proved == 0 && !unknownProgress ? RuntimeReason.CARRIER_REJECTED : RuntimeReason.PARTIAL_PROGRESS;
-                shaping.completeCover(coverOwner, lane, coverId, delta, result);
+                shaping.completeCover(cover.result.shape(), lane, cover.result.request().id(), delta, result);
             }
         }
         while (deliveredRecords < complete) {
@@ -251,7 +542,8 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         if (terminal) {
             pending = false;
             completeCharges(complete);
-            shape = coverOwner = null;
+            shape = null;
+            if (covers != null) covers.clear();
         }
     }
 
@@ -294,16 +586,23 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         segs = 0;
         recs = 0;
         overhead = null;
+        output = null;
         handshake = null;
         handshakePadding = HandshakePlans.Padding.NONE;
         if (extras != null) extras.clear();
+        splitFixed = null;
+        writeStarts = null;
+        reservations = null;
+        handoffs = null;
+        preparedHandoff = null;
+        readyAt = 0;
+        stagedCharges = false;
         standaloneRecord = sealedPayloadPrefix = -1;
         measuredBase = measuredExtra = 0;
-        deliveredRecords = measuredCover = progressPrefix = 0;
+        deliveredRecords = progressPrefix = 0;
         unknownProgress = false;
         sealedWirePrefix = partialFraming = 0;
-        coverLength = 0;
-        coverOwner = null;
+        if (covers != null) covers.clear();
         pending = false;
         owner = null;
         shape = null;
@@ -518,6 +817,11 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
     /** Releases the references of a batch whose write is never reported to its session. */
     public void discard() {
         unsealed = null;
+        if (covers != null) covers.forEach(c -> c.cancel(RuntimeReason.CANCELLED));
+        if (reservations != null) {
+            reservations.values().forEach(OverheadLedger.Reservation::release);
+            reservations.clear();
+        }
         completeCharges(0);
         release();
     }

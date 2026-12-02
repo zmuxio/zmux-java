@@ -65,7 +65,7 @@ class QuicLoopTerminationTest {
                         .streamHandler(QuicServer.streamHandler()).build();
                 Channel udp = new Bootstrap().group(group).channel(NioDatagramChannel.class).handler(codec)
                         .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-                try (var endpoint = new QuicClient(TestTls.client, options)) {
+                try (var endpoint = new QuicClient(TestTls.client, options, null)) {
                     endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", config).get(10, TimeUnit.SECONDS);
                     EventLoop loop = served.get(10, TimeUnit.SECONDS);
                     Map<?, ?> hosts = hosts();

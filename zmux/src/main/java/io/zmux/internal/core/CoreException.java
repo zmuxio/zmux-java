@@ -7,7 +7,7 @@ package io.zmux.internal.core;
 public final class CoreException extends Exception {
     /** API conditions that end nothing. */
     public enum Reason {
-        STREAM, SESSION, STREAM_LIMIT, NOT_NEGOTIATED, NOT_ESTABLISHED, TOO_LATE, INVALID, DATAGRAM_TOO_LARGE,
+        STREAM, SESSION, STREAM_LIMIT, MEMORY_BUDGET, NOT_NEGOTIATED, NOT_ESTABLISHED, TOO_LATE, INVALID, DATAGRAM_TOO_LARGE,
         DATAGRAM_DROPPED, INVALID_DATAGRAM_OPTIONS,
         /** The next receive backing would exceed the application lease allowance. */
         CHUNK_BUDGET,
@@ -22,7 +22,8 @@ public final class CoreException extends Exception {
         /** The peer's verified Reply refused a local join. */
         JOIN_REFUSED,
         /** The wait for a pipe ended because this endpoint aborted the pipe (by the application, at its bound, or to make room). */
-        PIPE_ABORTED
+        PIPE_ABORTED,
+        PIPE_DIRECTION, PIPE_ACK_NOT_NEGOTIATED
     }
 
     /** A datagram refused by the sender before queueing. */
@@ -31,7 +32,9 @@ public final class CoreException extends Exception {
         NO_NATIVE_PATH("no_native_path"),
         LIMITER("limiter"),
         QUEUE_OVERFLOW("queue_overflow"),
-        SEQUENCE_EXHAUSTED("sequence_exhausted");
+        SEQUENCE_EXHAUSTED("sequence_exhausted"),
+        /** A queued packet's stream or session ended before the packet was sent. */
+        FLOW_CLOSED("flow_closed");
 
         private final String code;
 
@@ -84,6 +87,11 @@ public final class CoreException extends Exception {
         return new CoreException(Reason.PIPE_ABORTED, null, null, 0, pipe);
     }
 
+    /** The pipe has no send direction. */
+    static CoreException pipeDirection(long pipe) {
+        return new CoreException(Reason.PIPE_DIRECTION, null, null, 0, pipe);
+    }
+
     /** The peer refused the local join of pipe. */
     public static CoreException joinRefused(long pipe) {
         return new CoreException(Reason.JOIN_REFUSED, null, null, 0, pipe);
@@ -112,7 +120,7 @@ public final class CoreException extends Exception {
     public SessionError sessionError() { return session; }
     /** The largest datagram payload for DATAGRAM_TOO_LARGE; what is missing for JOIN_PENDING. */
     public int max() { return max; }
-    /** The pipe of JOIN_REFUSED and PIPE_ABORTED; -1 otherwise. */
+    /** The pipe of JOIN_REFUSED, PIPE_ABORTED and PIPE_DIRECTION; -1 otherwise. */
     public long pipe() { return pipe; }
 
     @Override

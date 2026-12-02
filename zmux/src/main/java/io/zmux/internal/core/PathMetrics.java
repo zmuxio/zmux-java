@@ -65,16 +65,15 @@ final class PathMetrics {
         return Time.add(d, ack != null ? ack.peerDelay() : 25 * Time.MILLISECOND);
     }
 
-    /** [live outbound, live inbound] pipe counts. */
-    int[] liveCounts() {
-        int out = 0, in = 0;
+    /** Live, non-held directions for session suspension and recovery. */
+    int servingDirections() {
+        int directions = 0;
         for (Pipe p : pipes.all()) {
-            Attach a = p.mp();
-            if (a == null || a.health.retired()) continue;
-            if (p.out() != null && a.liveOut()) out++;
-            if (p.in() != null && (a.health.in() == Attach.IN_JOINING || a.health.in() == Attach.IN_OPEN)) in++;
+            if (p.servingOut()) directions |= Action.DIR_OUT;
+            if (p.servingIn()) directions |= Action.DIR_IN;
+            if (directions == Action.DIR_BIDI) break;
         }
-        return new int[] {out, in};
+        return directions;
     }
 
     double rateOf(Pipe p) {

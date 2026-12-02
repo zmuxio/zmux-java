@@ -49,7 +49,7 @@ class ModeHttpTest {
     }
 
     static Function<ZmuxConfig.Builder, ZmuxConfig.Builder> session(boolean multipath, ShaperFactory shaper) {
-        return b -> (multipath ? b.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation() : b).shaper(shaper);
+        return b -> (multipath ? b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation() : b).shaper(shaper);
     }
 
     /** The same, its sessions shaped by shaper. */
@@ -84,10 +84,7 @@ class ModeHttpTest {
                 carrier.kind().toString(), carrier.kind(), carrier.variant(), 0, false, true, List.of(),
                 (setup, request) -> new CarrierOpener.Opened(List.of(carrier.dialer().dial(request.credential(), request.timeout()))))).toList();
         var preparation = carriers.size() > 1 ? new PreparationClock() : null;
-        var options = new SessionController.Options(java.util.UUID.randomUUID().toString(), registrations,
-                SessionController.Choice.STATIC,
-                SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofSeconds(6)),
-                null, preparation == null ? ClockDomain.system() : new ClockDomain(preparation), Map.of());
+        var options = SessionController.Options.of(java.util.UUID.randomUUID().toString(), registrations).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofSeconds(6))).withClockDomain(preparation == null ? ClockDomain.system() : new ClockDomain(preparation));
         try (var controller = new SessionController(options)) {
             try {
                 return controller.open(config, SessionTarget.empty()).session();

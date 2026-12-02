@@ -1,5 +1,6 @@
 package io.zmux;
 
+import static io.zmux.SessionTestSupport.awaitEvent;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.ByteBuffer;
@@ -53,15 +54,13 @@ class NegotiationResultsTest {
             open.write(ByteBuffer.wrap(new byte[] {1}));
             ZmuxStream accepted = p.server().acceptStream();
             var shut = ex.submit(() -> { p.server().shutdown(0, "", Duration.ofSeconds(10)); return null; });
-            SessionEvent e;
-            do e = p.client().nextEvent(Duration.ofSeconds(10)); while (!(e instanceof SessionEvent.GoAwayReceived));
-            var g = (SessionEvent.GoAwayReceived) e;
+            Callable<SessionEvent> next = () -> p.client().nextEvent(Duration.ofSeconds(10));
+            var g = awaitEvent(SessionEvent.GoAwayReceived.class, next);
             var reported = p.client().info().peerGoAway().orElseThrow();
             // A draining peer may lower its watermarks with a later GOAWAY: the info is the
             // latest one, and each one has its event, in order.
             while (!new ConnectionInfo.GoAway(g.maxBidi(), g.maxUni(), g.code()).equals(reported)) {
-                do e = p.client().nextEvent(Duration.ofSeconds(10)); while (!(e instanceof SessionEvent.GoAwayReceived));
-                g = (SessionEvent.GoAwayReceived) e;
+                g = awaitEvent(SessionEvent.GoAwayReceived.class, next);
             }
             assertTrue(reported.maxBidi() >= 1, "the open stream stays below the watermark");
             open.finish(); accepted.finish();

@@ -17,13 +17,13 @@ class LoneRangeRateTest {
     private static final long MS = Time.MILLISECOND;
     private final CarrierInfo info = new CarrierInfo(Framing.BYTES, false, false, false, true);
     private final Pipe pipe = new Pipe(0, null, new Pipe.OutDir(info), null, null);
-    private final Pipe.OutLane lane = pipe.out().lanes.get(0);
+    private final Pipe.OutLane lane = pipe.out().lanes.getFirst();
     private final AckEngine engine;
     private long end;
 
     LoneRangeRateTest() {
         TransportParams none = new TransportParams();
-        Pacer pacer = new Pacer(CoreConfig.defaults(), 65536, AckEngine.peerDelay(none), null);
+        Pacer pacer = new Pacer(CoreConfig.defaults(), 65536, AckEngine.peerDelay(none), null, true);
         engine = new AckEngine(none, none, List.of(pipe), pacer, new AckEngine.Port() {
             @Override public void activity() { }
             @Override public void rttSampled(Pipe pipe, long min) { }

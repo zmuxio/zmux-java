@@ -40,7 +40,7 @@ public final class WssInteropPeer {
 
     public static void run(String[] args, Consumer<ZmuxSession> script) throws Exception {
         try (var loops = EventLoops.create(2); var group = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory())) {
-            var config = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).sessionPolicy(new SessionPolicy(new CapacityLimits(4)))
+            var config = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
                     .pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true).build();
             switch (args[0]) {
                 case "wss-server" -> server(config, group, script);

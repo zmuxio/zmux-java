@@ -18,6 +18,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -31,6 +33,7 @@ class HandshakeWireTest {
     static final class Writes implements PipeWriter {
         final PipeWriter inner;
         final List<byte[]> units = Collections.synchronizedList(new ArrayList<>());
+        final CompletableFuture<Void> firstWrite = new CompletableFuture<>();
 
         Writes(PipeWriter inner) { this.inner = inner; }
 
@@ -43,6 +46,7 @@ class HandshakeWireTest {
                 out.writeBytes(a);
             }
             units.add(out.toByteArray());
+            firstWrite.complete(null);
             inner.write(data, done);
         }
         @Override public void close() { inner.close(); }
@@ -127,16 +131,18 @@ class HandshakeWireTest {
         var cfg = ClientConfig.builder().anchor(new PinAnchor(KeyId.staticKeyId(SealTest.NODE.publicKey())))
                 .shaper(v -> new UnitPlan(2000, 0, 0, null)).handshakeTimeout(Duration.ofMillis(200)).build();
         var stage = Seal.establish(io, cfg).toCompletableFuture();
-        long until = System.nanoTime() + WAIT.toNanos();
-        while (w.units.isEmpty() && System.nanoTime() < until) Thread.sleep(2);
-        byte[] hello = w.units.getFirst();
-        int zeros = 0;
-        // After the header, e and the hybrid Profiles' plain encapsulation key.
-        int from = 1300;
-        assertTrue(hello.length >= 1990, "unpadded: " + hello.length);
-        for (int i = from; i < hello.length; i++) if (hello[i] == 0) zeros++;
-        assertTrue(zeros < (hello.length - from) / 8, zeros + " zero bytes in the padding of " + (hello.length - from));
-        stage.cancel(true);
+        try {
+            w.firstWrite.get(WAIT.toNanos(), TimeUnit.NANOSECONDS);
+            byte[] hello = w.units.getFirst();
+            int zeros = 0;
+            // After the header, e and the hybrid Profiles' plain encapsulation key.
+            int from = 1300;
+            assertTrue(hello.length >= 1990, "unpadded: " + hello.length);
+            for (int i = from; i < hello.length; i++) if (hello[i] == 0) zeros++;
+            assertTrue(zeros < (hello.length - from) / 8, zeros + " zero bytes in the padding of " + (hello.length - from));
+        } finally {
+            stage.cancel(true);
+        }
     }
 
     @Test void aReplyStaysWithinThreeTimesWhatArrived() throws Exception {

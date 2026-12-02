@@ -2,6 +2,7 @@ package io.zmux;
 
 import io.zmux.internal.wire.Capsule;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import io.zmux.helper.Limiter;
 import java.util.Objects;
 import java.util.Optional;
@@ -28,6 +29,8 @@ public final class SpliceOptions {
     private final String aTag, bTag;
     private final SpliceClock clock;
     final BiConsumer<SpliceUnit.Direction, SpliceController.Event> events;
+    /** The completion progress observer of both directions; null: none. */
+    final Consumer<SpliceProgress> progress;
     enum Work { BOUNDARY_READ, HOOK_VIEW, HOOK_DISPATCH, TIMER }
     final BiConsumer<SpliceUnit.Direction, Work> probe;
 
@@ -45,6 +48,7 @@ public final class SpliceOptions {
         bTag = b.bTag;
         clock = b.clock;
         events = b.events;
+        progress = b.progress;
         probe = b.probe;
     }
 
@@ -101,6 +105,23 @@ public final class SpliceOptions {
         private String aTag = "", bTag = "";
         private SpliceClock clock;
         private BiConsumer<SpliceUnit.Direction, SpliceController.Event> events;
+        private Consumer<SpliceProgress> progress;
+
+        /**
+         * Receives each direction's cumulative completion progress ({@link SpliceProgress}), in
+         * order per direction, on that direction's callback context outside the session owners;
+         * the directions do not wait on each other. A notification follows every nonzero
+         * increment, and each direction ends with exactly one notification marked last, carrying
+         * its result values, before the splice completes. Setting it selects no other relay path
+         * and changes no copy counter. An observer that throws is detached for that direction
+         * (forwarding goes on); an {@link Error} is rethrown to the splice's caller once the splice
+         * ended. The observer should only update local counters: one that blocks holds back its
+         * own direction, and it must not wait for its splice.
+         */
+        public Builder progress(Consumer<SpliceProgress> observer) {
+            progress = Objects.requireNonNull(observer);
+            return this;
+        }
 
         /** Receives ordered control events on a callback context outside the session owners. */
         public Builder events(BiConsumer<SpliceUnit.Direction, SpliceController.Event> observer) {

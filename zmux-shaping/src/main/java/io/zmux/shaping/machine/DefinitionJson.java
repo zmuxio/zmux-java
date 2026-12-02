@@ -3,6 +3,7 @@ package io.zmux.shaping.machine;
 import static io.zmux.shaping.machine.DefinitionException.Category.*;
 
 import io.zmux.shaping.ShapingBudget;
+import io.zmux.shaping.CoverIntent.Placement;
 import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.ShapingLimits;
 import io.zmux.shaping.WireAccount;
@@ -11,7 +12,6 @@ import io.zmux.internal.json.JsonReader;
 import java.math.BigInteger;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -184,15 +184,25 @@ final class DefinitionJson {
     }
 
     static Definition definition(Object root, SizeLimits limits) throws DefinitionException {
+        return definition(root, limits, Set.of());
+    }
+
+    static Definition definition(Object root, SizeLimits limits, Set<Trigger> coverLayoutEntries) throws DefinitionException {
         Map<String, Object> d = members(root, Set.of("machines", "tables", "include_control"), "definition");
-        return machines(d.get("machines"), new Tables(tableSources(d.get("tables")), limits), flag(d, "include_control"));
+        return machines(d.get("machines"), new Tables(tableSources(d.get("tables")), limits), flag(d, "include_control"), coverLayoutEntries);
     }
 
     static Definition machines(Object raw, Tables tables, boolean includeControl) throws DefinitionException {
+        return machines(raw, tables, includeControl, Set.of());
+    }
+
+    private static Definition machines(Object raw, Tables tables, boolean includeControl,
+                                       Set<Trigger> coverLayoutEntries) throws DefinitionException {
         List<?> l = list(raw, "machines");
         if (l.isEmpty()) throw err(TYPE, "machines");
         List<Machine> ms = new ArrayList<>();
         for (Object m : l) ms.add(machine(m, tables));
+        Structure.validate(ms, coverLayoutEntries);
         return new Definition(ms, includeControl);
     }
 
@@ -215,9 +225,7 @@ final class DefinitionJson {
         if (start >= n) throw err(REFERENCE, "start");
         List<State> states = new ArrayList<>(n);
         for (Object s : raw) states.add(state(s, tables, n, nc, nt));
-        Machine m = new Machine(start, nc, nt, List.copyOf(states));
-        structure(m);
-        return m;
+        return new Machine(start, nc, nt, List.copyOf(states));
     }
 
     private static State state(Object x, Tables tables, int n, int nc, int nt) throws DefinitionException {
@@ -269,12 +277,17 @@ final class DefinitionJson {
         String id = op.name().toLowerCase(Locale.ROOT);
         return switch (op) {
             case INJECT -> {
-                Map<String, Object> d = members(x, Set.of("op", "cancel", "after", "len"), id);
+                Map<String, Object> d = members(x, Set.of("op", "cancel", "after", "len", "to", "place"), id);
                 if (cancel(d)) {
-                    if (d.containsKey("after") || d.containsKey("len")) throw err(UNKNOWN_MEMBER, "inject cancel");
+                    if (d.size() != 2) throw err(UNKNOWN_MEMBER, "inject cancel");
                     yield new Action(op, true, -1, null, null, null, null, null);
                 }
-                yield new Action(op, false, -1, req(d, "after", Family.TIME, tables, id), req(d, "len", Family.LENGTH, tables, id), null, null, null);
+                Value after = value(d.getOrDefault("after", 0L), Family.TIME, tables, ANY_SCOPE, "after");
+                if (d.containsKey("len") == d.containsKey("to")) throw err(CONFLICT, "inject len or to");
+                Placement place = d.containsKey("place") ? named(Placement.class, d.get("place"), "place")
+                        : Placement.MERGE_OPPORTUNISTIC;
+                yield new Action(op, false, -1, after, optional(d, "len", Family.LENGTH, tables), null, null, null,
+                        optional(d, "to", Family.COUNTER, tables), place);
             }
             case PAUSE -> {
                 Map<String, Object> d = members(x, Set.of("op", "after"), id);
@@ -300,6 +313,10 @@ final class DefinitionJson {
             case WEIGHT -> {
                 Map<String, Object> d = members(x, Set.of("op", "value"), id);
                 yield new Action(op, false, -1, null, null, null, null, req(d, "value", Family.WEIGHT, tables, id));
+            }
+            case GRANT -> {
+                Map<String, Object> d = members(x, Set.of("op", "len"), id);
+                yield new Action(op, false, -1, null, req(d, "len", Family.LENGTH, tables, id), null, null, null);
             }
             default -> {
                 members(x, Set.of("op"), id);
@@ -331,31 +348,8 @@ final class DefinitionJson {
         return new Transition(on, slot, (int) to, cond, optional(d, "prob", Family.PPM, tables));
     }
 
-    /** Every state reachable; no cycle of steps within one event; none through the core without a wait. Linear in the machine. */
-    private static void structure(Machine m) throws DefinitionException {
-        List<State> states = m.states();
-        int n = states.size();
-        BitSet seen = new BitSet(n);
-        int[][] all = graph(m, Set.of(Trigger.values()));
-        int[] stack = new int[n];
-        int top = 0;
-        stack[top++] = m.start();
-        seen.set(m.start());
-        while (top > 0) {
-            for (int to : all[stack[--top]]) if (!seen.get(to)) { seen.set(to); stack[top++] = to; }
-        }
-        if (seen.cardinality() != n) throw err(UNREACHABLE, "state " + seen.nextClearBit(0));
-        if (!onCycle(graph(m, Set.of(Trigger.ENTER, Trigger.ZERO))).isEmpty()) throw err(CYCLE, "enter, zero or restart");
-        BitSet busy = onCycle(graph(m, Set.of(Trigger.ENTER, Trigger.ZERO, Trigger.INJECTION_ACCEPTED, Trigger.INJECTION_REJECTED, Trigger.TIMER)));
-        for (int i = busy.nextSetBit(0); i >= 0; i = busy.nextSetBit(i + 1)) {
-            for (Action a : states.get(i).enter()) {
-                if ((a.op() == Op.INJECT || a.op() == Op.TIMER) && !a.cancel() && a.after().lower() == 0) throw err(ZERO_DELAY_CYCLE, "state " + i);
-            }
-        }
-    }
-
     /** The edges of these triggers and of restarts, by state. */
-    private static int[][] graph(Machine m, Set<Trigger> ons) {
+    static int[][] graph(Machine m, Set<Trigger> ons) {
         List<State> states = m.states();
         int[][] adj = new int[states.size()][];
         for (int i = 0; i < adj.length; i++) {
@@ -369,45 +363,6 @@ final class DefinitionJson {
             adj[i] = java.util.Arrays.copyOf(to, n);
         }
         return adj;
-    }
-
-    /** The states on a cycle: strongly connected components without recursion, in time linear in the graph. */
-    private static BitSet onCycle(int[][] adj) {
-        int n = adj.length, clock = 0, calls = 0, open = 0;
-        BitSet out = new BitSet(n), inOpen = new BitSet(n);
-        int[] index = new int[n], low = new int[n], next = new int[n], call = new int[n], comp = new int[n];
-        for (int s = 0; s < n; s++) {
-            if (index[s] != 0) continue;
-            index[s] = low[s] = ++clock;
-            inOpen.set(s);
-            comp[open++] = s;
-            call[calls++] = s;
-            while (calls > 0) {
-                int v = call[calls - 1];
-                if (next[v] < adj[v].length) {
-                    int w = adj[v][next[v]++];
-                    if (w == v) out.set(v);
-                    else if (index[w] == 0) {
-                        index[w] = low[w] = ++clock;
-                        inOpen.set(w);
-                        comp[open++] = w;
-                        call[calls++] = w;
-                    } else if (inOpen.get(w)) low[v] = Math.min(low[v], index[w]);
-                    continue;
-                }
-                calls--;
-                if (calls > 0) low[call[calls - 1]] = Math.min(low[call[calls - 1]], low[v]);
-                if (low[v] != index[v]) continue;
-                int first = open - 1;
-                while (comp[first] != v) first--;
-                for (int i = first; i < open; i++) {
-                    inOpen.clear(comp[i]);
-                    if (open - first > 1) out.set(comp[i]);
-                }
-                open = first;
-            }
-        }
-        return out;
     }
 
     private static final Set<Scope> SESSION_SCOPE = Set.of(Scope.SESSION);
@@ -429,7 +384,7 @@ final class DefinitionJson {
                 values[i] = value(wire.get(key), family, tables, SESSION_SCOPE, key);
             }
         }
-        if (values[1] != null && values[1].upper() > values[0].lower()) throw err(RANGE, "initial exceeds ceiling");
+        if (values[1] != null && values[1].reachableUpper() > values[0].reachableLower()) throw err(RANGE, "initial exceeds ceiling");
         return values;
     }
 
@@ -455,14 +410,15 @@ final class DefinitionJson {
     }
 
     static Budget budget(Object x, Tables tables) throws DefinitionException {
-        Map<String, Object> d = members(x, Set.of("wire", "profile", "no_injection"), "budget");
+        Map<String, Object> d = members(x, Set.of("wire", "profile", "no_injection", "grant"), "budget");
         Value[] wire = d.containsKey("wire") ? account(d.get("wire"), tables) : null;
-        return new Budget(wire, profile(d.get("profile")), !flag(d, "no_injection"));
+        Value[] grant = d.get("grant") == null ? null : account(d.get("grant"), tables);
+        return new Budget(wire, profile(d.get("profile")), !flag(d, "no_injection"), grant);
     }
 
-    record Budget(Value[] wire, ProfileLimits profile, boolean injection) {
+    record Budget(Value[] wire, ProfileLimits profile, boolean injection, Value[] grant) {
         ShapingBudget draw(Sampler s) {
-            return new ShapingBudget(drawAccount(wire, s), profile, injection);
+            return new ShapingBudget(drawAccount(wire, s), profile, injection, drawAccount(grant, s));
         }
     }
 

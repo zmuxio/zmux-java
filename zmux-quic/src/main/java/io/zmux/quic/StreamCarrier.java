@@ -203,6 +203,7 @@ final class StreamCarrier extends ChannelInboundHandlerAdapter {
             use.compareAndSet(FRESH, HALVES);
             writeHalves(batch, done);
         }
+        @Override public java.util.OptionalLong unsent() { return StreamCarrier.this.unsent(); }
         @Override public void close() { closeOutput(false); }
         @Override public void abort(Throwable cause) { closeOutput(true); }
     }
@@ -234,6 +235,7 @@ final class StreamCarrier extends ChannelInboundHandlerAdapter {
             @Override public QuicChannel connection() { return connectionChannel(); }
             @Override public java.util.concurrent.CompletionStage<Void> released() { return outputReleased.minimalCompletionStage(); }
             @Override public void write(OutboundBatch batch, Completion done) { writeHalves(batch, done); }
+            @Override public java.util.OptionalLong unsent() { return StreamCarrier.this.unsent(); }
             @Override public void close() { closeOutput(false); }
             @Override public void abort(Throwable cause) { closeOutput(true); }
         };
@@ -334,8 +336,22 @@ final class StreamCarrier extends ChannelInboundHandlerAdapter {
     void write(OutboundBatch batch, java.util.function.Consumer<Throwable> done) {
         if (outputClosed || !stream.isActive()) { done.accept(new IOException("QUIC stream closed")); return; }
         ByteBuf data = Unpooled.wrappedBuffer(batch.segments(new ByteBuffer[batch.segmentCount()]));
-        stream.writeAndFlush(data).addListener(result -> done.accept(result.isSuccess() ? null : result.cause()));
+        long n = data.readableBytes();
+        handed.handed(n);
+        stream.writeAndFlush(data).addListener(result -> {
+            handed.completed(n);
+            done.accept(result.isSuccess() ? null : result.cause());
+        });
     }
+
+    /**
+     * The bytes handed to this stream whose write has not completed (the stream's own backlog, never the connection's,
+     * which its other streams share): counted by the carrier, changed on the loop and read from any thread. Always a
+     * count, so the first query declares the capability to the core.
+     */
+    java.util.OptionalLong unsent() { return handed.report(); }
+
+    private final io.zmux.carrier.UnsentCount handed = new io.zmux.carrier.UnsentCount();
 
     void closeInput() {
         if (inputClosed) return;

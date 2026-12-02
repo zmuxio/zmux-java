@@ -64,6 +64,12 @@ final class TraceRunner {
         byte[] hello;
         Acceptor acc;
         byte[] replyIn = new byte[0];
+        /** The carrier handshake is pending (SPEC.md 6.1): peer bytes wait in early, the core sees none. */
+        boolean handshaking;
+        /** A local initiator's bootstrap attaches at completion: no Java carrier sends carrier early data. */
+        boolean attachAtCompletion;
+        boolean rememberedEarly;
+        final List<Map<String, Object>> early = new ArrayList<>();
 
         RPipe(long id) {
             this.id = id;
@@ -87,6 +93,8 @@ final class TraceRunner {
         Joiner joiner;
         boolean confirm;
         byte[] reply;
+        /** The listener has not seen this carrier: its handshake is pending (SPEC.md 6.1 rule 1). */
+        Map<String, Object> handshaking;
         String outcome = "";
         int decision;
         long hsDeadline;
@@ -191,6 +199,8 @@ final class TraceRunner {
                 case "join_timeout" -> cfg.joinTimeout(ms(v));
                 case "max_incoming_uni_streams" -> cfg.stagedUni(v == null);
                 case "enable_datagrams" -> cfg.datagrams((Boolean) v);
+                case "copy_budget_rate_percent" -> cfg.datagramCopyPolicy(new io.zmux.DatagramCopyPolicy(2, (int) num(v), false));
+                case "peer_quality" -> cfg.peerQuality((Boolean) v);
                 case "role" -> cfg.role(switch ((String) v) {
                     case "auto" -> CoreConfig.Role.AUTO;
                     case "responder" -> CoreConfig.Role.RESPONDER;
@@ -249,6 +259,8 @@ final class TraceRunner {
             case "note" -> { return; }
             case "pipe_up" -> { pipeUp(st); return; }
             case "pipe_down" -> { pipeDown(st); return; }
+            case "carrier_handshake_done" -> { carrierHandshake(st, true); return; }
+            case "carrier_handshake_failed" -> { carrierHandshake(st, false); return; }
             case "set_writable" -> {
                 RPipe p = pipes.get(num(st.get("pipe")));
                 p.writable = (Boolean) st.get("writable");
@@ -315,10 +327,61 @@ final class TraceRunner {
         p.in = !dir.equals("out");
         p.out = !dir.equals("in");
         pipes.put(id, p);
+        p.handshaking = st.get("handshake") != null;
+        if (st.get("remembered_plain") instanceof Map<?, ?> remembered) {
+            p.rememberedEarly = s.assumeRememberedPlain(TraceFrames.paramsFromMap(map(remembered)));
+            if (!p.rememberedEarly) throw fail("invalid remembered plain QMux parameters");
+        }
+        // As the server of its handshake the endpoint writes its parameters before completion
+        // (half-RTT or message 2 data); a Java initiator writes nothing before completion.
+        p.attachAtCompletion = p.handshaking && localInitiator() && !p.rememberedEarly;
+        if (!p.attachAtCompletion) attachBootstrap(p, conn);
+    }
+
+    private void attachBootstrap(RPipe p, String conn) {
         CarrierInfo ci = new CarrierInfo(p.framing, false, true, conn != null, true);
         s.pipes().attachBootstrap(ci, ci);
-        if (conn != null) s.pipes().setCarrierConn(id, conn);
+        if (conn != null) s.pipes().setCarrierConn(p.id, conn);
         drainEvents();
+        // A carrier with a pending handshake carries the parameters in its first flight.
+        if (p.handshaking) flush();
+    }
+
+    /** The carrier handshake of a pipe or listener carrier completes (done) or fails. */
+    void carrierHandshake(Map<String, Object> st, boolean done) {
+        if (st.get("carrier") instanceof String cn) {
+            RCarrier c = carriers.get(cn);
+            if (c == null || c.handshaking == null) throw fail("carrier " + cn + " has no pending handshake");
+            Map<String, Object> up = c.handshaking;
+            c.handshaking = null;
+            if (!done) { carriers.remove(cn); return; } // never seen by the listener: closes nothing else
+            listenerUp(up);
+            return;
+        }
+        long id = num(st.get("pipe"));
+        RPipe p = pipes.get(id);
+        if (p == null || !p.handshaking) throw fail("pipe " + id + " has no pending handshake");
+        p.handshaking = false;
+        if (!done) {
+            p.early.clear();
+            s.setNow(now);
+            s.carrierHandshakeFailed();
+            drainEvents();
+            return;
+        }
+        // A rejected 0-RTT discards what went out early; nothing did, so the parameters lead at completion.
+        if (p.attachAtCompletion) attachBootstrap(p, null);
+        settleRemembered(p, !"rejected".equals(st.get("early_data")));
+        List<Map<String, Object>> early = new ArrayList<>(p.early);
+        p.early.clear();
+        for (Map<String, Object> e : early) peerSend(e);
+        drainEvents();
+    }
+
+    private void settleRemembered(RPipe pipe, boolean accepted) {
+        if (!pipe.rememberedEarly) return;
+        pipe.rememberedEarly = false;
+        s.settleEarlyData(accepted);
     }
 
     void pipeDown(Map<String, Object> st) {
@@ -357,6 +420,9 @@ final class TraceRunner {
         long id = num(st.get("pipe"));
         RPipe p = pipes.get(id);
         if (p == null) throw fail("no pipe " + id);
+        if (p.handshaking) { p.early.add(st); return; }
+        // An immediate read (no handshake step) means this carrier retained the first flight.
+        settleRemembered(p, true);
         if (p.joining) {
             byte[] data = st.get("hex") instanceof String h ? hex(h) : st.get("records") != null ? enc.records(list(st.get("records"))) : new byte[0];
             joinerFeed(p, data);
@@ -496,6 +562,17 @@ final class TraceRunner {
     final CarrierAdmission.SplitPairing<RCarrier> pairing = new CarrierAdmission.SplitPairing<>();
 
     void listenerUp(Map<String, Object> st) {
+        if (st.get("handshake") != null) {
+            // Not classified, paired nor counted as unpaired before completion.
+            RCarrier pending = new RCarrier();
+            pending.name = (String) st.get("carrier");
+            pending.via = "listener";
+            Map<String, Object> later = new LinkedHashMap<>(st);
+            later.remove("handshake");
+            pending.handshaking = later;
+            carriers.put(pending.name, pending);
+            return;
+        }
         RCarrier c = new RCarrier();
         c.name = (String) st.get("carrier");
         c.via = "listener";
@@ -846,6 +923,10 @@ final class TraceRunner {
         return one ? io.zmux.internal.join.Group.X25519 : io.zmux.internal.join.Group.X25519_MLKEM768;
     }
 
+    private static int joinStatus(Map<String, Object> step) {
+        return step.containsKey("status") ? Math.toIntExact(getU(step, "status")) : getB(step, "standby") ? 1 : 0;
+    }
+
     void peerJoin(Map<String, Object> st) {
         RCarrier c = carriers.get((String) st.get("carrier"));
         if (c == null) throw fail("unknown carrier");
@@ -857,8 +938,8 @@ final class TraceRunner {
         try {
             io.zmux.internal.join.Group group = st.get("group") != null ? io.zmux.internal.join.Group.of(num(st.get("group"))) : defaultGroup();
             Joiner j = Joiner.create(Suite.AES, m, joinFraming(c.framing), hex(st.get("locator")), psk,
-                    st.get("binding") instanceof String b ? hex(b) : new byte[0], group, phase);
-            JoinPipe pipe = new JoinPipe(num(st.get("pipe")), DIRS.get((String) st.get("direction")), getU(st, "fate_group"), getU(st, "priority"), getB(st, "standby"));
+                    st.get("binding") instanceof String binding ? hex(binding) : new byte[0], group, phase);
+            JoinPipe pipe = new JoinPipe(num(st.get("pipe")), DIRS.get((String) st.get("direction")), getU(st, "fate_group"), getU(st, "priority"), joinStatus(st));
             HelloPayload payload = new HelloPayload(pipe, st.get("batch") != null ? enc.body(st.get("batch")) : null, 0);
             hello = switch (st.get("key_share") instanceof String k ? k : "") {
                 case "" -> j.writeHello(payload);
@@ -945,7 +1026,7 @@ final class TraceRunner {
         try {
             Hello h = Hello.parseExact(p.hello, 0, p.hello.length, joinFraming(p.framing));
             helloRead = h;
-            p.acc = Acceptor.accept(h, joinFraming(p.framing), joinPsk(localInitiator(), latestEpoch(h.phase())), new byte[0]);
+            p.acc = Acceptor.accept(h, joinFraming(p.framing), joinPsk(localInitiator(), latestEpoch(h.phase())), new byte[0], null, s.features().pipeHold());
             return p.acc.payload();
         } catch (SecureCarrierException e) {
             throw fail("pipe " + p.id + ": Hello does not verify: " + e);
@@ -962,7 +1043,7 @@ final class TraceRunner {
         if (l != null && !l.frames.isEmpty()) throw fail("frames besides the Hello:\n" + TraceMatch.dump(l.frames));
         JoinPipe got = pl.pipe();
         if (got.id() != p.id || !DIR_NAMES.get(got.direction()).equals(st.get("direction")) || got.fateGroup() != getU(st, "fate_group")
-                || got.priority() != getU(st, "priority") || got.standby() != getB(st, "standby")) {
+                || got.priority() != getU(st, "priority") || got.status() != joinStatus(st)) {
             throw fail("Hello fields " + got);
         }
         if (!java.util.Arrays.equals(helloRead.locator(), hex(st.get("locator")))) throw fail("Hello locator");
@@ -1146,10 +1227,11 @@ final class TraceRunner {
                 .mode(Mode.TRUSTED)
                 .recvPriority(getU(args, "receive_priority"))
                 .recvStandby(getB(args, "receive_standby"))
+                .hold(getB(args, "hold"))
                 .weight(args.containsKey("weight") ? getU(args, "weight") : 1)
                 .in(INFO).out(INFO);
         if (args.get("send_priority") != null) ob.sendPriority(num(args.get("send_priority")));
-        if (args.get("send_standby") instanceof Boolean b) ob.sendStandby(b);
+        if (args.get("send_standby") instanceof Boolean standby) ob.sendStandby(standby);
         if (args.get("probation") != null) ob.probation(ms(args.get("probation")));
         RPipe p = new RPipe(id);
         p.joining = true;
@@ -1254,6 +1336,7 @@ final class TraceRunner {
                 Frame f = new Frame();
                 int n;
                 try {
+                    decoder.ackTime(s.features().ackTime());
                     n = decoder.decode(bb, i, rec.length, f);
                 } catch (WireException e) {
                     throw fail("local endpoint wrote an undecodable frame: " + e.getMessage());
@@ -1326,6 +1409,7 @@ final class TraceRunner {
             case TRANSPORT -> { o.put("space", "transport"); o.put("code", TransportError.name(e.code())); }
             case IDLE -> { o.put("space", "local"); o.put("code", "IDLE_TIMEOUT"); }
             case HANDSHAKE_TIMEOUT -> { o.put("space", "local"); o.put("code", "HANDSHAKE_TIMEOUT"); }
+            case HANDSHAKE_FAILED -> { o.put("space", "local"); o.put("code", "HANDSHAKE_FAILED"); }
             case PIPES_LOST -> { o.put("space", "local"); o.put("code", "PIPES_LOST"); }
             case RESUME_TIMEOUT -> { o.put("space", "transport"); o.put("code", "ZMUX_RESUME_TIMEOUT"); }
         }
@@ -1371,14 +1455,14 @@ final class TraceRunner {
     }
 
     static final List<String> FEATURES = List.of("role", "goaway", "preamble", "priority",
-            "multipath", "pipe_ack", "resume");
+            "multipath", "pipe_ack", "resume", "ack_time", "peer_quality");
 
     static Map.Entry<String, Map<String, Object>> eventObj(Event e) {
         Map<String, Object> o = new LinkedHashMap<>();
         String name = switch (e.kind()) {
             case ESTABLISHED -> {
                 Features f = e.features();
-                boolean[] on = {f.role(), f.goAway(), f.preamble(), f.priority(), f.multipath(), f.pipeAck(), f.resume()};
+                boolean[] on = {f.role(), f.goAway(), f.preamble(), f.priority(), f.multipath(), f.pipeAck(), f.resume(), f.ackTime(), f.peerQuality()};
                 List<Object> fs = new ArrayList<>();
                 for (int i = 0; i < on.length; i++) if (on[i]) fs.add(FEATURES.get(i));
                 o.put("role", e.initiator() ? "initiator" : "responder");

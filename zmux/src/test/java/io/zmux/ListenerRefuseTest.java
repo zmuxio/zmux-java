@@ -84,7 +84,7 @@ class ListenerRefuseTest {
         // HS-33.
         var resume = new java.util.concurrent.CompletableFuture<Void>();
         try (var loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
+            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                     .build();
             try (var listener = Zmux.listener(ListenerConfig.of(cfg))) {
                 listener.drain("emptying");
@@ -156,6 +156,10 @@ class ListenerRefuseTest {
             assertEquals(2, l.stats().refused());
             assertEquals(0, l.queued.get());
         }
+    }
+
+    @Test void defaultBacklog() {
+        assertEquals(1024, ListenerConfig.defaults().backlog());
     }
 
     @Test void aFullBacklogRefusesANewSession() throws Exception {

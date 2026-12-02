@@ -37,6 +37,7 @@ public final class ListenerConfig {
     private final RejectInfo.Action rejection;
     private final SessionConfigs sessionConfigs;
     private final System.Logger logger;
+    private final BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached;
 
     private ListenerConfig(Builder b) {
         session = b.session; tls = b.tls; backlog = b.backlog;
@@ -45,7 +46,7 @@ public final class ListenerConfig {
         instanceId = b.instanceId.clone(); memoryPressureListener = b.memoryPressureListener;
         admission = b.admission; fallback = b.fallback;
         inboundTransform = b.inboundTransform; onReject = b.onReject; rejection = b.rejection;
-        sessionConfigs = b.sessionConfigs; logger = b.logger;
+        sessionConfigs = b.sessionConfigs; logger = b.logger; onPipeAttached = b.onPipeAttached;
     }
 
     public static ListenerConfig defaults() { return DEFAULTS; }
@@ -64,7 +65,7 @@ public final class ListenerConfig {
         b.instanceId = instanceId.clone(); b.memoryPressureListener = memoryPressureListener;
         b.admission = admission; b.fallback = fallback;
         b.inboundTransform = inboundTransform; b.onReject = onReject; b.rejection = rejection;
-        b.sessionConfigs = sessionConfigs; b.logger = logger;
+        b.sessionConfigs = sessionConfigs; b.logger = logger; b.onPipeAttached = onPipeAttached;
         return b;
     }
 
@@ -72,8 +73,10 @@ public final class ListenerConfig {
     public ZmuxConfig session() { return session; }
     /** Server TLS of accepted socket carriers; null accepts plain TCP. */
     public TlsOptions tls() { return tls; }
-    /** Sessions waiting for {@link ZmuxListener#accept()}; later ones are refused. */
+    /** Established sessions waiting for {@link ZmuxListener#accept()}; default 1024. */
     public int backlog() { return backlog; }
+    /** Runs off the session loop for each successfully admitted attachment. */
+    public BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached() { return onPipeAttached; }
     /**
      * The listener's shared budget for buffered and retained memory and advertised
      * receive-window reservations. The default is 1 GiB. The empty value
@@ -174,7 +177,14 @@ public final class ListenerConfig {
     public static final class Builder {
         private ZmuxConfig session = ZmuxConfig.defaults();
         private TlsOptions tls;
-        private int backlog = 128;
+        private int backlog = 1024;
+        private BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached;
+
+        /** Reports admitted bootstrap and Join attachments. */
+        public Builder onPipeAttached(BiConsumer<ZmuxSession, ZmuxPipe> callback) {
+            onPipeAttached = callback;
+            return this;
+        }
         private ListenerLimits.Builder limits = ListenerLimits.builder();
         private int sourcePrefixV4 = io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V4;
         private int sourcePrefixV6 = io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V6;

@@ -12,7 +12,6 @@ import java.io.IOException;
 import java.net.SocketException;
 import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -119,7 +118,9 @@ class ControllerSettlementTest {
             try (var control = controller.manage(session, SessionTarget.empty())) {
                 var first = get(a);
                 assertEquals(timeout, first.timeout());
-                SessionTestSupport.observe(control, view -> Long.valueOf(origin + stagger.toNanos()).equals(view.nextRetry()));
+                long secondDue = origin + stagger.toNanos();
+                SessionTestSupport.observe(control, view -> Long.valueOf(secondDue).equals(view.nextRetry()));
+                get(clock.whenScheduled(secondDue));
                 clock.advance(stagger);
                 var second = get(b);
                 assertEquals(timeout.minus(stagger), second.timeout());
@@ -128,6 +129,7 @@ class ControllerSettlementTest {
                 long thirdDue = origin + 2 * stagger.toNanos();
                 SessionTestSupport.observe(control, view -> view.attempts().equals(List.of(first.attempt()))
                         && Long.valueOf(thirdDue).equals(view.nextRetry()));
+                get(clock.whenScheduled(thirdDue));
                 assertFalse(c.isDone());
                 clock.advance(stagger);
                 var third = get(c);
@@ -138,6 +140,10 @@ class ControllerSettlementTest {
                 var startC = event(session, SessionEvent.AttemptStarted.class, e -> e.attempt().id() == third.attempt());
                 assertEquals(reserved.batch(), startC.batch());
                 assertEquals(thirdDue, startC.at());
+                // The reservation count is session-wide. Keep later recovery batches
+                // from reserving work before we observe this batch's release.
+                long later = origin + timeout.multipliedBy(2).toNanos();
+                for (var candidate : candidates) control.setDialAfter(candidate.id(), later);
                 clock.advance(timeout.minus(stagger.multipliedBy(2)));
                 var results = new java.util.HashMap<Long, SessionEvent.AttemptEnded>();
                 while (results.size() < 3) {
@@ -151,6 +157,8 @@ class ControllerSettlementTest {
                     assertEquals(reserved.deadline(), expired.at());
                     assertEquals(reserved.batch(), expired.batch());
                 }
+                var rollback = event(session, SessionEvent.BatchRolledBack.class, e -> e.batch() == reserved.batch());
+                assertEquals(CapacityChange.Status.EXPIRED, rollback.reason());
                 assertEquals(0, session.capacity().reserved());
             } finally {
                 returnA.complete(null);
@@ -179,7 +187,7 @@ class ControllerSettlementTest {
                     release.join();
                 });
                 old.setTarget(new SessionTarget(1, List.of(),
-                        List.of(new SessionTarget.Replacement("epoch", Set.of(member), epoch + 1))));
+                        List.of(new SessionTarget.Replacement("epoch", Set.of(member), epoch + 1, List.of()))));
             }
             try {
                 get(entered);
@@ -284,7 +292,13 @@ class ControllerSettlementTest {
     @Test void openerErrorIsTerminalAtTheCurrentClockCut() throws Exception {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = SessionControllerTest.domain(clock);
-        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
+        var sampling = new CompletableFuture<Void>();
+        var releaseSample = new CompletableFuture<Void>();
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain, sampleWith(() -> {
+            sampling.complete(null);
+            releaseSample.join();
+            return 0.5;
+        }));
         var failure = new AssertionError("host opener");
         var candidate = candidate("assertion", 0, (setup, request) -> { throw failure; });
         try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain);
@@ -292,22 +306,29 @@ class ControllerSettlementTest {
             fixture.client.pipes().getFirst().abort();
             SessionTestSupport.awaitCapacity(fixture.client, view -> view.covered() == Directions.NONE);
             long origin = clock.now();
-            controller.manage(fixture.client, SessionTarget.empty());
-            var ended = event(fixture.client, SessionEvent.AttemptEnded.class, e -> true);
-            assertEquals(origin, ended.at());
-            assertEquals(Attempt.Disposition.HOOK_FAILED, ended.attempt().disposition());
-            assertSame(failure, ended.attempt().error());
-            // An unattributed failure is not charged, but the session still lacks a pipe: the next recovery
-            // follows the cadence without any other change.
-            Long retry = cache.retryMetrics(candidate.cacheKey(), KIND, "").recoveryRetryAt();
-            assertNotNull(retry);
-            assertEquals(0, cache.score(candidate.cacheKey(), KIND, "").cooldownLevel());
-            clock.whenScheduled(retry).get(5, java.util.concurrent.TimeUnit.SECONDS);
-            clock.advance(java.time.Duration.ofNanos(Math.max(0, retry - clock.now())));
-            var again = event(fixture.client, SessionEvent.AttemptEnded.class, e -> e.attempt().id() != ended.attempt().id());
-            assertEquals(Attempt.Disposition.HOOK_FAILED, again.attempt().disposition());
-            // The failed candidates leave no member behind.
-            assertTrue(fixture.client.capacity().members().stream().noneMatch(m -> candidate.id().equals(m.candidate())));
+            try (var control = controller.manage(fixture.client, SessionTarget.empty())) {
+                SessionEvent.AttemptEnded ended;
+                try {
+                    get(sampling);
+                    ended = event(fixture.client, SessionEvent.AttemptEnded.class, e -> true);
+                    assertEquals(origin, ended.at());
+                    assertEquals(Attempt.Disposition.HOOK_FAILED, ended.attempt().disposition());
+                    assertSame(failure, ended.attempt().error());
+                    assertEquals(Duration.ZERO, cache.retryMetrics(candidate.cacheKey(), KIND, "").recoverySampled());
+                    assertEquals(0, cache.score(candidate.cacheKey(), KIND, "").cooldownLevel());
+                } finally {
+                    releaseSample.complete(null);
+                }
+                // The result can arrive while the sampler still holds the draw. Advance
+                // to the deadline the controller publishes once that draw is committed.
+                long retry = SessionTestSupport.observe(control, view -> view.nextRetry() != null).nextRetry();
+                assertEquals(retry, cache.retryMetrics(candidate.cacheKey(), KIND, "").recoveryRetryAt());
+                clock.advance(Duration.ofNanos(retry - clock.now()));
+                var again = event(fixture.client, SessionEvent.AttemptEnded.class, e -> e.attempt().id() != ended.attempt().id());
+                assertEquals(retry, again.at());
+                assertEquals(Attempt.Disposition.HOOK_FAILED, again.attempt().disposition());
+                assertTrue(fixture.client.capacity().members().stream().noneMatch(m -> candidate.id().equals(m.candidate())));
+            }
         }
     }
 
@@ -437,14 +458,12 @@ class ControllerSettlementTest {
         var sample = new CompletableFuture<Void>();
         var reference = new java.util.concurrent.atomic.AtomicReference<CarrierCache>();
         var config = CarrierCache.Config.DEFAULT;
-        var cache = new CarrierCache(config, domain, new java.util.Random(0) {
-            @Override public double nextDouble() {
-                reference.get().score("sample", KIND, "");
-                entered.complete(null);
-                sample.join();
-                return 0.5;
-            }
-        });
+        var cache = new CarrierCache(config, domain, sampleWith(() -> {
+            reference.get().score("sample", KIND, "");
+            entered.complete(null);
+            sample.join();
+            return 0.5;
+        }));
         reference.set(cache);
         var key = new CarrierCache.Key("sample", KIND, "");
         var demand = new Object();
@@ -488,13 +507,12 @@ class ControllerSettlementTest {
     }
 
     private static SessionTarget target(String id) {
-        var quota = new SessionTarget.Quota("duplex", 1, Directions.BOTH, List.of(id));
+        var quota = SessionTarget.Quota.builder("duplex").count(1).directions(Directions.BOTH).candidates(List.of(id)).build();
         return new SessionTarget(1, List.of(new SessionTarget.Group("g", List.of(quota), SessionTarget.Rotation.NONE)), List.of());
     }
 
     private static SessionController controller(String name, ClockDomain domain, CarrierCache cache, List<SessionController.Candidate> list) {
-        return new SessionController(new SessionController.Options(name, list, SessionController.Choice.STATIC,
-                SessionController.Limits.DEFAULT, cache, domain, Map.of()));
+        return new SessionController(SessionController.Options.of(name, list).withCache(cache).withClockDomain(domain));
     }
 
     private static SessionTestSupport.Fixture fixture(EventLoops loops, ClockDomain domain) throws Exception {
@@ -504,6 +522,13 @@ class ControllerSettlementTest {
 
     private static <T> T get(CompletableFuture<T> future) throws Exception {
         return future.get(GUARD.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    private static java.util.random.RandomGenerator sampleWith(java.util.function.DoubleSupplier sample) {
+        return new java.util.random.RandomGenerator() {
+            @Override public double nextDouble() { return sample.getAsDouble(); }
+            @Override public long nextLong() { throw new AssertionError("expected a double sample"); }
+        };
     }
 
     private static <T extends SessionEvent> T event(ZmuxSession session, Class<T> type, Predicate<T> filter) throws IOException {

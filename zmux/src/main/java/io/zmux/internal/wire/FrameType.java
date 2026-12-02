@@ -29,6 +29,7 @@ public final class FrameType {
     public static final long PING_RESPONSE = 0x348c67529ef8c7beL;
     public static final long GOAWAY = 0x1911f43eL;
     public static final long PRIORITY_UPDATE = 0x073d08cfL;
+    public static final long PIPE_QUALITY = 0x0d869ed8L;
     public static final long PIPE_ACK = 0x0b2b3eebL;
     public static final long PIPE_LANE = 0x3a05a1c9L;
 

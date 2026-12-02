@@ -2,7 +2,7 @@ package io.zmux.internal.core;
 
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameEncoder;
-import io.zmux.internal.wire.FrameType;
+import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
@@ -31,6 +31,8 @@ final class AckEngine {
         /** A fresh raw interval is available for classification by the session owner. */
         default void deliverySampled(Pipe pipe, long start, long end, boolean constrained) {}
 
+        default PathEvidence.Loss loss(long pipe) { return null; }
+
         /** Whether the multipath session is quiet: its RTT samples stay out of min_rtt. */
         boolean quiet();
     }
@@ -49,7 +51,20 @@ final class AckEngine {
     private boolean woken;
     private final TimerHeap pending = new TimerHeap();
     private int thresholdPipes;
-    private final ArrayList<long[]> entries = new ArrayList<>(2);
+    private final ArrayList<Row> rows = new ArrayList<>(2);
+    /**
+     * The first (pipe, lane) a snapshot that the write batch cut short has still to list; -1 when none is: the next
+     * snapshot starts there instead of listing the same prefix again.
+     */
+    private long resumePipe = -1, resumeLane;
+
+    /** zmux_ack_time is in use (both sent it; acknowledgement is, as this engine exists): snapshots carry ACK Time. */
+    private boolean ackTimeInUse;
+    private long origin;
+    private PeerQuality quality;
+    /** The ACK Time of the PIPE_ACK being processed, valid when rxHasAckTime. */
+    private long rxAckTime;
+    private boolean rxHasAckTime;
 
     AckEngine(TransportParams local, TransportParams peer, List<Pipe> pipes, Pacer pacer, Port port) {
         this.threshold = local.has(TransportParams.ACK_THRESHOLD) ? local.ackThreshold : 65536;
@@ -58,6 +73,18 @@ final class AckEngine {
         this.pipes = pipes;
         this.pacer = pacer;
         this.port = port;
+    }
+
+    void configure(long sessionOrigin, Features features, PeerQuality reports) {
+        origin = sessionOrigin;
+        ackTimeInUse = features.ackTime();
+        quality = features.peerQuality() ? reports : null;
+    }
+
+    /** The ACK Time of the PIPE_ACK about to be processed; has: it carried one. */
+    void receiving(boolean has, long ackTime) {
+        rxHasAckTime = has;
+        rxAckTime = ackTime;
     }
 
     /** The peer's maximum acknowledgement delay. */
@@ -103,7 +130,7 @@ final class AckEngine {
     /** Whether a PIPE_ACK must be sent now. */
     boolean due(long now) {
         long first = pending.earliest();
-        return immediate || prompt || thresholdPipes != 0 || (first != Time.NEVER && now >= first);
+        return immediate || prompt || thresholdPipes != 0 || resumePipe >= 0 || (first != Time.NEVER && now >= first);
     }
 
     /** The earliest acknowledgement delay deadline. */
@@ -166,58 +193,77 @@ final class AckEngine {
         return snapshot(w, now, true);
     }
 
+    /** One listed position of a snapshot: the inbound lane, its position and the delay since it was reached. */
+    private record Row(Pipe pipe, Pipe.InLane lane, long position, long delay) {
+        static int order(Row a, Row b) {
+            return a.pipe.id != b.pipe.id ? Long.compare(a.pipe.id, b.pipe.id) : Long.compare(a.lane.lane, b.lane.lane);
+        }
+    }
+
     /**
-     * Writes the positions of every inbound pipe and lane above 0, split over frames when needed.
+     * Writes a snapshot: the positions of every inbound pipe and lane above 0, over as many PIPE_ACK frames, and
+     * records of the write batch, as they need.
      * settles: the snapshot answers what is due (the primary pipe's acknowledgement); a copy on another pipe (the
-     * first record of a pipe, the answer to a PIPE_PING on its pipe pair) leaves that obligation in place. Returns
-     * false when the record had no room for all of it.
+     * first record of a pipe, the answer to a PIPE_PING on its pipe pair) leaves that obligation in place. A settling
+     * snapshot that the batch has no room for in full returns false after the frames it wrote, and the next one
+     * continues behind them; a copy that wrote anything returns true, the primary acknowledgement lists the rest.
      */
     boolean snapshot(RecordWriter w, long now, boolean settles) {
-        ArrayList<long[]> es = entries;
+        ArrayList<Row> es = rows;
         es.clear();
         for (Pipe p : pipes) {
             if (p.in() == null || (p.mp() != null && p.mp().health.retired())) continue;
             for (Pipe.InLane il : p.in().lanes) {
                 if (il.rx.pos() == 0) continue;
                 long d = Math.max(Time.sub(now, il.rx.posAt()) / Time.MICROSECOND, 0);
-                es.add(new long[] {p.id, il.lane, il.rx.pos(), d});
+                es.add(new Row(p, il, il.rx.pos(), d));
             }
         }
-        if (es.isEmpty()) {
+        es.sort(Row::order);
+        int first = 0;
+        if (settles && resumePipe >= 0) {
+            while (first < es.size() && (es.get(first).pipe.id < resumePipe
+                    || (es.get(first).pipe.id == resumePipe && es.get(first).lane.lane < resumeLane))) first++;
+        }
+        if (first == es.size()) {
+            es.clear();
             if (settles) {
+                resumePipe = -1;
                 immediate = false;
                 prompt = false;
                 woken = false;
             }
             return true;
         }
-        es.sort((a, b) -> a[0] != b[0] ? Long.compare(a[0], b[0]) : Long.compare(a[1], b[1]));
-        int i = 0;
+        // ACK Time: this endpoint's clock in microseconds, the same for every frame of the snapshot.
+        long ackTime = ackTimeInUse ? Time.sub(now, origin) / Time.MICROSECOND : -1;
+        int i = first;
         while (i < es.size()) {
             int k = es.size() - i;
             int n;
             while (true) {
-                n = VarInt.length(FrameType.PIPE_ACK) + VarInt.length(k);
+                n = FrameEncoder.pipeAckHeaderLength(ackTime, k);
                 for (int j = i; j < i + k; j++) {
-                    long[] e = es.get(j);
-                    n += FrameEncoder.ackEntryLength(e[0], e[1], e[2], e[3]);
+                    Row e = es.get(j);
+                    n += FrameEncoder.ackEntryLength(e.pipe.id, e.lane.lane, e.position, e.delay);
                 }
                 if (w.fits(n) || k == 1) break;
                 k = (k + 1) / 2;
             }
             int from = i, cnt = k;
-            if (!w.controlFrame(n, false, true, bb -> {
-                FrameEncoder.pipeAckHeader(bb, cnt);
+            if (!w.pathFrame(FrameKind.PIPE_ACK, n, false, true, bb -> {
+                if (ackTime >= 0) FrameEncoder.pipeAckHeader(bb, ackTime, cnt);
+                else FrameEncoder.pipeAckHeader(bb, cnt);
                 for (int j = from; j < from + cnt; j++) {
-                    long[] e = es.get(j);
-                    FrameEncoder.ackEntry(bb, e[0], e[1], e[2], e[3]);
+                    Row e = es.get(j);
+                    FrameEncoder.ackEntry(bb, e.pipe.id, e.lane.lane, e.position, e.delay);
                 }
             })) {
-                es.clear();
-                return false;
+                return cutShort(es, first, i, now, settles);
             }
             i += k;
         }
+        for (int j = first; j < i; j++) es.get(j).lane.ack.reported = es.get(j).position;
         es.clear();
         for (Pipe p : pipes) {
             if (p.in() == null) continue;
@@ -225,20 +271,56 @@ final class AckEngine {
             p.in().ack.acked = true;
         }
         if (!settles) return true;
+        resumePipe = -1;
         immediate = false;
         prompt = false;
         woken = false;
-        pending.clear();
-        thresholdPipes = 0;
-        for (Pipe p : pipes) {
-            if (p.in() == null) continue;
-            p.in().ack.pending = 0;
-            for (Pipe.InLane il : p.in().lanes) {
-                il.ack.elicit = 0;
-                il.ack.reported = il.rx.pos();
+        settleLanes();
+        return true;
+    }
+
+    /** The batch had no room for rows[written] on: what was listed counts as reported, and a settling snapshot resumes there. */
+    private boolean cutShort(ArrayList<Row> es, int first, int written, long now, boolean settles) {
+        if (written > first) {
+            for (int j = first; j < written; j++) {
+                Row e = es.get(j);
+                e.pipe.in().ack.ackedAt = now;
+                e.pipe.in().ack.acked = true;
+                if (settles) e.lane.ack.reported = e.position;
+            }
+            if (settles) {
+                Row next = es.get(written);
+                resumePipe = next.pipe.id;
+                resumeLane = next.lane.lane;
+                settleLanes();
             }
         }
-        return true;
+        es.clear();
+        return !settles && written > first;
+    }
+
+    /**
+     * Clears the pending acknowledgement of every lane whose position is reported; a lane that moved on after it was
+     * listed (in an earlier batch of the same snapshot) keeps its own, and so does a pipe with such a lane.
+     */
+    private void settleLanes() {
+        for (Pipe p : pipes) {
+            if (p.in() == null) continue;
+            boolean retired = p.mp() != null && p.mp().health.retired();
+            boolean all = true;
+            for (Pipe.InLane il : p.in().lanes) {
+                if (il.rx.pos() > il.ack.reported && !retired) {
+                    all = false;
+                    continue;
+                }
+                il.ack.elicit = 0;
+                if (retired) il.ack.reported = il.rx.pos();
+                pending.remove(il.ack);
+            }
+            if (!all) continue;
+            if (p.in().ack.pending == threshold) thresholdPipes--;
+            p.in().ack.pending = 0;
+        }
     }
 
     /** Stops normal writes before the ACK history is full, leaving one progress record on lane zero. */
@@ -253,7 +335,7 @@ final class AckEngine {
     boolean canMarkActivity(Pipe.OutLane lane) { return lane.activity.size() < FrameHistory.SLOTS; }
 
     /** Records a produced batch for RTT samples and idle accounting; ahead is queue_p at its hand-over (unsent_ahead over R_p, both then). */
-    void onSent(Pipe p, Pipe.OutLane ol, long startPos, RecordWriter w, long now, long queue) {
+    void onSent(Pipe p, Pipe.OutLane ol, long startPos, WriteHandoff w, long now, long queue) {
         if (w.activity()) ol.activity.add(ol.tx.pos());
         if (ol.lane != 0 && !ol.st.confirmed()) return;
         AckEngine.Send ps = p.out().snd;
@@ -271,10 +353,10 @@ final class AckEngine {
                 ps.deliveryEnds.addBounded(so + w.deliveryEnds.get(i), FrameHistory.SLOTS);
             }
         }
-        if (p.mp() != null && (w.deliveryConstrained() || Pacer.paced(p) || ps.re.bound() > 0
+        if (p.mp() != null && (w.constrained() || Pacer.paced(p) || ps.re.bound() > 0
                 || (p.shape() != null && p.shape().active()))) ps.constrain(so, ps.so);
-        if (w.anyElicit()) {
-            long end = w.framing() == Framing.RECORDS ? ps.so : so + w.elicitEnd();
+        if (w.elicitEnd() != 0) {
+            long end = so + w.elicitEnd();
             if (ps.samples.isEmpty()) {
                 ps.deliveredAt = now;
                 ps.firstSentAt = now;
@@ -282,7 +364,7 @@ final class AckEngine {
             ps.elicitEnd = Math.max(ps.elicitEnd, end);
             boolean bubble = ps.re.bubbleInFlight(ps.cum);
             var sample = new Pipe.Sample(end, now, ps.delivered, ps.deliveredAt, ps.firstSentAt,
-                    ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspPing());
+                    ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspicion());
             // Reserve the oldest unacknowledged samples for stall timing. Emergency
             // control may replace the last estimator sample while data stays held.
             if (ps.samples.size() == FrameHistory.SLOTS) ps.samples.set(FrameHistory.SLOTS - 1, sample);
@@ -351,7 +433,8 @@ final class AckEngine {
         }
         ps.delivered += newly;
         boolean roundEnd = ps.re.advance(cum, ps.so);
-        long sampleRtt = 0, sampleSentAt = 0;
+        long sampleRtt = 0, sampleSentAt = 0, sampleFwd = 0;
+        boolean hasFwd = false;
         double sampleRate = 0;
         Pipe.Sample last = null;
         int i = 0;
@@ -375,8 +458,16 @@ final class AckEngine {
             boolean sampleOk = p.mp() == null || p.mp().sampleOk(last.sent());
             boolean rateOk = sampleOk || (proven && p.mp().health.out() != Attach.OUT_FAILED);
             if (!late && (sampleOk || (last.probe() && ps.paced(i, last, now)))) {
+                boolean first = !r.has();
                 sampleRtt = r.update(rtt, Math.min(ad, peerDelay), peerDelay, now, p.mp() != null && port.quiet());
                 sampleSentAt = last.sent();
+                if (rxHasAckTime) {
+                    // The one-way delay of the sampled byte in the peer's clock less ours: an unknown offset plus
+                    // the forward delay.
+                    sampleFwd = Time.sub(Time.sub(Time.mul(rxAckTime, Time.MICROSECOND), ad), last.sent());
+                    hasFwd = true;
+                }
+                if (first && r.has()) p.firstRtt.settle(null);
                 ps.rttAt = now;
                 ps.rttSampleEnd = last.end();
                 port.rttSampled(p, r.min());
@@ -387,10 +478,19 @@ final class AckEngine {
                     ps.deliveryStart = last.deliveredAt();
                     ps.deliveryEnd = now;
                     ps.deliveryBytes = ps.delivered - last.delivered();
-                    ps.deliveryLoad = last.bubble() && !proven ? PathEvidence.Load.LIMITED
-                            : PathEvidence.Load.UNKNOWN;
                     boolean constrained = ps.constrained(last.delivered(), cum);
+                    ps.deliveryLoad = constrained ? io.zmux.PeerReceiveQuality.Load.LOCALLY_LIMITED
+                            : last.bubble() && !proven ? io.zmux.PeerReceiveQuality.Load.APPLICATION_LIMITED
+                            : io.zmux.PeerReceiveQuality.Load.UNKNOWN;
                     port.deliverySampled(p, ps.deliveryStart, now, constrained);
+                    if (quality != null) {
+                        var loss = port.loss(p.id);
+                        var counts = loss != null && loss.start() == ps.deliveryStart && loss.sampledAt() == now
+                                && loss.sent() >= 0 && loss.sent() <= VarInt.MAX && loss.lost() >= 0 && loss.lost() <= loss.sent()
+                                ? new PeerQuality.Counts(loss.sent(), loss.lost(), loss.connection(), loss.counterGeneration(), loss.source())
+                                : null;
+                        ps.ensurePeerReport().observe(new PeerQuality.Interval(ps.deliveryStart, now, ps.deliveryBytes, ps.deliveryLoad, counts));
+                    }
                 }
                 sampleRate = ps.re.sample((ps.delivered - last.delivered()) * 1e9 / iv, last.bubble(), last.epoch(), proven, now);
             }
@@ -403,7 +503,7 @@ final class AckEngine {
         long oldest = ps.samples.isEmpty() ? ps.delivered : ps.samples.getFirst().delivered();
         while (!ps.constrained.isEmpty() && ps.constrained.getFirst().end() <= oldest) ps.constrained.removeFirst();
         ps.deliveredAt = now;
-        pacer.onAck(p, sampleRtt, sampleSentAt, sampleRate, roundEnd, now);
+        pacer.onAck(p, sampleRtt, sampleSentAt, sampleFwd, hasFwd, sampleRate, roundEnd, now);
         port.advanced(p, ol, true);
     }
 
@@ -485,9 +585,26 @@ final class AckEngine {
         }
 
         private long deliveryStart, deliveryEnd, deliveryBytes;
-        private PathEvidence.Load deliveryLoad = PathEvidence.Load.UNKNOWN;
+        private io.zmux.PeerReceiveQuality.Load deliveryLoad = io.zmux.PeerReceiveQuality.Load.UNKNOWN;
+        private PeerQuality.Send peerReport;
 
-        void backlogged() { deliveryLoad = PathEvidence.Load.BACKLOGGED; }
+        PeerQuality.Send peerReport() { return peerReport; }
+
+        PeerQuality.Send ensurePeerReport() {
+            if (peerReport == null) peerReport = new PeerQuality.Send();
+            return peerReport;
+        }
+
+        /** Test seam: takes a scripted ACK interval as the acknowledgement path takes a measured one. */
+        void recordDelivery(long start, long end, long bytes) {
+            deliveryStart = start;
+            deliveryEnd = end;
+            deliveryBytes = bytes;
+            deliveryLoad = io.zmux.PeerReceiveQuality.Load.UNKNOWN;
+        }
+
+        void backlogged() { deliveryLoad = io.zmux.PeerReceiveQuality.Load.BACKLOGGED; }
+        void creditLimited() { deliveryLoad = io.zmux.PeerReceiveQuality.Load.CREDIT_LIMITED; }
         private long deliveredAt;
         private long firstSentAt;
         private RttEstimator rtt = new RttEstimator();
@@ -539,13 +656,13 @@ final class AckEngine {
             return delivered;
         }
 
-        PathEvidence quality(io.zmux.DirectionHealth health, long now) {
+        PathEvidence quality(io.zmux.DirectionHealth health, long now, CoreConfig config) {
             var since = health.stableSince();
             if (since.isEmpty()) return new PathEvidence(health.evidenceGeneration(),
                     java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             long stableSince = since.getAsLong();
-            var current = timing(rtt.sampledAt(), rtt.smoothed(), 30 * Time.SECOND, stableSince, now);
-            var baseline = timing(rtt.minAt(), rtt.min(), 300 * Time.SECOND, stableSince, now);
+            var current = timing(rtt.sampledAt(), rtt.smoothed(), config.rttEvidenceValidity(), stableSince, now);
+            var baseline = timing(rtt.minAt(), rtt.min(), config.minRttEvidenceValidity(), stableSince, now);
             long expires = Time.add(deliveryEnd, RateEstimator.WINDOW);
             var delivery = deliveryStart >= stableSince && deliveryStart < deliveryEnd && now < expires
                     ? java.util.Optional.of(new PathEvidence.Delivery(deliveryStart, deliveryEnd, deliveryBytes,

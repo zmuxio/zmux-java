@@ -112,14 +112,18 @@ class AdmissionHttpTest {
     }
 
     @Test void earlyDataIsAnsweredTooEarlyBeforeAnyAdmission() throws Exception {
+        verifyEarlyDataResponse(425);
+    }
+
+    static void verifyEarlyDataResponse(int status) throws Exception {
         var seen = new LinkedBlockingQueue<HostHandler.Seen>();
         var sources = new LinkedBlockingQueue<String>();
         try (var f = fixture(seen, sources, false)) {
             String got = RawHttp.send(f.base, "POST /z HTTP/1.1\r\nHost: x\r\nEarly-Data: 1\r\nTransfer-Encoding: chunked\r\n\r\n", "3\r\nabc\r\n0\r\n\r\n".getBytes(UTF_8));
-            assertTrue(got.startsWith("HTTP/1.1 425"), got);
+            assertTrue(got.startsWith("HTTP/1.1 " + status + " "), got);
             // Every field counts, not only the first.
             got = RawHttp.send(f.base, "POST /z HTTP/1.1\r\nHost: x\r\nEarly-Data: 0\r\nEarly-Data:  1 \r\nTransfer-Encoding: chunked\r\n\r\n", "3\r\nabc\r\n0\r\n\r\n".getBytes(UTF_8));
-            assertTrue(got.startsWith("HTTP/1.1 425"), got);
+            assertTrue(got.startsWith("HTTP/1.1 " + status + " "), got);
             assertTrue(sources.isEmpty(), "no admission");
             assertTrue(seen.isEmpty(), "no host");
             // Failed upgrades: setup failures, counted nowhere else.

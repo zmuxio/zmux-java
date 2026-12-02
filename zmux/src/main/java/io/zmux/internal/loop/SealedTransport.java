@@ -50,6 +50,9 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     /** The record that failed to open, which ended the input; null while none has. */
     private Throwable openFailure;
     private boolean inputEnded;
+    private boolean inputPaused;
+    private ReadBuf pendingRecord;
+    private int pendingOffset;
 
     /** A Join's carrier: its keys and exporter are the handshake's. */
     SealedTransport(Transport lower, Result result) {
@@ -86,7 +89,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
                     + CarrierInfo.RECORD_FLOOR + " bytes once sealed");
         int seal = Suite.TAG_LEN + (c.framing() != Framing.RECORDS ? LEN : 0);
         // The carrier's own record limit holds for the sealed record it carries.
-        return new CarrierInfo(Framing.RECORDS, false, c.minRtt(), false, c.queueBound(), null, c.kind(), c.label(),
+        return new CarrierInfo(Framing.RECORDS, false, c.minRtt(), false, c.lowWater(), null, c.kind(), c.label(),
                 c.writeOverhead(), c.variant(), c.maxRecord() > 0 ? Math.min(c.maxRecord() - seal, MAX_RECORD) : MAX_RECORD,
                 c.ownFailure(), c.recordOverhead() + seal, c.framing() == Framing.BYTES || c.coalescesRecords());
     }
@@ -94,13 +97,17 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     @Override WriteWorkspace encoder() { return lower.encoder(); }
     @Override WriteWorkspace history() { return lower.history(); }
     @Override public TransportInfo info() { return info; }
+    @Override public long unsent() { return lower.unsent(); }
     @Override public long inputQueueCapacity() { return lower.inputQueueCapacity(); }
     @Override java.util.List<TlsTransport.RecordWorkspace> tlsWorkspaces() { return lower.tlsWorkspaces(); }
     @Override public long privateWorkspace() { return lower.privateWorkspace() + workspace(directions()); }
     @Override public int recordWorkspace() { return RECORD_WORKSPACE; }
     @Override public io.zmux.carrier.CarrierHalfSource receiveSource() { return lower.receiveSource(); }
     @Override public io.zmux.carrier.CarrierHalfSource sendSource() { return lower.sendSource(); }
-    @Override public int partialInputBytes() { return lower.partialInputBytes(); }
+    @Override public int partialInputBytes() {
+        return lower.partialInputBytes()
+                + (pendingRecord == null ? 0 : pendingRecord.data().limit() - pendingOffset);
+    }
     @Override public Object carrierIdentity() { return lower.carrierIdentity(); }
     @Override public Runnable watchCarrier(Runnable changed) {
         return lower.watchCarrier(changed);
@@ -114,8 +121,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
         upper = in;
         byte[] first = firstBytes;
         firstBytes = null;
-        // Before any later byte of the carrier.
-        if (first != null && !deliverFirst(first)) return;
+        if (first != null && first.length > 0 && !deliverFirst(first)) return;
         lower.start(this);
     }
     @Override public void rebind(Inbound in) { upper = in; lower.rebind(this); }
@@ -127,12 +133,24 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     @Override CarrierSetup.Bound closeRight() { return lower.closeRight().as(this); }
     @Override public void restrict(int required) { lower.restrict(required); }
     @Override public boolean writable() { return upperBatch == null && output.available() && lower.writable(); }
-    @Override public void pauseInput() { lower.pauseInput(); }
-    @Override public void resumeInput() { lower.resumeInput(); }
-    @Override public void redeliver() { lower.redeliver(); }
+    @Override public void pauseInput() {
+        inputPaused = true;
+        lower.pauseInput();
+    }
+    @Override public void resumeInput() {
+        inputPaused = false;
+        if (deliverPending() && !inputPaused) lower.resumeInput();
+    }
+    @Override public void redeliver() {
+        if (deliverPending() && !inputPaused) lower.redeliver();
+    }
     @Override public void shutdownOutput() { lower.shutdownOutput(); }
-    @Override public void shutdownInput() { lower.shutdownInput(); }
+    @Override public void shutdownInput() {
+        discardPending();
+        lower.shutdownInput();
+    }
     @Override void closePhysical(CarrierSetup.Bound.Permit permit, Throwable cause) {
+        discardPending();
         lower.closePhysical(permit, cause);
     }
     @Override protected java.util.function.Consumer<Throwable> closeEscalation() { return lower.closeEscalation(); }
@@ -261,7 +279,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     @Override
     public int bytes(Transport t, ReadBuf buf, ByteBuffer data, int pos, int lim) {
         int at = pos;
-        while (lim - at >= LEN) {
+        while (!inputPaused && lim - at >= LEN) {
             int n = ciphertextLength(data, at);
             if (!checkLength(n)) return GONE;
             if (lim - at - LEN < n) break;
@@ -300,6 +318,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
             }
             return deliver(owned, data, prefix, n);
         } catch (SecureCarrierException e) {
+            if (e.kind() == SecureCarrierException.Kind.AUTH) upper.authenticationFailed(this, length);
             openFailed(e);
             return false;
         } finally {
@@ -340,12 +359,46 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
             upper.message(this, owned, data, 0, end);
             return true;
         }
-        return upper.bytes(this, owned, data, 0, end) != GONE;
+        return deliverBytes(owned, data, 0, end);
+    }
+
+    /** Classification can pause for a write. Retain the authenticated bytes rather than opening the ciphertext twice. */
+    private boolean deliverBytes(ReadBuf owned, ByteBuffer data, int offset, int end) {
+        int consumed = upper.bytes(this, owned, data, offset, end);
+        if (consumed == GONE) return false;
+        if (offset + consumed < end) {
+            owned.ref();
+            pendingRecord = owned;
+            pendingOffset = offset + consumed;
+            pauseInput();
+        }
+        return true;
+    }
+
+    private boolean deliverPending() {
+        ReadBuf owned = pendingRecord;
+        if (inputPaused || owned == null) return true;
+        int offset = pendingOffset;
+        pendingRecord = null;
+        try {
+            ByteBuffer data = owned.data();
+            return deliverBytes(owned, data, offset, data.limit());
+        } finally {
+            owned.unref();
+        }
+    }
+
+    private void discardPending() {
+        ReadBuf owned = pendingRecord;
+        pendingRecord = null;
+        if (owned != null) owned.unref();
     }
 
     @Override public void ended(Transport t, boolean graceful, boolean partial) {
         if (inputEnded) return;
         inputEnded = true;
+        partial |= pendingRecord != null;
+        discardPending();
         upper.ended(this, graceful, partial);
     }
     @Override public void writable(Transport t, boolean on) { upper.writable(this, on && writable()); }

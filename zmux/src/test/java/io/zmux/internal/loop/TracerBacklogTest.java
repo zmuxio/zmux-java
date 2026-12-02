@@ -45,7 +45,7 @@ class TracerBacklogTest {
             try { assertTrue(gate.await(WAIT, TimeUnit.SECONDS)); } catch (InterruptedException e) { throw new AssertionError(e); }
         }
         @Override public void event(SessionId session, SessionEvent event) {
-            if (event instanceof SessionEvent.EpochCommitted committed) calls.add("event " + committed.epoch());
+            if (event instanceof SessionEvent.EpochCommitted(var epoch)) calls.add("event " + epoch);
             else calls.add("unexpected " + event);
             events.countDown();
         }

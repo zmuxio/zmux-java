@@ -9,6 +9,7 @@ import static io.zmux.seal.SecureCarrierException.Kind.MISSING_FIELD;
 import static io.zmux.seal.SecureCarrierException.Kind.TLV_TRUNCATED;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
+import io.zmux.internal.wire.PipeStatus;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.random.OsRandom;
 import java.io.ByteArrayOutputStream;
@@ -126,7 +127,9 @@ final class Schedule {
                 || pipe.direction() > 2
                 || outOfRange(pipe.id())
                 || outOfRange(pipe.fateGroup())
-                || outOfRange(pipe.priority())) {
+                || outOfRange(pipe.priority())
+                || !PipeStatus.valid(pipe.status(), true)
+                || (pipe.status() == PipeStatus.HELD && p.firstBatch() != null && p.firstBatch().length != 0)) {
             throw new SecureCarrierException(INVALID_CONFIG, "pipe fields");
         }
         ByteArrayOutputStream v = new ByteArrayOutputStream();
@@ -134,7 +137,7 @@ final class Schedule {
         v.write(pipe.direction());
         Tlv.putVarint(v, pipe.fateGroup());
         Tlv.putVarint(v, pipe.priority());
-        v.write(pipe.standby() ? 1 : 0);
+        v.write(pipe.status());
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         putPadding(out, p.padding());
         Tlv.putItem(out, T_PIPE, v.toByteArray());
@@ -161,7 +164,7 @@ final class Schedule {
         if (padding != 0) Tlv.putItem(out, T_PADDING, new byte[Math.max(padding, 0)]);
     }
 
-    private static JoinPipe decodePipe(byte[] v) throws SecureCarrierException {
+    private static JoinPipe decodePipe(byte[] v, boolean pipeHold) throws SecureCarrierException {
         int i = 0;
         long id = Tlv.minimalVarint(v, i, v.length);
         i += VarInt.length(id);
@@ -173,9 +176,9 @@ final class Schedule {
         long priority = Tlv.minimalVarint(v, i, v.length);
         i += VarInt.length(priority);
         if (v.length - i != 1) throw new SecureCarrierException(TLV_TRUNCATED);
-        int standby = v[i] & 0xff;
-        if (standby > 1) throw new SecureCarrierException(BAD_FIELD, "standby");
-        return new JoinPipe(id, direction, fate, priority, standby == 1);
+        int status = v[i] & 0xff;
+        if (!PipeStatus.valid(status, pipeHold)) throw new SecureCarrierException(BAD_FIELD, "status");
+        return new JoinPipe(id, direction, fate, priority, status);
     }
 
     /** A Hello's payload and its key share. */
@@ -196,7 +199,7 @@ final class Schedule {
         return new KeyShare(g, java.util.Arrays.copyOfRange(v, at, v.length));
     }
 
-    static ParsedHello parseHello(byte[] plain, long[] usable) throws SecureCarrierException {
+    static ParsedHello parseHello(byte[] plain, long[] usable, boolean pipeHold) throws SecureCarrierException {
         KeyShare[] share = new KeyShare[1];
         JoinPipe[] pipe = new JoinPipe[1];
         byte[][] batch = new byte[1][];
@@ -204,8 +207,13 @@ final class Schedule {
         Tlv.parse(plain, (type, val) -> {
             switch ((int) Math.min(type, Integer.MAX_VALUE)) {
                 case T_PADDING -> padding[0] = val.length;
-                case T_PIPE -> pipe[0] = decodePipe(val);
-                case T_FRAMES -> batch[0] = val;
+                case T_PIPE -> pipe[0] = decodePipe(val, pipeHold);
+                case T_FRAMES -> {
+                    if (val.length != 0 && pipe[0] != null && pipe[0].status() == PipeStatus.HELD) {
+                        throw new SecureCarrierException(BAD_FIELD, "first batch on a held pipe");
+                    }
+                    batch[0] = val;
+                }
                 case T_KEY_SHARE -> share[0] = decodeShare(val, true, usable);
                 default -> {
                     return false;

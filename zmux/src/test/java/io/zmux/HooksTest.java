@@ -155,17 +155,17 @@ class HooksTest {
     @Test void interruptedOutputReportsAllCompletedChunks() throws Exception {
         Budget budget = new Budget();
         AtomicInteger writes = new AtomicInteger();
-        OutputStream partial = new OutputStream() {
+        try (var limited = LimitedStreams.output(new OutputStream() {
             @Override public void write(int b) { }
             @Override public void write(byte[] bytes, int off, int len) throws IOException {
                 if (writes.incrementAndGet() == 2) {
                     InterruptedIOException e = new InterruptedIOException("partial"); e.bytesTransferred = 1; throw e;
                 }
             }
-        };
-        InterruptedIOException error = assertThrows(InterruptedIOException.class,
-                () -> LimitedStreams.output(partial, budget).write(new byte[5]));
-        assertEquals(3, error.bytesTransferred); assertEquals(3, budget.charged.get());
+        }, budget)) {
+            var error = assertThrows(InterruptedIOException.class, () -> limited.write(new byte[5]));
+            assertEquals(3, error.bytesTransferred); assertEquals(3, budget.charged.get());
+        }
         AtomicInteger asks = new AtomicInteger();
         Budget cancelled = new Budget() {
             @Override public CompletionStage<Long> acquire(long min, long max) {
@@ -174,9 +174,9 @@ class HooksTest {
             }
         };
         try {
-            error = assertThrows(InterruptedIOException.class, () -> LimitedStreams.output(new ByteArrayOutputStream(), cancelled).write(new byte[5]));
+            var error = assertThrows(InterruptedIOException.class, () -> LimitedStreams.output(new ByteArrayOutputStream(), cancelled).write(new byte[5]));
             assertEquals(2, error.bytesTransferred); assertEquals(2, cancelled.charged.get());
-        } finally { Thread.interrupted(); }
+        } finally { boolean _ = Thread.interrupted(); }
     }
 
     @Test void datagramLimitersRunOffLoopAndChargeAcceptedPayloads() throws Exception {
@@ -280,7 +280,7 @@ class HooksTest {
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1), closed = new CountDownLatch(1);
             AtomicLong dropped = new AtomicLong(); AtomicBoolean blocked = new AtomicBoolean();
             AtomicReference<ZmuxSession> ref = new AtomicReference<>(); AtomicReference<SessionId> seen = new AtomicReference<>();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).tracer(new Tracer() {
+            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).tracer(new Tracer() {
                         @Override public void established(SessionId session) {
                             seen.set(session);
                             entered.countDown();
@@ -291,7 +291,7 @@ class HooksTest {
                         @Override public void closed(SessionId session, SessionError error) { if (session.equals(seen.get())) closed.countDown(); }
                     }).build();
             // Trace only the client, so both contexts cannot wait on the same gate.
-            var serverConfig = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
+            var serverConfig = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
             try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(serverConfig))) {
                 var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
                 var c = Zmux.connect(listener.localAddress(), cfg); ref.set(c); var s = accepted.get();

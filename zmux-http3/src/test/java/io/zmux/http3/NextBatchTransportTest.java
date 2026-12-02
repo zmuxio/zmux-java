@@ -44,6 +44,39 @@ class NextBatchTransportTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void bindingFailsIfHandshakeFailsOrConnectionCloses(boolean handshakeFails) {
+        var channel = new io.netty.channel.embedded.EmbeddedChannel();
+        try {
+            var connection = (QuicChannel) java.lang.reflect.Proxy.newProxyInstance(QuicChannel.class.getClassLoader(),
+                    new Class<?>[] {QuicChannel.class}, (ignored, method, args) -> switch (method.getName()) {
+                        case "eventLoop" -> channel.eventLoop();
+                        case "pipeline" -> channel.pipeline();
+                        case "isOpen" -> channel.isOpen();
+                        case "closeFuture" -> channel.closeFuture();
+                        case "sslEngine" -> null;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+            URI origin = URI.create("https://localhost");
+            var transport = new Http3ClientTransport(connection, origin, false);
+            var pending = transport.connect(channel.eventLoop(), origin, java.time.Duration.ofSeconds(5), _ -> {});
+            assertFalse(pending.isDone());
+            if (handshakeFails) {
+                var error = new javax.net.ssl.SSLHandshakeException("handshake failure");
+                channel.pipeline().fireUserEventTriggered(new SslHandshakeCompletionEvent(error));
+                assertSame(error, assertThrows(ExecutionException.class, () -> pending.get(5, TimeUnit.SECONDS)).getCause());
+            } else {
+                channel.close();
+                assertInstanceOf(java.nio.channels.ClosedChannelException.class,
+                        assertThrows(ExecutionException.class, () -> pending.get(5, TimeUnit.SECONDS)).getCause());
+            }
+            assertNull(channel.pipeline().get(io.netty.handler.codec.http3.Http3ConnectionHandler.class));
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
     void providerFollowsTheActualRequestAndBorrowedConnection(boolean nativeDatagrams) throws Exception {
         var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         var requests = new LinkedBlockingQueue<Channel>();
@@ -64,8 +97,8 @@ class NextBatchTransportTest {
                     .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
             try {
                 URI origin = server.uri();
-                var first = dial(socket, server.datagram().localAddress(), origin);
-                var second = dial(socket, server.datagram().localAddress(), origin);
+                var first = dial(socket, server.datagram().localAddress(), origin, true);
+                var second = dial(socket, server.datagram().localAddress(), origin, false);
                 assertSame(first.connection.parent(), second.connection.parent());
                 assertNotSame(first.connection, second.connection);
 
@@ -151,17 +184,24 @@ class NextBatchTransportTest {
     }
 
     static Bound dial(Channel socket, java.net.SocketAddress peer, URI origin) throws Exception {
+        return dial(socket, peer, origin, false);
+    }
+
+    private static Bound dial(Channel socket, java.net.SocketAddress peer, URI origin, boolean early) throws Exception {
         var binding = new CompletableFuture<Bound>();
         QuicChannel.newBootstrap(socket).handler(new io.netty.channel.ChannelInitializer<QuicChannel>() {
             @Override protected void initChannel(QuicChannel connection) {
                 QuicServer.observeDatagramCapacity(connection);
+                if (early) {
+                    binding.complete(bind(connection, origin));
+                    assertNull(connection.pipeline().get(io.netty.handler.codec.http3.Http3ConnectionHandler.class));
+                    return;
+                }
                 connection.pipeline().addLast(new ChannelInboundHandlerAdapter() {
                     @Override public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
                         if (event instanceof SslHandshakeCompletionEvent handshake) {
                             if (handshake.isSuccess()) {
-                                var transport = new Http3ClientTransport(connection, origin, true);
-                                var builder = HttpTransport.clientBuilder(transport).group(connection.eventLoop());
-                                binding.complete(new Bound(connection, builder));
+                                binding.complete(bind(connection, origin));
                             } else {
                                 binding.completeExceptionally(handshake.cause());
                             }
@@ -172,6 +212,11 @@ class NextBatchTransportTest {
             }
         }).remoteAddress(peer).connect().get(20, TimeUnit.SECONDS);
         return binding.get(20, TimeUnit.SECONDS);
+    }
+
+    private static Bound bind(QuicChannel connection, URI origin) {
+        var transport = new Http3ClientTransport(connection, origin, true);
+        return new Bound(connection, HttpTransport.clientBuilder(transport).group(connection.eventLoop()));
     }
 
     private static Channel open(HttpCarrierClient client, URI uri) throws Exception {

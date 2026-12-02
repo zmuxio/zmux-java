@@ -47,4 +47,22 @@ class RateEstimatorTest {
         assertEquals(0, e.sample(FAST, true, e.blockEpoch(), false, 2 * S));
         assertEquals(FAST, e.value(), "raised, not reported as a bottleneck sample");
     }
+
+    /**
+     * In the shared delivery-rate window vector, R_p is the largest
+     * bottleneck sample of the last 10 round trips, a round's largest sample leaving 10 s after it was taken; a round
+     * keeps only its largest sample, so at most 11 entries are kept and no other cap shortens the window.
+     */
+    @Test void theWindowKeepsEachRoundsLargestSample() {
+        var e = new RateEstimator();
+        long[][] steps = {{0, 0, 100, 100}, {0, 10, 150, 150}, {1, 100, 80, 150}, {11, 1100, 50, 80},
+                {12, 1200, 60, 60}, {12, 1250, 55, 60}, {12, 11300, 10, 10}, {13, 11400, 20, 20}};
+        for (int i = 0; i < steps.length; i++) {
+            long[] c = steps[i];
+            Poke.set(e, "round", c[0]);
+            proven(e, c[2] * 1e6, c[1] * Time.MILLISECOND);
+            assertEquals(c[3] * 1e6, e.value(), "step " + i);
+            assertTrue((int) Poke.get(e, "sn") <= RateEstimator.ROUNDS + 1, "step " + i + ": entries");
+        }
+    }
 }

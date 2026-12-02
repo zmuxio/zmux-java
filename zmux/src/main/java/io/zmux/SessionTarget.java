@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /** Versioned member quotas and replacement intents for a managed session. */
@@ -15,12 +16,17 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
 
     public static SessionTarget empty() { return new SessionTarget(0, List.of(), List.of()); }
 
-    /** A named pool that reconciles one logical member at a time. */
-    public record Group(String id, List<Quota> quotas, Rotation rotation) {
+    /** A named pool with a cap on logical members per replacement batch. */
+    public record Group(String id, List<Quota> quotas, Rotation rotation, int maxReplaceBatch) {
+        public Group(String id, List<Quota> quotas, Rotation rotation) {
+            this(id, quotas, rotation, 1);
+        }
+
         public Group {
             if (Objects.requireNonNull(id).isEmpty()) throw new IllegalArgumentException("empty target group");
             quotas = List.copyOf(quotas);
             Objects.requireNonNull(rotation);
+            if (maxReplaceBatch < 1) throw new IllegalArgumentException("nonpositive replacement batch size");
         }
     }
 
@@ -47,32 +53,73 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
     /** Overrides a candidate's send and receive settings independently. */
     public record Preferences(PathPreference send, PathPreference receive) {}
 
-    /** A count of complete members covering the given directions from the listed candidates. */
+    /**
+     * A count of complete members covering the given directions from the listed candidates. A quota with
+     * {@linkplain QuotaAffinity affinity} keeps its members on one candidate at a time.
+     */
     public record Quota(String id, int count, Directions directions, List<String> candidates,
-                        Map<String, Preferences> preferences) {
-        public Quota(String id, int count, Directions directions, List<String> candidates) {
-            this(id, count, directions, candidates, Map.of());
-        }
-
+                        Map<String, Preferences> preferences, Optional<QuotaAffinity> affinity) {
         public Quota {
             if (Objects.requireNonNull(id).isEmpty() || count < 0 || Objects.requireNonNull(directions) == Directions.NONE) {
                 throw new IllegalArgumentException("invalid member quota");
             }
             candidates = List.copyOf(candidates);
             preferences = Map.copyOf(preferences);
+            Objects.requireNonNull(affinity);
             if (!preferences.isEmpty() && !new java.util.HashSet<>(candidates).containsAll(preferences.keySet())) throw new IllegalArgumentException("preference for an unlisted candidate");
             if (count > 0 && candidates.isEmpty()) throw new IllegalArgumentException("quota has no candidate");
+        }
+
+        /** Starts a quota with no candidates, a zero count and both directions. */
+        public static Builder builder(String id) { return new Builder(id); }
+
+        /** Assembles a {@link Quota}; affinity is off unless set. */
+        public static final class Builder {
+            private final String id;
+            private int count;
+            private Directions directions = Directions.BOTH;
+            private List<String> candidates = List.of();
+            private Map<String, Preferences> preferences = Map.of();
+            private QuotaAffinity affinity;
+
+            private Builder(String id) { this.id = Objects.requireNonNull(id); }
+
+            public Builder count(int count) { this.count = count; return this; }
+            public Builder directions(Directions directions) { this.directions = Objects.requireNonNull(directions); return this; }
+            public Builder candidates(List<String> candidates) { this.candidates = List.copyOf(candidates); return this; }
+            public Builder candidates(String... candidates) { return candidates(List.of(candidates)); }
+            public Builder preferences(Map<String, Preferences> preferences) { this.preferences = Map.copyOf(preferences); return this; }
+            /**
+             * Enables carrier affinity. Starts then run one at a time on the anchor; a count raised during an
+             * attempt is counted for in-flight suppressions at the next attempt.
+             */
+            public Builder affinity(QuotaAffinity affinity) { this.affinity = Objects.requireNonNull(affinity); return this; }
+
+            public Quota build() { return new Quota(id, count, directions, candidates, preferences, Optional.ofNullable(affinity)); }
         }
     }
 
     /** A stable intent to replace the specified members, optionally after advancing the Join epoch. */
-    public record Replacement(String id, Set<MemberId> members, long minEpoch, List<QualityInput> evidence) {
-        public Replacement(String id, Set<MemberId> members, long minEpoch) { this(id, members, minEpoch, List.of()); }
+    public record Replacement(String id, Set<MemberId> members, long minEpoch, List<QualityInput> evidence,
+                              List<CandidateAvoidance> avoid) {
+        public Replacement(String id, Set<MemberId> members, long minEpoch, List<QualityInput> evidence) {
+            this(id, members, minEpoch, evidence, List.of());
+        }
+
         public Replacement {
             if (Objects.requireNonNull(id).isEmpty() || minEpoch < 0) throw new IllegalArgumentException("invalid replacement intent");
             members = Set.copyOf(members);
             evidence = List.copyOf(evidence);
+            avoid = List.copyOf(avoid);
             for (var input : evidence) if (!members.contains(input.member())) throw new IllegalArgumentException("unrelated quality input");
+        }
+    }
+
+    /** A registered candidate to skip for this replacement, with an optional expiry in controller clock time. */
+    public record CandidateAvoidance(String candidate, java.util.OptionalLong until) {
+        public CandidateAvoidance {
+            if (Objects.requireNonNull(candidate).isEmpty()) throw new IllegalArgumentException("empty candidate");
+            Objects.requireNonNull(until);
         }
     }
 
@@ -81,7 +128,7 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
                                long generation, Field field, long sampleIdentity, long sampledAt, long validUntil,
                                CarrierId connection, long counterGeneration) {
         /** The directional observation used to make a replacement decision. */
-        public enum Field { HEALTH, CURRENT_RTT, BASELINE_RTT, DELIVERY, LOSS }
+        public enum Field { HEALTH, CURRENT_RTT, BASELINE_RTT, DELIVERY, LOSS, LOAD, QUEUE_DELAY }
 
         /** Whether this input still refers to the same directional health episode. */
         public boolean matches(PipeHealth pipeHealth) {
@@ -95,7 +142,4 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
 
     }
 
-    boolean evidenceValid(Set<MemberId> draining, java.util.function.Predicate<QualityInput> valid) {
-        return replace.stream().flatMap(r -> r.evidence().stream()).filter(input -> draining.contains(input.member())).allMatch(valid);
-    }
 }

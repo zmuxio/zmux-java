@@ -89,7 +89,7 @@ final class CarrierInteropPeer {
 
     /** Multipath whose join secret is the exporter; a join may be Bound. */
     private static ZmuxConfig tlsConfig(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).sessionPolicy(new SessionPolicy(new CapacityLimits(4)))
+        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
                 .pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true).build();
     }
 

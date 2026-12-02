@@ -21,7 +21,7 @@ public final class RecordPlan {
     /** A cleared plan. */
     public RecordPlan() {}
 
-    /** Requests a maximum encoded length. The session reports an unsupported capability for record splitting. */
+    /** Requests a maximum encoded length, subject to protocol layout and the overhead allowance. */
     public RecordPlan maxLength(int bytes) { maxLength = bytes; return this; }
     /** The length padded up to; 0: none. */
     public RecordPlan padTo(int bytes) { unit.padTo(bytes); return this; }
@@ -29,7 +29,7 @@ public final class RecordPlan {
     public RecordPlan padMultiple(int bytes) { unit.padMultiple(bytes); return this; }
     /** Bytes added after padTo and padMultiple; 0: none. */
     public RecordPlan pad(int bytes) { unit.pad(bytes); return this; }
-    /** Requests a carrier write boundary. The session reports an unsupported capability for this request. */
+    /** Requests a carrier write boundary, subject to the overhead allowance. */
     public RecordPlan flush(boolean on) { flush = on; return this; }
     /** Stream data of the pipe waits this long, nanoseconds; 0: none. */
     public RecordPlan delayNanos(long nanos) { unit.delayNanos(nanos); return this; }

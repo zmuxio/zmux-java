@@ -278,7 +278,7 @@
   </Match>
   <!-- Inline one-off collaborators keep their implementation next to the test that uses it. -->
   <Match>
-    <Class role="CLASS_ANONYMOUS" name="~io\.zmux\.(CarrierCacheSnapshotTest\$1|ControllerLifecycleTest\$[123]|ControllerSettlementTest\$3|SessionControllerTest\$2)"/>
+    <Class role="CLASS_ANONYMOUS" name="~io\.zmux\.(CarrierCacheSnapshotTest\$1|ControllerLifecycleTest\$[123]|ControllerSettlementTest\$3|SessionControllerTest\$1)"/>
     <Bug pattern="SIC_INNER_SHOULD_BE_STATIC_ANON"/>
   </Match>
 

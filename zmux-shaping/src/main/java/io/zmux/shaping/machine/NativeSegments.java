@@ -5,7 +5,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 
-/** Versioned table over the unpadded, encoded native message length. */
+/** Table over the unpadded, encoded native message length. */
 public final class NativeSegments implements ShaperFactory {
     private static final int MAX_UNIT = 65535 + Long.BYTES;
 
@@ -15,8 +15,7 @@ public final class NativeSegments implements ShaperFactory {
     private final List<Range> ranges;
     private final ProfileLimits limits;
 
-    public NativeSegments(int version, ProfileLimits limits, List<Range> ranges) {
-        if (version != 1) throw new DefinitionException(DefinitionException.Category.SCHEMA_VERSION, "segment version");
+    public NativeSegments(ProfileLimits limits, List<Range> ranges) {
         this.limits = java.util.Objects.requireNonNull(limits);
         this.ranges = List.copyOf(ranges);
         int previous = 0;
@@ -47,7 +46,7 @@ public final class NativeSegments implements ShaperFactory {
     @Override public Shaper create(ShapedPipe pipe) {
         return new Shaper() {
             @Override public Set<Capability> capabilities() { return Set.of(Capability.DATAGRAM_PLAN); }
-            @Override public void plan(RecordView view, RecordPlan plan) {}
+
             @Override public void onEvent(Event event, Effects effects) {}
             @Override public void planDatagram(DatagramView view, UnitPlan plan, Effects effects) {
                 Range range = lookup(view.length());

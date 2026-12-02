@@ -51,6 +51,27 @@ final class QualityEvidence {
         fields.put(field, new FieldSamples(value, next, live));
     }
 
+    /** Receive references remain valid independently of later observations in the same attachment. */
+    PathEvidence.Sample observeReceive(PathEvidence.Field field, Object value, long at, long expires,
+                                       long subGeneration, long now) {
+        var previous = fields.get(field);
+        var live = previous == null ? new LinkedHashSet<PathEvidence.Sample>() : previous.live();
+        live.removeIf(sample -> sample.validUntil() <= now);
+        if (previous != null && previous.value().equals(value) && previous.current().sampledAt() == at
+                && previous.current().validUntil() == expires && previous.current().counterGeneration() == subGeneration
+                && live.contains(previous.current())) return previous.current();
+        var next = new PathEvidence.Sample(field, Math.incrementExact(identity), at, expires, null, subGeneration);
+        identity = next.identity();
+        live.add(next);
+        fields.put(field, new FieldSamples(value, next, live));
+        return next;
+    }
+
+    void invalidate(PathEvidence.Field field, long subGeneration) {
+        var state = fields.get(field);
+        if (state != null) state.live().removeIf(sample -> sample.counterGeneration() == subGeneration);
+    }
+
     List<PathEvidence.Sample> latest() {
         return fields.values().stream().map(FieldSamples::current).toList();
     }

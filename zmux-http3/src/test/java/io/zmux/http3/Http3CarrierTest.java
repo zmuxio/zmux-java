@@ -167,7 +167,7 @@ class Http3CarrierTest {
 
     @Test void exporterAuthenticatesABoundJoinOverTheSharedConnection() throws Exception {
         try (var fixture = new QuicFixture(b -> b.pipeAuth(PipeAuth.exporter().withEndToEnd())
-                .allowRecordMode((carrier, mode, peer) -> true).sessionPolicy(new SessionPolicy(new CapacityLimits(4))), b -> b, HttpEndpoint.Builder::streaming, null)) {
+                .allowRecordMode((carrier, mode, peer) -> true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))), b -> b, HttpEndpoint.Builder::streaming, null)) {
             var io = fixture.stream();
             assertTrue(io.isCarrierSecure());
             assertNotNull(io.capabilities().exporter());
@@ -243,7 +243,7 @@ class Http3CarrierTest {
     }
 
     @Test void splitJoinAttachesBothDirectionsAsOneMember() throws Exception {
-        try (var fixture = new QuicFixture(b -> b.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()),
+        try (var fixture = new QuicFixture(b -> b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()),
                 b -> b, HttpEndpoint.Builder::streaming, null);
              var client = Zmux.open(fixture.stream(), Role.CLIENT, fixture.config);
              var accepted = fixture.listener.accept(WAIT)) {

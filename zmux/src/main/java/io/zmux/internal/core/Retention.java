@@ -142,9 +142,8 @@ final class Retention {
     }
 
     /** Moves the logged frames of a batch into the lane's log. */
-    void retainBatch(RecordWriter w, Pipe.OutLane ol, long start) {
+    void retainBatch(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol, long start) {
         if (w.descRecs.isEmpty()) return;
-        Batch b = w.b();
         long[] ends = new long[b.messageCount()];
         long pos = start;
         for (int i = 0; i < b.messageCount(); i++) {
@@ -152,13 +151,12 @@ final class Retention {
             ends[i] = pos;
         }
         long now = port.now();
-        Pipe p = w.pipe();
         Confirmation confirmation = null;
         for (int i = 0; i < w.descRecs.size(); i++) {
             int rec = w.descRecs.get(i);
             long end = rec < ends.length ? ends[rec] : pos;
             FrameDesc d = w.descs.get(i);
-            boolean originalRange = copyBudget.enabled() && d.originalStream() && d.n() != 0;
+            boolean originalRange = d.originalStream() && d.n() != 0;
             if (originalRange && confirmation == null) {
                 long halfRtt = metrics.srtt(p) / 2;
                 long feedback = Time.add(halfRtt, Time.add(Math.min(metrics.deviation(p), halfRtt), ack.peerDelay()));
@@ -512,7 +510,7 @@ final class Retention {
             boolean fin = c.fin && !sp.reset() && (sp.mps() == null || !sp.mps().ret.finAcked) && end == sp.q().end();
             if (start > end) start = end;
             long n = end - start;
-            int room = w.dataFit(w.room() - FrameEncoder.streamHeaderLength(st.tab.id(), start, (int) n, true));
+            int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.tab.id(), start, (int) n, true));
             if (room <= 0) return;
             if (n > room) {
                 n = room;
@@ -614,10 +612,9 @@ final class Retention {
             Prefix range = head.limitedBy(room);
             Retained e = range.entry;
             Pipe dest = prefixDestination(gate, range, now);
-            if (dest == null || range.bytes() > room || overlapsCopy(range) || copyBudget.remaining(now) < range.bytes()) {
+            if (dest == null || range.bytes() > room || overlapsCopy(range)) {
                 e.targetRepair(null);
                 if (e.repairDue() > now) next = Math.min(next, e.repairDue());
-                if (dest != null && now >= e.repairDue()) next = Math.min(next, copyBudget.nextRefill(now));
                 continue;
             }
             if (now < e.repairDue()) {
@@ -645,10 +642,10 @@ final class Retention {
             Retained e = range.entry;
             if (e.repairTarget() != dest || e.repairDue() > now || prefixDestination(gate, range, now) != dest) continue;
             long n = range.bytes();
-            if (n > copyRoom || overlapsCopy(range) || copyBudget.remaining(now) < n) continue;
+            if (n > copyRoom || overlapsCopy(range)) continue;
             Stream st = range.stream;
             var sp = st.snd;
-            int room = w.dataFit(w.room() - FrameEncoder.streamHeaderLength(st.tab.id(), range.start, (int) n, true));
+            int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.tab.id(), range.start, (int) n, true));
             if (room <= 0 || (range.start < sp.preLen() && range.start + Math.min(room, n) < sp.preLen())) return;
             long limit = Math.min(n, room);
             n = 0;
@@ -666,7 +663,6 @@ final class Retention {
             e.repairedThrough(range.end);
             copyRoom -= n;
             sp.mp().ret.history.copied(range.start, range.start + n);
-            copyBudget.copy(now, n);
             stats.opportunistic(n);
             dest.mp().ret.oppBytes += n;
             port.prefixResent(dest, n);

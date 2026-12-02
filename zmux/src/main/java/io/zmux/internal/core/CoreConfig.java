@@ -51,7 +51,10 @@ public record CoreConfig(
         Policy policy,
         int spreadChunk,
         long probation,
-        long settleFor,
+        long rttEvidenceValidity,
+        long minRttEvidenceValidity,
+        long queueDelayWindow,
+        long peerQualityMaxAge,
         long overflowDelay,
         boolean redundancy,
         byte[] psk,
@@ -249,7 +252,10 @@ public record CoreConfig(
         b.suspectFloor = live.suspectFloor();
         b.deadTimeout = live.deadTimeout();
         b.probation = probation;
-        b.settleFor = settleFor;
+        b.rttEvidenceValidity = rttEvidenceValidity;
+        b.minRttEvidenceValidity = minRttEvidenceValidity;
+        b.queueDelayWindow = queueDelayWindow;
+        b.peerQualityMaxAge = peerQualityMaxAge;
         b.overflowDelay = overflowDelay;
         b.standbyProbe = live.standbyProbe();
         b.probeInterval = live.probeInterval();
@@ -272,7 +278,7 @@ public record CoreConfig(
                 | TransportParams.BIDI_REMOTE | TransportParams.UNI | TransportParams.STREAMS_BIDI
                 | TransportParams.STREAMS_UNI | TransportParams.RESET_AT | TransportParams.RECORD_SIZE
                 | TransportParams.GOAWAY | TransportParams.PREAMBLE | TransportParams.PRIORITY
-                | TransportParams.PIPE_ACK | TransportParams.LANES | TransportParams.FAMILY;
+                | TransportParams.PIPE_ACK | TransportParams.ACK_TIME | TransportParams.LANES | TransportParams.FAMILY;
         p.maxIdleTimeoutMillis = DEFAULT_IDLE_TIMEOUT_MILLIS;
         p.initialMaxData = DEFAULT_CONNECTION_WINDOW;
         p.maxStreamDataBidiLocal = DEFAULT_STREAM_WINDOW;
@@ -330,7 +336,10 @@ public record CoreConfig(
         private long suspectFloor = io.zmux.Liveness.DEFAULT_SUSPECT_FLOOR.toNanos();
         private long deadTimeout;
         private long probation = -1;
-        private long settleFor = 5 * Time.SECOND;
+        private long rttEvidenceValidity = 30 * Time.SECOND;
+        private long minRttEvidenceValidity = 300 * Time.SECOND;
+        private long queueDelayWindow = 30 * Time.SECOND;
+        private long peerQualityMaxAge = 60 * Time.SECOND;
         private long overflowDelay = DEFAULT_OVERFLOW_DELAY;
         private long standbyProbe = DEFAULT_STANDBY_PROBE;
         private long probeInterval = DEFAULT_PROBE_INTERVAL;
@@ -352,7 +361,7 @@ public record CoreConfig(
         private Builder() { }
 
         public CoreConfig build() {
-            return new CoreConfig(role, transportRole, local, random, localIdleTimeout, handshakeTimeout, joinTimeout, stagedUni, uniTarget, streamWindowCap, connWindowCap, latencyBudget, memoryBudget, budget, noAutotune, windowPredicate, sendBuffer, sendBufferMax, datagrams, datagramSendQueue, datagramReceiveQueue, datagramStreamQueue, datagramReceiveBytes, datagramStreamBytes, datagramQueueDelay, datagramReceiveLimited, datagramWindow, datagramHoldPackets, datagramHoldNanos, datagramDefaults, copyPolicy, sessionPolicy, resume, policy, spreadChunk, probation, settleFor, overflowDelay, redundancy, psk, exporter, deferredPsk, declaredEndToEnd, secureFirstPipe, firstPipeMode, joinEarlyHello, new Live(keepAlive, suspectFloor, deadTimeout, standbyProbe, probeInterval, probeJitter), shapingLimits, shapingBudget, shaper, epochs, test);
+            return new CoreConfig(role, transportRole, local, random, localIdleTimeout, handshakeTimeout, joinTimeout, stagedUni, uniTarget, streamWindowCap, connWindowCap, latencyBudget, memoryBudget, budget, noAutotune, windowPredicate, sendBuffer, sendBufferMax, datagrams, datagramSendQueue, datagramReceiveQueue, datagramStreamQueue, datagramReceiveBytes, datagramStreamBytes, datagramQueueDelay, datagramReceiveLimited, datagramWindow, datagramHoldPackets, datagramHoldNanos, datagramDefaults, copyPolicy, sessionPolicy, resume, policy, spreadChunk, probation, rttEvidenceValidity, minRttEvidenceValidity, queueDelayWindow, peerQualityMaxAge, overflowDelay, redundancy, psk, exporter, deferredPsk, declaredEndToEnd, secureFirstPipe, firstPipeMode, joinEarlyHello, new Live(keepAlive, suspectFloor, deadTimeout, standbyProbe, probeInterval, probeJitter), shapingLimits, shapingBudget, shaper, epochs, test);
         }
 
         public Builder localIdleTimeout(long v) { localIdleTimeout = v; return this; }
@@ -467,8 +476,18 @@ public record CoreConfig(
         /** 0 = default. */
         public Builder deadTimeout(long v) { deadTimeout = v; return this; }
 
+        public Builder peerQuality(boolean enabled) {
+            if (enabled) local.present |= TransportParams.PEER_QUALITY;
+            else local.present &= ~TransportParams.PEER_QUALITY;
+            return this;
+        }
+
+        public Builder queueDelayWindow(long nanos) { if (nanos != 0) queueDelayWindow = nanos; return this; }
+        public Builder peerQualityMaxAge(long nanos) { if (nanos != 0) peerQualityMaxAge = nanos; return this; }
+
+        public Builder rttEvidenceValidity(long nanos) { rttEvidenceValidity = nanos; return this; }
+        public Builder minRttEvidenceValidity(long nanos) { minRttEvidenceValidity = nanos; return this; }
         /** Negative = default. */
-        public Builder settleFor(long nanos) { settleFor = nanos; return this; }
         public Builder probation(long v) { probation = v; return this; }
 
         public Builder overflowDelay(long v) { overflowDelay = v; return this; }

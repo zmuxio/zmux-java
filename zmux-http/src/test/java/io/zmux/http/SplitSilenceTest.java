@@ -38,8 +38,8 @@ class SplitSilenceTest {
     }
 
     @Test void aSilencedDownlinkFailsTheUnacknowledgedUplinkAndTheControllerRejoins() throws Exception {
-        java.util.function.UnaryOperator<io.zmux.ZmuxConfig.Builder> mp = b -> b.sessionPolicy(new SessionPolicy(new CapacityLimits(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation()
-                .stabilityHold(Duration.ZERO).resumeTimeout(Duration.ofSeconds(30)).liveness(Liveness.builder().probeInterval(Duration.ofSeconds(1)).build());
+        java.util.function.UnaryOperator<io.zmux.ZmuxConfig.Builder> mp = b -> b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)).withStabilityHold(Duration.ZERO)).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation()
+                .resumeTimeout(Duration.ofSeconds(30)).liveness(Liveness.builder().probeInterval(Duration.ofSeconds(1)).build());
         try (var f = new Fixture(mp, b -> b, b -> b.streaming(), false, null);
              var px = new TestProxy(f.base, TestProxy.Profile.PASS); var c = f.client(b -> b)) {
             var s = Zmux.open(c.pipe(px.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config);

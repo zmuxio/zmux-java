@@ -113,6 +113,36 @@ class SpliceHooksTest {
         }
     }
 
+    @Test void longHookChainsForwardLargeGroups() throws Exception {
+        int members = 24;
+        List<SpliceHook> chain = new ArrayList<>();
+        chain.add(unit -> {
+            var outputs = new ArrayList<SpliceUnit.Output>();
+            for (int i = 0; i < members; i++) outputs.add(unit.item(0).slice(0, 1));
+            return new SpliceHook.Replace(outputs);
+        });
+        SpliceHook pass = unit -> {
+            assertEquals(members, unit.size());
+            return new SpliceHook.Pass();
+        };
+        chain.addAll(java.util.Collections.nCopies(20, pass));
+
+        try (var loops = EventLoops.create(2); var relay = new SpliceTest.Relay(SpliceTest.config(loops))) {
+            var options = SpliceOptions.builder().hooksAToB(new SpliceHooks(chain, List.of(), List.of())).build();
+            var splice = Zmux.splice(relay.a, relay.b, options);
+            try (var peer = relay.destination()) {
+                byte[] expected = new byte[members];
+                java.util.Arrays.fill(expected, (byte) 7);
+                assertArrayEquals(expected, peer.inputStream().readNBytes(members));
+                relay.endpoint.finish();
+                peer.finish();
+                var result = await(splice).aToB();
+                assertEquals(chain.size(), result.hookCalls());
+                assertEquals(members, result.bytes());
+            }
+        }
+    }
+
     @Test void hookedCapsulesKeepNonMinimalHeadersAndRejectAnInvalidContextBeforeWritingIt() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(SpliceTest.config(loops))) {
             var seen = new CompletableFuture<SpliceUnit.Metadata>();
@@ -142,7 +172,7 @@ class SpliceHooksTest {
         var hooks = new SpliceHooks(List.of(), List.of(), List.of(unit -> unit.item(0).get(0) == 1
                 ? new SpliceHook.Pass(SpliceWait.after(Duration.ofSeconds(5), RESIDENCE))
                 : new SpliceHook.Pass()));
-        var limits = new SpliceLimits(4, 4, 16, 65536, 4 << 20, 4, 65536, RESIDENCE, 1, 4);
+        var limits = new SpliceLimits(16, 65536, 4 << 20, 4, 65536, RESIDENCE, 1, 4);
         try (EventLoops loops = EventLoops.create(2);
              var relay = new SpliceTest.Relay(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build())) {
             var options = SpliceOptions.builder().limits(limits).hooksAToB(hooks).clock(clock).build();
@@ -246,24 +276,49 @@ class SpliceHooksTest {
 
     static final class ManualClock implements SpliceClock {
         private record Wake(long at, Runnable runnable) {}
+        /** The calling thread's last reading: a domain reads and then schedules on one thread, without a gap. */
+        private static final ThreadLocal<long[]> READ = ThreadLocal.withInitial(() -> new long[1]);
         private final ArrayList<Wake> wakes = new ArrayList<>();
         private final java.util.Map<Long, CompletableFuture<Void>> registrations = new java.util.HashMap<>();
         private long now;
+        private Runnable afterRead;
 
         synchronized CompletableFuture<Void> whenScheduled(long at) {
             if (wakes.stream().anyMatch(wake -> wake.at == at)) return CompletableFuture.completedFuture(null);
             return registrations.computeIfAbsent(at, ignored -> new CompletableFuture<>());
         }
 
-        ClockDomain domain() {
+        /**
+         * The domain converts a deadline to a delay from its own reading of the clock; the delay
+         * is applied to that same reading, never to a later one. Otherwise an advance between the
+         * two reads (another thread advancing the clock while a loop re-arms) would land the
+         * wake past the deadline by the size of the advance.
+         */
+        ClockDomain domain() { return domain(ignored -> {}); }
+
+        /** {@link #domain()}, telling scheduled each absolute wake time it arms. */
+        ClockDomain domain(java.util.function.LongConsumer scheduled) {
             return new ClockDomain(new ClockDomain.Source() {
-                @Override public long nanoTime() { return now(); }
+                @Override public long nanoTime() {
+                    long t = now();
+                    READ.get()[0] = t;
+                    Runnable hook;
+                    synchronized (ManualClock.this) { hook = afterRead; afterRead = null; }
+                    if (hook != null) hook.run();
+                    return t;
+                }
                 @Override public java.time.Instant wallTime() { return java.time.Instant.EPOCH.plusNanos(now()); }
                 @Override public Runnable schedule(long delay, Runnable task) {
-                    return ManualClock.this.schedule(now() + delay, task);
+                    long at = READ.get()[0] + delay;
+                    var cancel = ManualClock.this.schedule(at, task);
+                    scheduled.accept(at);
+                    return cancel;
                 }
             });
         }
+
+        /** Runs hook once, right after the next clock reading through a domain (a reproduction aid). */
+        synchronized void afterNextRead(Runnable hook) { afterRead = hook; }
 
         @Override public synchronized long now() { return now; }
 

@@ -4,6 +4,10 @@ package io.zmux.internal.core;
 public final class SessionStats {
     private long bytesSent;
     private long bytesReceived;
+    private long heldArrivals;
+    private long qualityEntriesAboveDeliveryBound;
+
+    void qualityDeliveryExceeded() { version++; qualityEntriesAboveDeliveryBound++; }
     private long recordsSent;
     private long recordsReceived;
     private long streamsOpenedLocal;
@@ -24,6 +28,9 @@ public final class SessionStats {
     /** Of datagramsSent and datagramsReceived: those on carrier datagram channels. */
     private long datagramsSentChannel;
     private long datagramsReceivedChannel;
+    /** Packet-stream capsules committed to their streams, their payload bytes, and those dropped before, by cause. */
+    private long capsulesSent, capsuleBytesSent;
+    private long capsulesDroppedOverflow, capsulesDroppedDeadline, capsulesDroppedClosed;
     private long appBytesWritten;
     private long appBytesRead;
     private long bytesRedundant;
@@ -58,6 +65,11 @@ public final class SessionStats {
     /** One record arrived. */
     void received(long bytes) { version++; bytesReceived += bytes; recordsReceived++; }
 
+    /** One valid frame arrived while its attachment was held. */
+    void arrived(Pipe pipe, int frames) {
+        if (pipe.held()) { version++; heldArrivals += frames; }
+    }
+
     void streamOpened(boolean local) { version++; if (local) streamsOpenedLocal++; else streamsOpenedRemote++; }
 
     void datagramSent() { version++; datagramsSent++; }
@@ -65,6 +77,17 @@ public final class SessionStats {
     void datagramReceived() { version++; datagramsReceived++; }
 
     void datagramDroppedSend() { version++; datagramsDroppedSend++; }
+
+    void capsuleSent(long payload) { version++; capsulesSent++; capsuleBytesSent += payload; }
+
+    void capsuleDropped(CoreException.DatagramDrop reason) {
+        version++;
+        switch (reason) {
+            case DEADLINE -> capsulesDroppedDeadline++;
+            case FLOW_CLOSED -> capsulesDroppedClosed++;
+            default -> capsulesDroppedOverflow++;
+        }
+    }
 
     void datagramDroppedRecv() { version++; datagramsDroppedRecv++; }
 
@@ -206,7 +229,8 @@ public final class SessionStats {
                            long bytesRedundant, long bytesDuplicateReceived, long pipesAdded, long pipeFailures,
                            long joinAuthFailures, long joinReplays, long joinPending, long joinRefusals, long suspensions,
                            long suspendedTotal, long suspendedSince, long schedulerAnswers, long schedulerFallbacks, long joinFailures, long joinBatchDropped,
-                           Gauges gauges) {}
+                           long capsulesSent, long capsuleBytesSent, long capsulesDroppedOverflow, long capsulesDroppedDeadline,
+                           long capsulesDroppedClosed, long heldArrivals, long qualityEntriesAboveDeliveryBound, Gauges gauges) {}
 
     public Snapshot snapshot(long budgetTokens, Gauges g) {
         return new Snapshot(bytesSent, bytesReceived, recordsSent, recordsReceived, appBytesWritten, appBytesRead,
@@ -214,6 +238,8 @@ public final class SessionStats {
                 datagramsSent, datagramsReceived, datagramsSentChannel, datagramsReceivedChannel, datagramsDroppedSend,
                 datagramsDroppedRecv, datagramsDroppedLimit, datagramDuplicatesDropped, datagramStaleDropped, datagramDeadlineDropped, datagramCopiesSent, datagramCopyBytes, budgetTokens, bytesReinjected, bytesOpportunistic, penalties,
                 reinjections, bytesRedundant, bytesDuplicateReceived, pipesAdded, pipeFailures, joinAuthFailures, joinReplays,
-                joinPending, joinRefusals, suspensions, suspendedTotal, suspendedSince, schedulerAnswers, schedulerFallbacks, joinFailures, joinBatchDropped, g);
+                joinPending, joinRefusals, suspensions, suspendedTotal, suspendedSince, schedulerAnswers, schedulerFallbacks, joinFailures, joinBatchDropped,
+                capsulesSent, capsuleBytesSent, capsulesDroppedOverflow, capsulesDroppedDeadline, capsulesDroppedClosed, heldArrivals,
+                qualityEntriesAboveDeliveryBound, g);
     }
 }

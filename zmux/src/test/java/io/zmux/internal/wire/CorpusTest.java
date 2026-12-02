@@ -3,6 +3,7 @@ package io.zmux.internal.wire;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -20,7 +21,7 @@ public class CorpusTest {
         @SuppressWarnings("unchecked") // parsed JSON: the vector file's schema fixes the type
         List<String> names = (List<String>) e.getOrDefault("gates", List.of());
         long dg = 0;
-        boolean rsa = false, ga = false, pr = false, mp = false, pa = false, lanes = false;
+        boolean rsa = false, ga = false, pr = false, mp = false, pa = false, lanes = false, hold = false, at = false;
         for (String n : names) {
             switch (n) {
                 case "max_datagram_frame_size" -> dg = VarInt.MAX;
@@ -29,20 +30,24 @@ public class CorpusTest {
                 case "zmux_priority" -> pr = true;
                 case "zmux_multipath" -> mp = true;
                 case "zmux_pipe_ack" -> pa = true;
+                case "zmux_pipe_hold" -> hold = true;
                 case "zmux_max_lanes" -> lanes = true;
-                case "zmux_datagram_family", "zmux_carrier_datagrams", "zmux_carrier_datagram_padding" -> {}
+                case "zmux_ack_time" -> at = true;
+                case "zmux_peer_quality", "zmux_datagram_family", "zmux_carrier_datagrams", "zmux_carrier_datagram_padding" -> {}
                 default -> fail("unknown gate " + n);
             }
         }
         @SuppressWarnings("unchecked") // parsed JSON: the vector file's schema fixes the type
         Map<String, Object> limits = (Map<String, Object>) e.get("limits");
         if (limits != null && limits.get("max_datagram_frame_size") instanceof Long v) dg = v;
-        return new Gates(dg, rsa, ga, pr, mp, pa, lanes && (mp || pa), names.contains("zmux_datagram_family") && dg > 0);
+        return new Gates(dg, rsa, ga, pr, mp, pa, lanes && (mp || pa), names.contains("zmux_datagram_family") && dg > 0, mp && hold,
+                at && (mp || pa), names.contains("zmux_peer_quality") && (mp || pa));
     }
 
     /** Decodes the frames of a record that is not the first of a bootstrap pipe. */
     static void processFrames(ByteBuffer b, int pos, int end, Gates g, List<FrameKind> kinds) throws WireException {
         FrameDecoder d = new FrameDecoder();
+        d.ackTime(g.ackTime());
         Frame f = new Frame();
         while (pos < end) {
             int n = d.decode(b, pos, end, f);
@@ -61,7 +66,9 @@ public class CorpusTest {
             case "frame" -> {
                 ByteBuffer b = ByteBuffer.wrap(SpecFixtures.hex(e.get("hex")));
                 Frame f = new Frame();
-                int n = new FrameDecoder().decode(b, 0, b.limit(), f);
+                FrameDecoder d = new FrameDecoder();
+                d.ackTime(g.ackTime());
+                int n = d.decode(b, 0, b.limit(), f);
                 if (n != b.limit()) throw WireException.frame("trailing bytes");
                 if (f.kind == FrameKind.TRANSPORT_PARAMETERS) TransportParams.decode(b, f.dataPos, f.dataLen);
                 g.check(f);
@@ -109,7 +116,7 @@ public class CorpusTest {
         ByteBuffer b = ByteBuffer.wrap(data);
         int start = 0;
         if (e.get("pipe_stream_id") instanceof Long id) {
-            assertEquals(id.longValue(), ChannelDatagram.pipeStreamId(b, 0, b.limit()));
+            assertEquals(id, ChannelDatagram.pipeStreamId(b, 0, b.limit()));
             start = VarInt.lengthOf(b.get(0));
         }
         var names = (List<?>) e.get("gates");
@@ -147,6 +154,16 @@ public class CorpusTest {
         var vectors = SpecFixtures.ndjson("wire/invalid.ndjson");
         assertTrue(vectors.size() > 80);
         for (var vector : vectors) verify(vector);
+    }
+
+    @Test
+    void quality() throws Exception {
+        for (String file : List.of("valid.ndjson", "invalid.ndjson")) {
+            var vectors = SpecFixtures.ndjson("wire/" + file).stream()
+                    .filter(vector -> ((String) vector.get("id")).startsWith("pq-")).toList();
+            assertFalse(vectors.isEmpty(), file);
+            for (var vector : vectors) verify(vector);
+        }
     }
 
     public static void verify(Map<String, Object> e) {

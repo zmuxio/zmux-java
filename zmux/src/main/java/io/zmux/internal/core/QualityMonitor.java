@@ -113,9 +113,7 @@ final class QualityMonitor {
         boolean probationFallback = mp != null && (mp.tiers.usableClass() & 2) != 0;
         for (Pipe p : s.pipes.all()) {
             if (p.out() == null || !p.out().snd.re().hasSample()) continue;
-            // Only a multipath session attaches pipes, so an attached pipe implies mp.
-            if (p.mp() != null && (p.mp().effStandby()
-                    || !java.util.Objects.requireNonNull(mp).metrics.pipeUsable(p, probationFallback))) continue;
+            if (mp != null && !mp.tiers.classUsable(false, probationFallback, p)) continue;
             sum += p.out().snd.re().value();
         }
         if (!below && sum < floorRate) {

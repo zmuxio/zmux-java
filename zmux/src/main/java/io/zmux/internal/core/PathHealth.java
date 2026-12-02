@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportError;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -139,9 +140,14 @@ final class PathHealth {
         return pingCount < 8 ? 0 : Time.add(pingTimes[pingIdx], Time.SECOND);
     }
 
+    private static boolean pingWaiter(Pipe p) {
+        return p.liveOut() && !p.out().failed() && !p.mp().handshaking() && p.mp().health.needPing
+                && FrameClass.maySend(p, FrameKind.PIPE_PING, p.id);
+    }
+
     boolean oldestPingWaiter(Pipe p) {
         for (Pipe q : pipes.all()) {
-            if (q.mp() != null && q != p && q.mp().health.needPing && !q.mp().handshaking() && q.out() != null && !q.out().failed() && q.mp().health.pingSince < p.mp().health.pingSince) {
+            if (q != p && pingWaiter(q) && q.mp().health.pingSince < p.mp().health.pingSince) {
                 return false;
             }
         }
@@ -356,6 +362,24 @@ final class PathHealth {
         return Math.max(1, (long) (k * (1 - j * u)));
     }
 
+    /** Normal idle probes and the mandatory held cadence share the same pending PIPE_PING. */
+    private long nextProbe(Pipe p, long now) {
+        Attach a = p.mp();
+        long due = Time.NEVER;
+        if (!a.link.unacked()) {
+            long interval = probeWait(p);
+            long standby = cfg.standbyProbe();
+            if (standby > 0 && port.busyBackup(p, now) && (interval == 0 || standby < interval)) interval = standby;
+            if (interval > 0) due = Time.add(Math.max(a.link.lastElicit(), a.link.liveAt()), interval);
+        }
+        if (p.held()) {
+            long cadence = cfg.standbyProbe() > 0 ? cfg.standbyProbe() : CoreConfig.DEFAULT_STANDBY_PROBE;
+            long last = a.health.pingsSent == 0 ? a.joining.attachedAt() : a.health.lastPing;
+            due = Math.min(due, Time.add(last, cadence));
+        }
+        return due;
+    }
+
     long tDead(Pipe p) {
         Attach a = p.mp();
         long dt = deadInForce(a);
@@ -391,7 +415,7 @@ final class PathHealth {
 
     boolean otherActive(Pipe p) {
         for (Pipe q : pipes.all()) {
-            if (q != p && q.mp() != null && q.out() != null && !q.out().failed()
+            if (q != p && q.servingOut() && !q.out().failed()
                     && q.mp().health.out == Attach.OUT_ACTIVE && (q.mp().topologyExcluded() & Action.DIR_OUT) == 0
                     && port.peerAttached(q)) return true;
         }
@@ -459,24 +483,20 @@ final class PathHealth {
                     continue;
                 }
             }
-            if (p.out() != null && (a.health.out == Attach.OUT_ACTIVE || a.health.out == Attach.OUT_SUSPECT) && !a.link.unacked() && !a.health.needPing) {
-                long iv = probeWait(p);
-                long sp = cfg.standbyProbe();
-                if (sp > 0 && port.busyBackup(p, now) && (iv == 0 || sp < iv)) iv = sp;
-                if (iv > 0) {
-                    long ref = Math.max(a.link.lastElicit(), a.link.liveAt());
-                    if (at(Time.add(ref, iv)) && apply) {
-                        a.health.needPing = true;
-                        a.health.pingSince = now;
-                        pipes.wakeWriters();
-                    }
-                }
+            if (p.out() != null && !a.health.needPing && (a.health.out == Attach.OUT_ACTIVE || a.health.out == Attach.OUT_SUSPECT
+                    || (p.held() && a.health.out == Attach.OUT_DRAINING && FrameClass.maySend(p, FrameKind.PIPE_PING, p.id)))
+                    && at(nextProbe(p, now)) && apply) {
+                requestPing(p, now);
+                pipes.wakeWriters();
             }
             if (a.health.abandonAcked && !a.health.abandonRecv && !a.health.unilateral) {
                 if (at(Time.add(a.health.ackedAbandonAt, Math.max(2 * Time.SECOND, Time.mul(maxPto(), 3)))) && apply) {
                     a.health.unilateral = true;
                     outbox.action(new Action(Action.Kind.ABORT, p.id, 0, Action.DIR_BIDI));
-                    if (p.out() != null && a.health.out != Attach.OUT_FAILED) a.health.out = Attach.OUT_CLOSED;
+                    if (p.out() != null && a.health.out != Attach.OUT_FAILED) {
+                        a.health.out = Attach.OUT_CLOSED;
+                        p.endFirstRtt(null);
+                    }
                     if (p.in() != null) a.health.in = Attach.IN_ENDED;
                     refreshSilence(p);
                     maybeRetire(p);
@@ -514,13 +534,12 @@ final class PathHealth {
         Attach a = p.mp();
         Slot slot = a.health;
         int previousInbound = liveInbound;
-        boolean in = !slot.retired && p.in() != null
-                && (slot.in == Attach.IN_JOINING || slot.in == Attach.IN_OPEN);
+        boolean in = p.liveIn();
         if (in != slot.countedInbound) {
             liveInbound += in ? 1 : -1;
             slot.countedInbound = in;
         }
-        if (!slot.retired && p.out() != null && a.liveOut()) {
+        if (p.liveOut()) {
             if (slot.rttKey == null) slot.rttKey = new TimerHeap.Entry();
             long key = -a.rtt().smoothed();
             if (slot.rttKey.deadline() != key) outboundRtt.schedule(slot.rttKey, key);
@@ -587,7 +606,7 @@ final class PathHealth {
     /** The PIPE_PING rate limit deadline while a pipe waits to ping; Time.NEVER when none. */
     long pingTimer(long now, boolean apply) {
         for (Pipe p : pipes.all()) {
-            if (p.mp() != null && p.mp().health.needPing) {
+            if (pingWaiter(p)) {
                 long t = pingNext();
                 if (t == 0 || t == pingWakeAt) return Time.NEVER;
                 if (!apply || t > now) return t;
@@ -625,6 +644,7 @@ final class PathHealth {
             a.health.out = Attach.OUT_FAILED;
             a.health.failures++;
             a.health.failCode = code;
+            p.endFirstRtt(cause != null ? cause : a.health.aborted ? CoreException.pipeAborted(p.id) : null);
             p.out().lost();
             stats.pipeFailed();
             p.out().fail();
@@ -759,6 +779,7 @@ final class PathHealth {
         Attach a = p.mp();
         if (a.health.out != Attach.OUT_DRAINING || !a.health.abandonSent || !a.health.abandonRecv || unackedStream(p)) return;
         a.health.out = Attach.OUT_CLOSED;
+        p.endFirstRtt(null);
         p.out().cancelDeadlines();
         port.reinjectPipe(p);
         for (Pipe.OutLane l : p.out().lanes) {
@@ -795,6 +816,7 @@ final class PathHealth {
     void retire(Pipe p) {
         Attach a = p.mp();
         a.health.retired = true;
+        p.endFirstRtt(null);
         stateGen++;
         if (!a.joinerLocal && p.id != 0) port.peerIdRetired(p.id);
         outbox.action(new Action(Action.Kind.ABORT, p.id, 0, Action.DIR_BIDI));
@@ -811,15 +833,14 @@ final class PathHealth {
     /** The loss of the last pipe of a direction: suspension with resume, else the session ends with pipes lost. */
     void checkLastPipe(Throwable cause) {
         if (port.isClosing() || port.state() == SessionState.SUSPENDED) return;
-        int[] lc = metrics.liveCounts();
-        if (lc[0] > 0 && lc[1] > 0) return;
+        if (metrics.servingDirections() == Action.DIR_BIDI) return;
         if (feat.resume()) {
             port.suspend(cause);
             return;
         }
         SessionError e = SessionError.pipesLost(cause);
-        if (lc[0] > 0) port.closeWith(e, Lifecycle.CloseFrame.of(false, TransportError.NO_VIABLE_PATH, 0, null));
-        else port.closeWith(e, null);
+        // closeWith sends on every live outbound, including held ones, or closes immediately without one.
+        port.closeWith(e, Lifecycle.CloseFrame.of(false, TransportError.NO_VIABLE_PATH, 0, null));
     }
 
     /** The end of an inbound pipe. */
@@ -867,6 +888,7 @@ final class PathHealth {
         h.abandonSent = true;
         h.abandonAcked = true;
         h.resLimited = true;
+        p.endFirstRtt(CoreException.joinRefused(p.id));
         p.mp().endHandshake();
         if (p.out() != null) { h.out = Attach.OUT_FAILED; p.out().fail(); pipes.changed(); }
         if (p.in() != null) { h.in = Attach.IN_ENDED; p.in().end(); }
@@ -911,6 +933,7 @@ final class PathHealth {
         h.needPing = false;
         h.suspPing = false;
         h.pingsSent++;
+        h.lastPing = now;
         h.probeDraw = Double.NaN; // the next wait is drawn anew
         h.probeHold = -1;
         pingSent(now);
@@ -986,6 +1009,7 @@ final class PathHealth {
         private boolean suspPing;
         private long pingSince;
         private long pingsSent;
+        private long lastPing;
         private long pingsAnswered;
         /** Why the attachment failed: the transport error code, -1 before. */
         private long failCode = -1;

@@ -1,6 +1,7 @@
 package io.zmux.shaping.machine;
 
 import io.zmux.shaping.GateRequirement;
+import io.zmux.shaping.CoverIntent.Placement;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -78,7 +79,7 @@ public final class Definition {
             for (State st : m.states) {
                 addRule(out, st.record);
                 addRule(out, st.datagram);
-                for (Action a : st.enter) add(out, a.after, a.len, a.rate, a.burst, a.value);
+                for (Action a : st.enter) add(out, a.after, a.len, a.to, a.rate, a.burst, a.value);
                 for (Transition t : st.next) add(out, t.cond == null ? null : t.cond.value, t.prob);
             }
         }
@@ -111,9 +112,19 @@ public final class Definition {
         /** The least bound of its segments. */
         long lower() { return lower; }
 
-        long upper() {
+        long reachableLower() {
+            long lo = Long.MAX_VALUE;
+            for (int i = 0; i < segments.length; i += 3) {
+                if (segments[i] > 0) lo = Math.min(lo, segments[i + 1]);
+            }
+            return lo;
+        }
+
+        long reachableUpper() {
             long hi = 0;
-            for (int i = 2; i < segments.length; i += 3) hi = Math.max(hi, segments[i]);
+            for (int i = 0; i < segments.length; i += 3) {
+                if (segments[i] > 0) hi = Math.max(hi, segments[i + 2]);
+            }
             return hi;
         }
     }
@@ -124,10 +135,15 @@ public final class Definition {
 
     record RecordRule(Value target, Value maxLen, Value padTo, Value padMultiple, Value pad, Value delay, boolean flush) {}
 
-    enum Op { INJECT, PAUSE, RATE, TIMER, SET, ADD, SUB, WEIGHT, STOP, RESTART }
+    enum Op { INJECT, RESET, PAUSE, RATE, TIMER, SET, ADD, SUB, WEIGHT, GRANT, STOP, RESTART }
 
     /** An operation; fields its op does not use are null. */
-    record Action(Op op, boolean cancel, int slot, Value after, Value len, Value rate, Value burst, Value value) {}
+    record Action(Op op, boolean cancel, int slot, Value after, Value len, Value rate, Value burst, Value value,
+                  Value to, Placement place) {
+        Action(Op op, boolean cancel, int slot, Value after, Value len, Value rate, Value burst, Value value) {
+            this(op, cancel, slot, after, len, rate, burst, value, null, Placement.MERGE_OPPORTUNISTIC);
+        }
+    }
 
     /** What a transition reacts to; {@code TIMER} and {@code ZERO} carry a slot. */
     enum Trigger { RECORD_PLAN, DATAGRAM_PLAN, OUTBOUND, INJECTION_ACCEPTED, INJECTION_REJECTED, ENTER, STREAM_OPEN, STREAM_END, TIMER, ZERO }
@@ -136,13 +152,13 @@ public final class Definition {
     record Transition(Trigger on, int slot, int to, Cond cond, Value prob) {}
 
     enum Quantity {
-        COUNTER, LEN, SEQ, WIRE_LEFT, STALL_LEFT, WIRE_SPENT, EARNED_BYTES, WIRE_PPM;
+        COUNTER, LEN, SEQ, WIRE_LEFT, STALL_LEFT, WIRE_SPENT, EARNED_BYTES, WIRE_PPM, WIRE_OUT, WINDOW_OUT;
 
         /** A reading of the session's meters. */
         boolean metered() {
             return switch (this) {
                 case COUNTER, LEN, SEQ -> false;
-                case WIRE_LEFT, STALL_LEFT, WIRE_SPENT, EARNED_BYTES, WIRE_PPM -> true;
+                case WIRE_LEFT, STALL_LEFT, WIRE_SPENT, EARNED_BYTES, WIRE_PPM, WIRE_OUT, WINDOW_OUT -> true;
             };
         }
     }

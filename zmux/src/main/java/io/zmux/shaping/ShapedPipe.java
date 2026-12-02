@@ -11,8 +11,6 @@ package io.zmux.shaping;
  * @param variant the host's label of the transform the carrier runs; "" when none
  */
 public record ShapedPipe(io.zmux.PipeId id, io.zmux.CarrierKind carrier, int writeOverhead, String variant) {
-    /** A pipe of no variant. */
-    public ShapedPipe(io.zmux.PipeId id, io.zmux.CarrierKind carrier, int writeOverhead) { this(id, carrier, writeOverhead, ""); }
 
     /** A pipe whose carrier declares no write overhead. */
     public ShapedPipe(io.zmux.PipeId id, io.zmux.CarrierKind carrier) { this(id, carrier, 0, ""); }

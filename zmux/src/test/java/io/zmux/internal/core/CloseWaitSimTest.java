@@ -65,11 +65,11 @@ class CloseWaitSimTest {
     }
 
     /** Gives x an outbound lane 1 toward y, and y the inbound lane 1. */
-    private static void lane(Session x, Session y) {
+    static void lane(Session x, Session y) {
         CarrierInfo info = new CarrierInfo(Framing.BYTES, false, true, true, true);
         Features f = x.features();
         Poke.set(x, "feat", new Features(f.role(), f.goAway(), f.preamble(), f.priority(), f.flows(), f.multipath(), f.pipeAck(),
-                f.resume(), true, true, f.joinSecurityUnavailable(), f.carrierDatagrams(), false));
+                f.resume(), true, true, f.joinSecurityUnavailable(), f.carrierDatagrams(), false, f.pipeHold(), f.ackTime(), false));
         x.peer().maxLanes = 3;
         Pipe p = x.pipes.get(0);
         Poke.set(p.out().lo, "offered", true);

@@ -13,6 +13,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -31,8 +32,31 @@ class ControllerDomainTest {
                 (cancel, request) -> { throw new AssertionError("unexpected opener"); });
     }
 
+    @Test void refusingAnAdditionalMemberReturnsItsLeaseBeforeTheChangeEnds() throws Exception {
+        var first = candidate("first");
+        var denied = candidate("denied");
+        var policy = SessionPolicy.defaults().withTopology(Map.of(denied.id(), Directions.NONE))
+                .withLimits(CapacityLimits.defaults().withSteadyAttachments(3));
+        var options = SessionController.Options.of("member-launch", List.of(first, denied));
+        try (var loops = EventLoops.create(2);
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).sessionPolicy(policy).build());
+             var controller = new SessionController(options)) {
+            var owner = controller.new Owner();
+            var snapshot = fixture.client.capacity();
+            var request = new ChangeRequest(snapshot.policyRevision(), snapshot.observed(), Duration.ofSeconds(30),
+                    List.of(first.member(), denied.member()), Set.of(), 0);
+            try (var change = CapacityChange.begin(fixture.client, request, owner, first, false, () -> 0, null, null).change()) {
+                assertNotNull(change);
+                var reserved = owner.occupancy();
+                assertThrows(PipeRefusedException.class, () -> change.startControllerMember(1, denied.opener(),
+                        Directions.BOTH, Attempt.Cause.GROWTH, denied, () -> 0));
+                assertEquals(reserved, owner.occupancy());
+            }
+        }
+    }
+
     @Test void defaultsAndQueueBoundary() throws Exception {
-        var options = new SessionController.Options("domain-queue", List.of(), SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, null, null, java.util.Map.of());
+        var options = SessionController.Options.of("domain-queue", List.of());
         assertEquals(64, options.limits().maximumPendingOwners());
         assertEquals(4, options.limits().maximumOpeners());
         assertEquals(8, options.limits().maximumCleanupAttachments());
@@ -62,8 +86,7 @@ class ControllerDomainTest {
             var busy = candidate("busy");
             var candidates = List.of(busy, recordingCandidate("p", a, starts), recordingCandidate("q", a, starts),
                     recordingCandidate("r", b, starts));
-            var options = new SessionController.Options("domain-pool-rotation", candidates, SessionController.Choice.STATIC,
-                    SessionController.Limits.DEFAULT.withMaximumOpeners(1), null, null, java.util.Map.of());
+            var options = SessionController.Options.of("domain-pool-rotation", candidates).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1));
             try (var controller = new SessionController(options);
                  var occupying = controller.new Owner().acquire(busy, false, 1, false, () -> 0, Long.MAX_VALUE).lease();
                  var aControl = controller.manage(a.client, new SessionTarget(1, List.of(group("p", 2), group("q", 1)), List.of()))) {
@@ -90,7 +113,7 @@ class ControllerDomainTest {
     }
 
     private static SessionTarget.Group group(String id, int count) {
-        return new SessionTarget.Group(id, List.of(new SessionTarget.Quota("coverage", count, Directions.BOTH, List.of(id))), SessionTarget.Rotation.NONE);
+        return new SessionTarget.Group(id, List.of(SessionTarget.Quota.builder("coverage").count(count).directions(Directions.BOTH).candidates(List.of(id)).build()), SessionTarget.Rotation.NONE);
     }
 
     @Test void openKeepsThePendingPlaceUntilTheSessionInheritsIt() throws Exception {
@@ -113,8 +136,7 @@ class ControllerDomainTest {
                             return opened;
                         });
                 var limits = new SessionController.Limits(1, 1, 1, Duration.ofSeconds(10));
-                var options = new SessionController.Options("bootstrap-pending-place", List.of(c),
-                        SessionController.Choice.STATIC, limits, null, null, Map.of());
+                var options = SessionController.Options.of("bootstrap-pending-place", List.of(c)).withLimits(limits);
                 try (var controller = new SessionController(options)) {
                     var opening = new FutureTask<>(() -> {
                         var opened = controller.open(config, SessionTarget.empty());
@@ -240,8 +262,7 @@ class ControllerDomainTest {
                 List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())),
                 (setup, request) -> new CarrierOpener.Opened(List.of(new PipeIo(null, writer, Framing.BYTE_STREAM, null, null))));
         var limits = new SessionController.Limits(0, 0, 1, Duration.ofSeconds(10));
-        var options = new SessionController.Options("bootstrap-discards-asynchronously", List.of(c),
-                SessionController.Choice.STATIC, limits, null, null, Map.of());
+        var options = SessionController.Options.of("bootstrap-discards-asynchronously", List.of(c)).withLimits(limits);
         try (var loops = EventLoops.create(1); var controller = new SessionController(options)) {
             var config = SessionTestSupport.config(loops, 4);
             assertThrows(java.io.IOException.class, () -> controller.open(config, SessionTarget.empty()));
@@ -263,8 +284,7 @@ class ControllerDomainTest {
 
     @Test void configuredOpenerLimitCanExceedFour() {
         var candidates = java.util.stream.IntStream.range(0, 6).mapToObj(i -> candidate("opener-" + i)).toList();
-        var options = new SessionController.Options("domain-configurable", candidates,
-                SessionController.Choice.STATIC, SessionController.Limits.DEFAULT.withMaximumOpeners(5), null, null, java.util.Map.of());
+        var options = SessionController.Options.of("domain-configurable", candidates).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(5));
         assertThrows(IllegalArgumentException.class, () -> SessionController.Limits.DEFAULT.withMaximumOpeners(-1));
         assertEquals(SessionController.Limits.DEFAULT, new SessionController.Limits(0, 0, 0,
                 SessionController.Limits.DEFAULT.attemptTimeout()));
@@ -289,8 +309,7 @@ class ControllerDomainTest {
     @Test void splitDemandAccumulatesCleanupAndKeepsExecutionIndependent() {
         var split = candidate("split");
         var single = candidate("single");
-        var options = new SessionController.Options("domain-cleanup", List.of(split, single),
-                SessionController.Choice.STATIC, SessionController.Limits.DEFAULT, null, null, java.util.Map.of());
+        var options = SessionController.Options.of("domain-cleanup", List.of(split, single));
         try (var controller = new SessionController(options);
              var retiring = controller.new Owner().acquire(null, false, 8, false, () -> 0, Long.MAX_VALUE).lease()) {
             var first = controller.new Owner();
@@ -318,8 +337,7 @@ class ControllerDomainTest {
         var occupied = candidate("occupied");
         var waiting = candidate("waiting");
         var defaults = SessionController.Limits.DEFAULT.withMaximumOpeners(1);
-        var options = new SessionController.Options("domain-waiting-opener", List.of(occupied, waiting),
-                SessionController.Choice.STATIC, defaults, null, null, java.util.Map.of());
+        var options = SessionController.Options.of("domain-waiting-opener", List.of(occupied, waiting)).withLimits(defaults);
         try (var controller = new SessionController(options);
              var host = controller.new Owner().acquire(occupied, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
             var first = controller.new Owner();

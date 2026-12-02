@@ -26,7 +26,8 @@ import java.util.List;
  * @param datagramsReceived datagrams received and queued for the application
  * @param datagramsSentChannel of datagramsSent, those on a carrier datagram channel
  * @param datagramsReceivedChannel of datagramsReceived, those that arrived on a carrier datagram channel
- * @param datagramsDroppedSend datagrams dropped from the send queue (full, or not allowed by the peer)
+ * @param datagramsDroppedSend datagrams dropped from the send queue (full, or not allowed by the peer); packet-stream
+ *     capsules dropped before they were sent count in capsulesDroppedSend instead
  * @param datagramsDroppedRecv received datagrams dropped: a full queue, an unknown or closed stream, the byte limit
  * @param datagramsDroppedLimit datagrams dropped by a datagram limiter, sent or received
  * @param datagramDuplicatesDropped received copies already occupying a sequence position
@@ -36,6 +37,8 @@ import java.util.List;
  * @param datagramCopyBytes payload bytes of extra datagram copies dispatched
  * @param noEffectBudget gauge: the current tokens of the no-effect budget
  * @param joinFailures gauge: consecutive failed join attempts, reset by a Proven join
+ * @param heldArrivals frames received on held attachments, including in-flight application frames
+ * @param qualityEntriesAboveDeliveryBound PIPE_QUALITY entries discarded at the cumulative delivery bound, plus frames the sender must not have sent
  * @param joinBatchDropped frames of a Hello's or a Reply's first batch dropped
  * @param logLinesDropped log lines not delivered because a logger queue or hand-off was full; always 0 here: the
  *     {@link System.Logger} of {@link ZmuxConfig.Builder#logger} is called directly, never through a queue
@@ -64,6 +67,9 @@ import java.util.List;
  * @param suspendedTime time spent suspended, the current suspension included
  * @param schedulerAnswers custom scheduler answers applied
  * @param schedulerFallbacks custom scheduler answers replaced by the affinity choice
+ * @param capsulesSent packet-stream capsules committed whole to their streams
+ * @param capsuleBytesSent payload bytes of capsulesSent (capsule header and context ID excluded)
+ * @param capsulesDroppedSend packet-stream capsules dropped before they were committed, by cause
  */
 public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCandidates,
                            long bytesSent, long bytesReceived, long recordsSent, long recordsReceived,
@@ -77,10 +83,26 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                            long recvBuffered, long retained, long pipesActive, long pipesAdded, long pipeFailures,
                            long joinAuthFailures, long joinReplays, long joinPending, long joinRefusals, long suspensions,
                            Duration suspendedTime, long schedulerAnswers, long schedulerFallbacks, long joinFailures, long joinBatchDropped,
-                           long logLinesDropped) {
+                           long logLinesDropped, long capsulesSent, long capsuleBytesSent, CapsuleDrops capsulesDroppedSend,
+                           long heldArrivals, long qualityEntriesAboveDeliveryBound) {
+    /**
+     * Packet-stream capsules dropped before they were committed to their stream.
+     *
+     * @param queueOverflow evicted, oldest first, to make room in the stream's budget
+     * @param deadline expired before they could be committed
+     * @param flowClosed dropped as their stream or session ended (flow_closed)
+     */
+    public record CapsuleDrops(long queueOverflow, long deadline, long flowClosed) {
+        public static final CapsuleDrops NONE = new CapsuleDrops(0, 0, 0);
+
+        /** All causes. */
+        public long total() { return queueOverflow + deadline + flowClosed; }
+    }
+
     public SessionStats {
         carrierCandidates = List.copyOf(carrierCandidates);
         java.util.Objects.requireNonNull(suspendedTime);
+        java.util.Objects.requireNonNull(capsulesDroppedSend);
     }
 
     static SessionStats of(io.zmux.internal.core.SessionStats.Snapshot s, CarrierKind carrier, List<CandidateResult> tries,
@@ -96,7 +118,10 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                 s.bytesReinjected(), s.bytesOpportunistic(), s.penalties(), s.reinjections(), s.bytesRedundant(),
                 s.bytesDuplicateReceived(), g.sendBuffered(), g.recvBuffered(), g.retained(), g.pipesActive(),
                 s.pipesAdded(), s.pipeFailures(), s.joinAuthFailures(), s.joinReplays(), s.joinPending(), s.joinRefusals(), s.suspensions(),
-                Duration.ofNanos(suspended), s.schedulerAnswers(), s.schedulerFallbacks(), s.joinFailures(), s.joinBatchDropped(), 0);
+                Duration.ofNanos(suspended), s.schedulerAnswers(), s.schedulerFallbacks(), s.joinFailures(), s.joinBatchDropped(), 0,
+                s.capsulesSent(), s.capsuleBytesSent(),
+                new CapsuleDrops(s.capsulesDroppedOverflow(), s.capsulesDroppedDeadline(), s.capsulesDroppedClosed()), s.heldArrivals(),
+                s.qualityEntriesAboveDeliveryBound());
     }
 
     private static Duration rtt(long nanos) {

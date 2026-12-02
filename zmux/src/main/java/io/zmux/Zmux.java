@@ -158,7 +158,7 @@ public final class Zmux {
     static Bootstrap.Presenter presenter(CarrierCredential credential, InetSocketAddress address) {
         if (credential == null) return null;
         return (alpn, serverName, exporter, tlsVersion) ->
-                credential.prefix(new Admission.CarrierInfo(address, address, alpn, serverName, exporter, RequestHead.NONE)
+                credential.prefix(new Admission.CarrierInfo(address, address, alpn, serverName, exporter, RequestHead.NONE, exporter != null, Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, Admission.OuterSecurity.CLEAR)
                         .withOuterSecurity(Admission.OuterSecurity.tls(tlsVersion)));
     }
 
@@ -240,6 +240,32 @@ public final class Zmux {
             throw error;
         }
         return external(io, cfg, r, r);
+    }
+
+    /**
+     * Opens a client session on a resuming carrier and returns it before the peer's
+     * current parameters arrive. The writer must implement
+     * {@link io.zmux.carrier.PlainQmuxResumption} for this particular resumption.
+     * Stream writes may be replayed. A rejected early flight is sent again after
+     * the carrier restarts and the peer's current parameters arrive.
+     *
+     * @param io the resuming carrier, whose ownership passes to zmux
+     * @param cfg the session configuration
+     * @return the started session
+     * @throws IOException if the carrier or the session could not be started
+     */
+    public static ZmuxSession openEarly(PipeIo io, ZmuxConfig cfg) throws IOException {
+        var role = CoreConfig.Role.INITIATOR;
+        try {
+            if (!(io.writer() instanceof io.zmux.carrier.PlainQmuxResumption)) {
+                throw new IllegalArgumentException("the bootstrap writer has no plain QMux resumption context");
+            }
+            cfg.checkWithoutListener(role);
+        } catch (RuntimeException error) {
+            Bootstrap.discard(io, error);
+            throw error;
+        }
+        return started(startExternal(io, cfg, role, role), cfg.carrierCredential);
     }
 
     static CoreConfig.Role core(Role role) {

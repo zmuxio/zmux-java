@@ -78,6 +78,14 @@ final class BodyCarrier {
     private ChannelFuture lastWrite;
     /** Why the carrier was lost (a refusing response, say); later writes fail with it. */
     private Throwable lostCause;
+    /**
+     * The body bytes this carrier handed to the channel whose write has not completed (flushed to the socket, or to the
+     * stream's connection). Changed on the loop, read by the writer's unsent() on the driver's thread.
+     * It counts what this carrier wrote and nothing a connection shares with other streams: an HTTP/2 stream never
+     * reports the connection's backlog, which {@code unsafe().outboundBuffer()} could not tell either (a Netty
+     * HTTP/2 stream channel keeps none).
+     */
+    private final io.zmux.carrier.UnsentCount handed = new io.zmux.carrier.UnsentCount();
 
     /**
      * A carrier on ch; reader and writer say which halves zmux gets (an absent half counts as
@@ -327,6 +335,9 @@ final class BodyCarrier {
             }, () -> completion.failed(new ClosedChannelException()));
         }
 
+        /** The carrier's own unsent bytes: always a count, so the first poll declares the capability to the core. */
+        @Override public java.util.OptionalLong unsent() { return handed.report(); }
+
         @Override public void close() {
             run(() -> {
                 if (outClosed || detached) return;
@@ -377,7 +388,10 @@ final class BodyCarrier {
                 }
                 int to = batch.messageEnd(message);
                 var part = java.util.Arrays.copyOfRange(segments, from, to);
+                long length = 0;
+                for (ByteBuffer segment : part) length += segment.remaining();
                 ChannelFuture sent = ch.write(out.content(Unpooled.wrappedBuffer(part)));
+                track(sent, length);
                 messages.add(sent);
                 writes.add(sent);
                 from = to;
@@ -385,6 +399,7 @@ final class BodyCarrier {
             writes.finish(written);
             ch.flush();
         } else {
+            track(written, batch.bytes());
             ch.writeAndFlush(out.content(Unpooled.wrappedBuffer(segments)), written);
         }
         written.addListener(result -> {
@@ -399,6 +414,12 @@ final class BodyCarrier {
                 completion.failed(result.cause(), confirmed);
             }
         });
+    }
+
+    /** Counts n bytes as handed to the channel until write completes, whatever its outcome. */
+    private void track(ChannelFuture write, long n) {
+        handed.handed(n);
+        write.addListener(done -> handed.completed(n));
     }
 
     /** The adapter ends an outbound half that zmux does not own (an uplink's response). */

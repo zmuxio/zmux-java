@@ -33,7 +33,7 @@ final class CarrierSet {
 
     boolean accountingAdmits(Transport carrier, long pipe, int directions) {
         var policy = rt.hooks().accounting();
-        if (!policy.enabled() || !policy.strict()) return true;
+        if (!policy.enabled() || (!policy.strict() && policy.sourceLimit() == 0)) return true;
         PipeLedger ledger = accounting.get(pipe);
         return (ledger == null ? new PipeLedger(pipe, policy) : ledger).admits(carrier, directions);
     }
@@ -62,17 +62,26 @@ final class CarrierSet {
         private io.zmux.internal.core.PipeTable.Writer writer;
         private WatchedSender watchedSender;
         final AttachmentRelease attachment;
-        private final AttachmentRelease physicalRelease = sessionRelease.fork();
+        /** The session's wait for the physical close; a held attachment joins it on release. */
+        private AttachmentRelease physicalRelease;
+        /** Attached before its first active record ({@code BeforeActive}): no read, write or close yet. */
+        private boolean held;
+        /** A removal during the hold, performed at release. */
+        private boolean removeOnRelease;
+        private Throwable removeCause;
         /** Stops the receiving of the pipe's datagram channel; null without one. */
         private Runnable channelStop, channelWatch;
         private TimerHeap.Timer channelRecheck;
         private PipeLedger.Segment accountIn, accountOut;
 
-        private Attached(CarrierSetup.Bound binding, long pipe, long lane, Runnable nesting, AttachmentRelease attachment) {
+        private Attached(CarrierSetup.Bound binding, long pipe, long lane, Runnable nesting, AttachmentRelease attachment,
+                         boolean held, Batch given) {
             this.attachment = attachment;
+            this.held = held;
+            if (!held) physicalRelease = sessionRelease.fork();
             closeRight = binding;
             t = binding.carrier;
-            batch = (t.directions() & Action.DIR_OUT) != 0 ? new Batch() : null;
+            batch = given != null ? given : (t.directions() & Action.DIR_OUT) != 0 ? new Batch() : null;
             unsent = t::unsent;
             this.pipe = pipe;
             this.lane = lane;
@@ -86,6 +95,7 @@ final class CarrierSet {
         public int bytes(Transport t, ReadBuf buf, ByteBuffer data, int pos, int lim) {
             int n = rt.core.receive(pipe, lane, buf, data, pos, lim, rt.now());
             if (accountIn != null && n > 0) countInput(data, null, pos, pos + n);
+            if (pipe == 0 && lane == 0) rt.bootstrapProgress(this);
             rt.markDirty();
             return n;
         }
@@ -94,6 +104,7 @@ final class CarrierSet {
         public int bytes(Transport t, ReceiveSpans spans) {
             int n = rt.core.receive(pipe, lane, spans, rt.now());
             if (accountIn != null && n > 0) countInput(null, spans, 0, n);
+            if (pipe == 0 && lane == 0) rt.bootstrapProgress(this);
             rt.markDirty();
             return n;
         }
@@ -115,7 +126,13 @@ final class CarrierSet {
         public void message(Transport t, ReadBuf buf, ByteBuffer data, int pos, int lim) {
             if (accountIn != null) accountIn.add(lim - pos + t.info().carrier().recordOverhead(), 1, 0, false);
             rt.core.receiveMessage(pipe, lane, buf, data, pos, lim, rt.now());
+            if (pipe == 0 && lane == 0) rt.bootstrapProgress(this);
             rt.markDirty();
+        }
+
+        @Override
+        public void authenticationFailed(Transport t, int length) {
+            if (accountIn != null) accountIn.authenticationFailed(length + t.info().carrier().recordOverhead());
         }
 
         @Override
@@ -148,6 +165,7 @@ final class CarrierSet {
                 accountOut.add(tally.bytes(), tally.records(), tally.partial(), cause != null && tally.bytes() == 0 && tally.partial() == 0);
             }
             rt.written(b, confirmed, cause);
+            if (pipe == 0 && lane == 0) rt.bootstrapProgress(this);
             if (!ownsWriter()) return;
             if (!batch.ready()) publishWritable(false);
             // A partial NIO write can signal readiness before the batch is returned.
@@ -213,10 +231,14 @@ final class CarrierSet {
         }
 
         private void enqueue() {
+            if (held) return;
             if (writeQueued || (!nativeRequested && (!t.writable() || !batch.ready()))) return;
             writeQueued = true;
             rt.ready(this);
         }
+
+        /** No write of this attachment is outstanding. */
+        boolean writeIdle() { return batch == null || batch.ready(); }
 
         boolean claim() {
             writeQueued = false;
@@ -255,7 +277,23 @@ final class CarrierSet {
      * Attaches t for pipe and lane and starts it bound to its attachment; nesting is the
      * nesting edge the attachment holds (returned on detach). An attached transport stays as it is.
      */
-    Attached attach(Transport t, long pipe, long lane, Runnable nesting) {
+    Attached attach(Transport t, long pipe, long lane, Runnable nesting) { return attach(t, pipe, lane, nesting, false); }
+
+    /**
+     * As {@link #attach(Transport, long, long, Runnable)}; {@code hold} attaches the pipe held before its first active
+     * record: nothing is read, written or closed on the carrier, and the session's end does not wait for it, until
+     * {@link #releaseHold}.
+     */
+    Attached attach(Transport t, long pipe, long lane, Runnable nesting, boolean hold) {
+        return attach(t, pipe, lane, nesting, hold, null);
+    }
+
+    /**
+     * As {@link #attach(Transport, long, long, Runnable, boolean)}; given is the batch the core already writes
+     * through on t (the bootstrap parameters a listener wrote, possibly still in flight): the attachment's own,
+     * whose outcome then reaches the core through it.
+     */
+    Attached attach(Transport t, long pipe, long lane, Runnable nesting, boolean hold, Batch given) {
         Attached a = find(t);
         if (a != null) {
             if (nesting != null) nesting.run();
@@ -269,8 +307,11 @@ final class CarrierSet {
         }
         CarrierSetup setup = t.setup();
         var binding = CarrierSetup.binding(t);
-        a = new Attached(binding, pipe, lane, nesting == null ? () -> {} : nesting, setup.attach(t, parent));
+        a = new Attached(binding, pipe, lane, nesting == null ? () -> {} : nesting, setup.attach(t, parent), hold, given);
+        if (hold) rt.core.holdActive(pipe, true);
         if (lane == 0) {
+            // A split transport lists its inbound resource first, separately from the sending connection.
+            rt.core.pipes().setQualityCarriers(pipe, t.physicalConnections().getFirst(), t.carrierIdentity());
             var done = a.attachment.completion();
             retiring.put(pipe, done);
             done.whenComplete((v, e) -> retiring.remove(pipe, done));
@@ -292,26 +333,47 @@ final class CarrierSet {
         if ((t.directions() & Action.DIR_OUT) != 0) {
             var physical = (PhysicalTransport) t;
             var encoder = physical.encoder();
-            a.batch.workspace(encoder);
+            if (given == null) a.batch.workspace(encoder);
             rt.core.pipes().attachHistory(pipe, lane, physical.history());
             a.writer = rt.core.pipes().writer(pipe, lane, a::ready, a::nativeReady);
             encoder.onWritable(a::arenaReleased);
         }
-        CarrierChannel ch = lane == 0 ? t.channel() : null;
-        a.channel = ch;
-        if (ch != null) {
-            a.channelWatch = ch.watch(a::channelChanged);
-            Attached attached = a;
-            a.channelStop = ch.receive((data, from, end) -> {
-                if (attached.removed) return;
-                rt.core.receiveChannelDatagram(pipe, data, from, end, rt.now());
-                rt.markDirty();
-            });
-        }
+        a.channel = lane == 0 ? t.channel() : null;
+        if (!hold) startChannel(a);
         t.taken();
         t.start(a);
         rt.core.pipes().wakeWriters(pipe);
         return a;
+    }
+
+    private void startChannel(Attached a) {
+        CarrierChannel ch = a.channel;
+        if (ch == null) return;
+        a.channelWatch = ch.watch(a::channelChanged);
+        long pipe = a.pipe;
+        a.channelStop = ch.receive((data, from, end) -> {
+            if (a.removed) return;
+            rt.core.receiveChannelDatagram(pipe, data, from, end, rt.now());
+            rt.markDirty();
+        });
+    }
+
+    /**
+     * Ends the hold of an attachment: a removal requested meanwhile is performed now, otherwise its I/O starts.
+     * Returns whether the attachment remains.
+     */
+    boolean releaseHold(Attached a) {
+        if (!a.held) return !a.removed;
+        a.held = false;
+        a.physicalRelease = rt.finished() ? new AttachmentRelease() : sessionRelease.fork();
+        if (a.removeOnRelease) {
+            remove(a, a.removeCause);
+            return false;
+        }
+        startChannel(a);
+        rt.core.holdActive(a.pipe, false);
+        a.enqueue();
+        return true;
     }
 
     Attached find(Transport t) {
@@ -401,6 +463,11 @@ final class CarrierSet {
     /** Detaches a and closes its transport (abortive with a cause); idempotent. */
     void remove(Attached a, Throwable cause) {
         if (a.removed) return;
+        if (a.held) {
+            a.removeOnRelease = true;
+            if (a.removeCause == null) a.removeCause = cause;
+            return;
+        }
         a.removed = true;
         if (a.accountIn != null) a.accountIn.retire();
         if (a.accountOut != null) a.accountOut.retire();

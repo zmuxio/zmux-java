@@ -5,6 +5,7 @@ import static io.zmux.quic.internal.NettyLoops.getBorrowedEventLoop;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
@@ -25,12 +26,15 @@ import io.netty.handler.codec.quic.QuicSslContextBuilder;
 import io.netty.handler.codec.quic.QuicStreamChannel;
 import io.netty.handler.codec.quic.QuicStreamLimitChangedEvent;
 import io.netty.handler.codec.quic.QuicStreamType;
+import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.netty.util.AttributeKey;
+import io.zmux.Admission.OuterSecurity;
 import io.zmux.http.internal.HttpTransport;
 import io.zmux.internal.spi.Loops;
 import io.zmux.quic.QuicExporter;
 import io.zmux.quic.QuicOptions;
 import io.zmux.quic.internal.QuicDatagrams;
+import io.zmux.quic.internal.QuicHandshake;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -79,13 +83,8 @@ final class Http3ClientTransport implements HttpTransport.Client {
         var ready = new CompletableFuture<Channel>();
         binding = new Binding(Objects.requireNonNull(connection, "connection"), authority, ready);
         var loop = getBorrowedEventLoop(connection);
-        Loops.dispatch(loop, loop.inEventLoop(), () -> {
+        Loops.dispatch(loop, loop.inEventLoop(), () -> afterHandshake(connection, ready, () -> {
             try {
-                var engine = connection.sslEngine();
-                if (!connection.isActive() || engine == null || !engine.getUseClientMode()
-                        || !"h3".equals(engine.getApplicationProtocol())) {
-                    throw new IllegalArgumentException("expected an established HTTP/3 client connection");
-                }
                 var capability = QuicDatagrams.get(connection);
                 var state = State.install(connection, authority, provider, null, null, requestDatagrams && capability != null && capability.capacity() > 0);
                 state.ready.whenComplete((channel, failure) -> {
@@ -95,7 +94,30 @@ final class Http3ClientTransport implements HttpTransport.Client {
             } catch (RuntimeException failure) {
                 ready.completeExceptionally(failure);
             }
-        }, () -> ready.completeExceptionally(new ClosedChannelException()));
+        }), () -> ready.completeExceptionally(new ClosedChannelException()));
+    }
+
+    /** Runs on the connection loop so checking the handshake and subscribing are one step. */
+    private static void afterHandshake(QuicChannel connection, CompletableFuture<Channel> ready, Runnable bind) {
+        if (!connection.isOpen()) {
+            ready.completeExceptionally(new ClosedChannelException());
+        } else if (QuicHandshake.security(connection) == OuterSecurity.QUIC) {
+            bind.run();
+        } else {
+            ChannelFutureListener closed = ignored -> ready.completeExceptionally(new ClosedChannelException());
+            connection.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                @Override public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
+                    if (event instanceof SslHandshakeCompletionEvent handshake) {
+                        connection.closeFuture().removeListener(closed);
+                        ctx.pipeline().remove(this);
+                        if (handshake.isSuccess()) bind.run();
+                        else ready.completeExceptionally(handshake.cause());
+                    }
+                    ctx.fireUserEventTriggered(event);
+                }
+            });
+            connection.closeFuture().addListener(closed);
+        }
     }
 
     io.zmux.ZmuxFuture<WebTransportSession> openSession(io.zmux.http.HttpCarrierClient client, URI target,
@@ -325,8 +347,9 @@ final class Http3ClientTransport implements HttpTransport.Client {
             if (!binding.authority.matches(uri)) {
                 return CompletableFuture.failedFuture(new IllegalArgumentException("HTTP/3 request does not match the connection authority"));
             }
-            if (!binding.connection.isActive()) return CompletableFuture.failedFuture(new ClosedChannelException());
-            return binding.ready.copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            return binding.ready.copy().orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS)
+                    .thenCompose(channel -> channel.isActive() ? CompletableFuture.completedFuture(channel)
+                            : CompletableFuture.failedFuture(new ClosedChannelException()));
         }
         var connected = new CompletableFuture<Channel>();
         String host = uri.getHost();

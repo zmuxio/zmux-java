@@ -16,6 +16,10 @@ public final class FrameDecoder {
     private int i;
     private int limit;
     private boolean bad;
+    private boolean ackTime;
+
+    /** Whether PIPE_ACK carries ACK Time (zmux_ack_time in use); false by default. */
+    public void ackTime(boolean on) { ackTime = on; }
 
     private long varint() {
         if (bad) return 0;
@@ -188,6 +192,10 @@ public final class FrameDecoder {
             }
         } else if (t == FrameType.PIPE_ACK) {
             f.kind = FrameKind.PIPE_ACK;
+            if (ackTime) {
+                f.ackTime = varint();
+                f.hasAckTime = true;
+            }
             long cnt = varint();
             if (!bad && cnt == 0) throw WireException.frame(t, "PIPE_ACK without entries");
             int start = i;
@@ -205,6 +213,8 @@ public final class FrameDecoder {
                 f.entriesPos = start;
                 f.entriesEnd = i;
             }
+        } else if (t == FrameType.PIPE_QUALITY) {
+            pipeQuality(f, pos);
         } else if (t == FrameType.PIPE_LANE) {
             f.kind = FrameKind.PIPE_LANE;
             f.laneKeyPos = bytes(16);
@@ -234,7 +244,7 @@ public final class FrameDecoder {
             f.seq = varint();
             f.status = varint();
             f.priority = varint();
-            if (!bad && Long.compareUnsigned(f.status, 1) > 0) throw WireException.frame(t, "PIPE_STATUS status");
+            if (!bad && !PipeStatus.valid(f.status, true)) throw WireException.frame(t, "PIPE_STATUS status");
         } else {
             throw WireException.frame(t, "unknown or prohibited frame type");
         }
@@ -243,6 +253,34 @@ public final class FrameDecoder {
             throw new WireException(TransportError.PROTOCOL_VIOLATION, t, "frame type not minimally encoded", "");
         }
         return i - pos;
+    }
+
+    private void pipeQuality(Frame f, int start) throws WireException {
+        f.kind = FrameKind.PIPE_QUALITY;
+        f.seq = varint();
+        long count = varint();
+        if (!bad && (f.seq == 0 || count == 0)) throw WireException.frame(f.type, "invalid PIPE_QUALITY header");
+        f.entriesPos = i;
+        long previous = -1;
+        for (long k = 0; k < count && !bad; k++) {
+            long pipe = varint(), interval = varint();
+            varint(); // Report Delay
+            varint(); // Delivered
+            varint(); // Load
+            long flags = varint();
+            if (bad) return;
+            if (pipe <= previous || interval == 0 || interval > FrameEncoder.MAX_QUALITY_INTERVAL || flags > 1) {
+                throw WireException.frame(f.type, "invalid PIPE_QUALITY entry");
+            }
+            if (flags == 1) {
+                varint(); // Sent
+                varint(); // Lost
+            }
+            if (i - start > FrameEncoder.MAX_QUALITY_SIZE) throw WireException.frame(f.type, "PIPE_QUALITY above size bound");
+            previous = pipe;
+        }
+        f.entriesEnd = i;
+        f.count = (int) count;
     }
 
     private void datagramAck(Frame f, int start) throws WireException {

@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.shaping.InjectionStats;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
@@ -38,7 +39,8 @@ import java.util.OptionalLong;
  * @param receivePriority the priority requested of the peer for its outbound direction
  * @param receiveStandby the standby flag requested of the peer
  * @param requestSeq the sequence number of the last PIPE_STATUS request sent
- * @param peerRequest the peer's latest request for the outbound direction, or null before one
+ * @param peerRequest the peer's latest priority and standby request for the outbound direction, or null
+ *     before one. A hold changes only the holders in {@link #heldBy()}.
  * @param weight gauge: the outbound direction's weight
  * @param probationUntil the end of the outbound pipe's probation; empty outside probation or when it never ends
  * @param inProbation whether the outbound pipe is in probation now
@@ -84,11 +86,14 @@ import java.util.OptionalLong;
  * @param lanesOut gauge: the lanes of the outbound direction, lane 0 included
  * @param lanesIn gauge: the lanes of the inbound direction, lane 0 included
  * @param lanesRefused own lanes of the outbound direction the peer refused
+ * @param holdLocal whether the local endpoint holds this attachment
+ * @param holdPeer whether the peer holds this attachment
  * @param lanes per lane, for a pipe with lanes; empty without
+ * @param injection cumulative outbound cover request outcomes
  */
 public record PipeStats(PipeId pipe, RecordMode recordMode, boolean local, long fateGroup, String label, CarrierKind carrier,
                         String variant, PipeState.Outbound outbound, PipeState.Inbound inbound, Duration attachedFor,
-                        OptionalLong epoch, OptionalLong replaceBy, boolean peerAttached, long suspectCount,
+                        OptionalLong epoch, OptionalLong replaceBy, boolean peerAttached, boolean holdLocal, boolean holdPeer, long suspectCount,
                         long failureCount, Failure failure,
                         long sendPriority, SettingSource sendPrioritySource, boolean standby, SettingSource standbySource,
                         long receivePriority, boolean receiveStandby, long requestSeq, PeerRequest peerRequest, long weight,
@@ -100,10 +105,17 @@ public record PipeStats(PipeId pipe, RecordMode recordMode, boolean local, long 
                         OptionalLong bytesLost, OptionalLong recordsLost, Optional<CarrierSample> carrierSample,
                         long bytesOpportunistic, long bytesRedundant, long bytesDuplicateReceived, long pingsSent,
                         long pingsAnswered, Duration sinceLastAck, Duration sinceLastReceive, Duration sinceLastTraffic,
-                        long lanesOut, long lanesIn, long lanesRefused, List<LaneStats> lanes) {
+                        long lanesOut, long lanesIn, long lanesRefused, List<LaneStats> lanes, InjectionStats injection,
+                        long recordSplits, long recordSplitRejectedOverheadLimit, io.zmux.shaping.GrantStats grants) {
     public PipeStats {
         lanes = List.copyOf(lanes);
     }
+
+    /** The endpoints holding the attachment at the snapshot. */
+    public java.util.EnumSet<HoldSource> heldBy() { return HoldSource.sources(holdLocal, holdPeer); }
+
+    /** Whether either endpoint holds the attachment. */
+    public boolean held() { return holdLocal || holdPeer; }
 
     /** Who set an effective pipe setting. */
     public enum SettingSource { DEFAULT, LOCAL, PEER }

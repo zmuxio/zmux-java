@@ -5,15 +5,45 @@ public final class Effects {
     private static final int INJECT = 1, WAKE = 2, GATE = 4, WEIGHT = 8, STOP = 16;
     private int set;
     private boolean injectNone, wakeNone;
-    private long injectId, injectAt, wakeAt, gateUntil, gateRate, gateBurst, weight;
-    private int injectLength;
+    private long wakeAt, gateUntil, gateRate, gateBurst, weight;
+    private CoverIntent intent;
+    private final java.util.ArrayList<WindowReset> resets = new java.util.ArrayList<>();
+    private final java.util.ArrayList<Long> grants = new java.util.ArrayList<>();
+
+    /** Requests bytes of overhead allowance from the direction's grant account, in execution order. */
+    public Effects grant(long bytes) {
+        if (bytes < 0) throw new IllegalArgumentException("negative overhead grant");
+        if (bytes > 0) grants.add(bytes);
+        return this;
+    }
+
+    public java.util.List<Long> grants() { return java.util.List.copyOf(grants); }
+
+    /** Moves one machine's observation window. */
+    public record WindowReset(int owner, long window) {}
+
+    public Effects resetWindow(int owner, long window) {
+        resets.add(new WindowReset(owner, window));
+        return this;
+    }
+
+    public java.util.List<WindowReset> windowResets() { return java.util.List.copyOf(resets); }
 
     /** No effects. */
     public Effects() {}
 
-    /** Replaces the pending injection from an outbound or timer event. */
+    /** Requests opportunistic cover of the specified length. */
     public Effects inject(long requestId, long atNanos, int padBytes) {
-        set |= INJECT; injectNone = false; injectId = requestId; injectAt = atNanos; injectLength = padBytes; return this;
+        return inject(new CoverIntent(requestId, atNanos, CoverIntent.Placement.MERGE_OPPORTUNISTIC,
+                padBytes, false, 0, 0, null));
+    }
+
+    /** Replaces the pending injection at the end of this entry. */
+    public Effects inject(CoverIntent request) {
+        intent = java.util.Objects.requireNonNull(request);
+        set |= INJECT;
+        injectNone = false;
+        return this;
     }
 
     /** Removes the pending injection. */
@@ -39,12 +69,13 @@ public final class Effects {
     /** Shaping of the pipe ends. */
     public Effects stop() { set |= STOP; return this; }
 
-    public boolean isEmpty() { return set == 0; }
+    public boolean isEmpty() { return set == 0 && resets.isEmpty() && grants.isEmpty(); }
     public boolean isInjectSet() { return (set & INJECT) != 0; }
     public boolean isInjectNone() { return injectNone; }
-    public long injectId() { return injectId; }
-    public long injectAtNanos() { return injectAt; }
-    public int injectLength() { return injectLength; }
+    public long injectId() { return intent.id(); }
+    public long injectAtNanos() { return intent.notBeforeNanos(); }
+    public int injectLength() { return intent.target() ? 0 : (int) intent.amount(); }
+    public CoverIntent coverIntent() { return intent; }
     public boolean isWakeSet() { return (set & WAKE) != 0; }
     public boolean isWakeNone() { return wakeNone; }
     public long wakeAtNanos() { return wakeAt; }
@@ -57,5 +88,5 @@ public final class Effects {
     public boolean isStopRequested() { return (set & STOP) != 0; }
 
     /** Resets every item. */
-    public void clear() { set = 0; }
+    public void clear() { set = 0; intent = null; resets.clear(); grants.clear(); }
 }

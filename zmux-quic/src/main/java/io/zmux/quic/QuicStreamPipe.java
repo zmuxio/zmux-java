@@ -38,7 +38,6 @@ public final class QuicStreamPipe {
         if (stream.pipeline().get(StreamCarrier.class) != null) throw new IllegalStateException("stream already taken");
         var parent = stream.parent();
         var tls = parent.sslEngine();
-        if (tls == null) throw new IllegalStateException("expected a QUIC stream with a TLS engine");
         boolean both = stream.type() == QuicStreamType.BIDIRECTIONAL;
         var security = QuicHandshake.observe(stream);
         var carrier = new StreamCarrier(stream, QuicServer.hostOf(getBorrowedEventLoop(stream)),
@@ -46,7 +45,7 @@ public final class QuicStreamPipe {
         stream.pipeline().addLast(carrier);
         var pipe = carrier.halves().withCarrier(CarrierKind.QUIC).withCarrierConn(parent)
                 .withExporter((label, context, length) -> QuicExporter.export(tls, label, context, length))
-                .withProtocol(tls.getApplicationProtocol() == null ? "" : tls.getApplicationProtocol())
+                .withProtocol(ConnectionCarrier.applicationProtocol(tls))
                 .withTerminatedTls(security == OuterSecurity.QUIC).withOuterSecurity(security);
         return security == OuterSecurity.QUIC ? pipe.withCarrierSecure() : pipe;
     }

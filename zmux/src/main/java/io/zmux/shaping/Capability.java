@@ -2,7 +2,7 @@ package io.zmux.shaping;
 
 /** What a {@link Shaper} is given. */
 public enum Capability {
-    /** {@link Shaper#plan} is called. */
+    /** {@link Shaper#beginRecords} is called. */
     PLAN,
     /** {@link Shaper#planDatagram} is called. */
     DATAGRAM_PLAN,

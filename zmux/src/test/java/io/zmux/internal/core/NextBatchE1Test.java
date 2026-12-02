@@ -5,10 +5,8 @@ import io.zmux.internal.buffer.ReadBuf;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.ChannelDatagram;
-import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
-import io.zmux.internal.wire.WireException;
 import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
 
@@ -24,9 +22,11 @@ class NextBatchE1Test {
         byte[] proper = local.toBytes();
         assertTrue(TransportParams.decode(ByteBuffer.wrap(proper), 0, proper.length).isZmux());
         local.present &= ~TransportParams.FAMILY;
-        byte[] incompatible = local.toBytes();
-        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, assertThrows(WireException.class,
-                () -> TransportParams.decode(ByteBuffer.wrap(incompatible), 0, incompatible.length)).code());
+        // An earlier endpoint with datagrams disabled: the same family, without datagrams.
+        byte[] familyless = local.toBytes();
+        var legacy = TransportParams.decode(ByteBuffer.wrap(familyless), 0, familyless.length);
+        assertTrue(legacy.isZmux());
+        assertTrue(legacy.legacyDatagrams);
         assertFalse(TransportParams.decode(ByteBuffer.allocate(0), 0, 0).isZmux());
     }
 

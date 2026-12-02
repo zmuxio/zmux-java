@@ -28,6 +28,7 @@ final class Errors {
                     : new SessionError.TransportClosed(e.code(), TransportError.name(e.code()), e.frameType(), e.reason(), e.details(), e.remote());
             case IDLE -> new SessionError.IdleTimeout(e.remote());
             case HANDSHAKE_TIMEOUT -> new SessionError.HandshakeTimeout();
+            case HANDSHAKE_FAILED -> new SessionError.HandshakeFailed();
             case RESUME_TIMEOUT -> new SessionError.ResumeTimeout(e.cause());
             case PIPES_LOST -> new SessionError.PipesLost(e.cause());
         };
@@ -43,8 +44,11 @@ final class Errors {
             case SESSION -> closed(session(e.sessionError()));
             case STREAM -> stream(e.streamError());
             case STREAM_LIMIT -> new StreamLimitException();
+            case MEMORY_BUDGET -> new MemoryBudgetException();
             case CHUNK_BUDGET -> new ChunkBudgetException();
             case NOT_NEGOTIATED -> new NotNegotiatedException("feature");
+            case PIPE_ACK_NOT_NEGOTIATED -> new NotNegotiatedException("PIPE_ACK");
+            case PIPE_DIRECTION -> new PipeDirectionException(PipeId.of(e.pipe()));
             case NOT_ESTABLISHED -> new NotEstablishedException();
             case TOO_LATE -> throw new IllegalStateException("the setting must precede the stream's first frame");
             case INVALID -> throw new IllegalStateException("not valid in this state");

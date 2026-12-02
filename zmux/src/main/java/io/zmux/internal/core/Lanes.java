@@ -132,7 +132,7 @@ public final class Lanes {
     /** Asks the driver for a new lane when the rules allow one. */
     void want(Pipe p) {
         Lanes.Out lo = p.out().lo;
-        if (lo.refused || lo.requested || lo.pending != null || !lo.offered) return;
+        if (!FrameClass.CONTROL.maySend(p) || lo.refused || lo.requested || lo.pending != null || !lo.offered) return;
         if (p.out().lanes.getFirst().ack.acked() == 0 || p.out().lanes.size() >= limit() || port.closing()) return;
         lo.requested = true;
         outbox.action(new Action(Action.Kind.OPEN_LANE, p.id, 0, Action.DIR_OUT));
@@ -144,7 +144,7 @@ public final class Lanes {
         if (p == null || p.out() == null || p.out().failed() || port.closing()) return -1;
         Lanes.Out lo = p.out().lo;
         lo.requested = false;
-        if (lo.refused || lo.pending != null) return -1;
+        if (!FrameClass.CONTROL.maySend(p) || lo.refused || lo.pending != null) return -1;
         if (lo.next == 0) lo.next = 1;
         // Lanes are streams of the pipe's carrier connection: the pipe's record limit holds on each.
         int cap = CarrierInfo.minRecord(info.maxRecord(), p.out().lanes.getFirst().st.info().maxRecord());

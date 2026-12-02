@@ -36,24 +36,17 @@ public final class Acceptor {
     }
 
     /**
-     * Opens a parsed Hello with the key of the joiner's role and the local carrier's Binding, if
-     * any. A Hello in Bound without a Binding is AUTH, unopened; otherwise any disagreement fails as the AEAD does.
+     * Opens a parsed Hello with the joiner's key and the local carrier's Binding. A Bound
+     * Hello without a Binding fails authentication. The session supplies its usable Groups
+     * (null accepts any known Group) and whether it negotiated held attachments.
      */
-    public static Acceptor accept(Hello h, Framing f, byte[] psk, byte[] binding) throws SecureCarrierException {
-        return accept(h, f, psk, binding, null);
-    }
-
-    /**
-     * {@link #accept(Hello, Framing, byte[], byte[])} for a session whose usable Groups are
-     * usable (null: every known one). The key share's value is checked with the payload.
-     */
-    public static Acceptor accept(Hello h, Framing f, byte[] psk, byte[] binding, long[] usable) throws SecureCarrierException {
+    public static Acceptor accept(Hello h, Framing f, byte[] psk, byte[] binding, long[] usable, boolean pipeHold) throws SecureCarrierException {
         if (h.mode() == Mode.BOUND && (binding == null || binding.length == 0)) throw new SecureCarrierException(AUTH);
         Schedule c = new Schedule(h.suite(), h.mode(), f, psk);
         c.ri = h.r();
         c.begin(h.clear(), binding);
         byte[] plain = c.open1(c.k0, h.ciphertext());
-        Schedule.ParsedHello p = Schedule.parseHello(plain, usable);
+        Schedule.ParsedHello p = Schedule.parseHello(plain, usable, pipeHold);
         return new Acceptor(c, h.ciphertext(), p.payload(), p.share());
     }
 

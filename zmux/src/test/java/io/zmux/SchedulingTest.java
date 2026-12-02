@@ -11,7 +11,7 @@ import org.junit.jupiter.api.Timeout;
 class SchedulingTest {
 
     private static ZmuxConfig.Builder config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(new SessionPolicy(new CapacityLimits(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
     }
 
     @Test void customPoliciesUseValuesAndCanChangeOnline() throws Exception {

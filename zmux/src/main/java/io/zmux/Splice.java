@@ -108,8 +108,8 @@ final class Splice {
 
     private static Splice start(ZmuxStream a, ZmuxStream b, SpliceOptions options, boolean packets, SpliceAbort abort, boolean controlled) {
         Objects.requireNonNull(a); Objects.requireNonNull(b); Objects.requireNonNull(options);
-        options.hooksAToB().validate(packets, options.limits().maxHookSteps());
-        options.hooksBToA().validate(packets, options.limits().maxHookSteps());
+        options.hooksAToB().validate(packets);
+        options.hooksBToA().validate(packets);
         options.limits().validate(options.chunk(), options.maxPacketPayload(), options.maxOpaqueValue(), packets);
         options.aToB().ifPresent(limiter -> validateBurst(limiter, options.limits()));
         options.bToA().ifPresent(limiter -> validateBurst(limiter, options.limits()));
@@ -188,6 +188,8 @@ final class Splice {
             }
             if (dataDone && !cleaning && forward.datagramsDone() && reverse.datagramsDone()) { cleaning = true; release(); }
         } while (more);
+        forward.finalProgress();
+        reverse.finalProgress();
     }
 
     /** A relay bug: the splice fails with it, and both streams are torn down and released. */
@@ -219,9 +221,27 @@ final class Splice {
             return;
         }
         if (futureDecides) return;
+        // Both final progress notifications are delivered and every observer call returned first.
+        SpliceResult outcome = new SpliceResult(forward.result(), reverse.result());
         IOException failed = forward.callbackFailure != null ? forward.callbackFailure : reverse.callbackFailure;
-        if (failed != null) result.publishFailure(failed);
-        else result.publish(new SpliceResult(forward.result(), reverse.result()));
+        forward.progress.finish(); // both paths ended long since; a no-op unless a direction was abandoned
+        reverse.progress.finish();
+        CompletableFuture.allOf(forward.progress.delivered(), reverse.progress.delivered()).whenComplete((v, e) -> {
+            if (futureDecides) return;
+            Error observer = observerError();
+            if (observer != null) result.publishFailure(observer);
+            else if (failed != null) result.publishFailure(failed);
+            else result.publish(outcome);
+        });
+    }
+
+    /** An Error a progress or event observer threw, rethrown to the caller after the splice ended. */
+    private Error observerError() {
+        for (Direction d : new Direction[] {forward, reverse}) {
+            if (d.progress.error() != null) return d.progress.error();
+            if (d.policy.eventError() != null) return d.policy.eventError();
+        }
+        return null;
     }
 
     /** An awaited operation that was cancelled: no outcome. */
@@ -318,7 +338,11 @@ final class Splice {
         private SplicePayload compactedPayload;
         private List<SpliceHook> inputHooks = List.of();
         private long inputAt, inputStart, inputGeneration, inputSequence, sequence;
-        private long resetCode, protectedBytes, targetBytes, bytes, datagramBytes, asCapsules;
+        private long resetCode, protectedBytes, targetBytes, asCapsules;
+        /** DATAGRAM capsule payload forwarded in a packet relay, counted once the capsule's last byte is accepted. */
+        private long streamedDatagram;
+        /** The one counter of this direction's bytes and datagramBytes. */
+        final SpliceProgressTap progress;
         private long timerAt = Time.NEVER;
         private Runnable stopTimer;
         private boolean fin, rawHeader, streaming, writingAtTarget, dgClosed, dgInputClosed, sourcePosition, discardingCapsule;
@@ -345,6 +369,7 @@ final class Splice {
             policy = new SplicePolicy(packets, options, hooks, controlled, () -> context.execute(this::commandsReady), settlement, direction,
                     this::snapshot);
             settings = policy.configuration();
+            progress = new SpliceProgressTap(direction, options.progress, policy.callbacks(), wakeTask);
             receiveStep = o -> {
                 if (cancelled.get()) throw CoreException.of(CoreException.Reason.INVALID);
                 Datagrams queue = source.session.core.datagrams();
@@ -406,10 +431,20 @@ final class Splice {
         private void listen(Operation<?> op) { if (!op.onDone(wakeTask)) wake(); }
 
         boolean streamDone() { return endStage == End.DONE; }
+
+        /**
+         * The final progress notification, once both paths of the direction ended: a finished
+         * direction's datagrams go on until both reliable directions end, and every completion
+         * must be in the final values. Idempotent.
+         */
+        void finalProgress() {
+            if (streamDone() && datagramsDone()) progress.finish();
+        }
         boolean datagramsDone() { return dgClosed && dgSend == null && dgReceive == null && datagrams.isEmpty() && dgActive == null && dgRoute == null; }
 
         boolean pump() {
-            boolean progress = false;
+            if (progress.backlogged()) return false; // its observer catches up first; it wakes the splice
+            boolean advanced = false;
             for (int round = 0; round < ROUNDS; round++) {
                 boolean moved;
                 try {
@@ -426,8 +461,8 @@ final class Splice {
                     moved = true;
                 }
                 if (!directBytes) setTimer();
-                if (!moved) return progress;
-                progress = true;
+                if (!moved) return advanced;
+                advanced = true;
             }
             return true;
         }
@@ -1155,7 +1190,7 @@ final class Splice {
             }
             if (group.segment == item.segments()) {
                 if (group.capsule) protectedBytes = targetBytes;
-                if (group.datagram()) { datagramBytes += item.length(); asCapsules++; }
+                if (group.datagram()) { progress.datagram(item.length()); asCapsules++; }
                 group.submitted++;
                 measures.outputUnits++;
                 mirror(group, SpliceMirror.Phase.OUTPUT, group.member);
@@ -1263,7 +1298,7 @@ final class Splice {
             long progressed = ok(result) ? writeLength : SendLane.written(completed);
             targetBytes += progressed;
             boolean converted = (writeKind == Write.FALLBACK_FIRST || writeKind == Write.GROUP_HEADER || writeKind == Write.GROUP_BODY) && active.datagram();
-            if (!converted) bytes += progressed;
+            countCompleted(progressed);
             if (writeCharge != null) {
                 writeCharge.release();
                 writeCharge = null;
@@ -1289,6 +1324,8 @@ final class Splice {
                 case DIRECT -> { /* No capsule boundary to update. */ }
                 case HEADER, BODY -> {
                     if (packetPending == null && cursor.remaining() == 0) {
+                        if (cursor.type() == Capsule.DATAGRAM) progress.datagram(streamedDatagram);
+                        streamedDatagram = 0;
                         protectedBytes = targetBytes;
                         clearCapsule();
                     }
@@ -1302,6 +1339,23 @@ final class Splice {
                         group.segmentOffset = 0;
                     }
                 }
+            }
+        }
+
+        /**
+         * Counts a reliable write's accepted bytes (splice-hooks.md, Completion progress, Units):
+         * stream bytes, and in a packet relay only the Value of capsules other than DATAGRAM. No
+         * capsule header counts; a DATAGRAM capsule's payload counts once its last byte is accepted.
+         */
+        private void countCompleted(long progressed) {
+            switch (writeKind) {
+                case DIRECT -> progress.bytes(progressed);
+                case BODY -> {
+                    if (cursor.type() == Capsule.DATAGRAM) streamedDatagram += progressed;
+                    else progress.bytes(progressed);
+                }
+                case GROUP_BODY -> { if (!active.datagram()) progress.bytes(progressed); }
+                case HEADER, FALLBACK_FIRST, GROUP_HEADER -> { /* Capsule framing: never counted. */ }
             }
         }
 
@@ -1620,7 +1674,7 @@ final class Splice {
                     return;
                 }
                 accepted = status == DatagramAdmission.QUEUED;
-                if (accepted) datagramBytes += datagramLength;
+                if (accepted) progress.datagram(datagramLength);
             } catch (CancellationException | CompletionException failure) {
                 Throwable cause = Spi.completionCause(failure);
                 declined(datagramDrop(cause));
@@ -1662,6 +1716,7 @@ final class Splice {
                 case LIMITER -> Drop.DROPPED_LIMITER;
                 case QUEUE_OVERFLOW -> Drop.DROPPED_QUEUE_FULL;
                 case SEQUENCE_EXHAUSTED -> Drop.DROPPED_SEQUENCE_EXHAUSTED;
+                case FLOW_CLOSED -> Drop.DROPPED_FLOW_CLOSED;
             };
         }
 
@@ -1912,6 +1967,7 @@ final class Splice {
         private void finished() {
             if (endStage == End.DONE) return;
             endStage = End.DONE;
+            finalProgress(); // before DirectionFinished on the same ordered context, once the datagram path ended too
             policy.finish(end);
             if (closeRead != null) { closeRead.run(); closeWrite.run(); }
             if (!(end instanceof SpliceEnd.Finished)) policy.close(end instanceof SpliceEnd.Cancelled
@@ -1934,7 +1990,7 @@ final class Splice {
         }
 
         SpliceDirection result() {
-            return new SpliceDirection(bytes, datagramBytes, asCapsules, end,
+            return new SpliceDirection(progress.bytes(), progress.datagramBytes(), asCapsules, end,
                     Optional.ofNullable(measures.cause), measures.inputUnits, measures.inputBytes, measures.outputUnits,
                     measures.hookCalls, measures.replacements, settlement.preAdmissionRefundedBytes(),
                     measures.mirrorDropped, Duration.ofNanos(measures.waitNanos), settlement, dropCounts, measures.payloadCopyBytes,

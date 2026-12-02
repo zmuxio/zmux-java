@@ -1,6 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.wire.FrameEncoder;
+import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.FrameType;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.TransportParams;
@@ -21,18 +22,19 @@ final class PathSession implements PathLayer {
     /** What the path layer asks of the session. */
     interface Port {
         CoreSessionPolicy sessionPolicy();
+        long authGeneration();
         long now();
 
         /** See {@link Joins.Port#firstBatch}. */
         StreamSend.FirstBatch firstBatch(int limit, Batch receipt);
         int firstBatchStreamCount();
-        void firstBatchAccepted(long own);
+        void firstBatchAccepted(java.util.List<Long> streams);
 
         long joinPaddingRoom();
         boolean profileBounded();
 
         /** See {@link Joins.Port#applyBatch}. */
-        void applyBatch(byte[] frames);
+        void applyBatch(Pipe pipe, byte[] frames);
 
         /** Queues an event (with the session's quality floor check). */
         void emit(Event e);
@@ -96,7 +98,7 @@ final class PathSession implements PathLayer {
         this.port = port;
         this.cfg = cfg;
 
-        projection = new HealthProjection(cfg.settleFor(), this::syncHealth);
+        projection = new HealthProjection(() -> port.sessionPolicy().stabilityHold(), this::syncHealth);
         this.feat = feat;
         this.pipes = pipes;
         this.ack = ack;
@@ -105,7 +107,7 @@ final class PathSession implements PathLayer {
         this.outbox = outbox;
         Wiring w = new Wiring();
         metrics = new PathMetrics(pipes, ack, feat);
-        joins = new Joins(cfg, stats, peer, initiator, pipes, w, exporter, psk, conn);
+        joins = new Joins(cfg, stats, peer, initiator, feat, pipes, w, exporter, psk, conn);
         health = new PathHealth(cfg, stats, feat, pipes, streams, ack, ka, outbox, metrics, w);
         probation = new Probation(cfg, pipes, metrics, now, w);
         tiers = new Tiers(cfg, conn, sched, pipes, metrics, w);
@@ -251,6 +253,13 @@ final class PathSession implements PathLayer {
         resume.checkResumed();
     }
 
+    /** A local or peer hold changed in this owner step. */
+    void holdChanged() {
+        health.stateChanged();
+        if (port.state() == SessionState.SUSPENDED) resume.checkResumed();
+        else health.checkLastPipe(null);
+    }
+
     /** PIPE_PING, PIPE_ABANDON and PIPE_STATUS. */
     @Override
     public void onPathFrame(Pipe p, io.zmux.internal.wire.Frame f) throws WireException {
@@ -319,7 +328,7 @@ final class PathSession implements PathLayer {
      */
     long ackRelease(Pipe p) {
         Attach a = p.mp();
-        long t = ack.release();
+        long t = FrameClass.CONTROL.maySend(p) ? ack.release() : Time.NEVER;
         if (a == null) return t;
         if (t != Time.NEVER && !a.link.firstRecord && !a.link.ackPair) {
             Pipe prim = primary();
@@ -423,7 +432,7 @@ final class PathSession implements PathLayer {
         ArrayList<Pipe> d = orderBuf;
         d.clear();
         for (Pipe p : pipes.all()) {
-            if (p.mp() != null && p.out() != null && !p.out().failed() && p.mp().liveOut() && !p.mp().handshaking() && !p.mp().health.retired()) {
+            if (FrameClass.CONTROL.maySend(p) && p.mp() != null && p.out() != null && !p.out().failed() && p.mp().liveOut() && !p.mp().handshaking() && !p.mp().health.retired()) {
                 if (p.mp().health.out() == Attach.OUT_DRAINING && p.mp().health.abandonSent() && p.mp().health.abandonRecv()) continue;
                 d.add(p);
             }
@@ -483,11 +492,13 @@ final class PathSession implements PathLayer {
         if (ol.lane == 0) {
             joins.epochProgress();
             pipeFrames(w, p);
-            Pipe prim = primary();
-            if (prim == p || prim == null) tx.writeControl(w, p);
-            else tx.writeDatagrams(w, p);
+            if (FrameClass.CONTROL.maySend(p)) {
+                Pipe prim = primary();
+                if (prim == p || prim == null) tx.writeControl(w, p);
+                else tx.writeDatagrams(w, p);
+            }
         }
-        if ((a.topologyExcluded() & Action.DIR_OUT) != 0) return;
+        if (!FrameClass.DATA.maySend(p) || (a.topologyExcluded() & Action.DIR_OUT) != 0) return;
         boolean copies = ol.lane == 0 ? !a.ret.copyQ().isEmpty() || retention.prefixReady(p)
                 : ol == a.ret.copyLane() && !a.ret.selfCopyQ().isEmpty();
         if (!w.historyRoom() || (!copies && !(mayTakeData && tx.dataPendingOn(p, ol)))) return;
@@ -524,14 +535,14 @@ final class PathSession implements PathLayer {
         boolean snapped = true;
         if (ack != null) {
             long now = port.now();
-            boolean onPrim = p == prim || prim == null;
+            boolean onPrim = FrameClass.CONTROL.maySend(p) && (p == prim || prim == null);
             if (onPrim && (ack.due(now) || (ack.unreported() && ctl.creditPending()))) {
                 // The primary acknowledgement; in a busy session with return-pipe liveness.
                 if ((!quiet() || a.link.ackPair) && idleForReturnPing(p, now)) health.requestPing(p, now);
                 snapped = ack.snapshot(w, now);
                 ackChanged = true;
                 redundantAt = Time.add(now, 50 * Time.MILLISECOND);
-            } else if (first || a.link.ackPair) {
+            } else if ((first || a.link.ackPair) && FrameClass.maySend(p, FrameKind.PIPE_ACK, -1)) {
                 // The first record's snapshot, or the answer to a PIPE_PING on its pipe pair; the answer carries a
                 // PIPE_PING of its own once the pipe has been idle for R_p.
                 if (a.link.ackPair && idleForReturnPing(p, now)) health.requestPing(p, now);
@@ -548,8 +559,8 @@ final class PathSession implements PathLayer {
             a.link.ackPair = false;
         }
         a.link.firstRecord = false;
-        if (a.health.needPing() && a.health.out() != Attach.OUT_FAILED && health.pingAllowed(port.now()) && health.oldestPingWaiter(p)) {
-            if (w.frame(VarInt.length(FrameType.PIPE_PING), true, FrameEncoder::pipePing)) {
+        if (a.health.needPing() && FrameClass.maySend(p, FrameKind.PIPE_PING, -1) && a.health.out() != Attach.OUT_FAILED && health.pingAllowed(port.now()) && health.oldestPingWaiter(p)) {
+            if (w.pathFrame(FrameKind.PIPE_PING, VarInt.length(FrameType.PIPE_PING), true, false, FrameEncoder::pipePing)) {
                 w.pingWritten(health.pingWritten(p, port.now()));
                 if (a.prob.revalPing()) w.revalPingWritten();
             }
@@ -562,10 +573,10 @@ final class PathSession implements PathLayer {
             int n = VarInt.length(FrameType.PIPE_ABANDON) + VarInt.length(id) + VarInt.length(code);
             if (!w.trackedFrame(n, qa.health.abandonSent(), bb -> FrameEncoder.pipeAbandon(bb, id, code),
                     FrameDesc.id(FrameDesc.Kind.ABANDON, id))) return;
-            if (health.abandonWritten(q)) w.abandonsSent.add(q);
+            if (health.abandonWritten(q)) w.abandonSent(q);
         }
-        if (!joins.writeOwedAbandons(w)) return;
-        for (Pipe q : pipes.all()) if (Tiers.statusReady(q, p) && !tiers.writeStatus(w, q)) return;
+        if (FrameClass.CONTROL.maySend(p) && !joins.writeOwedAbandons(w)) return;
+        for (Pipe q : pipes.all()) if (tiers.statusReady(q, p) && !tiers.writeStatus(w, q)) return;
         // A closing session exchanges no epoch: no join follows.
         if (!port.isClosing()) joins.writeEpoch(w, p, epochRepeat(p));
     }
@@ -585,18 +596,20 @@ final class PathSession implements PathLayer {
     boolean wantsPipeControl(Pipe p, Pipe.OutLane ol) {
         if (!writableControl(p)) return false;
         Attach a = p.mp();
-        if ((a.link.firstRecord && ack != null && hasEntries()) || a.link.ackPair) return true;
-        if (a.health.needPing() && health.pingAllowed(port.now()) && health.oldestPingWaiter(p)) return true;
+        if (((a.link.firstRecord && ack != null && hasEntries()) || a.link.ackPair)
+                && FrameClass.maySend(p, FrameKind.PIPE_ACK, -1)) return true;
+        if (a.health.needPing() && FrameClass.maySend(p, FrameKind.PIPE_PING, -1)
+                && health.pingAllowed(port.now()) && health.oldestPingWaiter(p)) return true;
         Pipe primary = primary();
-        if (ack != null && ack.due(port.now()) && (p == primary || primary == null)) return true;
+        if (FrameClass.CONTROL.maySend(p) && ack != null && ack.due(port.now()) && (p == primary || primary == null)) return true;
         if (redundantAckReady() && p == second()) return true;
         if (ol.log.room() != 0) {
             for (Pipe q : pipes.all()) {
                 if (q.mp() == null || q.mp().health.retired()) continue;
-                if ((q.mp().health.abandonQueued() && abandonGoesOn(q, p, primary)) || Tiers.statusReady(q, p)) return true;
+                if ((q.mp().health.abandonQueued() && abandonGoesOn(q, p, primary)) || tiers.statusReady(q, p)) return true;
             }
         }
-        return joins.owesAbandons() || (!port.isClosing() && joins.epochWanted(p));
+        return FrameClass.CONTROL.maySend(p) && (joins.owesAbandons() || (!port.isClosing() && joins.epochWanted(p)));
     }
 
     @Override
@@ -608,11 +621,13 @@ final class PathSession implements PathLayer {
         if (!writableControl(p)) return false;
         Attach a = p.mp();
         if (ol.lane == 0) {
-            if (wantsPipeControl(p, ol) || tx.datagramsPending(p, ol)) return true;
+            if (wantsPipeControl(p, ol)) return true;
+            if (!FrameClass.CONTROL.maySend(p)) return false;
+            if (tx.datagramsPending(p, ol)) return true;
             Pipe primary = primary();
             if ((p == primary || primary == null) && tx.controlPending(ol.log.room() != 0)) return true;
         }
-        if (ol.log.room() == 0) return false;
+        if (!FrameClass.DATA.maySend(p) || ol.log.room() == 0) return false;
         if (ol.lane == 0 && (!a.ret.copyQ().isEmpty() || (checkPrefix && retention.prefixReady(p))) && metrics.open(p)) return true;
         return ol == a.ret.copyLane() && !a.ret.selfCopyQ().isEmpty() && metrics.laneOpen(p, ol);
     }
@@ -625,10 +640,10 @@ final class PathSession implements PathLayer {
     }
 
     /** Accounts a produced batch on a pipe of a multipath session. */
-    void afterBatch(RecordWriter w, Pipe p, Pipe.OutLane ol, long start, long queue) {
+    void afterBatch(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol, long start, long queue) {
         Attach a = p.mp();
-        retention.retainBatch(w, ol, start);
-        if (w.anyElicit()) {
+        retention.retainBatch(w, b, p, ol, start);
+        if (w.elicitEnd() != 0) {
             if (!a.link.unacked) {
                 a.link.unacked = true;
                 a.link.oldestAt = port.now();
@@ -636,16 +651,17 @@ final class PathSession implements PathLayer {
             }
             a.link.lastElicit = port.now();
         }
-        for (Pipe q : w.abandonsSent) health.abandonHanded(q);
-        w.abandonsSent.clear();
-        if (w.pingSent()) health.pingRecorded(p, ol.tx.pos());
-        if (w.suspPing()) health.recoveryProbeRecorded(p);
-        if (w.revalPing()) probation.revalPingWritten(p);
+        for (Pipe q : w.abandons) health.abandonHanded(q);
+        w.abandons.clear();
+        if (w.ping()) health.pingRecorded(p, ol.tx.pos());
+        if (w.suspicion()) health.recoveryProbeRecorded(p);
+        if (w.revalidation()) probation.revalPingWritten(p);
         if (w.epochAnswer() != 0) joins.answerSent(ol, ol.tx.pos(), w.epochAnswer());
         if (w.activity()) probation.markBusy();
     }
 
     boolean abandonGoesOn(Pipe q, Pipe p, Pipe prim) {
+        if (!FrameClass.maySend(p, FrameKind.PIPE_ABANDON, q.id)) return false;
         if (q.mp().selfGraceful(q.out() != null)) return q == p;
         return q != p || prim == p || prim == null;
     }
@@ -787,7 +803,7 @@ final class PathSession implements PathLayer {
 
     @Override
     public boolean pipeUsable(Pipe p) {
-        if (p.out() != null && !metrics.pipeUsable(p, false)) return false;
+        if (!FrameClass.DATA.maySend(p) || (p.out() != null && !metrics.pipeUsable(p, false))) return false;
         return !p.mp().health.retired() && (p.in() == null || p.mp().health.in() == Attach.IN_OPEN);
     }
 
@@ -823,15 +839,13 @@ final class PathSession implements PathLayer {
     @Override public long nextPipeId() { return joins.nextId(); }
 
     @Override
-    public boolean[] liveDirections(boolean closing) {
-        int[] c = metrics.liveCounts();
-        return new boolean[] {c[0] > 0, c[1] > 0};
-    }
+    public int servingDirections() { return metrics.servingDirections(); }
 
     /** The ports of the components: each forwards to the one owner of the effect. */
     private final class Wiring implements Joins.Port, PathHealth.Port, Resume.Port, Tiers.Port, PathScheduler.Port, Probation.Port,
             Retention.Port {
         @Override public CoreSessionPolicy sessionPolicy() { return port.sessionPolicy(); }
+        @Override public long authGeneration() { return port.authGeneration(); }
         @Override public boolean peerAttached(Pipe p) { return PathSession.this.peerAttached(p); }
         @Override public boolean admits(Tiers.Gate g, Pipe p) { return tiers.admits(g, p); }
         @Override public void backoffCleared() { joins.backoffCleared(); }
@@ -839,15 +853,17 @@ final class PathSession implements PathLayer {
         @Override public Tiers.Gate buildGate() { return tiers.buildGate(); }
         @Override public boolean busyBackup(Pipe p, long now) { return probation.busyBackup(p, now); }
         @Override public void capacityChanged() { port.capacityChanged(); }
+        @Override public void holdChanged() { PathSession.this.holdChanged(); }
         @Override public void healthChanged(Pipe p) { syncHealth(p); }
         @Override public void checkLingerDone() { port.checkLingerDone(); }
         @Override public void checkResumed() { resume.checkResumed(); }
         @Override public void epochInUse() { wakeEpochWaiters(); }
         @Override public boolean attended() { return attendants > 0; }
+        @Override public boolean hasUsablePipe() { return (tiers.usableClass() & 4) != 0; }
         @Override public StreamSend.FirstBatch firstBatch(int limit, Batch receipt) { return port.firstBatch(limit, receipt); }
         @Override public int firstBatchStreamCount() { return port.firstBatchStreamCount(); }
-        @Override public void firstBatchAccepted(long own) { port.firstBatchAccepted(own); }
-        @Override public void applyBatch(byte[] frames) { port.applyBatch(frames); }
+        @Override public void firstBatchAccepted(java.util.List<Long> streams) { port.firstBatchAccepted(streams); }
+        @Override public void applyBatch(Pipe pipe, byte[] frames) { port.applyBatch(pipe, frames); }
         @Override public long joinPaddingRoom() { return port.joinPaddingRoom(); }
         @Override public boolean profileBounded() { return port.profileBounded(); }
         @Override public void proven(Pipe p) { joinProven(p); }

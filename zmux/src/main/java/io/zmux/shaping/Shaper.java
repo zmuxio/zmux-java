@@ -13,8 +13,8 @@ public interface Shaper {
     /** Called once, when the instance is installed. */
     Set<Capability> capabilities();
 
-    /** Called before each outgoing record of the pipe ({@link Capability#PLAN}); plan is cleared. */
-    void plan(RecordView view, RecordPlan plan);
+    /** Opens a private cursor for outgoing records with {@link Capability#PLAN}. */
+    default RecordCursor beginRecords() { return _ -> new RecordPlan(); }
 
     /** Called for a selected native datagram when requested by the instance. */
     default void planDatagram(DatagramView view, UnitPlan plan, Effects effects) {}

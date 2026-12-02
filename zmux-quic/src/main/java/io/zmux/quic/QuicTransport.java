@@ -53,6 +53,7 @@ final class QuicTransport extends AbstractTransport.Native {
     @Override public TransportInfo info() { return info; }
     @Override public io.zmux.carrier.CarrierChannel channel() { return channel; }
     @Override public boolean isClosed() { return closed; }
+    @Override public long unsent() { return carrier.unsent().orElse(-1); }
     @Override public boolean exporterPresent() { return true; }
     @Override public boolean isSecure() { return true; }
     @Override public byte[] export(String label, byte[] context, int length) { return carrier.export(label, context, length); }

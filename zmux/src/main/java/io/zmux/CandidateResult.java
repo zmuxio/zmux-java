@@ -16,8 +16,4 @@ public record CandidateResult(CarrierKind kind, CandidateOutcome outcome, boolea
         if (variant == null) variant = "";
     }
 
-    /** A candidate of no variant. */
-    public CandidateResult(CarrierKind kind, CandidateOutcome outcome, boolean joined, Throwable error) {
-        this(kind, outcome, joined, error, "");
-    }
 }

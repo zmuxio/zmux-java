@@ -11,6 +11,63 @@ import java.util.ArrayList;
  */
 final class Pipe {
     final long id;
+    final FirstRtt firstRtt;
+    private InjectionTally injection;
+    private GrantTally grants;
+    private long recordSplits, recordSplitRejectedOverheadLimit;
+
+    long recordSplits() { return recordSplits; }
+    long recordSplitRejectedOverheadLimit() { return recordSplitRejectedOverheadLimit; }
+
+    void recordSplits(int count, boolean accepted) {
+        if (accepted) recordSplits = WireMeter.addSat(recordSplits, count);
+        else recordSplitRejectedOverheadLimit = WireMeter.addSat(recordSplitRejectedOverheadLimit, count);
+    }
+
+    GrantTally grantTally() {
+        if (grants == null) grants = new GrantTally();
+        return grants;
+    }
+
+    io.zmux.shaping.GrantStats grantStats() {
+        return grants == null ? io.zmux.shaping.GrantStats.ZERO : grants.snapshot();
+    }
+
+    void recordInjection(io.zmux.shaping.RuntimeReason reason) {
+        if (injection == null) injection = new InjectionTally();
+        injection.record(reason);
+    }
+
+    io.zmux.shaping.InjectionStats injectionStats() {
+        return injection == null ? io.zmux.shaping.InjectionStats.ZERO : injection.snapshot();
+    }
+
+    void endFirstRtt(Throwable cause) {
+        firstRtt.settle(cause == null ? new io.zmux.PipeGoneException(io.zmux.PipeId.of(id)) : cause);
+    }
+    private boolean holdLocal;
+    private boolean holdPeer;
+
+    boolean held() { return holdLocal || holdPeer; }
+
+    boolean holdLocal() { return holdLocal; }
+
+    boolean holdPeer() { return holdPeer; }
+
+    /** Applies the host's hold and reports a change of source. */
+    boolean setLocalHold(boolean value) {
+        if (holdLocal == value) return false;
+        holdLocal = value;
+        return true;
+    }
+
+    /** Applies an authenticated peer request and reports a change of source. */
+    boolean setPeerHold(boolean value) {
+        if (holdPeer == value) return false;
+        holdPeer = value;
+        return true;
+    }
+
     private SessionCapacity.Member member;
 
     SessionCapacity.Member member() { return member; }
@@ -19,6 +76,17 @@ final class Pipe {
 
     /** The carrier connection of lane 0, compared by identity (lanes). */
     private Object conn;
+    private Object receiveCarrier, sendCarrier;
+
+    void qualityCarriers(Object receive, Object send) {
+        receiveCarrier = receive;
+        sendCarrier = send;
+    }
+
+    Object qualityCarrier(boolean sending) {
+        Object physical = sending ? sendCarrier : receiveCarrier;
+        return physical != null ? physical : conn != null ? conn : this;
+    }
     /** The kind of the pipe's carrier, null when undeclared. */
     private final io.zmux.CarrierKind carrier;
     private final InDir in;
@@ -36,6 +104,9 @@ final class Pipe {
     private Attach mp;
     /** Record shaping of the outbound direction; null until a shaper was set. */
     private Shaping.PipeShape shape;
+    private OutputObservation wireObservation = new OutputObservation();
+    OutputObservation wireObservation() { return wireObservation; }
+    void wireObservation(OutputObservation output) { wireObservation = output; }
 
     /** When a record carrying a traffic frame last went out or came in completely; MIN_VALUE: never. */
     private long lastTraffic = Long.MIN_VALUE;
@@ -51,6 +122,13 @@ final class Pipe {
 
     Object admitted() { return admitted; }
 
+    /** Attached but held before its first active record: not sendable for the scheduler or reinjection. */
+    private boolean activeHeld;
+
+    boolean activeHeld() { return activeHeld; }
+
+    void activeHeld(boolean held) { activeHeld = held; }
+
     void admitted(Object v) { admitted = v; }
 
     /** Installs the outbound direction's shaping state (Shaping only). */
@@ -58,6 +136,7 @@ final class Pipe {
 
     Pipe(long id, InDir in, OutDir out, Attach mp, io.zmux.CarrierKind carrier) {
         this.id = id;
+        firstRtt = new FirstRtt(out == null ? CoreException.pipeDirection(id) : null);
         this.carrier = carrier;
         this.in = in;
         this.out = out;
@@ -86,6 +165,19 @@ final class Pipe {
     Attach mp() {
         return mp;
     }
+
+    /** MULTIPATH §8.5 liveness includes held attachments. */
+    boolean liveOut() {
+        return out != null && mp != null && !mp.retired() && mp.liveOut();
+    }
+
+    boolean liveIn() {
+        return in != null && mp != null && !mp.retired() && (mp.in() == Attach.IN_JOINING || mp.in() == Attach.IN_OPEN);
+    }
+
+    boolean servingOut() { return liveOut() && !held(); }
+
+    boolean servingIn() { return liveIn() && !held(); }
 
     Object conn() {
         return conn;
@@ -132,6 +224,14 @@ final class Pipe {
         private LongMap<InLane> byLane;
         private boolean ended;
         private boolean closeRead;
+        private PeerQuality.Receive quality;
+
+        PeerQuality.Receive quality() { return quality; }
+
+        PeerQuality.Receive ensureQuality() {
+            if (quality == null) quality = new PeerQuality.Receive();
+            return quality;
+        }
         final AckEngine.InPipeAck ack = new AckEngine.InPipeAck();
 
         /** An inbound direction with lane 0. */
@@ -176,6 +276,19 @@ final class Pipe {
     static final class InLane {
         final long lane;
         final RecordReceiver.LaneRx rx;
+        private ReceiveTiming timing;
+        private long qualityGeneration;
+
+        ReceiveTiming timing() { return timing; }
+
+        ReceiveTiming ensureTiming() {
+            if (timing == null) timing = new ReceiveTiming();
+            return timing;
+        }
+
+        long qualityGeneration() { return qualityGeneration; }
+
+        void qualityGeneration(long generation) { qualityGeneration = generation; }
         final AckEngine.InAck ack = new AckEngine.InAck();
 
         InLane(long lane, boolean expectTp, boolean expectLane) {
@@ -248,6 +361,7 @@ final class Pipe {
         /** Writes on the outbound direction failed: nothing more goes out on it. */
         void fail() {
             failed = true;
+            for (var lane : lanes) lane.tx.discardParked();
             cancelDeadlines();
         }
 
@@ -330,6 +444,7 @@ final class Pipe {
 
         void retire() {
             writer(null);
+            tx.discardParked();
             segs.release();
             activity.release();
             pingEnds.release();

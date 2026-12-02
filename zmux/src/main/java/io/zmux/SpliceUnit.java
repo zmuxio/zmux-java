@@ -85,13 +85,12 @@ public final class SpliceUnit {
     }
 
     private void reserve(int length) {
-        if (length < 0 || length > maxItem || length > limits.maxGroupBytes() - bytes
-                || allocated.size() >= limits.maxOutputs())
+        if (length < 0 || length > maxItem || length > limits.maxGroupBytes() - bytes)
             throw breach();
     }
 
     private Output register(SplicePayload payload, byte[] writable) {
-        int n = payload.segments();
+        int n = Math.max(1, payload.segments()); // An empty output still uses a descriptor.
         if (n > limits.maxSegments() - segments) {
             payload.close();
             throw breach();
@@ -105,7 +104,6 @@ public final class SpliceUnit {
 
     List<SplicePayload> take(List<Output> outputs) {
         check();
-        if (outputs.size() > limits.maxOutputs()) throw new SplicePayload.BudgetExceeded();
         List<SplicePayload> result = new ArrayList<>(outputs.size());
         try {
             for (Output output : outputs) {

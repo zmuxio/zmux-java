@@ -4,6 +4,7 @@ package io.zmux.shaping;
 public enum RuntimeReason {
     UNSUPPORTED_CAPABILITY,
     CLIPPED_ROOM,
+    TARGET_MET,
     POLICY_DEADLINE,
     APPLICATION_EXPIRED,
     INSUFFICIENT_COVER_CREDIT,

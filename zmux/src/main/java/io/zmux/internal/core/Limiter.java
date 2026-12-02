@@ -37,9 +37,11 @@ final class Limiter {
     /**
      * One acknowledgement that advanced the pipe's position: the RTT sample (0: none) and when its
      * record was sent, the delivery-rate sample (0: none), whether a round ended, and the
-     * acknowledged, sent and held-back positions.
+     * acknowledged, sent and held-back positions. fwd is the sampled byte's one-way delay plus the clock offset
+     * between the peer and this endpoint (from PIPE_ACK's ACK Time), valid when hasFwd.
      */
-    record Ack(long rtt, long rttSentAt, double rate, boolean roundEnd, long acked, long sent, long held) {}
+    record Ack(long rtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long acked, long sent,
+               long held) {}
 
     private int mode = STARTUP;
     private double full;
@@ -53,6 +55,7 @@ final class Limiter {
     private long prDrainedAt;
     private long prOldBase;
     private long prAfterDrain;
+    private long prAfterFwd;
     private double prRq;
     private boolean prDrained;
     private boolean prHasAfter;
@@ -66,6 +69,16 @@ final class Limiter {
     private long lastSample;
     private boolean hasLastSample;
     final Windowed bottleneck = new Windowed(true);
+    /** Reverse excess: u - u_q over the last loop. */
+    final Windowed rev = new Windowed(true);
+    /** The raw samples' minimum over the span of recent. */
+    final Windowed recentRaw = new Windowed(false);
+    /** The smallest forward delay, kept as RTT_base is. */
+    private long fwdMin;
+    private boolean fwdHas;
+    /** D_p at the last acknowledgement, and its reverse part. */
+    private long revD;
+    private long revOnly;
     private double roundMax;
     private long boundSet;
     private boolean boundHas;
@@ -97,7 +110,7 @@ final class Limiter {
     long unit(long srtt) { return Math.max(baseOr(srtt), GRANULARITY); }
 
     boolean downDone(double rate, long srtt, Params p) {
-        long bdp = (long) (rate * baseOr(srtt) / 1e9);
+        long bdp = (long) (rate * (baseOr(srtt) + revOnly) / 1e9);
         return inFlight <= bdp + p.slack(rate);
     }
 
@@ -204,11 +217,11 @@ final class Limiter {
         }
     }
 
-    /** 2 x R x (RTT_base + B) + A, or A during a probe. */
+    /** R x (2 x (RTT_base + B) + D_p) + A, or A during a probe. */
     long cap(double rate, long srtt, Params p) {
         long a = p.slack(rate);
         if (mode == PROBE) return a;
-        return (long) (2 * rate * (baseOr(srtt) + p.budget()) / 1e9) + a;
+        return (long) (rate * (2 * (baseOr(srtt) + p.budget()) + revD) / 1e9) + a;
     }
 
     /** Stream data the pipe may take now, rounded up to whole chunks. */
@@ -250,7 +263,18 @@ final class Limiter {
         advance(now, inFlight, rate, srtt, p);
         if (mode == DRAIN || mode == CRUISE) maybeProbe(now, ev, srtt);
         long aTime = timeAt(p.slack(rate), rate);
-        if (ev.rtt() > 0) rttSample(now, ev.rtt(), ev.rttSentAt(), srtt, p, aTime);
+        revOnly = revExcess(now, srtt);
+        revD = revOnly;
+        // The smoothed-RTT term needs ACK Time samples (without them D_p = 0, the cap before ACK timing) and is
+        // bounded by RTT_base: unbounded, it grows with a growing forward queue and widens the cap that lets the
+        // queue grow.
+        if (fwdHas && recentRaw.has()) {
+            long b = baseOr(srtt);
+            // Cap the RTT-derived contribution only. revOnly can already exceed the base RTT.
+            long rttContribution = Math.min(srtt - Math.max((long) recentRaw.get(), b) - aTime, b);
+            revD = Math.max(revOnly, rttContribution);
+        }
+        if (ev.rtt() > 0) rttSample(now, forwardU(now, ev, srtt), ev.rtt(), ev.fwd(), ev.rttSentAt(), srtt, p, aTime);
         long base = baseOr(srtt);
         if (ev.rate() > 0) {
             roundMax = Math.max(roundMax, ev.rate());
@@ -265,7 +289,7 @@ final class Limiter {
         inf -= Math.min(inf, ev.held());
         switch (mode) {
             case DRAIN -> {
-                long bdp = (long) (rate * base / 1e9);
+                long bdp = (long) (rate * (base + revOnly) / 1e9);
                 if (standing(srtt) <= p.budget() || inf <= Math.max(bdp, p.slack(rate))) {
                     mode = CRUISE;
                     phase = 0;
@@ -288,23 +312,49 @@ final class Limiter {
     /** The QX_PING round trip of a single pipe's first record. */
     void pingSample(long now, long rtt, RateEstimator e, long srtt, Params p) {
         double rate = e.value();
-        rttSample(now, rtt, now - rtt, srtt, p, timeAt(p.slack(rate), rate));
+        rttSample(now, rtt, rtt, 0, now - rtt, srtt, p, timeAt(p.slack(rate), rate));
+    }
+
+    /**
+     * The sample as the pipe's own queue sees it: RTT_base plus the forward delay above its minimum; the sample
+     * itself without a forward delay. The reverse excess, the rest, is kept for the cap.
+     */
+    @SuppressWarnings("LongDoubleConversion") // the excess is a double by design; a nanosecond count is far below 2^53
+    long forwardU(long now, Ack ev, long srtt) {
+        if (!ev.hasFwd()) return ev.rtt();
+        if (!fwdHas || ev.fwd() < fwdMin) {
+            fwdMin = ev.fwd();
+            fwdHas = true;
+        }
+        long base = baseOr(srtt);
+        if (!baseHas || ev.rtt() < base) base = ev.rtt();
+        long uq = Math.min(base + (ev.fwd() - fwdMin), ev.rtt());
+        rev.update(now, ev.rtt() - uq, Math.max(srtt, unit(srtt)));
+        return uq;
+    }
+
+    /** The reverse excess the cap covers: the largest over the last round trip. */
+    long revExcess(long now, long srtt) {
+        rev.prune(now, Math.max(srtt, unit(srtt)));
+        return rev.has() ? (long) rev.get() : 0;
     }
 
     @SuppressWarnings("LongDoubleConversion") // the sample is a double by design; a nanosecond count is far below 2^53
-    void rttSample(long now, long u, long sentAt, long srtt, Params p, long aTime) {
+    void rttSample(long now, long u, long raw, long fwd, long sentAt, long srtt, Params p, long aTime) {
         long gap = hasLastSample ? Time.sub(now, lastSample) : 0;
         recent.update(now, u, Math.max(srtt / 2, gap));
+        recentRaw.update(now, raw, Math.max(srtt / 2, gap));
         lastSample = now;
         hasLastSample = true;
         if (mode == PROBE && prDrained && sentAt >= prDrainedAt) {
             if (!prHasAfter || u < prAfterDrain) {
                 prAfterDrain = u;
+                prAfterFwd = fwd;
                 prHasAfter = true;
             }
         }
-        if (!baseHas || u < baseD) {
-            baseD = u;
+        if (!baseHas || raw < baseD) {
+            baseD = raw;
             baseHas = true;
         }
         long base = baseOr(srtt);
@@ -355,6 +405,7 @@ final class Limiter {
             baseD = prOldBase;
             baseHas = true;
         } else if (prHasAfter) {
+            if (fwdHas && prAfterDrain > baseD) fwdMin = prAfterFwd;
             baseD = prAfterDrain;
             baseHas = true;
         }

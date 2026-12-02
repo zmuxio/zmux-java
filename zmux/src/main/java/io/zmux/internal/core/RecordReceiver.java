@@ -35,6 +35,10 @@ final class RecordReceiver {
         /** Applies one decoded frame. */
         void dispatch(Pipe p, Frame f, ReadBuf buf) throws WireException;
 
+        void timedAck(Pipe p, Pipe.InLane lane, long timestamp);
+
+        void quality(Pipe p, Pipe.InLane lane, Frame f);
+
         /**
          * A transport frame during the close wait (PIPE_ACK, PIPE_PING, PIPE_ABANDON, PIPE_STATUS,
          * MAX_DATA, MAX_STREAM_DATA): applied as at any other time, an error ignored.
@@ -232,12 +236,14 @@ final class RecordReceiver {
     private void record(Pipe p, Pipe.InLane il, ReadBuf buf, ByteBuffer data, ReceiveSpans spans, int pos, int end, long posBytes, long now, boolean carrierEarly) {
         rxPipe = p;
         boolean first = il.rx.expectTp;
-        boolean elicit = false, otherElicit = false, activity = false, pipePing = false, traffic = false;
+        boolean elicit = false, otherElicit = false, activity = false, pipePing = false, traffic = false, quality = false;
         Frame f = frame;
         int idx = 0;
         while (pos < end) {
             int n;
             try {
+                // The transport parameters of this record's first frame may put zmux_ack_time in use.
+                decoder.ackTime(port.gates().ackTime());
                 n = decoder.decode(data, spans, pos, end, f);
                 if (f.kind == FrameKind.TRANSPORT_PARAMETERS && (!first || idx != 0)) {
                     TransportParams.decode(f.src, f.spans(), f.dataPos, f.dataLen);
@@ -253,12 +259,14 @@ final class RecordReceiver {
                     port.failLocal(WireException.protocol("lane does not start with PIPE_LANE"));
                     return;
                 }
+                stats.arrived(p, 1);
                 elicit = otherElicit = true;
                 pos += n;
                 idx++;
                 continue;
             }
-            if (il.rx.expectLane && f.kind != FrameKind.PADDING) {
+            // Misplaced quality reports still go through the frame gate and discard rule.
+            if (il.rx.expectLane && f.kind != FrameKind.PADDING && f.kind != FrameKind.PIPE_QUALITY) {
                 port.failLocal(WireException.protocol("a lane's first record holds a frame other than PIPE_LANE"));
                 return;
             }
@@ -297,6 +305,7 @@ final class RecordReceiver {
                 port.failLocal(e);
                 return;
             }
+            stats.arrived(p, f.kind == FrameKind.PADDING ? f.count : 1);
             if (f.kind.ackEliciting()) {
                 elicit = true;
                 if (f.kind != FrameKind.PIPE_PING) otherElicit = true;
@@ -324,7 +333,16 @@ final class RecordReceiver {
                 continue;
             }
             try {
-                port.dispatch(p, f, buf);
+                if (f.kind == FrameKind.PIPE_QUALITY) {
+                    // A sender never puts one second in a record, first on an attachment or lane, or in 0-RTT: the
+                    // receiver ignores it and counts it as discarded.
+                    if (quality || first || carrierEarly || il.rx.recs() == 0) stats.qualityDeliveryExceeded();
+                    else port.quality(p, il, f);
+                    quality = true;
+                } else {
+                    port.dispatch(p, f, buf);
+                    if (f.kind == FrameKind.PIPE_ACK && f.hasAckTime) port.timedAck(p, il, f.ackTime);
+                }
             } catch (WireException e) {
                 port.failLocal(e);
                 return;

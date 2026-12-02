@@ -5,7 +5,10 @@ import static io.zmux.shaping.machine.DefinitionJson.err;
 
 import io.zmux.CarrierKind;
 import io.zmux.PoolPolicy;
+import io.zmux.Role;
 import io.zmux.carrier.HandshakeShaper;
+import io.zmux.shaping.GateRequirement;
+import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.ShaperFactory;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.machine.Definition.Scope;
@@ -23,8 +26,9 @@ import java.util.function.Supplier;
 
 /**
  * A configuration bundle: for each kind of carrier the first candidate whose {@code requires} are all known, with its
- * handshake plans, machines, budget and pool policy. Anything wrong in what is read fails the whole bundle. A kind with no
- * entry, and a pipe of no declared kind, takes {@code default}.
+ * handshake plans, machines and pool policy. Session budgets apply across carriers in each send direction.
+ * Anything wrong in what is read fails the whole bundle. A kind with no entry, and a pipe of no declared kind,
+ * takes {@code default}.
  */
 public final class Bundle {
     private static final List<String> KINDS = List.of("default", "websocket", "streaming", "split", "exchange", "quic", "http3", "webtransport");
@@ -36,7 +40,14 @@ public final class Bundle {
     private final Map<String, Integer> selected;
     private final List<String> unshaped;
 
-    private Bundle(Map<String, Kind> kinds, Map<String, Integer> selected, List<String> unshaped) {
+    private final GateRequirement gates;
+    private final Supplier<ShapingBudget> up, down;
+
+    private Bundle(Map<String, Kind> kinds, Map<String, Integer> selected, List<String> unshaped, GateRequirement gates,
+                   Supplier<ShapingBudget> up, Supplier<ShapingBudget> down) {
+        this.gates = gates;
+        this.up = up;
+        this.down = down;
         this.kinds = kinds;
         this.selected = selected;
         this.unshaped = unshaped;
@@ -52,21 +63,16 @@ public final class Bundle {
     }
 
     /** A selected candidate before its shared values are drawn. */
-    record Candidate(Map<String, Unit> units, Definition machines, DefinitionJson.Budget budget, MachinePoolPolicy.Spec pool) {
-        private static final Set<String> FIELDS = Set.of("requires", "handshakes", "machines", "budget", "pool", "include_control");
+    record Candidate(Map<String, Unit> units, Definition machines, MachinePoolPolicy.Spec pool) {
+        private static final Set<String> FIELDS = Set.of("requires", "handshakes", "machines", "pool", "include_control");
 
         static Candidate read(Object c, DefinitionJson.Tables tables) throws DefinitionException {
             Map<String, Object> d = DefinitionJson.members(c, FIELDS, "candidate");
             Map<String, Unit> units = d.containsKey("handshakes") ? handshakes(d.get("handshakes"), tables) : Map.of();
             boolean includeControl = DefinitionJson.flag(d, "include_control");
             Definition machines = d.containsKey("machines") ? DefinitionJson.machines(d.get("machines"), tables, includeControl) : null;
-            DefinitionJson.Budget budget = d.containsKey("budget") ? DefinitionJson.budget(d.get("budget"), tables) : null;
             MachinePoolPolicy.Spec pool = d.containsKey("pool") ? MachinePoolPolicy.Spec.read(d.get("pool"), tables) : null;
-            var profile = budget != null && budget.profile() != null ? budget.profile() : io.zmux.shaping.ProfileLimits.LIGHTWEIGHT;
-            if (machines != null && !machines.gates.fits(profile.maxAddedDelay().toNanos() / 1000, 0)) {
-                throw err(CONFLICT, "rate and burst exceed max_added_delay");
-            }
-            return new Candidate(units, machines, budget, pool);
+            return new Candidate(units, machines, pool);
         }
 
         private static Map<String, Unit> handshakes(Object x, DefinitionJson.Tables tables) throws DefinitionException {
@@ -105,9 +111,7 @@ public final class Bundle {
             MachinePoolPolicy policy = null;
             // Its own source for what it draws at run time: the policy and the handshake hook each hold a lock of their own.
             if (pool != null) policy = new MachinePoolPolicy(pool, compile, Sampler.of(o));
-            // Its own source and lock for the draws of each session.
-            Sampler session = budget == null ? null : Sampler.of(o);
-            return new Kind(this, kept, machineCode, policy, compile, session);
+            return new Kind(this, kept, machineCode, policy, compile);
         }
     }
 
@@ -117,15 +121,14 @@ public final class Bundle {
         private final Map<Value, Long> kept;
         final Machines.Compiled machines;
         final MachinePoolPolicy pool;
-        private final Sampler sampler, session;
+        private final Sampler sampler;
 
-        Kind(Candidate c, Map<Value, Long> kept, Machines.Compiled machines, MachinePoolPolicy pool, Sampler sampler, Sampler session) {
+        Kind(Candidate c, Map<Value, Long> kept, Machines.Compiled machines, MachinePoolPolicy pool, Sampler sampler) {
             this.c = c;
             this.kept = kept;
             this.machines = machines;
             this.pool = pool;
             this.sampler = sampler;
-            this.session = session;
         }
 
         List<Long> sharedInOrder() {
@@ -144,14 +147,6 @@ public final class Bundle {
             return v == null ? 0 : v.scope == Scope.SHARED ? kept.get(v) : sampler.draw(v.segments);
         }
 
-        /** One session's budget; null without one. */
-        Supplier<ShapingBudget> budget() {
-            if (c.budget == null) return null;
-            return () -> {
-                synchronized (session) { return c.budget.draw(session); }
-            };
-        }
-
         /** The plan of a message, null without an entry. */
         HandshakeShaper.UnitPlan plan(String handshake, String message) {
             Unit u = c.units.get(handshake + "/" + message);
@@ -159,9 +154,6 @@ public final class Bundle {
             synchronized (sampler) {
                 int to = (int) val(u.padTo), multiple = (int) val(u.padMultiple), pad = (int) val(u.pad);
                 long delay = val(u.delay);
-                if (c.budget != null && c.budget.profile() != null) {
-                    delay = Math.min(delay, c.budget.profile().maxAddedDelay().toNanos() / 1000);
-                }
                 return new HandshakeShaper.UnitPlan(to, multiple, pad, delay == 0 ? null : Duration.ofNanos(delay * 1000));
             }
         }
@@ -170,8 +162,15 @@ public final class Bundle {
     /** Reads a bundle. */
     public static Bundle parse(byte[] json, MachineOptions o) throws DefinitionException {
         o.limits().check(json.length);
-        Map<String, Object> d = DefinitionJson.members(DefinitionJson.parse(new String(json, StandardCharsets.UTF_8)),
-                Set.of("tables", "kinds"), "bundle");
+        return compile(DefinitionJson.parse(new String(json, StandardCharsets.UTF_8)), o);
+    }
+
+    static Bundle compile(Object root, MachineOptions o) {
+        Map<String, Object> d = DefinitionJson.members(root,
+                Set.of("generated_at", "next_change", "tables", "kinds", "session_budget"), "bundle");
+        for (String key : List.of("generated_at", "next_change")) {
+            if (d.containsKey(key) && !(d.get(key) instanceof String)) throw err(TYPE, key);
+        }
         Map<String, Object> tables = DefinitionJson.tableSources(d.get("tables"));
         if (!(d.get("kinds") instanceof Map<?, ?> raw)) throw err(TYPE, "kinds");
         if (raw.get("default") == null) throw err(NO_DEFAULT, "kinds.default");
@@ -205,7 +204,30 @@ public final class Bundle {
                 selected.put(kind, null);
             }
         }
-        return new Bundle(kinds, selected, List.copyOf(unshaped));
+        // Both send directions can use every selected carrier, including those attached later.
+        var gates = kinds.values().stream().filter(k -> k.machines != null).map(k -> k.machines.d.gates)
+                .reduce(GateRequirement.NONE, GateRequirement::combine).withMaxPreamble();
+        Map<String, Object> directions = d.containsKey("session_budget")
+                ? DefinitionJson.members(d.get("session_budget"), Set.of("up", "down"), "session_budget") : Map.of();
+        var budgetTables = new DefinitionJson.Tables(tables, o.limits());
+        return new Bundle(kinds, selected, List.copyOf(unshaped), gates,
+                directionBudget("up", directions, budgetTables, gates, o),
+                directionBudget("down", directions, budgetTables, gates, o));
+    }
+
+    private static Supplier<ShapingBudget> directionBudget(String direction, Map<String, Object> directions,
+            DefinitionJson.Tables tables, GateRequirement gates, MachineOptions options) {
+        var budget = directions.containsKey(direction) ? DefinitionJson.budget(directions.get(direction), tables) : null;
+        var profile = budget != null && budget.profile() != null ? budget.profile() : ProfileLimits.LIGHTWEIGHT;
+        long limit = profile.maxAddedDelay().toNanos() / 1000;
+        if (gates.waitMicros() > limit) {
+            throw err(CONFLICT, direction + " gates require " + gates.waitMicros() + " us, max_added_delay is " + limit);
+        }
+        if (budget == null) return null;
+        Sampler session = Sampler.of(options);
+        return () -> {
+            synchronized (session) { return budget.draw(session); }
+        };
     }
 
     /** The index of the candidate selected for each kind in the bundle; null for a kind without one. */
@@ -233,11 +255,10 @@ public final class Bundle {
 
     /** The shapers of pipes; a kind without machines is not shaped. */
     public ShaperFactory shaperFactory() {
-        var gates = kinds.values().stream().filter(k -> k.machines != null).map(k -> k.machines.d.gates)
-                .reduce(io.zmux.shaping.GateRequirement.NONE, io.zmux.shaping.GateRequirement::combine);
         return new ShaperFactory() {
-            @Override public io.zmux.shaping.GateRequirement gateRequirement() { return gates; }
+            @Override public GateRequirement gateRequirement() { return gates; }
             @Override public HandshakeShaper handshakeShaper() { return Bundle.this.handshakeShaper(); }
+            @Override public Supplier<ShapingBudget> budget(Role role) { return role == Role.AUTO ? null : Bundle.this.budget(role); }
             @Override public io.zmux.shaping.Shaper create(io.zmux.shaping.ShapedPipe pipe) {
                 Kind k = of(pipe.carrier());
                 return k == null || k.machines == null ? null : k.machines.newShaper();
@@ -246,12 +267,19 @@ public final class Bundle {
     }
 
     /**
-     * The budget of a kind, for {@link io.zmux.ZmuxConfig.Builder#shapingBudget(java.util.function.Supplier)} or {@link io.zmux.ZmuxSession#setShaper}: it
-     * draws the values of scope session at each call; null without a budget.
+     * The session budget for the local sender. Clients use {@code up} and servers use {@code down}.
+     * Each call to the supplier draws a new session's values. A missing direction returns null.
+     *
+     * @throws IllegalArgumentException if the role is {@link Role#AUTO}
+     * @see io.zmux.ZmuxConfig.Builder#shapingBudget(java.util.function.Supplier)
+     * @see io.zmux.ZmuxSession#setShaper
      */
-    public Supplier<ShapingBudget> budget(CarrierKind kind) {
-        Kind k = of(kind);
-        return k == null ? null : k.budget();
+    public Supplier<ShapingBudget> budget(Role role) {
+        return switch (role) {
+            case CLIENT -> up;
+            case SERVER -> down;
+            case AUTO -> throw new IllegalArgumentException("session budget requires a resolved role");
+        };
     }
 
     /** The pool policy of a kind; null: the pool keeps its own behaviour. */

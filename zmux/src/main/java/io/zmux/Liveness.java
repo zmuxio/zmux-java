@@ -70,7 +70,7 @@ public final class Liveness {
     /** The dead timeout for the core: 0 derived, -1 off, else nanoseconds (saturating). */
     long deadTimeoutNanos() { return deadTimeoutNanos(deadTimeout, noDeadTimeout); }
 
-    /** The busy-session probe interval of standby and less-preferred pipes; empty: off. */
+    /** The standby probe interval. When empty, busy-session standby probes are off and held pipes use the default interval. */
     public Optional<Duration> standbyProbe() { return Optional.ofNullable(standbyProbe); }
 
     /** The idle probe interval of pipe pairs; empty: off. */
@@ -129,10 +129,10 @@ public final class Liveness {
          */
         public Builder noDeadTimeout() { deadTimeout = null; noDeadTimeout = true; return this; }
 
-        /** The busy-session probe interval of standby and less-preferred pipes, default 1 s, at least 1 s. */
+        /** The probe interval of held attachments and of standby and less-preferred pipes while busy. Defaults to 1 s, with a minimum of 1 s. */
         public Builder standbyProbe(Duration d) { standbyProbe = atLeast(d, Duration.ofSeconds(1), "standbyProbe"); return this; }
 
-        /** Standby probes off: such pipes are probed at the idle probe interval only. */
+        /** Disables busy-session standby probes. Held attachments continue to probe at the default interval. */
         public Builder noStandbyProbe() { standbyProbe = null; return this; }
 
         /** The idle probe interval of pipe pairs, measured to the carrier, default 15 s, at least 1 s. */

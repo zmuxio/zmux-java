@@ -181,7 +181,7 @@ class JoinVectorsTest {
             } else if (ph instanceof List<?> l) {
                 ok = l.stream().anyMatch(x -> ((Number) x).intValue() == h.phase());
             }
-            return Acceptor.accept(h, f, ok ? hex(v, "join_psk") : new byte[32], binding(), usable());
+            return Acceptor.accept(h, f, ok ? hex(v, "join_psk") : new byte[32], binding(), usable(), false);
         }
 
         void exchange(Acceptor a) throws SecureCarrierException {
@@ -226,7 +226,7 @@ class JoinVectorsTest {
             assertArrayEquals(hex(v, "join_psk"), Kdf.joinPsk(c.suite(), secret, "i".equals(v.get("role")), crypto), name);
             Map<String, Object> pipe = (Map<String, Object>) v.get("pipe");
             JoinPipe want = new JoinPipe(num(pipe, "ID"), (int) num(pipe, "Direction"), num(pipe, "FateGroup"), num(pipe, "Priority"),
-                    Boolean.TRUE.equals(pipe.get("Standby")));
+                    Boolean.TRUE.equals(pipe.get("Standby")) ? 1 : 0);
             for (Framing f : Framing.values()) {
                 String sfx = f == Framing.STREAM ? "_stream" : "_message";
                 Joiner j = c.joiner(f);
@@ -346,8 +346,8 @@ class JoinVectorsTest {
     void incompleteKeepsState() throws Exception {
         byte[] psk = new byte[32];
         Joiner j = Joiner.create(Suite.AES, Mode.TRUSTED, Framing.STREAM, new byte[] {1}, psk, null);
-        byte[] hello = j.writeHello(new HelloPayload(new JoinPipe(1, 2, 0, 0, false), null, 0));
-        Acceptor a = Acceptor.accept(Hello.parseExact(hello, 0, hello.length, Framing.STREAM), Framing.STREAM, psk, null);
+        byte[] hello = j.writeHello(new HelloPayload(new JoinPipe(1, 2, 0, 0, 0), null, 0));
+        Acceptor a = Acceptor.accept(Hello.parseExact(hello, 0, hello.length, Framing.STREAM), Framing.STREAM, psk, null, null, false);
         byte[] reply = a.writeReply(new ReplyPayload(1, null, 0));
         SecureCarrierException e = assertThrows(SecureCarrierException.class, () -> j.readReply(reply, 0, reply.length - 1));
         assertEquals(SecureCarrierException.Kind.INCOMPLETE, e.kind());

@@ -45,6 +45,12 @@ public sealed interface SessionError {
         @Override public String message() { return HANDSHAKE_TIMEOUT_MESSAGE; }
     }
 
+    /** A carrier handshake of pipe pair 0 failed before it completed (SPEC.md Section 6.1); nothing was sent in reply. */
+    record HandshakeFailed() implements SessionError {
+        @Override public boolean remote() { return false; }
+        @Override public String message() { return HANDSHAKE_FAILED_MESSAGE; }
+    }
+
     /**
      * Resume could not continue safely: the data in flight is in an unknown state
      * (CONNECTION_CLOSE with ZMUX_RESUME_FAILED); local or remote.

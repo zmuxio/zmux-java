@@ -15,6 +15,7 @@ import javax.net.ssl.TrustManagerFactory;
 final class TestTls {
     private static final char[] PASS = "changeit".toCharArray();
     private static javax.net.ssl.KeyManager[] keys;
+    private static javax.net.ssl.TrustManager[] trust;
     private static SSLContext server;
     private static SSLContext client;
 
@@ -45,9 +46,10 @@ final class TestTls {
         tmf.init(store);
         server = SSLContext.getInstance("TLSv1.3");
         keys = kmf.getKeyManagers();
+        trust = tmf.getTrustManagers();
         server.init(keys, null, null);
         client = SSLContext.getInstance("TLSv1.3");
-        client.init(null, tmf.getTrustManagers(), null);
+        client.init(null, trust, null);
     }
 
     static SSLContext server() throws Exception {
@@ -63,5 +65,10 @@ final class TestTls {
     static SSLContext client() throws Exception {
         init();
         return client;
+    }
+
+    static void initializeClient(SSLContext context) throws Exception {
+        init();
+        context.init(null, trust, null);
     }
 }

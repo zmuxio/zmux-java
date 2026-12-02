@@ -19,18 +19,87 @@ final class Pacer {
     private final TimerHeap releases = new TimerHeap();
     private final Limiter.Params params;
 
-    Pacer(CoreConfig cfg, long peerThreshold, long peerDelay, Port port) {
+    /** Pipe acknowledgement: the limiter runs only with it; the bound of backlog-bound carriers always. */
+    private final boolean acked;
+
+    Pacer(CoreConfig cfg, long peerThreshold, long peerDelay, Port port, boolean acked) {
         this.port = port;
+        this.acked = acked;
         this.params = new Limiter.Params(cfg.latencyBudget(), peerThreshold, peerDelay, cfg.spreadChunk());
     }
 
-    /** Whether the pipe's limiter currently holds stream data back. */
+    /** Whether the pipe's limiter, or the bound of a backlog-bound carrier, currently holds stream data back. */
     static boolean held(Pipe p) {
-        return p.out() != null && p.out().pace.lim != null && p.out().pace.lim.held();
+        return p.out() != null && (p.out().pace.gated || (p.out().pace.lim != null && p.out().pace.lim.held()));
     }
 
+    /** Whether the limiter paces p: its carrier has neither a low-water mark nor a reported backlog. */
     static boolean paced(Pipe p) {
-        return p.out() != null && !p.out().lanes.getFirst().st.info().queueBound();
+        return p.out() != null && !p.out().lanes.getFirst().st.info().lowWater() && !p.out().pace.backlog;
+    }
+
+    /**
+     * A carrier that reports its unsent bytes but has no low-water mark: the core applies its own backlog bound.
+     */
+    static boolean backlogBound(Pipe p) {
+        return p.out() != null && p.out().pace.backlog && !p.out().lanes.getFirst().st.info().lowWater();
+    }
+
+    /**
+     * The low-water mark p's carrier should use now: max(floor, R_p x RTT_min_p / 8), the floor 32 KiB per pipe of a
+     * multipath session and 128 KiB on a single pipe; the floor before a measured rate or a minimum RTT.
+     */
+    static long lowWaterMark(Pipe p) {
+        long floor = p.mp() != null ? 32 << 10 : 128 << 10;
+        RateEstimator re = p.out().snd.re();
+        long min = p.out().snd.rtt().min();
+        if (!re.measured() || min <= 0) return floor;
+        return Math.max(floor, (long) (re.value() * min / 1e9 / 8));
+    }
+
+    /** The bytes p's carrier holds: its lanes' unsent counts plus the write calls in progress. */
+    private static long carrierHeld(Pipe.OutDir d) {
+        long q = 0;
+        for (Pipe.OutLane ol : d.lanes) q = Time.add(q, ol.tx.queued());
+        return q;
+    }
+
+    /**
+     * The room of a backlog-bound carrier: the mark less what it holds (a stale count never lets it take more, as
+     * the write call in progress counts too). With no room the pipe is gated until a re-check when about half the
+     * mark should have drained at R_p (1 to 20 ms); a lower count lifts it at once (backlogReported).
+     */
+    private long gateRoom(Pipe p, long now) {
+        Slot s = p.out().pace;
+        long mark = lowWaterMark(p);
+        long q = carrierHeld(p.out());
+        if (q < mark) {
+            if (s.gated) {
+                s.gated = false;
+                if (s.gate != null) releases.remove(s.gate);
+            }
+            return Math.min(mark - q, 1L << 40);
+        }
+        double r = p.out().snd.re().value();
+        // The release threshold is rounded down to a whole byte.
+        long releaseThreshold = mark / 2;
+        long wait = r > 0 ? (long) ((q - releaseThreshold) / r * 1e9) : 20 * Time.MILLISECOND;
+        wait = Math.clamp(wait, Time.MILLISECOND, 20 * Time.MILLISECOND);
+        s.gated = true;
+        if (s.gate == null) s.gate = new Gate(p);
+        releases.schedule(s.gate, now + wait);
+        return 0;
+    }
+
+    /** The adapter reported p's backlog (lane 0, or another lane): the first count declares the capability. */
+    void backlogReported(Pipe p, long now) {
+        if (p.out() == null) return;
+        Slot s = p.out().pace;
+        s.backlog = true;
+        if (s.gated && gateRoom(p, now) > 0) {
+            port.wakePipe(p);
+            port.wakeAllWriters();
+        }
     }
 
     /** Bytes in flight as the limiter counts them. */
@@ -63,8 +132,9 @@ final class Pacer {
         return s > 0 ? s : 333 * Time.MILLISECOND;
     }
 
-    private static Limiter limiterOf(Pipe p, long now) {
-        if (!paced(p)) {
+    /** p's limiter, created when p is paced; none without pipe acknowledgement, whose sessions have no limiter. */
+    private Limiter limiterOf(Pipe p, long now) {
+        if (!acked || !paced(p)) {
             p.out().pace.cancel();
             p.out().pace.lim = null;
             return null;
@@ -73,23 +143,23 @@ final class Pacer {
         return p.out().pace.lim;
     }
 
-    /** Stream data p may take now; -1 when p is not paced. */
+    /** Stream data p may take now; -1 when p is neither paced nor backlog-bound. */
     long room(Pipe p, long now) {
         Limiter l = limiterOf(p, now);
-        if (l == null) return -1;
+        if (l == null) return backlogBound(p) ? gateRoom(p, now) : -1;
         long r = l.room(now, inFlight(p), p.out().snd.re().value(), srttOf(p), params);
         return Math.min(r, 1L << 40);
     }
 
     /** An acknowledgement advanced p's cumulative point. */
     @SuppressWarnings("LongDoubleConversion") // the sample is a double by design; a byte count is far below 2^53
-    void onAck(Pipe p, long rtt, long rttSentAt, double rate, boolean roundEnd, long now) {
+    void onAck(Pipe p, long rtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long now) {
         Limiter l = limiterOf(p, now);
         if (l == null) return;
         AckEngine.Send ps = p.out().snd;
         long held = heldBytes(p);
         l.heldMin.update(now, held, l.baseOr(srttOf(p)));
-        var ev = new Limiter.Ack(rtt, rttSentAt, rate, roundEnd, ps.cum(), Math.max(ps.elicitEnd(), ps.cum()), l.leftOut(held));
+        var ev = new Limiter.Ack(rtt, rttSentAt, fwd, hasFwd, rate, roundEnd, ps.cum(), Math.max(ps.elicitEnd(), ps.cum()), l.leftOut(held));
         boolean was = l.held();
         l.onAck(now, ev, ps.re(), srttOf(p), params);
         schedule(p, l);
@@ -154,10 +224,29 @@ final class Pacer {
         void cancel() { releases.remove(this); }
     }
 
+    /** The re-check of a gated backlog-bound carrier: the woken writer reads its count again. */
+    private final class Gate extends TimerHeap.Timer {
+        private final Pipe pipe;
+
+        Gate(Pipe pipe) { this.pipe = pipe; }
+
+        @Override public void fire(long now) {
+            if (pipe.out() == null || pipe.out().failed()) return;
+            pipe.out().pace.gated = false;
+            port.wakePipe(pipe);
+            port.wakeAllWriters();
+        }
+    }
+
     /** The pacing limiter of an outbound pipe; null while none applies. */
     static final class Slot {
         private Limiter lim;
         private Release release;
+        /** The carrier reported a backlog (sticky). */
+        private boolean backlog;
+        /** A backlog-bound carrier holds a mark's worth unsent; gate is its re-check. */
+        private boolean gated;
+        private Gate gate;
 
         Slot() {
         }
@@ -170,6 +259,10 @@ final class Pacer {
             if (release == null) return;
             release.cancel();
             release = null;
+        }
+
+        boolean gated() {
+            return gated;
         }
     }
 }

@@ -26,7 +26,7 @@ final class SendBackingTest {
         try {
             var first = session.streams.openStream(false);
             var second = session.streams.openStream(false);
-            assertEquals(CoreException.Reason.STREAM_LIMIT,
+            assertEquals(CoreException.Reason.MEMORY_BUDGET,
                     assertThrows(CoreException.class, () -> session.streams.openStream(false)).reason());
             assertEquals(2, session.streams.count());
             assertEquals(budget.limit(), budget.used());

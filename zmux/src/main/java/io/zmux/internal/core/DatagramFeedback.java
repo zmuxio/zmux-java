@@ -171,6 +171,21 @@ final class DatagramFeedback {
         return DatagramLossReport.ACCEPTED;
     }
 
+    /**
+     * Installs a strictly newer provider generation for the path: its loss and timing evidence and the latches that
+     * depend on it restart, also when this is the first generation. False when the generation is not newer.
+     */
+    boolean replaceSource(Path path, long generation) {
+        Outbound out = outbound.get(path);
+        if (generation <= (out == null ? 0 : out.lossGeneration)) return false;
+        if (out != null) resetOutbound(path);
+        else if (outgoing(path) == null) return false;
+        out = outbound.get(path);
+        out.lossGeneration = generation;
+        out.loss = new Loss(UNKNOWN, 0, 0, UNKNOWN, UNKNOWN);
+        return true;
+    }
+
     boolean impairment(Path original, Path alternative, long now) {
         var result = evaluate(original, alternative, now);
         if (result.active()) {

@@ -45,4 +45,19 @@ class CopyBudgetTest {
         budget.original(eleven, 1);
         assertEquals(141, budget.remaining(eleven));
     }
+
+    @Test void windowTotalsFollowTheAdmissionBins() {
+        long origin = Time.SECOND / 2;
+        var budget = new CopyBudget(20, origin);
+        budget.negotiateBurst(100);
+        budget.original(origin, 500);
+        budget.copy(origin, 200);
+        long ten = origin + 10 * Time.SECOND;
+        assertEquals(500, budget.originals(ten - 1));
+        assertEquals(200, budget.charged(ten));
+        assertEquals(0, budget.originals(ten), "originals count only in bins starting after the window start");
+        assertEquals(200, budget.charged(origin + 11 * Time.SECOND - 1), "charges count while their bin ends after it");
+        assertEquals(0, budget.charged(origin + 11 * Time.SECOND));
+        assertEquals(100, budget.remaining(ten + Time.SECOND));
+    }
 }

@@ -630,7 +630,7 @@ class ExchangeTest {
 
     /** Lost, repeated, delayed and replayed requests and responses through a proxy. */
     @Test void faults() throws Exception {
-        var c = cfg().holdTime(Duration.ofMillis(500)).backoff(new io.zmux.Backoff(Duration.ofMillis(5), Duration.ofMillis(100), 0.5))
+        var c = cfg().holdTime(Duration.ofMillis(500)).backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(5), Duration.ofMillis(100)).withJitter(0.5))
                 .requestTimeout(Duration.ofSeconds(3)).upPieceSize(64 << 10).downPieceSize(64 << 10).build();
         try (var f = Fixture.plain(b -> b.exchange(c));
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), new TestProxy.Faults(0.05, 0.05, 0.1, 0.2, 30, 0.05, null), 7);
@@ -644,7 +644,7 @@ class ExchangeTest {
     /** BUSY makes the client repeat; GONE fails the carrier. */
     @Test void busyAndGone() throws Exception {
         var c = ExchangeConfig.builder(new byte[32]).holdTime(Duration.ofMillis(500))
-                .backoff(new io.zmux.Backoff(Duration.ofMillis(5), Duration.ofMillis(50), 0.5)).build();
+                .backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(5), Duration.ofMillis(50)).withJitter(0.5)).build();
         AtomicInteger busy = new AtomicInteger();
         try (var f = Fixture.plain(b -> b.exchange(c));
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(),
@@ -671,7 +671,7 @@ class ExchangeTest {
      * before the listener's first-record timeout.
      */
     @Test void aRepeatDueAfterTheTimerThatFiredIsStillSent() throws Exception {
-        var c = ExchangeConfig.builder(new byte[32]).backoff(new io.zmux.Backoff(Duration.ofMillis(300), Duration.ofMillis(300), 0)).build();
+        var c = ExchangeConfig.builder(new byte[32]).backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(300), Duration.ofMillis(300)).withJitter(0)).build();
         var downBusy = new java.util.concurrent.CountDownLatch(1);
         var down = new java.util.concurrent.atomic.AtomicBoolean();
         var up = new java.util.concurrent.atomic.AtomicBoolean();
@@ -806,7 +806,7 @@ class ExchangeTest {
         try (var f = Fixture.plain(b -> b.exchange(cfg().build()));
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), badReplies, 1);
              var hc = f.client(b -> b)) {
-            var cl = cfg().backoff(new io.zmux.Backoff(Duration.ofMillis(20), Duration.ofMillis(100), 0.5)).build();
+            var cl = cfg().backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(20), Duration.ofMillis(100)).withJitter(0.5)).build();
             PipeIo p = hc.exchangePipe(px.base.toString(), cl);
             p.writer().write(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[] {'x'})), new io.zmux.carrier.PipeWriter.Completion() {
                 @Override public void completed() { }

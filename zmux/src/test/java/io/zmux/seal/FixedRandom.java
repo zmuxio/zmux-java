@@ -1,10 +1,11 @@
 package io.zmux.seal;
 
+import java.io.Serial;
 import java.security.SecureRandom;
 
 /** Gives fixed bytes, once: the randomness of a vector. More than it holds is a test failure. */
 public final class FixedRandom extends SecureRandom {
-    private static final long serialVersionUID = 1L;
+    @Serial private static final long serialVersionUID = 1L;
     private final byte[] bytes;
     private int at;
 

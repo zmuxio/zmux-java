@@ -25,7 +25,7 @@ class StreamingSecureTest {
     @Test void http1OverTlsTakesABoundJoin() throws Exception { boundJoin(true); }
 
     private static void boundJoin(boolean h1) throws Exception {
-        try (var f = new Fixture(b -> b.pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((c, m, p) -> true).sessionPolicy(new SessionPolicy(new CapacityLimits(4))),
+        try (var f = new Fixture(b -> b.pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((c, m, p) -> true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))),
                 b -> b, b -> b.streaming(), true, null);
              var http = f.client(b -> h1 ? b.http1() : b.http2())) {
             var io = http.pipe(f.base, Map.of(), BIDI, null);

@@ -20,15 +20,28 @@ class JoinReplyCompletionTest {
         private final PipeWriter delegate;
         private final CompletableFuture<Completion> replyDelivered = new CompletableFuture<>();
         private final CompletableFuture<Void> release = new CompletableFuture<>();
-        private boolean first = true;
+        private boolean leading = true, first = true;
         private int replyBytes;
 
-        ReplyGate(PipeWriter delegate) {
+        private final Framing framing;
+
+        ReplyGate(PipeWriter delegate, Framing framing) {
             this.delegate = delegate;
+            this.framing = framing;
             replyDelivered.thenAccept(completion -> release.thenRun(completion::completed));
         }
 
         @Override public void write(OutboundBatch batch, Completion completion) {
+            if (leading) {
+                leading = false;
+                var all = java.nio.ByteBuffer.allocate(batch.bytes());
+                for (int i = 0; i < batch.segmentCount(); i++) all.put(batch.segment(i).duplicate());
+                if (LeadingParameters.isParameters(all.flip(), framing)) {
+                    // The listener's parameters, ahead of the Reply on a new carrier (SPEC.md 13.2 rule 7).
+                    delegate.write(batch, completion);
+                    return;
+                }
+            }
             if (!first) {
                 delegate.write(batch, completion);
                 return;
@@ -53,13 +66,13 @@ class JoinReplyCompletionTest {
     private static void join(RecordMode mode, Framing framing, boolean changeGeneration) throws Exception {
         try (var loops = EventLoops.create(2)) {
             ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops)
-                    .sessionPolicy(new SessionPolicy(new CapacityLimits(4)))
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
                     .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                     .noProbation().joinTimeout(Duration.ofMinutes(1))
                     .allowRecordMode((carrier, recordMode, peer) -> true).build();
             try (var f = new SessionTestSupport.Fixture(cfg)) {
                 PipeIo[] pair = MemoryPipe.pair(framing);
-                var gate = new ReplyGate(pair[1].writer());
+                var gate = new ReplyGate(pair[1].writer(), framing);
                 PipeIo server = new PipeIo(pair[1].reader(), gate, framing, "memory", null);
                 try {
                     var handled = f.listener.adapter().handle(bound(server, mode), JoinHint.inBand(null));
@@ -69,7 +82,7 @@ class JoinReplyCompletionTest {
 
                     if (changeGeneration) {
                         var policy = f.server.sessionPolicy();
-                        f.server.setSessionPolicy(new SessionPolicy(1, 1, policy.authorizeJoin(), policy.limits()));
+                        f.server.setSessionPolicy(policy.withRevision(1).withRevokeJoinAuthorization(true));
                         gate.release();
                         assertThrows(JoinAuthorizationChangedException.class, handled::awaitSetup);
                         assertEquals(1, f.server.pipes().size());
@@ -109,7 +122,7 @@ class JoinReplyCompletionTest {
                     .allowRecordMode((carrier, mode, peer) -> true).build();
             try (var fixture = new SessionTestSupport.Fixture(config)) {
                 PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var gate = new ReplyGate(pair[1].writer());
+                var gate = new ReplyGate(pair[1].writer(), Framing.BYTE_STREAM);
                 try {
                     var server = pair[1].withHalves(pair[1].reader(), gate);
                     var admission = fixture.listener.adapter().handle(server, JoinHint.inBand(null));

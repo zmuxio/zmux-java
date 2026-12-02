@@ -24,13 +24,13 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.TrustManagerFactory;
 
-final class H3TestSupport {
+public final class H3TestSupport {
     private H3TestSupport() {}
 
     static KeyManagerFactory kmf() throws Exception { return TestTls.kmf(); }
     static TrustManagerFactory tmf() throws Exception { return TestTls.tmf(); }
 
-    static void exchange(ZmuxSession from, ZmuxSession to, int size) throws Exception {
+    public static void exchange(ZmuxSession from, ZmuxSession to, int size) throws Exception {
         byte[] data = new byte[size];
         new Random(size).nextBytes(data);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor(); var stream = from.openStream()) {

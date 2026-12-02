@@ -23,7 +23,7 @@ class PromptAckTest {
     PromptAckTest() {
         TransportParams none = new TransportParams();
         List<Pipe> pipes = List.of(pipe);
-        Pacer pacer = new Pacer(CoreConfig.defaults(), 65536, AckEngine.peerDelay(none), null);
+        Pacer pacer = new Pacer(CoreConfig.defaults(), 65536, AckEngine.peerDelay(none), null, true);
         engine = new AckEngine(none, none, pipes, pacer, new AckEngine.Port() {
             @Override public void activity() { }
             @Override public void rttSampled(Pipe pipe, long min) { }
@@ -138,7 +138,7 @@ class PromptAckTest {
         var pacer = new Pacer(CoreConfig.defaults(), 64 << 10, DELAY, new Pacer.Port() {
             @Override public void wakeAllWriters() {}
             @Override public void wakePipe(Pipe p) { turns.add(p.id); }
-        });
+        }, true);
         var info = new CarrierInfo(Framing.BYTES, false, false, false, false);
         var first = new Pipe(1, null, new Pipe.OutDir(info), null, null);
         var second = new Pipe(2, null, new Pipe.OutDir(info), null, null);

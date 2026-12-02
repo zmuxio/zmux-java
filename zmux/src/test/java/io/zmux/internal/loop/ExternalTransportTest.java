@@ -209,6 +209,29 @@ class ExternalTransportTest {
         } finally { reader.release(); }
         assertEquals(0, pool.outstanding());
     }
+    /** Compacting a sparse carry copies into a pooled block: once warm, a cycle allocates no backing. */
+    @Test void sparseCarryCompactionReusesPooledBlocks() {
+        var pool = new BufferPool(BufferPool.DEFAULT_IDLE_BYTES);
+        var roots = new ByteBuffer[3];
+        for (int i = 0; i < roots.length; i++) roots[i] = ByteBuffer.allocate(BufferPool.SIZE).put(0, (byte) i);
+        Runnable cycle = () -> {
+            var reader = new ChannelReader(pool);
+            try {
+                for (var bytes : roots) {
+                    var root = new io.zmux.internal.buffer.ReadBuf(bytes, ignored -> { });
+                    try { reader.hold(root, bytes, 0, 1); } finally { root.unref(); }
+                    reader.compactSparseCarry();
+                }
+                assertTrue(reader.compacted());
+                assertArrayEquals(new byte[] {0, 1, 2}, reader.copyUnread());
+            } finally { reader.release(); }
+        };
+        cycle.run();
+        long warm = pool.allocations();
+        for (int i = 0; i < 100; i++) cycle.run();
+        assertEquals(warm, pool.allocations());
+        assertEquals(0, pool.outstanding());
+    }
     @Test void loopShutdownClosesPendingFirstRecordGatesAndRejectedCarriers() throws Exception {
         for (boolean knownLane : new boolean[] {false, true}) {
             EventLoop loop = new EventLoop("pending-gate", true, BufferPool.DEFAULT_IDLE_BYTES);

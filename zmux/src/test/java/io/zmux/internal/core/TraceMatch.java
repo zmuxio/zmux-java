@@ -205,7 +205,7 @@ final class TraceMatch {
             if (e.getKey().equals("features")) {
                 List<Object> ps = list(e.getValue());
                 List<Object> gs = got.get("features") instanceof List<?> l ? list(l) : List.of();
-                if (ps.size() != gs.size() || !gs.containsAll(ps)) return false;
+                if (ps.size() != gs.size() || !new HashSet<>(gs).containsAll(ps)) return false;
                 continue;
             }
             if (!TraceFrames.matchValue(e.getValue(), got.get(e.getKey()))) return false;

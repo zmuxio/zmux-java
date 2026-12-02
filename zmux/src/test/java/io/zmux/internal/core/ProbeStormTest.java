@@ -9,11 +9,11 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.PipeState;
 import io.zmux.PipeStats;
 import io.zmux.internal.wire.TransportParams;
+import io.zmux.shaping.RecordCursor;
 import io.zmux.shaping.Capability;
 import io.zmux.shaping.Effects;
 import io.zmux.shaping.Event;
 import io.zmux.shaping.RecordPlan;
-import io.zmux.shaping.RecordView;
 import io.zmux.shaping.Shaper;
 
 import java.time.Duration;
@@ -31,11 +31,13 @@ class ProbeStormTest {
     // At most five periodic probes, their answers, and one exchange crossing a window edge.
     private static final long PING_LIMIT = 12;
 
-    private static AckSimTest.End endpoint(CoreConfig.Role role, boolean client, boolean queueSignal, boolean boundedWrites) {
+    private static AckSimTest.End endpoint(CoreConfig.Role role, boolean client, boolean queueSignal, boolean boundedWrites,
+                                          java.util.function.Consumer<CoreConfig.Builder> configure) {
         var random = new Random(client ? 1 : 2);
         var cfg = CoreConfig.builder().role(role).transportRole(role).random(random)
-                .sessionPolicy(new CoreSessionPolicy(new CapacityLimits(2))).psk(new byte[32]).declaredEndToEnd(true).keepAlive(CoreConfig.OFF)
+                .sessionPolicy(new CoreSessionPolicy(CapacityLimits.defaults().withSteadyAttachments(2))).psk(new byte[32]).declaredEndToEnd(true).keepAlive(CoreConfig.OFF)
                 .probeInterval(client ? PROBE_INTERVAL : 3600 * SECOND).probeJitter(0);
+        configure.accept(cfg);
         var params = cfg.local();
         params.present |= TransportParams.MULTIPATH | TransportParams.SESSION_CRYPTO;
         params.secretFlags |= TransportParams.SECRET_PSK;
@@ -58,8 +60,12 @@ class ProbeStormTest {
         Path() { this(true, false); }
 
         Path(boolean queueSignal, boolean boundedWrites) {
-            client = endpoint(CoreConfig.Role.INITIATOR, true, queueSignal, boundedWrites);
-            server = endpoint(CoreConfig.Role.RESPONDER, false, queueSignal, boundedWrites);
+            this(queueSignal, boundedWrites, cfg -> {});
+        }
+
+        Path(boolean queueSignal, boolean boundedWrites, java.util.function.Consumer<CoreConfig.Builder> configure) {
+            client = endpoint(CoreConfig.Role.INITIATOR, true, queueSignal, boundedWrites, configure);
+            server = endpoint(CoreConfig.Role.RESPONDER, false, queueSignal, boundedWrites, cfg -> {});
         }
         long now = SECOND;
 
@@ -134,7 +140,9 @@ class ProbeStormTest {
             side.s.setShaper(null, new io.zmux.shaping.ShapingBudget(null, new io.zmux.shaping.ProfileLimits(10, 0, 0, Duration.ofNanos(SHAPING_DELAY)), true));
             side.s.setShaper(pipe -> new Shaper() {
                 @Override public Set<Capability> capabilities() { return Set.of(Capability.PLAN); }
-                @Override public void plan(RecordView view, RecordPlan plan) { plan.delayNanos(SHAPING_DELAY); }
+                @Override public RecordCursor beginRecords() {
+                    return _ -> new RecordPlan().delayNanos(SHAPING_DELAY);
+                }
                 @Override public void onEvent(Event event, Effects effects) {}
             });
         }

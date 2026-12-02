@@ -32,6 +32,7 @@ public final class Session {
 
     final CoreConfig cfg;
     private CoreSessionPolicy sessionPolicy;
+    private long authGeneration;
     private int localCarriers, authorizationExecutions;
     private final SessionCapacity capacity = new SessionCapacity(this);
     private io.zmux.shaping.ShapingLimits shapingLimits;
@@ -73,6 +74,7 @@ public final class Session {
     final Lifecycle life;
     final SessionStats stats = new SessionStats();
     final Datagrams dg;
+    final PacketSend packets;
     final WaitList closedW = new WaitList();
     private final WaitList endingW = new WaitList();
     /** Close calls waiting for the carriers to take CONNECTION_CLOSE ({@link #closeHandedOff}). */
@@ -83,6 +85,8 @@ public final class Session {
     private PathLayer path = singlePath();
     /** Quality events; null until a band or floor is set. */
     private QualityMonitor quality;
+    private PeerQuality peerQuality;
+    PeerQuality peerQuality() { return peerQuality; }
     QualityMonitor quality() { return quality; }
     private SessionState preSuspend = SessionState.ACTIVE;
     final Lanes lanes;
@@ -145,7 +149,7 @@ public final class Session {
                 roleKnown = true;
             }
             gates = new Gates(l.has(TransportParams.DATAGRAM) ? l.maxDatagramFrameSize : 0,
-                    l.has(TransportParams.RESET_AT), false, false, false, false, false, false);
+                    l.has(TransportParams.RESET_AT), false, false, false, false, false, false, false, false, false);
             ka = new KeepAlive(cfg, new KeepAlivePort(), outbox, now);
             life = new Lifecycle(Time.add(now, cfg.handshakeTimeout()),
                     () -> deadlines.changed(ProtocolTimeline.Reason.LIFE.bit()));
@@ -153,6 +157,7 @@ public final class Session {
             streamsView = sp;
             streams = new StreamTable(cfg, stats, outbox, life, dg, conn, sched, ctl, sp, desiredBidi, desiredUni, incrementalCredit);
             send = new StreamSend(stats, outbox, conn, sched, ctl, streams, sp);
+            packets = new PacketSend(send, stats, outbox, this::now);
             recv = new StreamRecv(cfg, stats, outbox, conn, tuner, ctl, streams, sp, receiveStorage, reservation);
             IoPort ioPort = new IoPort();
             lanes = new Lanes(cfg, pipes, outbox, ioPort);
@@ -211,6 +216,8 @@ public final class Session {
     public CoreConfig config() { return cfg; }
 
     public CoreSessionPolicy sessionPolicy() { return sessionPolicy; }
+
+    public long authGeneration() { return authGeneration; }
 
     /** Returns a consistent snapshot of the current membership and resource owners. */
     public SessionCapacity.Snapshot capacity() {
@@ -373,29 +380,30 @@ public final class Session {
     }
 
     /** Publishes authorization and hard limits in one owner turn. */
-    public void setSessionPolicy(CoreSessionPolicy next) throws CoreException {
+    public boolean setSessionPolicy(CoreSessionPolicy next, boolean revoke) throws CoreException {
         deadlines.changed(ProtocolTimeline.ALL);
         if (isClosing()) throw CoreException.session(err);
         java.util.Objects.requireNonNull(next, "sessionPolicy");
-        if (next.equals(sessionPolicy)) return;
-        if (Long.compareUnsigned(next.revision(), sessionPolicy.revision()) <= 0
-                || Long.compareUnsigned(next.authGeneration(), sessionPolicy.authGeneration()) < 0) {
+        if (!revoke && next.equals(sessionPolicy)) return false;
+        if (Long.compareUnsigned(next.revision(), sessionPolicy.revision()) <= 0) {
             throw new IllegalArgumentException("stale or conflicting session policy, current revision "
                     + Long.toUnsignedString(sessionPolicy.revision()));
         }
         if (next.limits().attachmentLimit() > cfg.sessionPolicy().limits().attachmentLimit()) {
             throw new IllegalArgumentException("session policy exceeds the initial attachment capacity");
         }
-        boolean revoke = next.authGeneration() != sessionPolicy.authGeneration();
+        boolean holdChanged = next.stabilityHold() != sessionPolicy.stabilityHold();
         sessionPolicy = next;
+        if (revoke) authGeneration++;
         if (path instanceof PathSession mp) {
             mp.joins.invalidateReservations();
             for (Pipe pipe : java.util.List.copyOf(pipes.all())) {
                 var attachment = pipe.mp();
                 if (attachment.retired()) continue;
                 applyTopology(mp, pipe);
+                if (holdChanged) mp.syncHealth(pipe);
                 if (revoke && pipe.id != 0 && !attachment.joinerLocal
-                        && Long.compareUnsigned(attachment.peerAuthorization(), next.authGeneration()) < 0) {
+                        && Long.compareUnsigned(attachment.peerAuthorization(), authGeneration) < 0) {
                     mp.health.removePipe(pipe.id, true);
                 }
             }
@@ -405,7 +413,9 @@ public final class Session {
         capacity.invalidateDrains();
         capacity.changed();
         pipes.wakeWriters();
+        return true;
     }
+
     private void applyTopology(PathSession path, Pipe pipe) {
         String candidate = pipe.member().candidate();
         int excluded = 0;
@@ -497,19 +507,82 @@ public final class Session {
      * carrier has a datagram channel, or a joined pipe may have one.
      */
     public void attachBootstrap(CarrierInfo in, CarrierInfo out) {
+        attachBootstrap(in, out, io.zmux.carrier.HandshakeCost.ZERO, 0);
+    }
+
+    public void attachBootstrap(CarrierInfo in, CarrierInfo out, io.zmux.carrier.HandshakeCost receipt, long observedNanoTime) {
         deadlines.changed(ProtocolTimeline.ALL);
         TransportParams l = cfg.local();
         if (l.has(TransportParams.DATAGRAM) && (out.channel() != null || l.has(TransportParams.MULTIPATH))) {
             l.present |= TransportParams.CARRIER_DATAGRAMS | TransportParams.CARRIER_DATAGRAM_PADDING;
         }
-        pipes.attachBootstrap(in, out);
+        OutputObservation output = null;
+        if (!receipt.units().isEmpty()) {
+            output = new OutputObservation();
+            shaping().transferHandshake(output, receipt, observedNanoTime);
+        }
+        pipes.attachBootstrap(in, out, output);
+        Pipe p0 = pipes.get(0);
+        if (p0 != null) tx.bootstrapAttached(p0);
         stats.pipeAdded();
     }
 
     // ---- establishment ----
 
+    private TransportParams rememberedPlain;
+    private boolean earlyPending, earlyWritesBlocked, earlyStreamSent;
+
+    /** Installs the remembered credit of this bootstrap's plain QMux resumption context. */
+    public boolean assumeRememberedPlain(TransportParams remembered) {
+        if (remembered.isZmux() || remembered.has(TransportParams.ANY_ZMUX) || state != SessionState.ESTABLISHING
+                || !roleKnown || role != Role.INITIATOR || cfg.transportRole() != Role.INITIATOR
+                || (cfg.local().has(TransportParams.ROLE) && cfg.local().role == TransportParams.ROLE_AUTO)
+                || pipes.get(0) != null) return false;
+        rememberedPlain = remembered.rememberedForEarlyData();
+        earlyPending = true;
+        streams.peerLimits(rememberedPlain.maxStreamsBidi, rememberedPlain.maxStreamsUni);
+        conn.sendLimit(rememberedPlain.initialMaxData);
+        tx.peerRecordLimit(rememberedPlain.maxRecordSize);
+        return true;
+    }
+
+    /** Stops starting writes while the carrier finishes settling its outstanding early flight. */
+    public void quiesceEarlyData() { earlyWritesBlocked = true; }
+
+    /** Applies the verdict after the writer is idle and before the bootstrap reader starts. */
+    public void settleEarlyData(boolean accepted) {
+        if (!earlyPending || isClosing()) return;
+        earlyPending = false;
+        earlyWritesBlocked = false;
+        tx.settleEarlyData(accepted);
+        if (!accepted) {
+            streams.peerLimits(0, 0);
+            conn.restartEarly();
+            tx.peerRecordLimit(TransportParams.DEFAULT_MAX_RECORD_SIZE);
+        }
+        for (var stream : streams.locals()) {
+            if (stream.tab.idSet()) send.settleEarlyData(stream, accepted);
+        }
+        pipes.wakeWriters();
+        send.wakeCapacity();
+    }
+
+    private void checkEarlyPeer(TransportParams current) throws WireException {
+        var remembered = rememberedPlain;
+        rememberedPlain = null;
+        if (remembered == null || !earlyStreamSent) return;
+        if (current.isZmux()) throw WireException.param("plain QMux early data sent to a zmux peer");
+        if (current.initialMaxData < remembered.initialMaxData || current.maxStreamsBidi < remembered.maxStreamsBidi
+                || current.maxStreamsUni < remembered.maxStreamsUni || current.maxStreamDataBidiLocal < remembered.maxStreamDataBidiLocal
+                || current.maxStreamDataBidiRemote < remembered.maxStreamDataBidiRemote || current.maxStreamDataUni < remembered.maxStreamDataUni
+                || current.maxRecordSize < remembered.maxRecordSize || (remembered.has(TransportParams.RESET_AT) && !current.has(TransportParams.RESET_AT))) {
+            throw WireException.param("peer parameters below those remembered for plain QMux early data");
+        }
+    }
+
     /** Runs when the first frame of the inbound bootstrap pipe decoded. */
     void processPeerParams(TransportParams p) throws WireException {
+        checkEarlyPeer(p);
         peer = p;
         peerSeen = true;
         TransportParams l = cfg.local();
@@ -539,7 +612,7 @@ public final class Session {
         boolean goAway = both(l, p, TransportParams.GOAWAY);
         boolean preamble = both(l, p, TransportParams.PREAMBLE);
         boolean priority = both(l, p, TransportParams.PRIORITY);
-        boolean flows = both(l, p, TransportParams.FAMILY) && !p.legacyFlows;
+        boolean flows = both(l, p, TransportParams.FAMILY) && !p.legacyDatagrams;
         boolean carrierDatagrams = flows && both(l, p, TransportParams.CARRIER_DATAGRAMS);
         boolean multipath = false, jsu = false, pskSelected = false;
         if (both(l, p, TransportParams.MULTIPATH)) {
@@ -561,21 +634,31 @@ public final class Session {
         boolean acked = multipath || pipeAck;
         boolean lanesOut = p.has(TransportParams.LANES) && p.maxLanes > 1 && acked;
         boolean lanesIn = l.has(TransportParams.LANES) && l.maxLanes > 1 && acked;
-        feat = new Features(fRole, goAway, preamble, priority, flows, multipath, pipeAck, resume, lanesOut, lanesIn, jsu, carrierDatagrams, carrierDatagrams && both(l, p, TransportParams.CARRIER_DATAGRAM_PADDING));
+        feat = new Features(fRole, goAway, preamble, priority, flows, multipath, pipeAck, resume, lanesOut, lanesIn,
+                jsu, carrierDatagrams, carrierDatagrams && both(l, p, TransportParams.CARRIER_DATAGRAM_PADDING),
+                multipath && both(l, p, TransportParams.PIPE_HOLD), acked && both(l, p, TransportParams.ACK_TIME),
+                acked && both(l, p, TransportParams.PEER_QUALITY));
         gates = new Gates(gates.maxDatagram(), gates.resetStreamAt(), goAway, priority, multipath, pipeAck, lanesIn,
-                flows && p.has(TransportParams.DATAGRAM) && p.maxDatagramFrameSize > 0);
+                flows && p.has(TransportParams.DATAGRAM) && p.maxDatagramFrameSize > 0, feat.pipeHold(), feat.ackTime(), feat.peerQuality());
         tx.peerRecordLimit(p.maxRecordSize);
         dg.peer(p.has(TransportParams.DATAGRAM) ? p.maxDatagramFrameSize : 0, p.maxRecordSize, flows);
-        if (p.legacyFlows) dg.legacyPeer();
+        if (p.legacyDatagrams) dg.legacyPeer();
         conn.sendLimit(p.initialMaxData);
         streams.peerLimits(p.maxStreamsBidi, p.maxStreamsUni);
         if (multipath && (l.secretFlags & TransportParams.SECRET_EXPORTER) != 0) readExporter();
         if (cfg.deferredPsk() && secretSet && !pskSelected) dropSecret();
         streams.applyPeerParamsAll();
+        // The pacer exists in every session: it bounds backlog-bound carriers with or without pipe
+        // acknowledgement, and runs the limiter only with it.
+        pacer = new Pacer(cfg, p.has(TransportParams.ACK_THRESHOLD) ? p.ackThreshold : 65536, AckEngine.peerDelay(p),
+                new PacerPort(), acked);
         if (acked) {
-            pacer = new Pacer(cfg, p.has(TransportParams.ACK_THRESHOLD) ? p.ackThreshold : 65536, AckEngine.peerDelay(p), new PacerPort());
+            peerQuality = new PeerQuality(pipes, stats, cfg.queueDelayWindow(), cfg.peerQualityMaxAge());
             ack = new AckEngine(l, p, pipes.all(), pacer, new AckPort());
+            ack.configure(start, feat, peerQuality);
         }
+        // Without PIPE_ACK no protocol RTT sample ever commits: the first-RTT waits fail now (a receive-only pipe keeps its direction error).
+        if (!acked) for (Pipe pipe : pipes.all()) pipe.endFirstRtt(CoreException.of(CoreException.Reason.PIPE_ACK_NOT_NEGOTIATED));
         establishedAt = now;
         if (multipath) {
             path = multiPath();
@@ -684,6 +767,18 @@ public final class Session {
         return cfg.secureFirstPipe() ? cfg.firstPipeMode() : null;
     }
 
+    /** First RTT receipt for the current attachment, on the owner. */
+    public FirstRtt firstRtt(long pipe) {
+        Pipe p = pipes.get(pipe);
+        return p == null || (p.mp() != null && p.mp().retired()) ? null : p.firstRtt;
+    }
+
+    /** Ends a provisional attachment's wait with its setup cause. On the owner. */
+    public void endFirstRtt(long pipe, Throwable cause) {
+        Pipe p = pipes.get(pipe);
+        if (p != null) p.endFirstRtt(cause);
+    }
+
     /**
      * What a pipe was fixed as when it was added: its direction as the local endpoint has it (0 send only, 1 receive
      * only, 2 both), its record mode (null for an Unmanaged pipe 0), the Group of its key exchange (0 when none ran)
@@ -752,6 +847,12 @@ public final class Session {
         return mp.joins.verifyReply(p, b, off, len);
     }
 
+    /** The Reply reader of a JOINING attachment whose Hello is made, or null; it outlives the attachment. On the owner. */
+    public Joins.ReplyReader replyReader(long id) {
+        Pipe p = pipes.get(id);
+        return p == null || p.mp() == null ? null : p.mp().reply();
+    }
+
     /** A verified join goes active; null when the session or the pipe ended since its Reply. */
     public Joins.Finished joinFinish(long id, io.zmux.carrier.HandshakeShaper.UnitPlan plan, int overhead, long t) throws io.zmux.seal.SecureCarrierException {
         deadlines.changed(ProtocolTimeline.PATH);
@@ -800,28 +901,45 @@ public final class Session {
     }
 
     /** Commits confirmation and consumes its pending identity. */
-    public Joins.Confirmed confirmJoin(Joins.PeerJoin pj) {
+    public Joins.Confirmed confirmJoin(Joins.PeerJoin pj) { return confirmJoin(pj, false); }
+
+    /**
+     * {@link #confirmJoin(Joins.PeerJoin)} for an attachment that starts held for activation
+     * ({@code BeforeActive}): its hold event waits for {@link #holdActive(long, boolean) release}.
+     */
+    public Joins.Confirmed confirmJoin(Joins.PeerJoin pj, boolean activationHeld) {
         deadlines.changed(ProtocolTimeline.PATH);
         if (!(path instanceof PathSession mp)) return new Joins.Confirmed(Joins.JoinResult.CLOSE, null, "session_closed");
         capacity.changed();
-        return mp.joins.confirmJoin(pj);
+        return mp.joins.confirmJoin(pj, activationHeld);
+    }
+
+    /**
+     * Holds or releases a pipe before its first active record. A release reports a hold the attachment
+     * already carries, so a hold is observed only for an activated pipe.
+     */
+    public void holdActive(long pipeId, boolean held) {
+        Pipe p = pipes.get(pipeId);
+        boolean wasHeld = p != null && p.activeHeld();
+        pipes.holdActive(pipeId, held);
+        if (wasHeld && !held && p.held()) emit(Event.pipeHold(p));
     }
 
     /** Frames of a verified Hello or Reply: STREAM without FIN only; one in error is dropped and counted, since a batch can be a replay. */
-    private void applyBatch(byte[] b) {
+    private void applyBatch(Pipe pipe, byte[] b) {
         if (b == null || b.length == 0) return;
         java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(b);
         ReadBuf buf = new ReadBuf(bb, null);
         io.zmux.internal.wire.FrameDecoder decoder = new io.zmux.internal.wire.FrameDecoder();
         io.zmux.internal.wire.Frame f = new io.zmux.internal.wire.Frame();
         try {
-            applyBatch(buf, bb, decoder, f);
+            applyBatch(pipe, buf, bb, decoder, f);
         } finally {
             buf.unref();
         }
     }
 
-    private void applyBatch(ReadBuf buf, java.nio.ByteBuffer bb, io.zmux.internal.wire.FrameDecoder decoder, io.zmux.internal.wire.Frame f) {
+    private void applyBatch(Pipe pipe, ReadBuf buf, java.nio.ByteBuffer bb, io.zmux.internal.wire.FrameDecoder decoder, io.zmux.internal.wire.Frame f) {
         for (int pos = 0; pos < bb.limit(); ) {
             int n;
             try {
@@ -837,6 +955,8 @@ public final class Session {
             }
             try {
                 recv.onStream(f, buf);
+                // A verified Reply has a local attachment. A Hello precedes its attachment.
+                if (pipe != null) stats.arrived(pipe, 1);
             } catch (WireException bad) {
                 stats.joinBatchDrop();
             }
@@ -939,17 +1059,24 @@ public final class Session {
         return shapingLimits.padding() && (sh == null || sh.exact()) ? io.zmux.internal.join.Sealer.MESSAGE_FLOOR : 0;
     }
 
-    public void submitHandshake(Batch unit, int fixed, boolean atomic, long now) {
+    public void submitHandshake(Batch unit, long pipeId, Joins.PeerJoin peerJoin, int fixed, boolean atomic, long now) {
         setNow(now);
-        unit.submitHandshake(shaping(), fixed, atomic);
+        Pipe p = pipes.get(pipeId);
+        OutputObservation output = peerJoin != null ? peerJoin.output : p == null ? null : p.wireObservation();
+        unit.submitHandshake(shaping(), fixed, atomic, output);
     }
 
     public boolean handshakeFits(io.zmux.carrier.HandshakeCost cost) {
         return cost.baselineOnly() || shaping().handshakeFits(cost);
     }
 
-    public void transferHandshake(io.zmux.carrier.HandshakeCost cost, long observedNanoTime) {
-        if (!cost.units().isEmpty()) shaping().transferHandshake(cost, observedNanoTime);
+    public void transferHandshake(long pipe, io.zmux.carrier.HandshakeCost cost, long observedNanoTime) {
+        Pipe p = pipes.get(pipe);
+        if (!cost.units().isEmpty() && p != null) shaping().transferHandshake(p.wireObservation(), cost, observedNanoTime);
+    }
+
+    public void transferHandshake(Joins.PeerJoin join, io.zmux.carrier.HandshakeCost cost, long observedNanoTime) {
+        if (!cost.units().isEmpty()) shaping().transferHandshake(join.output, cost, observedNanoTime);
     }
 
     public long shapingGeneration() { return pipes.shaping() == null ? 0 : pipes.shaping().generation(); }
@@ -1009,10 +1136,10 @@ public final class Session {
      * Whether written stream data, a written FIN or a reset's RESET_STREAM is still unsent: a graceful close flushes
      * until this is false or its bound ends, waiting for the peer's credit meanwhile (a peer that
      * reads opens its windows; one that does not holds the close to its bound). False once
-     * closing, or without a live outbound pipe.
+     * closing, or without a serving outbound pipe.
      */
     public boolean flushable() {
-        if (isClosing() || !liveDirections()[0]) return false;
+        if (isClosing() || (path.servingDirections() & Action.DIR_OUT) == 0) return false;
         for (Stream st : streams.live()) {
             if (!st.hasSend) continue;
             StreamSend.SendPart sp = st.snd;
@@ -1159,7 +1286,10 @@ public final class Session {
         pendingWriteFailure = null;
         err = e;
         state = SessionState.CLOSING;
-        for (Pipe p : pipes.all()) if (p.shape() != null) p.shape().cancelIntents();
+        for (Pipe p : pipes.all()) {
+            p.endFirstRtt(CoreException.session(e));
+            if (p.shape() != null) p.shape().cancelIntents();
+        }
         endingW.wakeAll(outbox);
         failAllStreams();
         wakeAll();
@@ -1197,11 +1327,25 @@ public final class Session {
     }
 
     /**
+     * Ends a session whose bootstrap carrier failed its handshake before completion (SPEC.md
+     * Section 6.1 rule 5): no CONNECTION_CLOSE, the carriers close at once, and nothing that
+     * arrived before completion was processed. False when the session is closing already.
+     */
+    public boolean carrierHandshakeFailed() {
+        if (isClosing()) return false;
+        closeWith(SessionError.of(SessionError.Kind.HANDSHAKE_FAILED, false), null);
+        return true;
+    }
+
+    /**
      * Whether everything handed to the transport is covered for CONNECTION_CLOSE (SPEC.md 6.5 step
      * 1): the records it must not overtake are acknowledged and, in a multipath session, nothing
-     * lost waits to be sent again while a pipe could carry it.
+     * lost waits to be sent again while a pipe could carry it. Also once every inbound lane has
+     * ended, since the acknowledgements could only arrive on one.
      */
     boolean closeCovered() {
+        // Without a live inbound lane no acknowledgement can arrive: nothing more becomes covered.
+        if (pipes.inboundEnded()) return true;
         if (!lanes.covered()) return false;
         return !feat.multipath() || !pipes.hasLiveOutbound() || (!tx.reinjectPending() && !ctl.pending());
     }
@@ -1246,7 +1390,10 @@ public final class Session {
         pendingWriteFailure = null;
         err = e;
         state = SessionState.CLOSING;
-        for (Pipe p : pipes.all()) if (p.shape() != null) p.shape().cancelIntents();
+        for (Pipe p : pipes.all()) {
+            p.endFirstRtt(CoreException.session(e));
+            if (p.shape() != null) p.shape().cancelIntents();
+        }
         endingW.wakeAll(outbox);
         failAllStreams();
         wakeAll();
@@ -1271,7 +1418,10 @@ public final class Session {
         if (state == SessionState.CLOSED) return;
         if (err != null && state != SessionState.CLOSING) failAllStreams();
         state = SessionState.CLOSED;
-        for (Pipe p : pipes.all()) if (p.shape() != null) p.shape().cancelIntents();
+        for (Pipe p : pipes.all()) {
+            p.endFirstRtt(err == null ? null : CoreException.session(err));
+            if (p.shape() != null) p.shape().cancelIntents();
+        }
         clearJoinSecrets();
         // The end first: what the pipes' release reports after it never reaches the event stream or the tracer.
         emitClosedEvent();
@@ -1301,15 +1451,16 @@ public final class Session {
     void emit(Event e) {
         switch (e.kind()) {
             case PIPE_STATE, PIPE_HEALTH, PIPE_CLOSED, ESTABLISHED, CLOSED, EPOCH_COMMITTED -> capacity.changed();
+            case PIPE_HOLD -> capacity.holdChanged(mp(), pipes.get(e.pipe()));
             default -> { }
         }
-        if (quality != null && quality.floorSet() && (e.kind() == Event.Kind.PIPE_STATE || e.kind() == Event.Kind.PIPE_PRIORITY)) quality.checkFloor();
+        if (quality != null && quality.floorSet() && (e.kind() == Event.Kind.PIPE_STATE || e.kind() == Event.Kind.PIPE_PRIORITY || e.kind() == Event.Kind.PIPE_HOLD)) quality.checkFloor();
         if (e.kind() == Event.Kind.PIPE_STATE) {
             path.wakePeerAttachedWaiters();
             if (state == SessionState.CLOSING) wakeHandOff();
         }
         outbox.event(e);
-        if (e.kind() == Event.Kind.PIPE_STATE) noteDatagramPath(); // the datagram pipe may have changed
+        if (e.kind() == Event.Kind.PIPE_STATE || e.kind() == Event.Kind.PIPE_HOLD) noteDatagramPath(); // the datagram pipe may have changed
     }
 
     /** The path datagram payload of a session datagram last reported (DATAGRAM_PATH). */
@@ -1358,6 +1509,7 @@ public final class Session {
     }
 
     void failAllStreams() {
+        packets.closeAll(CoreException.session(err));
         streams.dropUnaccepted();
         streams.wakeObservers();
         send.wakeCapacity();
@@ -1444,6 +1596,10 @@ public final class Session {
         // A PIPE_PING alone in a quiet session is answered on its pipe pair only.
         boolean pairOnly = pingOnly && p.mp() != null && mp().pingAnsweredOnPair(p);
         if (ack != null && ack.onRecord(p, il, posBytes, elicit && !pairOnly, pipePing && !pairOnly, now)) pipes.wakeWriters();
+        if (feat.peerQuality()) {
+            var received = PeerQuality.incoming(p);
+            received.receivedBytes(posBytes);
+        }
         memberBytes(p, false, posBytes);
         if (traffic) p.traffic(now);
         if (p.mp() != null) mp().recorded(p, il, traffic);
@@ -1454,7 +1610,7 @@ public final class Session {
     void dispatch(Pipe p, io.zmux.internal.wire.Frame f, ReadBuf buf) throws WireException {
         boolean multi = feat.multipath();
         switch (f.kind) {
-            case PADDING, TRANSPORT_PARAMETERS -> { }
+            case PADDING, TRANSPORT_PARAMETERS, PIPE_QUALITY -> { }
             case STREAM -> {
                 if (!recv.onStream(f, buf) && !multi) charge();
             }
@@ -1615,6 +1771,7 @@ public final class Session {
                     p.out().fail();
                     pipes.changed();
                     pendingWriteFailure = SessionError.pipesLost(cause);
+                    p.endFirstRtt(CoreException.session(pendingWriteFailure));
                     life.linger(Time.add(now, lingerTimeout()));
                 }
                 return;
@@ -1635,6 +1792,7 @@ public final class Session {
      * is due. The driver writes the batch and reports it with {@link #writeDone}.
      */
     public boolean pollTransmit(long pipeId, long lane, Batch b, int max, long t) {
+        beginShapingTurn(t);
         return pollReady(pipeId, lane, b, max, 0, t, null);
     }
 
@@ -1810,11 +1968,12 @@ public final class Session {
     public PipeGroup pipeGroup(long[] ids) {
         boolean alive = true, usable = true, settled = true, outbound = false, inbound = false;
         for (long id : ids) {
-            var h = pipeHealth(id);
-            if (h == null) return new PipeGroup(false, false, false, false, false);
+            Pipe pipe = pipes.get(id);
+            if (pipe == null) return new PipeGroup(false, false, false, false, false);
+            var h = pipeHealth(pipe);
             alive &= h.alive();
-            usable &= h.usable();
-            settled &= h.settled();
+            usable &= !pipe.held() && h.usable();
+            settled &= !pipe.held() && h.settled();
             outbound |= h.send().state() != io.zmux.DirectionHealth.State.ABSENT;
             inbound |= h.receive().state() != io.zmux.DirectionHealth.State.ABSENT;
         }
@@ -1935,11 +2094,11 @@ public final class Session {
             if (g != null) {
                 eligible = mp().tiers.admits(g, p);
                 int tier = g.tierOf(p);
-                saturated = tier >= 0 && tier <= g.last() && g.tiers.get(tier).sat();
+                saturated = eligible && tier >= 0 && tier <= g.last() && g.tiers.get(tier).sat();
             }
         }
         long until = a != null ? mp().probation.probationEnd(p) : Long.MIN_VALUE;
-        io.zmux.PipeStats.PeerRequest peer = a != null && (a.tier.peerSeq() > 0 || (p.id != 0 && !a.joinerLocal))
+        io.zmux.PipeStats.PeerRequest peer = a != null && a.tier.hasPeerRequest()
                 ? new io.zmux.PipeStats.PeerRequest(a.tier.peerPrio(), a.tier.peerStandby()) : null;
         boolean peerRequest = peer != null;
         boolean outLive = acks && p.out() != null;
@@ -1955,7 +2114,7 @@ public final class Session {
                 epoch < 0 ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(epoch),
                 replaceBy == Time.NEVER ? java.util.OptionalLong.empty()
                         : java.util.OptionalLong.of(nanoTime + Time.sub(replaceBy, snapshotTime)),
-                path.peerAttached(p),
+                path.peerAttached(p), p.holdLocal(), p.holdPeer(),
                 a == null ? 0 : a.health.suspects(), a == null ? 0 : a.health.failures(),
                 a == null || a.health.failCode() < 0 ? null : new io.zmux.PipeStats.Failure(a.health.failCode(), a.health.failCause()),
                 a == null ? 0 : a.effPrio(), settingSource(a, a != null && a.tier.sendPrio() != null, peerRequest),
@@ -1984,7 +2143,8 @@ public final class Session {
                 a == null || p.out() == null ? null : nanos(Time.sub(snapshotTime, a.link.lastAdvance())),
                 a == null || p.in() == null ? null : nanos(Time.sub(snapshotTime, a.link.lastRecord())),
                 live ? nanos(Time.sub(snapshotTime, Math.max(p.lastTraffic(), a == null ? start : a.link.liveAt()))) : null,
-                lanesOut, lanesIn, lanesRefused, lanes);
+                lanesOut, lanesIn, lanesRefused, lanes, p.injectionStats(), p.recordSplits(), p.recordSplitRejectedOverheadLimit(),
+                pipes.shaping() == null ? p.grantStats() : pipes.shaping().pipeGrantStats(p));
     }
 
     /** Per-lane statistics of a pipe with more than one lane in either direction, ordered by lane number. */
@@ -2015,6 +2175,16 @@ public final class Session {
 
     /** The earliest registered protocol deadline, or {@link Time#NEVER}. */
     public long nextTimeout() { return deadlines.earliest(); }
+
+    /** Runs the shaping feedback that was queued before this owner turn. */
+    public void beginShapingTurn(long t) {
+        setNow(t);
+        if (pipes.shaping() != null) pipes.shaping().beginTurn();
+    }
+
+    public boolean shapingTurnPending() {
+        return pipes.shaping() != null && pipes.shaping().feedbackPending();
+    }
 
     /** Applies the owner's input changes to the deadline index before parking. */
     public void refreshDeadlines() {
@@ -2108,10 +2278,8 @@ public final class Session {
             idleExpired();
             return;
         }
-        if (ack != null) {
-            if (ack.onTimeout(now)) pipes.wakeWriters();
-            pacer.onTimeout(t);
-        }
+        if (ack != null && ack.onTimeout(now)) pipes.wakeWriters();
+        if (pacer != null) pacer.onTimeout(t);
         path.onTimeout(t);
         dg.expireHeld(t);
         dg.expireSend(t);
@@ -2121,10 +2289,8 @@ public final class Session {
     }
 
     private void closeWaitTimeout(long t) {
-        if (ack != null) {
-            if (ack.onTimeout(now)) pipes.wakeWriters();
-            pacer.onTimeout(t);
-        }
+        if (ack != null && ack.onTimeout(now)) pipes.wakeWriters();
+        if (pacer != null) pacer.onTimeout(t);
         path.onTimeout(t);
         lanes.onTimeout(t);
         checkLingerDone();
@@ -2146,10 +2312,22 @@ public final class Session {
         return path.srttMax();
     }
 
+    /**
+     * Test seam: records a scripted ACK interval of an outbound pipe, as the acknowledgement path records a measured one
+     * (the contract's scripted ack intervals). No-op for a pipe without an outbound direction or an empty interval.
+     */
+    public void recordDelivery(long pipeId, long start, long end, long bytes) {
+        Pipe pipe = pipes.get(pipeId);
+        if (pipe == null || pipe.out() == null || end <= start) return;
+        pipe.out().snd.recordDelivery(start, end, bytes);
+        new AckPort().deliverySampled(pipe, start, end, false);
+    }
+
     /** Processes a PIPE_ACK. */
     private final io.zmux.internal.wire.Frame.AckEntries ackIt = new io.zmux.internal.wire.Frame.AckEntries();
 
     void onPipeAck(Pipe received, io.zmux.internal.wire.Frame f) throws WireException {
+        if (ack != null) ack.receiving(f.hasAckTime, f.ackTime);
         path.onPipeAck(received, f.entries(ackIt));
     }
 
@@ -2164,7 +2342,7 @@ public final class Session {
             tuner.loopRtt(min, now);
             if (performanceFeedback != null && pipe.mp() != null && pipe.out() != null) {
                 var health = pipe.mp().projection.snapshot();
-                if (health != null) pipe.out().snd.quality(health.send(), now).currentRtt()
+                if (health != null) pipe.out().snd.quality(health.send(), now, cfg).currentRtt()
                         .ifPresent(sample -> performanceFeedback.record(pipe.member().id(), sample.sampledAt(),
                                 sample.validUntil(), sample.rtt(), 0));
             }
@@ -2173,6 +2351,7 @@ public final class Session {
                 deadlines.changed(ProtocolTimeline.Reason.HEALTH.bit());
             }
         }
+        @Override public PathEvidence.Loss loss(long pipe) { return publishedLoss(pipe); }
         @Override public void deliverySampled(Pipe pipe, long start, long end, boolean constrained) {
             var send = pipe.out().snd;
             if (!(path instanceof PathSession ps) || pipe.mp() == null || pipe.mp().health.out() != Attach.OUT_ACTIVE
@@ -2190,7 +2369,7 @@ public final class Session {
                     send.backlogged();
                     var health = pipe.mp().projection.snapshot();
                     if (performanceFeedback != null && health != null) {
-                        send.quality(health.send(), end).delivery().ifPresent(rate ->
+                        send.quality(health.send(), end, cfg).delivery().ifPresent(rate ->
                                 performanceFeedback.record(pipe.member().id(), rate.end(), rate.validUntil(),
                                         java.time.Duration.ZERO, (long) rate.bytesPerSecond()));
                     }
@@ -2198,7 +2377,10 @@ public final class Session {
                 return;
             }
             send.deliveryBacklog(null);
-            if (conn.sent() >= conn.sendMax()) return;
+            if (conn.sent() >= conn.sendMax()) {
+                if (!constrained && !sched.isEmpty()) send.creditLimited();
+                return;
+            }
             var ready = deliveryStreams.reset(sched);
             while ((stream = ready.next()) != null) {
                 long offset = Math.min(stream.snd.sendEnd(), stream.snd.maxData());
@@ -2222,7 +2404,7 @@ public final class Session {
                 if (p.mp() != null && p.out() != null) {
                     var health = p.mp().projection.snapshot();
                     if (health != null && p.out().snd.qualityEvidence.observe(
-                            p.out().snd.quality(health.send(), now), publishedLoss(p.id), now)) capacity.changed();
+                            p.out().snd.quality(health.send(), now, cfg), publishedLoss(p.id), now)) capacity.changed();
                 }
                 if (quality != null) quality.sample(p);
                 if (p.mp() != null) mp().advanced(p, ol);
@@ -2282,6 +2464,37 @@ public final class Session {
     /** Closes a session the listener does not take by its policy (CONNECTION_REFUSED after its own parameters). */
     public void refuse(String reason) {
         closeTransport(SessionError.transport(TransportError.CONNECTION_REFUSED, 0, reason, "", false));
+    }
+
+    /**
+     * The first record of the bootstrap pipe, for a carrier handshake that carries
+     * the start of the session before it completes (secure-carrier message 2 item 3,
+     * SPEC.md Section 6.1 rule 4): the bootstrap pipe then starts after it and never writes it.
+     * Before the bootstrap pipe is attached.
+     */
+    public byte[] presentParameters(boolean messageFramed) {
+        byte[] block = cfg.local().toBytes();
+        int n = io.zmux.internal.wire.VarInt.length(io.zmux.internal.wire.FrameType.TRANSPORT_PARAMETERS)
+                + io.zmux.internal.wire.VarInt.length(block.length) + block.length;
+        int prefix = messageFramed ? 0 : io.zmux.internal.wire.VarInt.length(n);
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(prefix + n);
+        if (!messageFramed) io.zmux.internal.wire.VarInt.put(b, n);
+        io.zmux.internal.wire.FrameEncoder.transportParameters(b, block);
+        tx.presented(n);
+        return b.array();
+    }
+
+    /**
+     * Ends a session whose parameters a listener wrote on a carrier that then started no
+     * session (SPEC.md Section 13.2 rule 7): CONNECTION_CLOSE with NO_ERROR after them.
+     */
+    public void closeUnstarted() {
+        closeTransport(SessionError.transport(TransportError.NO_ERROR, 0, "", "", false));
+    }
+
+    /** Releases an unstarted session after its gate has handled the carrier's close. */
+    public void finishUnstarted() {
+        if (!abandon()) finishClose();
     }
 
     // ---- QX_PING and the no-effect budget ----
@@ -2472,6 +2685,48 @@ public final class Session {
         return DatagramAdmission.QUEUED;
     }
 
+    /**
+     * Admits one packet of a packet stream as a datagram or as a capsule. The stream's capsule
+     * queue commits the capsule at once when
+     * it may go now. Either form first makes room in the stream's one send budget. Returns
+     * {@link DatagramAdmission#QUEUED} for a datagram and {@link DatagramAdmission#CAPSULE} for a
+     * capsule, whose entry then tells committed from queued. A withdrawn entry is not admitted.
+     */
+    public DatagramAdmission admitPacket(Stream st, PacketSend.Entry entry, int maxPacket, DatagramOptions options,
+                                         long at, DatagramMode mode, boolean limited) throws CoreException {
+        PacketSend.Flow flow = packets.flow(st, maxPacket);
+        DatagramAdmission admission;
+        try {
+            admission = planDatagram(st, entry.context, entry.length(), 1, options, mode);
+            if (admission != DatagramAdmission.CAPSULE) requireDatagramRoom(st, entry.length(), 1, limited, false);
+        } catch (CoreException e) {
+            packets.refused(flow, e, mode == DatagramMode.CAPSULE_ONLY);
+            throw e;
+        }
+        if (admission == DatagramAdmission.CAPSULE) {
+            dg.makeStreamRoom(st, entry.length());
+            packets.queue(flow, entry, options.deadline(), dg.nextOrder());
+            return admission;
+        }
+        if (!entry.takeAsDatagram()) return DatagramAdmission.QUEUED; // withdrawn: its caller is gone
+        streams.pinId(st);
+        dg.enqueueSingle(st, entry.context, entry.array(), entry.offset(), entry.length(), at, options.deadline(),
+                options.options(), null);
+        flow.count(PacketSend.SENT_DATAGRAMS);
+        queuedDatagrams();
+        return DatagramAdmission.QUEUED;
+    }
+
+    /** A finish marker behind st's queued packets: FIN goes once they are all committed. */
+    public void finishPackets(Stream st, PacketSend.Entry marker) throws CoreException {
+        packets.queue(packets.flow(st, 0), marker, Time.NEVER, dg.nextOrder());
+    }
+
+    /** Removes a packet its caller withdrew before it was committed. */
+    public void withdrawPacket(Stream st, PacketSend.Entry entry) {
+        packets.purge(st, entry);
+    }
+
     /** Validates and publishes a relay group in one session-owner turn. */
     public DatagramAdmission admitDatagramGroup(Stream st, long context, StreamRecv.Chunk[] payloads, int largest,
                                                long bytes, DatagramOptions options, long at, DatagramMode mode,
@@ -2495,7 +2750,10 @@ public final class Session {
         boolean strict = options.options().carriage() == DatagramSendOptions.Carriage.REQUIRE_NATIVE;
         if (strict && mode == DatagramMode.CAPSULE_ONLY)
             throw CoreException.of(CoreException.Reason.INVALID_DATAGRAM_OPTIONS);
-        if (options.deadline() <= now) throw dg.reject(DatagramDrop.DEADLINE);
+        if (options.deadline() <= now) {
+            // A capsule-only packet never was a datagram: its caller counts the capsule drop.
+            throw mode == DatagramMode.CAPSULE_ONLY ? CoreException.datagramDropped(DatagramDrop.DEADLINE) : dg.reject(DatagramDrop.DEADLINE);
+        }
         if (mode == DatagramMode.CAPSULE_ONLY) return DatagramAdmission.CAPSULE;
         if (dg.exhausted(count)) throw dg.reject(DatagramDrop.SEQUENCE_EXHAUSTED);
 
@@ -2613,12 +2871,28 @@ public final class Session {
 
     public DatagramLossReport reportDatagramLoss(long pipeId, boolean nativePath, long observed, long generation,
                                                  long finalized, long lost) {
+        Pipe pipe = evidencePipe(pipeId, nativePath);
+        if (pipe == null) return DatagramLossReport.IGNORED;
+        return dg.feedback.reportLoss(new DatagramFeedback.Path(pipe.id, nativePath), observed, generation,
+                finalized, lost, now);
+    }
+
+    /**
+     * Replaces the provider's source of one path and representation with a strictly higher generation, which
+     * clears that path's loss and timing evidence also when it installs the first generation.
+     */
+    public boolean setDatagramSourceGeneration(long pipeId, boolean nativePath, long generation) {
+        Pipe pipe = evidencePipe(pipeId, nativePath);
+        return generation > 0 && pipe != null
+                && dg.feedback.replaceSource(new DatagramFeedback.Path(pipe.id, nativePath), generation);
+    }
+
+    private Pipe evidencePipe(long pipeId, boolean nativePath) {
         Pipe pipe = pipes.get(pipeId);
         if (!established() || isClosing() || !feat.flows() || pipe == null || pipe.out() == null || pipe.out().failed()
                 || (pipe.mp() != null && pipe.mp().retired())
-                || (nativePath && observeChannel(pipe).limit() == 0)) return DatagramLossReport.IGNORED;
-        return dg.feedback.reportLoss(new DatagramFeedback.Path(pipe.id, nativePath), observed, generation,
-                finalized, lost, now);
+                || (nativePath && observeChannel(pipe).limit() == 0)) return null;
+        return pipe;
     }
 
     private boolean hasIndependenceEvidence(Pipe first, Pipe second) {
@@ -2800,7 +3074,7 @@ public final class Session {
         @Override public boolean carries(Stream st, Pipe p) {
             if (p == null || p.out() == null || p.out().failed()) return false;
             if (!(path instanceof PathSession)) return true;
-            if (p.mp().out() != Attach.OUT_ACTIVE || p.mp().handshaking() || p.mp().retired()) return false;
+            if (!FrameClass.DATA.maySend(p) || p.mp().out() != Attach.OUT_ACTIVE || p.mp().handshaking() || p.mp().retired()) return false;
             Pipe opening = st == null ? null : followPipe(st);
             return opening == null || opening == p;
         }
@@ -2900,6 +3174,7 @@ public final class Session {
             ChannelDatagram.decodeFrame(channelDecoder, b, pos, end, f, feat.carrierDatagramPadding());
             gates.check(f);
             dg.onFrame(f, flows, pipeId, true);
+            stats.arrived(pipe, 1);
             memberBytes(pipe, false, end - pos);
             pipes.wakeWriters();
         } catch (WireException e) {
@@ -2959,6 +3234,7 @@ public final class Session {
     /** Starts a local Join using the given batch's reservation. */
     public long addPipe(Joins.JoinOptions options, Joins.JoinReservation reservation, SessionCapacity.Member member)
             throws CoreException {
+        if (options.hold()) requirePipeHold();
         if (joinPending()) throw CoreException.joinPending(joinMissing());
         Joins joins = requireMultipath().joins;
         if (reservation != null && !joins.consume(reservation)) throw CoreException.of(CoreException.Reason.PIPE_REFUSED);
@@ -2986,7 +3262,7 @@ public final class Session {
     }
 
     /**
-     * Whether removing pipe id would leave a direction without a live attachment while the
+     * Whether removing pipe id would leave a direction without a serving attachment while the
      * session has open streams: an application's removal that suspends or ends the session.
      */
     public boolean removalStrands(long id) {
@@ -2995,14 +3271,12 @@ public final class Session {
         if (p == null || p.mp() == null || p.mp().retired()) return false;
         boolean otherOut = false, otherIn = false;
         for (Pipe q : pipes.all()) {
-            if (q == p || q.mp() == null || q.mp().retired()) continue;
-            if (q.out() != null && q.mp().liveOut()) otherOut = true;
-            if (q.in() != null && liveIn(q.mp().in())) otherIn = true;
+            if (q == p) continue;
+            otherOut |= q.servingOut();
+            otherIn |= q.servingIn();
         }
-        return (p.out() != null && p.mp().liveOut() && !otherOut) || (p.in() != null && liveIn(p.mp().in()) && !otherIn);
+        return (p.servingOut() && !otherOut) || (p.servingIn() && !otherIn);
     }
-
-    private static boolean liveIn(int in) { return in == Attach.IN_JOINING || in == Attach.IN_OPEN; }
 
     public void removePipe(long id, boolean graceful) throws CoreException {
         if (!requireMultipath().health.removePipe(id, graceful)) throw CoreException.of(CoreException.Reason.INVALID);
@@ -3013,7 +3287,20 @@ public final class Session {
         return capacity.drainPipe(requireMultipath(), id);
     }
 
+    /** Checks the host hold operation before any setting in a batched update changes. */
+    public void requirePipeHold() throws CoreException {
+        if (!feat.pipeHold()) throw CoreException.of(CoreException.Reason.NOT_NEGOTIATED);
+    }
+
+    /** The attachment's hold at this owner turn, or null once retired. */
+    public Boolean pipeHeld(long id) {
+        Pipe p = pipes.get(id);
+        if (p == null || (p.mp() != null && p.mp().retired())) return null;
+        return p.held();
+    }
+
     public void setPipe(long id, Tiers.PipeSettings o) throws CoreException {
+        if (o.hold() != null) requirePipeHold();
         deadlines.changed(ProtocolTimeline.PATH);
         if (!requireMultipath().tiers.setPipe(id, o)) throw CoreException.of(CoreException.Reason.INVALID);
     }
@@ -3062,11 +3349,6 @@ public final class Session {
                 mp().resume.cause(), false), CloseFrame.of(false, TransportError.RESUME_TIMEOUT, 0, null));
     }
 
-    /** [live outbound, live inbound] directions. */
-    public boolean[] liveDirections() {
-        return path.liveDirections(isClosing());
-    }
-
     // ---- record shaping ----
 
     private Shaping shaping() {
@@ -3091,7 +3373,7 @@ public final class Session {
             @Override public long earnBytes() { return tx.earnBytes(); }
             @Override public boolean dataWaiting() { return !sched.isEmpty(); }
             @Override public boolean coverEligible(Pipe p) {
-                if (!peerSeen || isClosing() || p.out() == null || p.out().failed()) return false;
+                if (!peerSeen || isClosing() || p.activeHeld() || p.out() == null || p.out().failed()) return false;
                 Attach a = p.mp();
                 if (a != null && (a.out() != Attach.OUT_ACTIVE || a.handshaking() || a.retired()
                         || (a.topologyExcluded() & Action.DIR_OUT) != 0)) return false;
@@ -3235,15 +3517,17 @@ public final class Session {
     /** The session behind the multipath layer. */
     private final class PathPort implements PathSession.Port {
         @Override public CoreSessionPolicy sessionPolicy() { return sessionPolicy; }
+        @Override public long authGeneration() { return authGeneration; }
         @Override public long now() { return now; }
         @Override public int firstBatchStreamCount() { return streams.count(); }
         @Override public StreamSend.FirstBatch firstBatch(int limit, Batch receipt) {
             return ack == null ? null : send.firstBatch(limit, tx::canSendNow, path, receipt);
         }
-        @Override public void firstBatchAccepted(long own) {
-            tx.earn(own);
+        @Override public void firstBatchAccepted(List<Long> streams) {
+            Shaping sh = pipes.shaping();
+            if (sh != null) for (long stream : streams) sh.endStreamCover(stream);
         }
-        @Override public void applyBatch(byte[] frames) { Session.this.applyBatch(frames); }
+        @Override public void applyBatch(Pipe pipe, byte[] frames) { Session.this.applyBatch(pipe, frames); }
         @Override public long joinPaddingRoom() { return handshakeRoom(); }
         @Override public boolean profileBounded() { return pipes.shaping() != null; }
         @Override public CoreConfig.Policy policy() { return policy; }
@@ -3269,6 +3553,7 @@ public final class Session {
 
         @Override
         public void suspended(long graceDeadline) {
+            deadlines.changed(ProtocolTimeline.Reason.RESUME.bit() | ProtocolTimeline.Reason.KEEPALIVE.bit());
             preSuspend = state;
             state = SessionState.SUSPENDED;
             stats.suspended(now);
@@ -3279,6 +3564,7 @@ public final class Session {
         @Override
         public void resumed() {
             stats.resumed(now);
+            deadlines.changed(ProtocolTimeline.Reason.RESUME.bit() | ProtocolTimeline.Reason.KEEPALIVE.bit());
             state = preSuspend;
             if (life.goAwaySent() || life.goAwayReceived()) state = SessionState.DRAINING;
             grace = Time.NEVER;
@@ -3298,7 +3584,8 @@ public final class Session {
         }
         @Override public SessionError error() { return err; }
         @Override public boolean established() { return peerSeen; }
-        @Override public TransportParams peer() { return peer; }
+        @Override public boolean earlySending() { return earlyPending && !earlyWritesBlocked; }
+        @Override public TransportParams peer() { return earlyPending ? rememberedPlain : peer; }
         @Override public Features features() { return feat; }
         @Override public boolean responder() { return role == Role.RESPONDER; }
         @Override public void reset(Stream st, long code) { send.reset(st, code); }
@@ -3312,14 +3599,23 @@ public final class Session {
             Pipe p = rx.rxPipe();
             if (p != null && p.mp() != null) p.mp().ret.duplicate(n);
         }
+        @Override public void endStreamCover(long id) {
+            if (pipes.shaping() != null) pipes.shaping().endStreamCover(id);
+        }
         @Override public void discarded(Stream st) {
+            packets.discarded(st);
             if (path instanceof PathSession mp) mp.retention.discarded(st);
             lanes.unbind(st);
             if (pipes.shaping() != null) pipes.shaping().stream(io.zmux.shaping.EventKind.STREAM_END, st.tab.id());
         }
         @Override public void opened(Stream st) {
             dg.releaseHeld(st);
-            if (pipes.shaping() != null) pipes.shaping().stream(io.zmux.shaping.EventKind.STREAM_OPEN, st.tab.id());
+            if (pipes.shaping() != null) {
+                long id = st.tab.id();
+                // We never send a frame on a peer's unidirectional stream: its open creates no cover intent.
+                boolean cover = Stream.isBidiId(id) || StreamTable.isLocalId(id, role == Role.RESPONDER);
+                pipes.shaping().stream(io.zmux.shaping.EventKind.STREAM_OPEN, id, cover);
+            }
         }
         @Override public long sendBuffer() { return sessionSendBuffer(); }
         @Override public void unretain(long n) { path.unretain(n); }
@@ -3341,6 +3637,9 @@ public final class Session {
         @Override public long now() { return now; }
         @Override public SessionState state() { return state; }
         @Override public boolean established() { return peerSeen; }
+        @Override public boolean earlySending() { return earlyPending; }
+        @Override public boolean earlyWritesBlocked() { return earlyWritesBlocked; }
+        @Override public void earlyStreamSent() { earlyStreamSent = true; }
         @Override public boolean familyConfirmed() { return peer.has(TransportParams.FAMILY); }
 
         @Override public boolean datagramAckDue() { return nextDatagramAck() <= now; }
@@ -3376,8 +3675,17 @@ public final class Session {
             Session.this.recorded(p, il, posBytes, elicit, pipePing, pingOnly, traffic, activity);
         }
 
+        @Override public void timedAck(Pipe p, Pipe.InLane lane, long timestamp) {
+            if (peerQuality != null && peerQuality.timedAck(p, lane, now, timestamp)) capacity.changed();
+        }
+
+        @Override public void quality(Pipe p, Pipe.InLane lane, io.zmux.internal.wire.Frame f) {
+            if (peerQuality.receive(p, lane, f, now, cfg.local().initialMaxData)) capacity.changed();
+        }
+
         @Override public long srtt() { return Session.this.srtt(); }
         @Override public AckEngine ack() { return ack; }
+        @Override public PeerQuality peerQuality() { return feat.peerQuality() ? peerQuality : null; }
         @Override public Pacer pacer() { return pacer; }
         @Override public PathLayer path() { return path; }
         @Override public void closeSent() { closeSentOn(); }

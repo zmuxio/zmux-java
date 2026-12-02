@@ -1,6 +1,7 @@
 package io.zmux.internal.loop;
 
 import io.zmux.carrier.PipeIo;
+import io.zmux.carrier.PlainQmuxResumption;
 import io.zmux.internal.core.CoreConfig;
 import io.zmux.internal.core.Session;
 import io.zmux.internal.wire.TransportParams;
@@ -47,7 +48,7 @@ public final class Bootstrap {
 
     private static CompletableFuture<Started> start(SessionHost loop, CoreConfig cfg, Transport c, String alpn,
                                                     DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration) {
-        return start(loop, cfg, c, alpn, hooks, registration, null);
+        return start(loop, cfg, c, alpn, hooks, registration, null, null);
     }
 
     /**
@@ -88,7 +89,7 @@ public final class Bootstrap {
     /** Starts a session on c, after writing prefix's bytes (prefix null: none). */
     private static CompletableFuture<Started> start(SessionHost loop, CoreConfig cfg, Transport c, String alpn,
                                                     DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration,
-                                                    Prefix prefix) {
+                                                    Prefix prefix, PlainQmuxResumption early) {
         CompletableFuture<Started> f = new CompletableFuture<>();
         java.util.function.Consumer<Throwable> fail = e -> {
             c.reject(e);
@@ -104,10 +105,19 @@ public final class Bootstrap {
                 }
                 SessionRuntime d = new SessionRuntime(loop, new Session(admitted, hooks.clockDomain().now()), hooks);
                 driver = d;
+                if (early != null) {
+                    byte[] block = early.rememberedParameters();
+                    var remembered = TransportParams.decode(java.nio.ByteBuffer.wrap(block), 0, block.length);
+                    if (!d.core().assumeRememberedPlain(remembered)) {
+                        throw new IllegalArgumentException("invalid plain QMux resumption context");
+                    }
+                    ((ExternalTransport) c).deferBootstrapReader();
+                }
                 if (registration != null) unregister = registration.apply(d);
-                d.attachBootstrap(c);
+                var attachment = d.attachBootstrap(c);
+                if (early != null) d.startEarlyHandshake((ExternalTransport) c, attachment, early);
                 Callbacks.EXECUTOR.execute(() -> f.complete(new Started(d, alpn)));
-            } catch (RuntimeException e) {
+            } catch (io.zmux.internal.wire.WireException | RuntimeException e) {
                 unregister.run();
                 if (driver != null) driver.failInternalNow(e);
                 c.reject(e);
@@ -144,32 +154,50 @@ public final class Bootstrap {
      * cfg checked against its first pipe c, before any byte is written, and reading the session
      * exporter late from c, the one source: when the peer's parameters arrive, through c, so
      * that whatever connection serves c by then is the one read. A secure first pipe is the
-     * session secret's source and takes no other; multipath or resume without any source, and
+     * session secret's source and supersedes configured sources. Multipath or resume without a source, and
      * the exporter on a carrier without one, are configuration errors. On an error c is closed.
      */
     static CoreConfig withExporter(CoreConfig cfg, Transport c) {
-        io.zmux.RecordMode r = c.firstPipeMode();
-        io.zmux.internal.join.Mode first = r == null || r == io.zmux.RecordMode.UNMANAGED ? null : io.zmux.internal.join.Mode.of(r);
+        String error = exporterError(cfg, c);
+        if (error != null) {
+            c.reject(null);
+            throw new IllegalArgumentException(error);
+        }
+        io.zmux.internal.join.Mode first = firstPipe(c);
         TransportParams l = cfg.local();
-        if (first != null) {
-            if (l.secretFlags != 0) {
-                c.reject(null);
-                throw new IllegalArgumentException("a pre-shared key or the exporter in PipeAuth on a secure first pipe, whose Establish is the session secret's only source: leave PipeAuth unset or with withEndToEnd() only");
-            }
-            l.secretFlags = TransportParams.SECRET_EXPORTER;
-            return cfg.toBuilder().secureFirstPipe(first).exporter(() -> c.setup().host(() -> c.export(Kdf.EXPORTER_SESSION, null, 32))).build();
-        }
-        if (l.has(TransportParams.MULTIPATH) && l.secretFlags == 0) {
-            c.reject(null);
-            throw new IllegalArgumentException("multipath or resume without a secret source: set PipeAuth with a pre-shared key"
-                    + " (static or deferred) or the exporter, or use the secure carrier for the first pipe; withEndToEnd() alone is no source");
-        }
+        if (first != null) return withSecureFirstPipe(cfg, first, () -> c);
         if ((l.secretFlags & TransportParams.SECRET_EXPORTER) == 0) return cfg;
-        if (!c.exporterPresent()) {
-            c.reject(null);
-            throw new IllegalArgumentException("PipeAuth.exporter() on a carrier without an exporter");
-        }
         return cfg.toBuilder().exporter(() -> c.setup().host(() -> c.export(Kdf.EXPORTER_SESSION, null, 32))).build();
+    }
+
+    /**
+     * cfg for a secure first pipe of mode, whose Establish is the session secret's source, on the
+     * carrier that carrier gives once the session reads the exporter (it may not exist yet when
+     * the parameters are fixed).
+     */
+    static CoreConfig withSecureFirstPipe(CoreConfig cfg, io.zmux.internal.join.Mode first, java.util.function.Supplier<Transport> carrier) {
+        cfg.local().secretFlags = TransportParams.SECRET_EXPORTER;
+        return cfg.toBuilder().secureFirstPipe(first).psk(null).deferredPsk(false).exporter(() -> {
+            Transport c = carrier.get();
+            return c == null ? null : c.setup().host(() -> c.export(Kdf.EXPORTER_SESSION, null, 32));
+        }).build();
+    }
+
+    /** Why {@link #withExporter} refuses cfg on c, or null when it does not; touches neither. */
+    static String exporterError(CoreConfig cfg, Transport c) {
+        TransportParams l = cfg.local();
+        if (firstPipe(c) != null) return null;
+        if (l.has(TransportParams.MULTIPATH) && l.secretFlags == 0) {
+            return "multipath or resume without a secret source: set PipeAuth with a pre-shared key"
+                    + " (static or deferred) or the exporter, or use the secure carrier for the first pipe; withEndToEnd() alone is no source";
+        }
+        if ((l.secretFlags & TransportParams.SECRET_EXPORTER) != 0 && !c.exporterPresent()) return "PipeAuth.exporter() on a carrier without an exporter";
+        return null;
+    }
+
+    private static io.zmux.internal.join.Mode firstPipe(Transport c) {
+        io.zmux.RecordMode r = c.firstPipeMode();
+        return r == null || r == io.zmux.RecordMode.UNMANAGED ? null : io.zmux.internal.join.Mode.of(r);
     }
 
     /** Runs the TLS handshake of engine over ch; f gets the connection as a pipe input. */
@@ -209,9 +237,15 @@ public final class Bootstrap {
     public static CompletableFuture<Started> external(java.util.function.Supplier<? extends SessionHost> loop, CoreConfig cfg,
                                                      PipeIo io, DriverHooks hooks,
                                                      java.util.function.Function<SessionRuntime, Runnable> registration) {
-        Transport carrier = Transport.claim(io);
-        if (carrier == null) carrier = new ExternalTransport(loop.get(), io);
+        var early = io.writer() instanceof PlainQmuxResumption resumption ? resumption : null;
         var records = PipeIoAccess.get().records(io);
+        if (early != null && (io.reader() == null || records != null)) {
+            var invalid = new IllegalArgumentException("plain QMux resumption requires an untransformed bidirectional pipe");
+            discard(io, invalid);
+            return CompletableFuture.failedFuture(invalid);
+        }
+        Transport carrier = early == null ? Transport.claim(io) : null;
+        if (carrier == null) carrier = new ExternalTransport(loop.get(), io);
         try {
             if (records != null) carrier = new SealedTransport(carrier, records, io.capabilities().exporter());
         } catch (IllegalArgumentException belowFloor) {
@@ -224,7 +258,7 @@ public final class Bootstrap {
             // The carrier owns io now and was closed: the caller must not close io again.
             return CompletableFuture.failedFuture(invalid);
         }
-        return start(carrier.loop(), cfg, carrier, io.capabilities().applicationProtocol(), hooks, registration);
+        return start(carrier.loop(), cfg, carrier, io.capabilities().applicationProtocol(), hooks, registration, null, early);
     }
 
     /**
@@ -275,7 +309,7 @@ public final class Bootstrap {
                 return;
             }
             start(loop, sc, c, alpn, hooks, registration,
-                    presenter == null ? null : () -> presenter.prefix(alpn, c.serverName(), c::export, c.handshakeProtocol())).whenComplete((s, e) -> {
+                    presenter == null ? null : () -> presenter.prefix(alpn, c.serverName(), c::export, c.handshakeProtocol()), null).whenComplete((s, e) -> {
                 if (e != null) f.completeExceptionally(e);
                 else f.complete(s);
             });
