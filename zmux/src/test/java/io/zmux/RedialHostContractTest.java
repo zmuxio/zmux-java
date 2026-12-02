@@ -6,7 +6,6 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.core.AuthorizationGenerationHostContract;
-import io.zmux.testutil.HostContract;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;

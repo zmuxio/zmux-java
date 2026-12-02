@@ -37,8 +37,9 @@ final class Structure {
                                  Set<Trigger> layoutEntries) throws DefinitionException {
         var states = m.states();
         int n = states.size();
-        if (reachable(bits(DefinitionJson.graph(m, Set.of(Trigger.values()))), singleton(m.start()), i -> false)
-                .cardinality() != n) throw DefinitionJson.err(UNREACHABLE, "state");
+        if (!allReachable(DefinitionJson.graph(m, Set.of(Trigger.values())), m.start())) {
+            throw DefinitionJson.err(UNREACHABLE, "state");
+        }
         if (!cycles(DefinitionJson.graph(m, Set.of(Trigger.ENTER, Trigger.ZERO))).isEmpty()) {
             throw DefinitionJson.err(CYCLE, "enter, zero or restart");
         }
@@ -100,15 +101,19 @@ final class Structure {
             }
             graph[i].or(layout[i]);
         }
-        var pendingGraph = copy(chain);
-        for (int i = 0; i < n; i++) {
-            for (Transition t : states.get(i).next()) if (EXTERNAL.contains(t.on())) pendingGraph[i].set(t.to());
-        }
         boolean supersede = sharedSlot;
-        for (int j : reachable(pendingGraph, pending, i -> false).stream().toArray()) {
-            for (Transition t : states.get(j).next()) {
-                if (EXTERNAL.contains(t.on()) && reachable(chain, singleton(t.to()), i -> false).intersects(publishers)) {
-                    supersede = true;
+        if (!supersede && !pending.isEmpty()) {
+            var pendingGraph = copy(chain);
+            for (int i = 0; i < n; i++) {
+                for (Transition t : states.get(i).next()) if (EXTERNAL.contains(t.on())) pendingGraph[i].set(t.to());
+            }
+            search:
+            for (int j : reachable(pendingGraph, pending, i -> false).stream().toArray()) {
+                for (Transition t : states.get(j).next()) {
+                    if (EXTERNAL.contains(t.on()) && reachable(chain, singleton(t.to()), i -> false).intersects(publishers)) {
+                        supersede = true;
+                        break search;
+                    }
                 }
             }
         }
@@ -248,6 +253,21 @@ final class Structure {
         return seen;
     }
 
+    private static boolean allReachable(int[][] graph, int start) {
+        var seen = new BitSet(graph.length);
+        var todo = new ArrayDeque<Integer>();
+        seen.set(start);
+        todo.addLast(start);
+        while (!todo.isEmpty()) {
+            for (int next : graph[todo.removeLast()]) {
+                if (seen.get(next)) continue;
+                seen.set(next);
+                todo.addLast(next);
+            }
+        }
+        return seen.cardinality() == graph.length;
+    }
+
     private static BitSet singleton(int i) {
         var set = new BitSet();
         set.set(i);
@@ -257,12 +277,6 @@ final class Structure {
     private static BitSet[] empty(int n) {
         var result = new BitSet[n];
         java.util.Arrays.setAll(result, i -> new BitSet());
-        return result;
-    }
-
-    private static BitSet[] bits(int[][] graph) {
-        var result = empty(graph.length);
-        for (int i = 0; i < graph.length; i++) for (int j : graph[i]) result[i].set(j);
         return result;
     }
 
@@ -305,12 +319,16 @@ final class Structure {
                 if (low[v] != index[v]) continue;
                 int first = open - 1;
                 while (comp[first] != v) first--;
-                BitSet group = new BitSet();
-                for (int i = first; i < open; i++) {
-                    inOpen.clear(comp[i]);
-                    group.set(comp[i]);
+                if (open - first > 1 || java.util.Arrays.stream(adj[v]).anyMatch(w -> w == v)) {
+                    var group = new BitSet();
+                    for (int i = first; i < open; i++) {
+                        inOpen.clear(comp[i]);
+                        group.set(comp[i]);
+                    }
+                    out.add(group);
+                } else {
+                    inOpen.clear(v);
                 }
-                if (open - first > 1 || java.util.Arrays.stream(adj[v]).anyMatch(w -> w == v)) out.add(group);
                 open = first;
             }
         }

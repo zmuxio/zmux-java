@@ -49,7 +49,7 @@ class InteropProcessTest {
                 for (int i = 0; i < 64; i++) System.out.println("LINE " + i);
                 return;
             } else System.out.println("READY");
-            int _ = System.in.read(); // Either a byte or EOF releases the child.
+            System.in.read(); // Either a byte or EOF releases the child.
         }
     }
 }

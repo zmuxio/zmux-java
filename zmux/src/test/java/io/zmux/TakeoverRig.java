@@ -211,7 +211,6 @@ final class TakeoverRig implements AutoCloseable {
         private final List<Long> deadlines = new ArrayList<>();
         private final AtomicInteger entered = new AtomicInteger(), returned = new AtomicInteger(), released = new AtomicInteger();
         private final CompletableFuture<Void> firstEntry = new CompletableFuture<>();
-        SessionControl handle;
 
         Domain(String name, SessionController.Options options) {
             this.name = name;

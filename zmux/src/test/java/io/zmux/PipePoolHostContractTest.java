@@ -20,7 +20,6 @@ import io.zmux.internal.core.PoolEvidenceProbe;
 import io.zmux.internal.loop.SamplerProbe;
 import io.zmux.internal.spi.CarrierProvider;
 import io.zmux.testutil.HostContract;
-import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
