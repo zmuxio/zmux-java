@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static io.zmux.CacheHostSupport.*;
 import static io.zmux.SessionTestSupport.*;
-import static io.zmux.testutil.HostContract.*;
+import static io.zmux.hosttest.HostContract.*;
 
 /** Exercises redial through the controller's public API. */
 public final class RedialHostContractTest {

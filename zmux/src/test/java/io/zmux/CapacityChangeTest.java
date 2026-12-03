@@ -5,7 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeIo;
-import io.zmux.testutil.HostContract;
+import io.zmux.hosttest.HostContract;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;

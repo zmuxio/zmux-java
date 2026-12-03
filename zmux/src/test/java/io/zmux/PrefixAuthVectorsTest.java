@@ -12,7 +12,7 @@ import io.zmux.PrefixStore.Ticket;
 import io.zmux.PrefixStore.Window;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.PipeIo;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.io.IOException;
 import java.io.Serial;

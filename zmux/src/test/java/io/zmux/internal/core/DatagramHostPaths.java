@@ -8,7 +8,7 @@ import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.wire.ChannelDatagram;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.VarInt;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -22,7 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static io.zmux.testutil.HostContract.*;
+import static io.zmux.hosttest.HostContract.*;
 
 /**
  * A multipath same-family session with scripted paths, each with its own carrier channel, round-trip time, connection

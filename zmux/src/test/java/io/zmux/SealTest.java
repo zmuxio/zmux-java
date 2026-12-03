@@ -703,7 +703,7 @@ class SealTest {
     /** The responder vectors of negative.json with this name, as their steps. */
     @SuppressWarnings("unchecked")
     static List<java.util.Map<String, Object>> negativeSteps(String name) throws Exception {
-        var all = (List<Object>) io.zmux.testutil.Json.parse(java.nio.file.Files.readString(
+        var all = (List<Object>) io.zmux.hosttest.Json.parse(java.nio.file.Files.readString(
                 io.zmux.testutil.SpecFixtures.root().resolve("secure-carrier/vectors/negative.json")));
         for (Object o : all) {
             var c = (java.util.Map<String, Object>) o;

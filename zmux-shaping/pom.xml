@@ -17,12 +17,8 @@
      <execution>
       <id>default-testCompile</id>
       <configuration>
-       <!-- Drive the session core with an explicit clock in the bundle parity test. -->
-       <compilerArgs combine.children="append">
-        <arg>--add-exports=io.zmux/io.zmux.internal.core=io.zmux.shaping.machine</arg>
-        <arg>--add-exports=io.zmux/io.zmux.internal.buffer=io.zmux.shaping.machine</arg>
-        <arg>--add-exports=io.zmux/io.zmux.internal.wire=io.zmux.shaping.machine</arg>
-       </compilerArgs>
+       <!-- White-box tests drive the session core with an explicit clock. -->
+       <useModulePath>false</useModulePath>
       </configuration>
      </execution>
     </executions>
@@ -30,7 +26,7 @@
    <plugin>
     <artifactId>maven-surefire-plugin</artifactId>
     <configuration>
-     <argLine>--add-exports=io.zmux/io.zmux.internal.core=io.zmux.shaping.machine --add-exports=io.zmux/io.zmux.internal.buffer=io.zmux.shaping.machine --add-exports=io.zmux/io.zmux.internal.wire=io.zmux.shaping.machine</argLine>
+     <useModulePath>false</useModulePath>
     </configuration>
    </plugin>
   </plugins>

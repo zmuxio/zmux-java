@@ -1,6 +1,6 @@
 package io.zmux.internal.core;
 
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -8,7 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-import static io.zmux.testutil.HostContract.*;
+import static io.zmux.hosttest.HostContract.*;
 
 /**
  * The authorization generation case of the redial host contract. The core is driven through its Join wire commands

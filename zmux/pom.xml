@@ -16,6 +16,12 @@
 
     <dependencies>
         <dependency>
+            <groupId>io.github.zmuxio</groupId>
+            <artifactId>zmux-host-test</artifactId>
+            <version>${project.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>${junit.version}</version>

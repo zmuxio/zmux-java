@@ -663,11 +663,12 @@ class SessionControllerTest {
                 assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
                 clock.advance(Duration.ofSeconds(3).minusNanos(1));
                 assertFalse(called.isDone());
+                // Establish the outage before the refusal, independently of receive-side probe callbacks.
+                for (var pipe : fixture.client.pipes()) pipe.abort();
+                SessionTestSupport.awaitCapacity(fixture.client, capacity -> capacity.covered() == Directions.NONE);
                 clock.advance(Duration.ofNanos(updated - clock.now()));
                 assertEquals(updated, called.get(5, TimeUnit.SECONDS));
-                // By now the receive pipe has also gone quiet, so the session carries nothing: the refusal is
-                // charged to history once, but its cooldown round waits until the outage resolves.
-                assertEquals(Directions.NONE, fixture.client.capacity().covered());
+                // The refusal is charged to history once, but its cooldown round waits until the outage resolves.
                 assertFalse(settled.isDone());
                 // The cooldown is published before the attempt gives up its per-key reservation.
                 var afterRelease = new CompletableFuture<CarrierCache.Suppression>();

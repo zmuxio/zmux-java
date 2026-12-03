@@ -2,19 +2,19 @@ package io.zmux;
 
 import static io.zmux.CacheHostSupport.GUARD;
 import static io.zmux.SessionTestSupport.configBuilder;
-import static io.zmux.testutil.HostContract.compare;
-import static io.zmux.testutil.HostContract.integer;
-import static io.zmux.testutil.HostContract.list;
-import static io.zmux.testutil.HostContract.nanos;
-import static io.zmux.testutil.HostContract.object;
-import static io.zmux.testutil.HostContract.require;
-import static io.zmux.testutil.HostContract.string;
+import static io.zmux.hosttest.HostContract.compare;
+import static io.zmux.hosttest.HostContract.integer;
+import static io.zmux.hosttest.HostContract.list;
+import static io.zmux.hosttest.HostContract.nanos;
+import static io.zmux.hosttest.HostContract.object;
+import static io.zmux.hosttest.HostContract.require;
+import static io.zmux.hosttest.HostContract.string;
 
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.internal.core.PoolEvidenceProbe;
-import io.zmux.testutil.HostContract;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.HostContract;
+import io.zmux.hosttest.Json;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;

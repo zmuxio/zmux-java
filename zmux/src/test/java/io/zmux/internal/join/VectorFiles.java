@@ -1,7 +1,7 @@
 package io.zmux.internal.join;
 
 import io.zmux.seal.SecureCarrierException;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.file.Files;

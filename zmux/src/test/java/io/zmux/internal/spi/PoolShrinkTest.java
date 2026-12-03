@@ -2,7 +2,7 @@ package io.zmux.internal.spi;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;

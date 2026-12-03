@@ -6,7 +6,7 @@ import java.util.Comparator;
 import java.util.Map;
 import java.util.PriorityQueue;
 
-import static io.zmux.testutil.HostContract.*;
+import static io.zmux.hosttest.HostContract.*;
 
 /**
  * A clock domain whose due work is dispatched by the host contract script: time moves only by {@link #advance}. A

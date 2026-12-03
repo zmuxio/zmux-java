@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
-import static io.zmux.testutil.HostContract.require;
+import static io.zmux.hosttest.HostContract.require;
 
 /** The pieces the controller host cases share: held openers, carriers with a held tail, events and observations. */
 final class ControllerHostSupport {

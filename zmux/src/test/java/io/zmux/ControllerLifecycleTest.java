@@ -238,12 +238,14 @@ class ControllerLifecycleTest {
                 assertThrows(IllegalArgumentException.class,
                         () -> f.server.setSessionPolicy(policy.withRevokeJoinAuthorization(true)));
                 assertEquals(0, f.server.capacity().authGeneration());
+                assertTrue(f.server.capacity().members().stream().anyMatch(member -> member.pipes().contains(id)));
                 f.server.setSessionPolicy(policy.withRevision(2).withRevokeJoinAuthorization(true));
-                assertEquals(1, f.server.capacity().authGeneration());
+                var revoked = f.server.capacity();
+                assertEquals(1, revoked.authGeneration());
                 assertFalse(f.server.sessionPolicy().revokeJoinAuthorization());
-                assertTrue(f.server.capacity().members().stream().filter(member -> member.pipes().contains(id))
-                        .findFirst().orElseThrow().draining());
-                assertEquals(Directions.BOTH, f.server.capacity().covered());
+                // The peer can acknowledge retirement before the next snapshot.
+                assertTrue(revoked.members().stream().noneMatch(member -> member.pipes().contains(id) && !member.draining()));
+                assertEquals(Directions.BOTH, revoked.covered());
             }
         }
     }

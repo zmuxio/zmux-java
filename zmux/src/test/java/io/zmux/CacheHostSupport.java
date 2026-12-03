@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.UnaryOperator;
 
-import static io.zmux.testutil.HostContract.require;
+import static io.zmux.hosttest.HostContract.require;
 
 /** Fixtures shared by the controller host contract drivers: held openers, held carrier halves and an owner barrier. */
 final class CacheHostSupport {

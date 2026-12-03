@@ -1,4 +1,4 @@
-package io.zmux.testutil;
+package io.zmux.hosttest;
 
 import java.math.BigInteger;
 import java.util.ArrayList;

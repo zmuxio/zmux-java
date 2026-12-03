@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportParams;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;

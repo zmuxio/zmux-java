@@ -1,4 +1,4 @@
-package io.zmux.testutil;
+package io.zmux.hosttest;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;

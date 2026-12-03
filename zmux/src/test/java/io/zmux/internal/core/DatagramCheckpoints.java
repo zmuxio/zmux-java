@@ -1,7 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.wire.CorpusTest;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.nio.file.Files;
 import java.util.Map;

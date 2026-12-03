@@ -5,7 +5,7 @@ import io.zmux.helper.Limiter;
 import io.zmux.helper.PacketStream;
 import io.zmux.helper.PacketStream.Options;
 import io.zmux.helper.PacketStream.SendPolicy;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;

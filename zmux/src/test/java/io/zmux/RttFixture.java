@@ -12,7 +12,7 @@ import java.util.concurrent.CompletableFuture;
 
 import static io.zmux.CacheHostSupport.GUARD;
 import static io.zmux.SessionTestSupport.await;
-import static io.zmux.testutil.HostContract.require;
+import static io.zmux.hosttest.HostContract.require;
 
 /**
  * A session pair on the host clock whose peer-to-local direction can be held. A round trip is one ack-eliciting

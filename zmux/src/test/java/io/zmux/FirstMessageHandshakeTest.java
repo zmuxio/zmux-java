@@ -18,7 +18,7 @@ import io.zmux.seal.Seal;
 import io.zmux.seal.ServerConfig;
 import io.zmux.seal.Signer;
 import io.zmux.seal.SigningKey;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.io.IOException;
 import java.nio.ByteBuffer;

@@ -19,7 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import static io.zmux.testutil.HostContract.*;
+import static io.zmux.hosttest.HostContract.*;
 
 /**
  * Datagram host contract cases that need a whole {@link ZmuxSession} (its event loop, a scripted carrier or an

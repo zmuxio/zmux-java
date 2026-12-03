@@ -1,7 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.ReadBuf;
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.nio.file.Files;
 

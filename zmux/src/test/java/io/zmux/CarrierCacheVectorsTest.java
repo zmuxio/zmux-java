@@ -2,7 +2,7 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.testutil.Json;
+import io.zmux.hosttest.Json;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
