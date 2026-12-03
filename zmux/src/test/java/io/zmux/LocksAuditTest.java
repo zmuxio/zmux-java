@@ -553,17 +553,31 @@ class LocksAuditTest {
             var quota = SessionTarget.Quota.builder("member").count(2).directions(Directions.BOTH).candidates(List.of(candidate.id())).build();
             var target = new SessionTarget(1, List.of(new SessionTarget.Group("main", List.of(quota),
                     SessionTarget.Rotation.NONE)), List.of());
+            var bootstrap = fixture.client.pipes().getFirst();
             try (var controller = controller("pending-outage", List.of(candidate), SessionController.Limits.DEFAULT,
                     new CarrierCache(CarrierCache.Config.DEFAULT, domain), domain);
                  var control = controller.manage(fixture.client, target)) {
                 assertEquals(Attempt.Cause.GROWTH, dials.poll(30, TimeUnit.SECONDS));
-                var pending = SessionTestSupport.observe(control, view -> !view.attempts().isEmpty()
+                SessionTestSupport.observe(control, view -> !view.attempts().isEmpty()
                         && view.blocked() == SessionControl.Blocking.CONFIRMATION);
-                assertEquals(1, pending.capacity().members().size());
-                for (var pipe : fixture.client.pipes()) pipe.abort();
-                held.get(30, TimeUnit.SECONDS).writer().abort(new IOException("dropped"));
-                // No clock advance: the recovery dial follows the outage directly.
+                // CONFIRMATION is published when the opener starts. Wait for the local attachment to be installed.
+                var pending = SessionTestSupport.awaitCapacity(fixture.client, capacity -> capacity.members().stream()
+                        .anyMatch(member -> candidate.id().equals(member.candidate())));
+                assertEquals(2, pending.members().size());
+                assertEquals(Directions.BOTH, pending.covered());
+                var growth = pending.members().stream().filter(member -> candidate.id().equals(member.candidate()))
+                        .findFirst().orElseThrow();
+                assertFalse(growth.complete());
+                assertEquals(Directions.NONE, growth.covered());
+                assertEquals(1, growth.paths().size());
+                assertFalse(growth.paths().getFirst().health().peerAttached());
+
+                var peer = held.get(30, TimeUnit.SECONDS);
+                long outage = clock.now();
+                bootstrap.abort();
+                peer.writer().abort(new IOException("dropped"));
                 assertEquals(Attempt.Cause.RECOVERY, dials.poll(30, TimeUnit.SECONDS), "growth");
+                assertEquals(outage, clock.now());
             }
         }
     }

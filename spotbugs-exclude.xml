@@ -93,6 +93,14 @@
     <Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE, AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/>
   </Match>
 
+  <!-- ListenerHub.AdmissionSlots holds its monitor while mutating slots or changing bounds.
+       The volatile historical peak is the only slot counter read outside that monitor. -->
+  <Match>
+    <Class name="io.zmux.internal.core.CarrierAdmission"/>
+    <Method name="~(bounds|take|release|stall|unstall)"/>
+    <Bug pattern="AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE, AT_STALE_THREAD_WRITE_OF_PRIMITIVE"/>
+  </Match>
+
   <!-- The sibling transport's admission tests observe the same live setup handle used by the router. -->
   <Match>
     <Class name="io.zmux.http.Router"/>
