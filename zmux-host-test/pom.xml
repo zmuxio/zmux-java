@@ -8,6 +8,7 @@
   <maven.deploy.skip>true</maven.deploy.skip>
   <maven.javadoc.skip>true</maven.javadoc.skip>
   <maven.source.skip>true</maven.source.skip>
+  <surefire.failIfNoSpecifiedTests>false</surefire.failIfNoSpecifiedTests>
  </properties>
  <dependencies>
   <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter-api</artifactId><version>${junit.version}</version></dependency>

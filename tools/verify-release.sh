@@ -135,7 +135,7 @@ if [ "$run_interop" -eq 1 ]; then
   resolved_go_root=$(resolve_dir "$go_root")
   step "Java core <-> Go core smoke"
   ZMUX_INTEROP=1 ZMUX_GO_ROOT="$resolved_go_root" \
-    mvn -B -pl zmux clean test -Dtest=GoInteropSmokeTest
+    mvn -B -pl zmux -am clean test -Dtest=GoInteropSmokeTest
 fi
 
 if [ "$run_benchmarks" -eq 1 ]; then
