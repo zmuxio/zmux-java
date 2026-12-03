@@ -148,14 +148,17 @@ class GlobalBoundTest {
                 assertEquals(AdmissionVerdict.STALL, s1.handled.verdict().get(5, TimeUnit.SECONDS));
                 Fake s2 = handle(l, "s2"); s2.send((byte) 1);
                 assertEquals(AdmissionVerdict.STALL, s2.handled.verdict().get(5, TimeUnit.SECONDS));
+                assertEquals(2, l.stats().peakPending());
                 // The third stall is beyond half of 4.
                 Fake s3 = handle(l, "s3"); s3.send((byte) 1);
                 s3.handled.closed().get(30, TimeUnit.SECONDS);
                 assertEquals(1, l.stats().admission().stallOverflow());
                 assertEquals(2, l.stats().admission().stalled());
+                assertEquals(3, l.stats().peakPending(), "the overflowing stall had taken a slot");
                 Fake d1 = handle(l, "d1"); d1.send((byte) 0);
                 Fake d2 = handle(l, "d2"); d2.send((byte) 0);
                 assertFalse(s1.isClosed() || s2.isClosed() || d1.isClosed() || d2.isClosed());
+                assertEquals(4, l.stats().peakPending(), "stalled carriers still occupy slots");
                 long rejected = l.stats().rejected();
                 // Every slot is taken: a new carrier closes the oldest stall and proceeds.
                 Fake d3 = handle(l, "d3");
@@ -173,9 +176,11 @@ class GlobalBoundTest {
                 assertEquals(rejected + 1, l.stats().rejected());
                 assertEquals(0, d5.written.get());
                 assertFalse(d1.isClosed() || d2.isClosed() || d3.isClosed() || d4.isClosed());
+                assertEquals(4, l.stats().peakPending(), "eviction and rejection preserve the peak");
                 // A closed carrier gives its slot back: d3 ends before its prefix, and its decision closes it.
                 d3.sink.get(5, TimeUnit.SECONDS).onEnd();
                 d3.handled.closed().get(5, TimeUnit.SECONDS);
+                assertEquals(4, l.stats().peakPending(), "releasing a slot preserves the peak");
                 Fake d6 = handle(l, "d6");
                 d6.sink.get(5, TimeUnit.SECONDS);
                 assertFalse(d6.isClosed());
@@ -205,6 +210,7 @@ class GlobalBoundTest {
                 assertEquals(-1, first.socket().getInputStream().read());
                 assertEquals(1, listener.stats().rejected());
                 assertEquals(0, listener.stats().refused());
+                assertEquals(1, listener.stats().peakPending());
             }
         }
     }
@@ -220,6 +226,7 @@ class GlobalBoundTest {
             CompletableFuture.allOf(started).get(WATCHDOG_SECONDS, TimeUnit.SECONDS);
             for (Fake f : all) assertFalse(f.isClosed());
             assertEquals(0, l.stats().rejected());
+            assertEquals(2000, l.stats().peakPending());
         }
     }
 }

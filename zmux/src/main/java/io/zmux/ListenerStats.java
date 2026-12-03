@@ -25,6 +25,8 @@ package io.zmux;
  * @param timedOut inputs without a first record, or join, within the first-record timeout, and split halves whose
  *     other half did not arrive in time
  * @param admission the outcomes of the listener's admission
+ * @param peakPending the most slots of {@link ListenerConfig#maxPending()} held simultaneously over the
+ *     listener's lifetime, including slots held by stalled carriers
  */
 public record ListenerStats(long sessions, long joins, long setupFailures, long rejected, long refused, long timedOut,
-                            AdmissionStats admission) {}
+                            AdmissionStats admission, int peakPending) {}

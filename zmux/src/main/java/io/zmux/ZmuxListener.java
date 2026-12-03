@@ -470,7 +470,7 @@ public final class ZmuxListener implements AutoCloseable {
     public ListenerStats stats() {
         var c = hub.counts();
         return new ListenerStats(c.sessions(), c.joins(), c.setupFailures(), c.rejectedCount(), c.refusedCount(), c.timedOutCount(),
-                c.admission());
+                c.admission(), hub.peakPending());
     }
 
     /** Refuses subsequent new sessions with the supplied protocol reason. Existing sessions can still join carriers. */

@@ -3,7 +3,7 @@ module github.com/zmuxio/zmux-java/interop/seal-go-peer
 go 1.27
 
 require (
-	github.com/zmuxio/zmux-go v1.6.6
+	github.com/zmuxio/zmux-go v1.6.7
 	github.com/zmuxio/zmux-go/seal v1.6.6
 )
 

@@ -161,6 +161,9 @@ public final class ListenerHub {
 
     /** The listener's outcome counts; any thread. */
     public Counts counts() { return counts; }
+    /** The listener's peak pending slot occupancy; any thread. */
+    public int peakPending() { return admission.limits.peakPending(); }
+
     private final byte[] instanceId;
     private final AdmissionSlots admission;
     private final CarrierAdmission.SplitPairing<PairHalf> pairing = new CarrierAdmission.SplitPairing<>();

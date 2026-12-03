@@ -8,7 +8,8 @@ import java.util.Map;
 /**
  * The listener's handling of new carriers:
  * classification of the first record, the per-source and listener-wide slots of carriers
- * that have not yet entered a session, and the pairing of split bootstraps. Not thread-safe: the owner serialises.
+ * that have not yet entered a session, and the pairing of split bootstraps. The owner serialises slot
+ * operations; the historical peak can be read from any thread.
  */
 public final class CarrierAdmission {
     /** The kind of a new carrier. */
@@ -85,6 +86,7 @@ public final class CarrierAdmission {
     private final Map<String, Integer> stalledBySource = new HashMap<>();
     /** The slots taken in all, and those of stalled carriers. */
     private int total, stalled;
+    private volatile int peakPending;
 
     /** The default IPv4 source prefix: the address on its own. */
     public static final int DEFAULT_PREFIX_V4 = 32;
@@ -115,6 +117,7 @@ public final class CarrierAdmission {
         if (maxTotal > 0 && total >= maxTotal) return FULL;
         bySource.put(k, n + 1);
         total++;
+        if (total > peakPending) peakPending = total;
         return TAKEN;
     }
 
@@ -154,6 +157,9 @@ public final class CarrierAdmission {
 
     /** The slots taken in all. */
     public int taken() { return total; }
+
+    /** The most slots taken at once since construction; any thread. */
+    public int peakPending() { return peakPending; }
 
     /**
      * The client a source stands for in everything the listener keeps per source (the per-source

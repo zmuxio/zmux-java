@@ -45,6 +45,7 @@ class ListenerStatsTest {
             var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(deadline).maxPendingPerSource(2).build();
             int inputs = 0;
             try (var l = Zmux.listener(lc)) {
+                assertEquals(0, l.stats().peakPending());
                 // A split bootstrap: two carriers, one input, one session.
                 var up = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var down = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -58,6 +59,7 @@ class ListenerStatsTest {
                 try (var client = connecting.get(5, TimeUnit.SECONDS); var server = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(server);
                     SessionTestSupport.await(loops, () -> l.stats().sessions() == 1);
+                    assertEquals(2, l.stats().peakPending(), "both halves held slots before the session");
                     // The token again: a replayed half, rejected.
                     l.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()),
                             JoinHint.pair(token, false, TestAddr.peer("b"))).closed().get(20, TimeUnit.SECONDS);
@@ -91,7 +93,7 @@ class ListenerStatsTest {
                     // An adapter's connection that never became an input.
                     l.adapter().countSetupFailure();
                     ListenerStats s = l.stats();
-                    assertEquals(new ListenerStats(1, 0, 1, 2, 1, 2, new AdmissionStats(0, 0, 0, 0, 0, 0, 0, 0, 0)), s);
+                    assertEquals(new ListenerStats(1, 0, 1, 2, 1, 2, new AdmissionStats(0, 0, 0, 0, 0, 0, 0, 0, 0), 2), s);
                     assertEquals(inputs, sum(s), "every input once");
                     client.close(); server.close(); client.awaitClosed(); server.awaitClosed();
                 }
