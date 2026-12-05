@@ -339,7 +339,7 @@ class SpliceHooksTest {
 
         @Override public Runnable schedule(long at, Runnable runnable) {
             var wake = new Wake(at, runnable);
-            List<Registration> due = List.of();
+            List<Registration> due;
             boolean pending;
             synchronized (this) {
                 pending = at > now;
