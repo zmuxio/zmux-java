@@ -416,7 +416,8 @@ public final class Transmitter {
         long pipeId = p.id;
         long lane = ol.lane;
         // A pipe held before its first active record writes nothing, except a bootstrap pipe's parameters.
-        boolean held = p.activeHeld();
+        // A pending CONNECTION_CLOSE is never held: it goes out behind the parameters.
+        boolean held = p.activeHeld() && !life.closeNow();
         if (held && (pipeId != 0 || lane != 0 || ol.tx.tpSent)) return false;
         RecordWriter w = writer;
         w.init(b, ol.st.info().framing(), recMax(ol), max, p);

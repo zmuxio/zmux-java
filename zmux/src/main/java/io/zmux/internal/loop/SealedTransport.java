@@ -144,6 +144,9 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     @Override public void redeliver() {
         if (deliverPending() && !inputPaused) lower.redeliver();
     }
+    @Override public void readPending() {
+        if (deliverPending() && !inputPaused) lower.readPending();
+    }
     @Override public void shutdownOutput() { lower.shutdownOutput(); }
     @Override public void shutdownInput() {
         discardPending();

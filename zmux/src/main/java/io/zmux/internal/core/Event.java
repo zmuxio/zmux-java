@@ -28,7 +28,7 @@ public record Event(Kind kind, long pipe, int dir, Enum<?> state, SessionError e
         /** The application's pipe events, one direction each. */
         PIPE_ADDED, PIPE_JOINED, PIPE_SUSPECT, PIPE_RECOVERED, PIPE_FAILED, PIPE_CLOSED,
         JOIN_AUTH_FAILED, SUSPENDED, RESUME_UNATTENDED, RESUMED,
-        TIER_SATURATION, PIPE_PRIORITY, PIPE_HOLD, PIPE_QUALITY, CAPACITY_BELOW,
+        TIER_SATURATION, PIPE_PRIORITY, PIPE_HOLD, PIPE_HOLD_SETTLED, PIPE_QUALITY, CAPACITY_BELOW,
         CAPACITY_RESTORED,
         /** A session epoch (code) was committed or deleted. */
         EPOCH_COMMITTED, EPOCH_DELETED,
@@ -124,10 +124,16 @@ public record Event(Kind kind, long pipe, int dir, Enum<?> state, SessionError e
                 p.holdLocal(), p.holdPeer(), 0, 0, p.carrier(), null);
     }
 
-    /** The local holder at this PIPE_HOLD event. */
+    /** The local hold of p settled; the holders are those at the event. */
+    static Event pipeHoldSettled(Pipe p) {
+        return new Event(Kind.PIPE_HOLD_SETTLED, p.id, 0, null, null, 0, 0, 0, 0, null, null, null,
+                p.holdLocal(), p.holdPeer(), 0, 0, p.carrier(), null);
+    }
+
+    /** The local holder at this PIPE_HOLD or PIPE_HOLD_SETTLED event. */
     public boolean holdLocal() { return initiator; }
 
-    /** The peer holder at this PIPE_HOLD event. */
+    /** The peer holder at this PIPE_HOLD or PIPE_HOLD_SETTLED event. */
     public boolean holdPeer() { return flag; }
 
     static Event pipeQuality(long pipe, io.zmux.CarrierKind carrier, long rtt, double rate) {

@@ -11,7 +11,7 @@ package io.zmux;
  * <li>kept as they are (each occurs once per key): {@link PipeAdded} and {@link PipeJoined} by pipe,
  *     {@link PipeFailed} and {@link PipeClosed} by pipe and direction;
  * <li>replaced by the latest: {@link PipeSuspect} and {@link PipeRecovered} by pipe and direction,
- *     {@link PipePriorityChanged}, {@link PipeHold} and {@link PipeQualityChanged} by pipe, {@link TierSaturation} by
+ *     {@link PipePriorityChanged}, {@link PipeHold}, {@link PipeHoldSettled} and {@link PipeQualityChanged} by pipe, {@link TierSaturation} by
  *     priority, {@link CarrierCandidate} by carrier kind and variant, and by kind alone
  *     {@link CapacityBelow}, {@link CapacityRestored}, {@link EpochCommitted}, {@link EpochDeleted},
  *     {@link CarrierChosen}, {@link DatagramPathChanged}, {@link SessionSuspended}, {@link SessionResumed}, {@link ResumeUnattended}
@@ -75,6 +75,16 @@ public sealed interface SessionEvent {
         public PipeHold { heldBy = heldBy.clone(); }
         @Override public java.util.EnumSet<HoldSource> heldBy() { return heldBy.clone(); }
         public boolean held() { return !heldBy.isEmpty(); }
+    }
+
+    /**
+     * This endpoint's hold of an attachment settled ({@link ZmuxPipe#waitHeld()}, {@link PipeStats#holdSettled()}):
+     * the peer applied it and everything already sent on the pipe was acknowledged or reinjected. A release is a
+     * {@link PipeHold}, after which the hold is not settled.
+     */
+    record PipeHoldSettled(PipeId pipe, java.util.EnumSet<HoldSource> heldBy) implements SessionEvent {
+        public PipeHoldSettled { heldBy = heldBy.clone(); }
+        @Override public java.util.EnumSet<HoldSource> heldBy() { return heldBy.clone(); }
     }
 
     /** One committed directional health transition. */

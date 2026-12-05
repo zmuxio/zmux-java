@@ -37,6 +37,22 @@ class CarrierCacheRetentionTest {
         return cache;
     }
 
+    /** A quantizer maps the RTT the score uses only; the stored evidence stays as measured. */
+    @Test void quantizeRttAppliesToTheScoreOnly() {
+        java.util.function.UnaryOperator<Duration> bucket = d -> Duration.ofMillis(Math.round(d.toNanos() / 1e7) * 10);
+        java.util.function.BiFunction<java.util.function.UnaryOperator<Duration>, Duration, CarrierCache.Score> score = (q, rtt) -> {
+            var cache = open(base().withQuantizeRtt(q));
+            cache.report("key", KIND, "", USABLE);
+            cache.report("key", KIND, "", PERFORMANCE, CarrierCache.Observation.NOW.withAt(wall()).withRtt(rtt).withValidFor(Duration.ofMinutes(1)));
+            return cache.score("key", KIND, "");
+        };
+        assertEquals(score.apply(bucket, Duration.ofMillis(61)).score(), score.apply(bucket, Duration.ofMillis(59)).score());
+        assertNotEquals(score.apply(null, Duration.ofMillis(61)).score(), score.apply(null, Duration.ofMillis(59)).score());
+        assertEquals(.061, score.apply(bucket, Duration.ofMillis(61)).rttSeconds().orElseThrow().value(), 1e-9);
+        // A non-positive mapping scores the measured RTT.
+        assertEquals(score.apply(null, Duration.ofMillis(61)).score(), score.apply(d -> Duration.ZERO, Duration.ofMillis(61)).score());
+    }
+
     @AfterEach void pinInvariantHolds() {
         for (var cache : opened) assertTrue(cache.pinInvariant());
     }

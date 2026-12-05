@@ -203,7 +203,7 @@ class NonBlockingCallsTest {
                             () -> c.datagrams().sendWait(ByteBuffer.allocate(1), Duration.ZERO));
 
                     var timedOut = waitForDatagram(c, ByteBuffer.wrap(new byte[] {7}));
-                    clock.whenScheduled(lifetime.toNanos()).get(20, TimeUnit.SECONDS);
+                    clock.whenDueBy(lifetime.toNanos()).get(20, TimeUnit.SECONDS);
                     assertFalse(timedOut.isDone());
                     clock.advance(lifetime);
                     var error = assertThrows(ExecutionException.class, () -> timedOut.get(20, TimeUnit.SECONDS));
@@ -211,7 +211,7 @@ class NonBlockingCallsTest {
                             assertInstanceOf(DatagramDroppedException.class, error.getCause()).reason());
 
                     var queued = waitForDatagram(c, ByteBuffer.wrap(new byte[] {9}));
-                    clock.whenScheduled(2 * lifetime.toNanos()).get(20, TimeUnit.SECONDS);
+                    clock.whenDueBy(2 * lifetime.toNanos()).get(20, TimeUnit.SECONDS);
                     assertFalse(queued.isDone());
                     gate.open();
                     queued.get(20, TimeUnit.SECONDS);

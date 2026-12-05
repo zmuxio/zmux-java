@@ -81,7 +81,7 @@ public final class KeepAlive {
     private long maxSent;
     private final WaitList waiters = new WaitList();
     private long completed;
-    private long lastRtt;
+    private long lastRtt, lastRttAt;
     private long fence;
     private long pipe;
 
@@ -187,6 +187,11 @@ public final class KeepAlive {
         return lastRtt;
     }
 
+    /** When {@link #lastRtt()} was measured. */
+    long lastRttAt() {
+        return lastRttAt;
+    }
+
     /** Asks for a measurement right after the transport parameters, unless one is in flight. */
     void requestFirst() {
         if (outstanding == 0) requestFirst = true;
@@ -266,6 +271,7 @@ public final class KeepAlive {
         if (outstanding != 0 && f.value + 1 >= outstanding) {
             long rtt = Time.sub(now, sentAt);
             lastRtt = rtt;
+            lastRttAt = now;
             outstanding = 0;
             completed++;
             port.pingMeasured(rtt);

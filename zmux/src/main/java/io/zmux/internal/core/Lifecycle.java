@@ -153,6 +153,11 @@ final class Lifecycle {
         return closePending;
     }
 
+    /** A CONNECTION_CLOSE that goes before any further output: pending, and not waiting for the lanes. */
+    boolean closeNow() {
+        return closePending && !waitLanes;
+    }
+
     /** CONNECTION_CLOSE is held until the lanes drained. */
     boolean waitingLanes() {
         return waitLanes;

@@ -6,7 +6,8 @@ package io.zmux.seal;
  *
  * @param handle the Handle; empty on a Profile without a pre-shared key
  * @param peer the client as the handshake established it: its static key, credential, verdict, application
- *     data and the two PQ facts; its value is null until the commit returns one
+ *     data, the two PQ facts and the server key of the handshake ({@link Peer#staticKeyId()}); its value is null until the
+ *     commit returns one
  */
 public record CommitRequest(byte[] handle, Peer peer) {
     public CommitRequest {

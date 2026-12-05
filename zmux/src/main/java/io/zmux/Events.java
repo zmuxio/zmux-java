@@ -12,6 +12,7 @@ final class Events {
             case GOAWAY_RECEIVED -> new SessionEvent.GoAwayReceived(e.maxBidi(), e.maxUni(), e.code());
             case TARGET_CHANGED -> new SessionEvent.TargetChanged(e.code(), e.count(), e.initiator(), e.flag() ? e.rtt() : null);
             case PIPE_HOLD -> new SessionEvent.PipeHold(PipeId.of(e.pipe()), HoldSource.sources(e.holdLocal(), e.holdPeer()));
+            case PIPE_HOLD_SETTLED -> new SessionEvent.PipeHoldSettled(PipeId.of(e.pipe()), HoldSource.sources(e.holdLocal(), e.holdPeer()));
             case PIPE_HEALTH -> new SessionEvent.PipeHealthChanged(e.health());
             case PIPE_ADDED -> new SessionEvent.PipeAdded(PipeId.of(e.pipe()), e.carrier(), direction(e));
             case PIPE_JOINED -> new SessionEvent.PipeJoined(PipeId.of(e.pipe()), e.carrier(), direction(e));

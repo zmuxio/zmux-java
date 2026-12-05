@@ -16,6 +16,9 @@ final class PathHealth {
         /** See {@link Joins}. */
         void backoffCleared();
 
+        /** See {@link HoldSettle}: p's attachment is going away. */
+        void holdEnded(Pipe p);
+
         /** See {@link Joins}. */
         void joinFailed();
 
@@ -660,6 +663,7 @@ final class PathHealth {
         }
         if (a.health.failCause == null) a.health.failCause = cause;
         if (reason != null) a.projection.fault(reason);
+        port.holdEnded(p);
         ka.pipeFailed(p.id);
         outbox.action(new Action(Action.Kind.ABORT, p.id, 0, Action.DIR_BIDI, cause));
         if (!a.health.abandonSent && !a.health.abandonQueued) {
@@ -739,6 +743,7 @@ final class PathHealth {
             a.health.abandonQueued = true;
             a.health.abandonCode = TransportError.NO_ERROR;
         }
+        port.holdEnded(p);
         port.emitPipeState(p);
         checkDrain(p);
         checkLastPipe(null);
@@ -817,6 +822,7 @@ final class PathHealth {
         Attach a = p.mp();
         a.health.retired = true;
         p.endFirstRtt(null);
+        port.holdEnded(p);
         stateGen++;
         if (!a.joinerLocal && p.id != 0) port.peerIdRetired(p.id);
         outbox.action(new Action(Action.Kind.ABORT, p.id, 0, Action.DIR_BIDI));

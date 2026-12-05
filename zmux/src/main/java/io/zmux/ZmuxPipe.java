@@ -344,6 +344,46 @@ public final class ZmuxPipe {
         });
     }
 
+    /**
+     * Waits until this end's hold of the pipe has settled: the peer has applied the hold (it acknowledged the
+     * PIPE_STATUS, confirmed a held join, or has no outbound direction left on the attachment) and every record
+     * already sent on the pipe was acknowledged or reinjected. After that the peer sends no new traffic on it;
+     * frames it had in flight may still arrive. The wait fails with {@link PipeNotHeldException} if this end's
+     * hold is not set, or is released (even if set again) while waiting, and with {@link PipeGoneException} if the
+     * pipe fails or retires. Cancelling the future leaves the hold as it is. Only this end's hold counts: a hold by
+     * the peer alone does not settle it.
+     */
+    public ZmuxFuture<Void> waitHeld() {
+        Session core = session.core;
+        return session.async(heldStep(), self -> core.cancelHeldWait(id, self), null, Long.MAX_VALUE, r -> {
+            if (r == MISSING) throw gone();
+            return null;
+        });
+    }
+
+    /** {@link #waitHeld()} blocking for up to timeout: {@link java.net.SocketTimeoutException} after it, the hold unchanged. */
+    public void awaitHeld(Duration timeout) throws IOException {
+        Session core = session.core;
+        long deadline = ZmuxSession.deadline(Objects.requireNonNull(timeout, "timeout"));
+        Object r = session.call(heldStep(), self -> core.cancelHeldWait(id, self), deadline);
+        if (r == MISSING) throw gone();
+    }
+
+    private io.zmux.internal.loop.Operation.Step heldStep() {
+        Session core = session.core;
+        long[] generation = new long[1]; // the hold waited for: the first attempt names it
+        return op -> {
+            try {
+                if (!core.waitHeld(id, generation, op)) return io.zmux.internal.loop.Operation.PENDING;
+                return true;
+            } catch (CoreException e) {
+                if (e.reason() == CoreException.Reason.INVALID) return MISSING;
+                if (e.reason() == CoreException.Reason.PIPE_ABORTED) { aborted = true; return MISSING; }
+                throw e;
+            }
+        };
+    }
+
     /** What a wait reports once the pipe is gone: the abort, when this endpoint aborted it, else the pipe's absence. */
     PipeException gone() {
         return aborted ? new PipeAbortedException(pipeId) : new PipeGoneException(pipeId);

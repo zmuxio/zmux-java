@@ -140,6 +140,11 @@ public final class SessionControl implements AutoCloseable {
         long generation() { return generation; }
         long revision() { return desired.value().revision(); }
 
+        /** Whether the retirement this target asked for still holds: the owner-side drain admission. */
+        boolean evidenceValid(CapacitySnapshot capacity) {
+            return SessionControl.this.evidenceValid(desired.value(), capacity);
+        }
+
         boolean current() {
             return session.control.get() == SessionControl.this && target == desired && !stop.isDone();
         }
@@ -162,6 +167,22 @@ public final class SessionControl implements AutoCloseable {
     }
 
     Fence fence() { return new Fence(target); }
+
+    /**
+     * The controller's candidates changed cache keys: the recovery demand follows the new keys, start
+     * suppressions of keys no candidate uses any longer are dropped, and the binding plans again.
+     */
+    void rekeyed() {
+        try {
+            new Fence(target).submit(op -> {
+                fence().demand();
+                owner.retainOpportunities(targetCandidates(target.value()));
+                return null;
+            }, null);
+        } catch (IOException ended) {
+            // The session is gone: its binding withdraws the demand itself.
+        }
+    }
 
     // One transaction owns the staggered alternatives and their absolute deadline.
     final class RecoveryBatch {
@@ -719,20 +740,22 @@ public final class SessionControl implements AutoCloseable {
                     if (recovering || retire.isEmpty()) {
                         return new Plan(List.of(provision), Set.of(), epoch, Blocking.NONE, wake, slot.group().id());
                     }
-                    int room = replacementJoinRoom(capacity);
-                    int available = room / candidate.member().attachments().size();
-                    if (available <= 0) {
-                        return new Plan(List.of(), Set.of(), epoch, Blocking.NO_JOIN_CAPACITY, wake, slot.group().id());
-                    }
                     long count = slot.group().quotas().stream().mapToLong(SessionTarget.Quota::count).sum();
                     int missing = 0;
                     for (int j = 0; j < slots.size(); j++) {
                         if (!fulfilled[j] && slots.get(j).equals(slot)) missing++;
                     }
                     int limit = (int) Math.min((count + 1) / 2, slot.group().maxReplaceBatch());
-                    int batchSize = Math.min(Math.min(available, limit), Math.min(missing, retire.size()));
-                    var drains = new LinkedHashSet<MemberId>();
-                    retire.stream().limit(batchSize).forEachOrdered(drains::add);
+                    int batchSize = Math.min(Math.min(limit, missing), retire.size());
+                    int attachments = candidate.member().attachments().size();
+                    // The room depends on the drained prefix: only its local attachments return a steady slot.
+                    while (batchSize > 0 && session.replacementJoinRoom(prefix(retire, batchSize)) < batchSize * attachments) {
+                        batchSize--;
+                    }
+                    if (batchSize == 0) {
+                        return new Plan(List.of(), Set.of(), epoch, Blocking.NO_JOIN_CAPACITY, wake, slot.group().id());
+                    }
+                    var drains = prefix(retire, batchSize);
                     return new Plan(java.util.Collections.nCopies(batchSize, provision), drains, epoch,
                             Blocking.NONE, wake, slot.group().id());
                 }
@@ -1048,14 +1071,14 @@ public final class SessionControl implements AutoCloseable {
                 .filter(quota -> quota.count() > 0 && quota.candidates().contains(candidate.id())).findFirst().orElse(null);
     }
 
+    /** The first {@code n} members, in retirement order. */
+    private static LinkedHashSet<MemberId> prefix(Set<MemberId> retire, int n) {
+        return retire.stream().limit(n).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+    }
+
     private static boolean allowed(CapacitySnapshot capacity, SessionController.Candidate candidate) {
         return SessionController.includes(capacity.topology().getOrDefault(candidate.id(), Directions.BOTH),
                 candidate.member().directions());
-    }
-
-    private static int replacementJoinRoom(CapacitySnapshot capacity) {
-        return Math.min(capacity.limits().attachmentLimit() - capacity.localAttachments() - capacity.reserved(),
-                capacity.limits().joinHeadroom());
     }
 
     private static boolean match(int index, List<Slot> slots, List<CapacitySnapshot.Member> members, Set<MemberId> excluded,
@@ -1078,7 +1101,7 @@ public final class SessionControl implements AutoCloseable {
             throws IOException, InterruptedException, ExecutionException {
         var additions = plan.add().stream().map(provision -> provision.candidate().member(provision.quota())).toList();
         if (!plan.drain().isEmpty() && !additions.isEmpty()
-                && replacementJoinRoom(capacity) < additions.getFirst().attachments().size()) {
+                && session.replacementJoinRoom(plan.drain()) < additions.stream().mapToInt(member -> member.attachments().size()).sum()) {
             publish(desired, capacity, Blocking.NO_JOIN_CAPACITY, List.of());
             return false;
         }
@@ -1115,7 +1138,7 @@ public final class SessionControl implements AutoCloseable {
             while (!stop.isDone()) {
                 var active = change.controllerFence().desired;
                 var available = controller.available();
-                var result = change.commit(draining -> evidenceValid(change.controllerFence().desired.value(), session.capacityOnOwner()));
+                var result = change.commitControlled();
                 if (result == null || active != change.controllerFence().desired) {
                     if (active != change.controllerFence().desired) continue;
                     return true;

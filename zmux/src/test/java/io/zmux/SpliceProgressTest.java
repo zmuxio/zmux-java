@@ -253,7 +253,7 @@ class SpliceProgressTest {
                 // The byte Relay sent to open the stream is already available to the splice.
                 var controller = Zmux.spliceControlled(relay.a, relay.b, c.options().apply(clock).progress(seen).build());
                 if (c.end() == SpliceEnd.WaitTimeout.class) {
-                    clock.whenScheduled(timeout.toNanos()).get(GUARD, TimeUnit.SECONDS);
+                    clock.whenDueBy(timeout.toNanos()).get(GUARD, TimeUnit.SECONDS);
                     clock.advance(timeout);
                 }
                 assertInstanceOf(c.end(), controller.aToB().finished().toCompletableFuture().get(GUARD, TimeUnit.SECONDS), c.name());

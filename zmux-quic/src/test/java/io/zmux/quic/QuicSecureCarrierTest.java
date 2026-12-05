@@ -114,8 +114,8 @@ class QuicSecureCarrierTest {
         byte[] secret = new byte[32];
         var hp = io.zmux.seal.HandlePsk.derive(secret, "q".getBytes(UTF_8), null);
         var gate = new io.zmux.seal.Gate() {
-            @Override public byte[] resolve(byte[] h, java.net.SocketAddress src) { return hp.psk(); }
-            @Override public io.zmux.seal.Credential credential(byte[] h, io.zmux.seal.Profile p, java.net.SocketAddress src) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] h, java.net.SocketAddress src) { return io.zmux.seal.Resolution.of(hp.psk()); }
+            @Override public io.zmux.seal.Credential credential(byte[] h, io.zmux.seal.Profile p, byte[] keyId, java.net.SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, java.net.SocketAddress src) { return "q"; }
         };
         ZmuxConfig cfg = ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).noProbation().allowRecordMode((c, m, p) -> true).build();

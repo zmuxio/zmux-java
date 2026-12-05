@@ -356,6 +356,29 @@ final class TlsTransport extends NioTransport {
         }
     }
 
+    /** {@link SocketTransport#readPending}: reads and unwraps until the socket is empty, bounded by its receive buffer. */
+    @Override
+    public void readPending() {
+        if (inEnded || closed || paused || !started()) return;
+        try {
+            long bound = Math.max(1, ch.getOption(java.net.StandardSocketOptions.SO_RCVBUF));
+            for (long taken = 0; taken < bound && !inEnded && !closed && !paused; ) {
+                if (!netIn.hasRemaining()) return;
+                int n = ch.read(netIn);
+                if (n < 0) {
+                    processInput();
+                    if (!closed) endInput(false);
+                    return;
+                }
+                if (n == 0) return;
+                taken += n;
+                processInput();
+            }
+        } catch (IOException e) {
+            failed(e);
+        }
+    }
+
     private void readSome() throws IOException {
         for (int i = 0; i < 4 && !inEnded && !closed && !paused; i++) {
             if (!netIn.hasRemaining()) throw new SSLException("TLS record exceeds the input workspace");

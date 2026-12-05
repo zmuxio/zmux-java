@@ -195,10 +195,37 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
     private final CompletableFuture<SessionError> closed = new CompletableFuture<>();
     private final Runnable shutdownHook = () -> failInternalNow(new IllegalStateException("event loop closed"));
     private boolean finished;
+    /** The deadline the session timer was last armed for. */
+    private long timerDue = Time.NEVER;
+
+    /**
+     * How late a session timer may fire before the input that arrived meanwhile is applied first. A timer this late
+     * fired after a stall (a busy or suspended loop, a clock jump): the socket may hold records the peer sent before
+     * the verdict, and judging its silence first would blame it for the stall. Below this, input and deadline are a
+     * tie, and the steady state takes no extra read.
+     */
+    static final long LATE_TIMER = Time.MILLISECOND;
+
+    /**
+     * For a timer due at due and firing at now (same time base): when it fires more than {@link #LATE_TIMER} late,
+     * applies the input the carriers already hold and returns true; the caller then judges what is left.
+     */
+    boolean applyArrivedInput(long now, long due) {
+        if (Time.sub(now, due) <= LATE_TIMER || finished) return false;
+        carriers.readPending();
+        markDirty();
+        return true;
+    }
+
     private final TimerHeap.Timer timer = new TimerHeap.Timer() {
         @Override
         public void fire(long now) {
             try {
+                if (timerDue != Time.NEVER && applyArrivedInput(now, timerDue)) {
+                    if (core.state() == SessionState.CLOSED) { markDirty(); return; }
+                    // Judge at a reading taken after that input was applied, never before it.
+                    now = Math.max(now, now());
+                }
                 core.handleTimeout(now);
             } catch (RuntimeException | AssertionError | StackOverflowError e) {
                 internalError(e);
@@ -336,7 +363,12 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
     /** Arms a capacity deadline using the session owner's protocol timer heap. */
     public Runnable capacityDeadline(long deadline, Runnable onDue) {
         var deadlineTimer = new TimerHeap.Timer() {
-            @Override public void fire(long now) { onDue.run(); }
+            @Override public void fire(long now) {
+                // Late, it judges after the input already held: applying it settles what it confirms (a pipe's
+                // attachment), so a confirmation in it came in time.
+                if (applyArrivedInput(now, deadline) && finished) return;
+                onDue.run();
+            }
         };
         schedule(deadlineTimer, deadline);
         return () -> {
@@ -2472,7 +2504,8 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
             return;
         }
         core.refreshDeadlines();
-        schedule(timer, core.nextTimeout());
+        timerDue = core.nextTimeout();
+        schedule(timer, timerDue);
     }
 
     /** Set while drive writes: a write that completes at once needs no further round. */
@@ -2641,12 +2674,12 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
     /** s with the carrier sample, or s itself when there is none (null). */
     private static PipeStats withCarrierSample(PipeStats s, CarrierSample sample) {
         if (sample == null) return s;
-        return new PipeStats(s.pipe(), s.recordMode(), s.local(), s.fateGroup(), s.label(), s.carrier(), s.variant(),
-                s.outbound(), s.inbound(), s.attachedFor(), s.epoch(), s.replaceBy(), s.peerAttached(), s.holdLocal(), s.holdPeer(),
+        return new PipeStats(s.pipe(), s.member(), s.recordMode(), s.local(), s.fateGroup(), s.label(), s.carrier(), s.variant(),
+                s.outbound(), s.inbound(), s.attachedFor(), s.epoch(), s.replaceBy(), s.peerAttached(), s.holdLocal(), s.holdPeer(), s.holdSettled(),
                 s.suspectCount(), s.failureCount(), s.failure(),
                 s.sendPriority(), s.sendPrioritySource(), s.standby(), s.standbySource(), s.receivePriority(), s.receiveStandby(),
                 s.requestSeq(), s.peerRequest(), s.weight(), s.probationUntil(), s.inProbation(), s.revalidating(), s.eligible(),
-                s.writable(), s.saturated(), s.rttSource(), s.smoothedRtt(), s.minRtt(), s.rttvar(), s.oneWayDelay(),
+                s.writable(), s.saturated(), s.rttSource(), s.smoothedRtt(), s.minRtt(), s.rttvar(), s.latestRtt(), s.sinceLastRtt(), s.oneWayDelay(),
                 s.deliveryRate(), s.queuedBytes(), s.queueDelay(), s.bytesInFlight(), s.bytesSent(), s.bytesReceived(),
                 s.bytesAcked(), s.recordsSent(), s.recordsReceived(), s.bytesReinjected(), s.bytesLost(), s.recordsLost(), Optional.of(sample),
                 s.bytesOpportunistic(), s.bytesRedundant(), s.bytesDuplicateReceived(), s.pingsSent(), s.pingsAnswered(),

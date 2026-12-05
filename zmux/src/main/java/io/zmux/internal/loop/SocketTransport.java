@@ -111,31 +111,50 @@ final class SocketTransport extends NioTransport {
         CarrierSetup.connectionLost(this, t);
     }
 
-    /** At most one read per readiness, into at most one pool buffer: a busy socket cannot starve the loop. */
-    private void readSome() {
+    /**
+     * Reads until the socket is empty, the input pauses or ends, or the bytes taken reach the receive buffer's size
+     * as read now: at most what the kernel held when the late timer fired, so a peer that keeps sending cannot hold
+     * the loop here.
+     */
+    @Override
+    public void readPending() {
         if (inEnded || closed || paused) return;
+        long bound;
+        try { bound = Math.max(1, ch.getOption(java.net.StandardSocketOptions.SO_RCVBUF)); }
+        catch (IOException e) { return; }
+        for (long taken = 0; taken < bound; ) {
+            int n = readSome();
+            if (n <= 0) return;
+            taken += n;
+        }
+    }
+
+    /** At most one read per readiness, into at most one pool buffer: a busy socket cannot starve the loop. */
+    private int readSome() {
+        if (inEnded || closed || paused) return 0;
         ByteBuffer b = inputRoom(!bulkRead && inbound().segmentedInput(), 1);
         int n;
         try {
             n = ch.read(b);
         } catch (IOException e) {
             endInput(false);
-            return;
+            return -1;
         }
         if (n < 0) {
             endInput(true);
-            return;
+            return -1;
         }
         if (n == 0) {
             if (!reader.hasPartial()) {
                 reader.release();
                 bulkRead = false;
             }
-            return;
+            return 0;
         }
         bulkRead = n >= BufferPool.IDLE_SIZE;
         reader.lim += n;
         redeliver(reader);
+        return n;
     }
 
     @Override

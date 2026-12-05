@@ -55,6 +55,13 @@ final class ExternalTransport extends AbstractTransport {
      */
     @Override public long inputQueueCapacity() { return admittedLimit(); }
 
+    /** Applies what the adapter already handed over and the loop has not drained yet. */
+    @Override
+    public void readPending() {
+        if (inbox.owner == this && ready && !closed && !inbox.queue.isEmpty()) inbox.drain(true);
+    }
+
+
     @Override java.util.List<TlsTransport.RecordWorkspace> tlsWorkspaces() {
         return Forwarded.tlsWorkspaces(pio);
     }
@@ -290,7 +297,9 @@ final class ExternalTransport extends AbstractTransport {
         void discard() {
             for (Input in; (in = queue.poll()) != null;) release(in);
         }
-        void drain() {
+        void drain() { drain(false); }
+
+        void drain(boolean pending) {
             while (true) {
                 ExternalTransport c = owner;
                 if (!c.loop.inLoop()) {
@@ -298,6 +307,7 @@ final class ExternalTransport extends AbstractTransport {
                     return;
                 }
                 if (!c.ready) { scheduled.set(false); return; }
+                if (!pending && SessionHost.holdArrivedForTests == c.loop) { scheduled.set(false); return; }
                 Input input = queue.poll();
                 if (input == null) {
                     scheduled.set(false);

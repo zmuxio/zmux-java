@@ -38,6 +38,10 @@ public final class SessionController implements AutoCloseable {
 
         MemberSpec member() { return new MemberSpec(id, attachments); }
 
+        Candidate withCacheKey(String key) {
+            return new Candidate(id, key, kind, variant, tier, standby, canStart, attachments, opener);
+        }
+
         SessionTarget.Preferences preferences(SessionTarget.Quota quota) {
             var found = quota == null ? null : quota.preferences().get(id);
             var defaults = new SessionTarget.PathPreference(tier, standby, 1);
@@ -145,7 +149,11 @@ public final class SessionController implements AutoCloseable {
     private final Options options;
     final CarrierCache cache;
     private final Runnable removeCacheListener;
-    private final LinkedHashMap<String, Candidate> candidates = new LinkedHashMap<>();
+    /**
+     * The current candidate table: immutable, replaced whole by {@link #rekeyCandidates}. A decision reads it once
+     * and keeps the {@link Candidate} it chose, so the key it checked, admitted and reports to is one.
+     */
+    private volatile Map<String, Candidate> candidates;
     private final Map<String, Integer> order = new HashMap<>();
     private final java.util.EnumMap<AffinityCause, Long> switches = new java.util.EnumMap<>(AffinityCause.class);
     private final Object budget = new Object();
@@ -163,15 +171,17 @@ public final class SessionController implements AutoCloseable {
         this.options = Objects.requireNonNull(options);
         cache = options.cache() == null ? new CarrierCache(CarrierCache.Config.DEFAULT, clock()) : options.cache();
         if (cache.domain() != clock()) throw new IllegalArgumentException("cache clock domain differs from controller");
+        var registered = new LinkedHashMap<String, Candidate>();
         for (Candidate candidate : options.candidates()) {
             if (candidate.attachments().size() > options.limits().maximumCleanupAttachments()) {
                 throw new IllegalArgumentException("candidate layout exceeds domain cleanup capacity");
             }
-            if (candidates.putIfAbsent(candidate.id(), candidate) != null) {
+            if (registered.putIfAbsent(candidate.id(), candidate) != null) {
                 throw new IllegalArgumentException("duplicate candidate ID");
             }
             order.put(candidate.id(), order.size());
         }
+        candidates = java.util.Collections.unmodifiableMap(registered);
         if (!candidates.keySet().containsAll(options.dialAfter().keySet())) throw new IllegalArgumentException("unknown DialAfter candidate");
         removeCacheListener = cache.observeChanges(this::signalAvailability);
         if (DOMAINS.putIfAbsent(options.domain(), this) != null) {
@@ -215,6 +225,9 @@ public final class SessionController implements AutoCloseable {
         }
     }
 
+    /** Test hook: runs on the opening thread once the bootstrap session established. */
+    volatile Runnable afterEstablished = () -> {};
+
     private Opened bootstrap(ZmuxConfig config, SessionTarget target, BootstrapRace race,
                              io.zmux.internal.core.CoreConfig.Role role) throws IOException {
         var tries = new ArrayList<CandidateResult>();
@@ -236,14 +249,19 @@ public final class SessionController implements AutoCloseable {
                 var started = Zmux.startExternal(handedOff, config, role, role, config.hooks.withClock(clock()));
                 session = Zmux.started(started, config.carrierCredential().orElse(null));
                 var starting = session;
-                try (var _ = opening.setup.onCancel(() -> starting.abort(0, ""))) {
+                // Setup ended by the deadline keeps a session established before it, however late this thread
+                // resumes; one cancelled otherwise is aborted.
+                try (var _ = opening.setup.onCancel(() -> {
+                    if (opening.deadlineEnded) starting.abortUnlessEstablishedBefore(opening.deadline);
+                    else starting.abort(0, "");
+                })) {
                     session.awaitEstablished(Long.MAX_VALUE);
+                    afterEstablished.run();
                 }
-                if (opening.expired()) throw new java.net.SocketTimeoutException("bootstrap attempt deadline expired");
                 session.bindBootstrapAttempt(opening.id);
                 // The session owns the bound control, which is also published in the opened result.
                 //noinspection resource
-                SessionControl control = bind(session, target, candidate.id(), true, race.owner, null);
+                SessionControl control = bind(session, target, candidate.id(), candidate, true, race.owner, null);
                 race.close();
                 if (control != null) control.start();
                 if (closing.get()) throw new java.io.InterruptedIOException("controller closed during bootstrap");
@@ -335,15 +353,21 @@ public final class SessionController implements AutoCloseable {
     }
 
     void checkEnvelope(SessionTarget target, CapacitySnapshot capacity) {
+        var table = candidates;
         long slots = 0;
         for (var group : target.groups()) for (var quota : group.quotas()) {
-            int size = quota.candidates().stream().map(candidates::get).mapToInt(c -> c.attachments().size()).min().orElse(0);
+            int size = quota.candidates().stream().map(table::get).mapToInt(c -> c.attachments().size()).min().orElse(0);
             slots += (long) quota.count() * size;
             if (slots > capacity.envelope()) throw new IllegalArgumentException("target exceeds protocol envelope");
         }
     }
 
     SessionControl bind(ZmuxSession session, SessionTarget target, String bootstrapCandidate, boolean opened, Owner owner, SessionControl previous) throws IOException {
+        return bind(session, target, bootstrapCandidate, null, opened, owner, previous);
+    }
+
+    /** {@code admitted}: the bootstrap candidate as its attempt was admitted; the bootstrap member belongs to that key. */
+    SessionControl bind(ZmuxSession session, SessionTarget target, String bootstrapCandidate, Candidate admitted, boolean opened, Owner owner, SessionControl previous) throws IOException {
         session.driver.checkBlocking();
         if (session.driver.clockDomain() != clock()) throw new IllegalArgumentException("session clock domain differs from controller");
         synchronized (this) {
@@ -378,7 +402,7 @@ public final class SessionController implements AutoCloseable {
                     long generation = session.controlGeneration + 1;
 
                     if (!bootstrapCandidate.isEmpty()) {
-                        var candidate = candidates.get(bootstrapCandidate);
+                        var candidate = admitted != null ? admitted : candidates.get(bootstrapCandidate);
                         if (candidate == null) return new NoEligibleCandidateException(bootstrapCandidate);
                         try {
                             core.bindBootstrapCandidate(candidate.id(), CapacityViews.identity(key(candidate), candidate.registeredLayout()));
@@ -484,6 +508,38 @@ public final class SessionController implements AutoCloseable {
 
     java.util.Collection<Candidate> candidates() { return candidates.values(); }
 
+    /**
+     * Moves registered candidates to new cache keys. A key names the experience namespace (score, cooldown,
+     * retry cadence, history) used for the future decisions of every session this controller serves; it is
+     * not the candidate's identity. Members and attempts keep the key they were started or bound with, and
+     * their feedback is charged to it. The update is atomic: nothing changes when it throws.
+     *
+     * @throws NoEligibleCandidateException a candidate is not registered
+     * @throws IllegalArgumentException a key is empty
+     * @throws IllegalStateException the controller is closed
+     */
+    public void rekeyCandidates(Map<String, String> keys) throws NoEligibleCandidateException {
+        Objects.requireNonNull(keys);
+        synchronized (this) {
+            if (closing.get()) throw new IllegalStateException("controller closed");
+            var next = new LinkedHashMap<>(candidates);
+            boolean changed = false;
+            for (var entry : keys.entrySet()) {
+                var candidate = next.get(entry.getKey());
+                if (candidate == null) throw new NoEligibleCandidateException(entry.getKey());
+                if (Objects.requireNonNull(entry.getValue()).isEmpty()) throw new IllegalArgumentException("empty cache key for candidate " + entry.getKey());
+                if (!candidate.cacheKey().equals(entry.getValue())) {
+                    next.put(candidate.id(), candidate.withCacheKey(entry.getValue()));
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            candidates = java.util.Collections.unmodifiableMap(next);
+        }
+        for (var control : controls.values()) control.rekeyed();
+        signalAvailability();
+    }
+
     Candidate candidate(String id) { return candidates.get(id); }
 
     int registration(String id) { return order.get(id); }
@@ -505,7 +561,8 @@ public final class SessionController implements AutoCloseable {
     /** {@code anchors} rank before score comparison within one stage and tier. */
     List<Candidate> ranked(java.util.Collection<String> ids, boolean recovery, long now, java.util.Set<String> anchors) {
         record Rank(Candidate candidate, int stage, long waitNanos, double scoreBucket) {}
-        return ids.stream().map(candidates::get).filter(Objects::nonNull).map(candidate -> {
+        var table = candidates;
+        return ids.stream().map(table::get).filter(Objects::nonNull).map(candidate -> {
             var sample = cache.scoreAt(key(candidate), now);
             long wait = recovery ? sample.cooling().map(Duration::toNanos).orElse(0L) : 0;
             int stage = candidate.standby() ? 2 : wait > 0 ? 1 : 0;

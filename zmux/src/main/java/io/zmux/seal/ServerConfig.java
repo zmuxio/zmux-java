@@ -35,12 +35,15 @@ public final class ServerConfig {
 
     private ServerConfig(Builder b) {
         if (b.gate == null) throw new IllegalArgumentException("no Gate");
-        if (b.key == null) throw new IllegalArgumentException("no static key");
         if (b.acceptedProfiles.isEmpty()) {
             acceptedProfiles = DEFAULT_PROFILES;
         } else {
             for (Profile p : b.acceptedProfiles) if (p == null) throw new IllegalArgumentException("an unknown or reserved Profile among the accepted ones");
             acceptedProfiles = List.copyOf(new java.util.LinkedHashSet<>(b.acceptedProfiles));
+        }
+        // The one check of the default key: only a Handle can do without it, so each accepted Profile needs a pre-shared key.
+        if (b.key == null && acceptedProfiles.stream().anyMatch(p -> !p.isPskBased())) {
+            throw new IllegalArgumentException("no static key, and a Profile without a pre-shared key is accepted: it has no Handle to choose a key by");
         }
         if (b.requirePqAuth && b.anchor == null) throw new IllegalArgumentException("requirePqAuth without an anchor");
         try {
@@ -66,7 +69,11 @@ public final class ServerConfig {
         maxAppData = b.maxAppData;
     }
 
-    /** A builder of a server with the node's static key and its {@link Gate}, both required. */
+    /**
+     * A builder of a server with its {@link Gate} and the node's default static key: that of a Handle whose
+     * {@link Resolution} names none, and of the Profiles without a pre-shared key, which require it. Null: every
+     * Handle's Resolution names its key.
+     */
     public static Builder builder(Gate gate, StaticKey key) {
         return new Builder(gate, key);
     }
@@ -92,7 +99,7 @@ public final class ServerConfig {
     /** The host's decision on clients. */
     public Gate gate() { return gate; }
 
-    /** The node's static key. */
+    /** The node's default static key; null: every Handle's {@link Resolution} names its key. */
     public StaticKey staticKey() { return key; }
 
     /** The Profiles a client may use, without duplicates. */

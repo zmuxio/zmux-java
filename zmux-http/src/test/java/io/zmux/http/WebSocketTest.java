@@ -137,9 +137,9 @@ class WebSocketTest {
     /** The production websocket client only yields a carrier after reading status 101. */
     static void verifyShortAnonymousHelloAfterUpgrade() throws Exception {
         var gate = new io.zmux.seal.Gate() {
-            @Override public byte[] resolve(byte[] handle, java.net.SocketAddress source) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] handle, java.net.SocketAddress source) { return null; }
             @Override public io.zmux.seal.Credential credential(byte[] handle, io.zmux.seal.Profile profile,
-                                                                 java.net.SocketAddress source) { return null; }
+                                                                 byte[] keyId, java.net.SocketAddress source) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest request, java.net.SocketAddress source) {
                 throw new AssertionError("short Hello reached the commit point");
             }

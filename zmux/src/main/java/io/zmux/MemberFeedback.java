@@ -11,7 +11,7 @@ final class MemberFeedback {
     private static final Runnable INACTIVE = () -> {};
 
     private static final class Member {
-        SessionController.Candidate candidate;
+        final SessionController.Candidate candidate;
         boolean stable, failedRound;
         long window, exposure = UNSET;
 
@@ -68,16 +68,15 @@ final class MemberFeedback {
             var member = row.getValue();
             previous.advance(member, at);
             var candidate = controller.candidate(member.candidate.id());
-            if (previous.controller.cache == controller.cache && candidate != null
-                    && SessionController.key(member.candidate).equals(SessionController.key(candidate))) {
-                member.candidate = candidate;
+            // The member keeps the key it was started or bound with, also under a controller that keys the candidate otherwise.
+            if (previous.controller.cache == controller.cache && candidate != null) {
                 known.put(row.getKey(), member);
                 continue;
             }
             previous.closeExposure(member, at);
             previous.health(member, null);
             if (candidate != null) {
-                var next = new Member(candidate, member.window, member.stable);
+                var next = new Member(member.candidate, member.window, member.stable);
                 next.failedRound = member.failedRound;
                 if (member.stable) {
                     if (next.window == UNSET) next.exposure = at;

@@ -245,8 +245,8 @@ final class CarrierInteropPeer {
 
     private static void sealServer(EventLoops loops, String profiles, String addr) throws Exception {
         Gate gate = new Gate() {
-            @Override public byte[] resolve(byte[] handle, SocketAddress src) { return Arrays.equals(handle, KEYS.handle()) ? KEYS.psk() : null; }
-            @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, SocketAddress src) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] handle, SocketAddress src) { return Arrays.equals(handle, KEYS.handle()) ? io.zmux.seal.Resolution.of(KEYS.psk()) : null; }
+            @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, byte[] keyId, SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "committed"; }
         };
         Profile[] accepted = Arrays.stream(profiles.split(",")).map(p -> Profile.of(Long.parseLong(p))).toArray(Profile[]::new);

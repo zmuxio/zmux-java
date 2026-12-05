@@ -24,8 +24,8 @@ class EstablishProfileTest {
 
     private static void checkProfiles(StaticKey key) throws Exception {
         var gate = new Gate() {
-            @Override public byte[] resolve(byte[] handle, java.net.SocketAddress source) { return null; }
-            @Override public Credential credential(byte[] handle, Profile profile, java.net.SocketAddress source) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] handle, java.net.SocketAddress source) { return null; }
+            @Override public Credential credential(byte[] handle, Profile profile, byte[] keyId, java.net.SocketAddress source) { return null; }
             @Override public Object commit(CommitRequest request, java.net.SocketAddress source) { return null; }
         };
         for (long micros : new long[] {500, 4000}) {

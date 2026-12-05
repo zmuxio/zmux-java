@@ -416,8 +416,10 @@ class BeforeActiveTest {
                 if (fail) {
                     release.complete(new IOException("refused"));
                     assertThrows(Exception.class, () -> ping.get(30, TimeUnit.SECONDS));
-                    client.awaitClosed(WAIT);
-                    assertFalse(log.entries.subList(mark, log.entries.size()).contains("write"), "an active record: " + log.entries);
+                    // The held pipe still carries the CONNECTION_CLOSE: the peer sees a remote close, not a lost carrier.
+                    assertTrue(client.awaitClosed(WAIT).remote(), "close not delivered: " + log.entries);
+                    assertEquals(1, log.entries.subList(mark, log.entries.size()).stream().filter("write"::equals).count(),
+                            "more than the close after the mark: " + log.entries);
                     return;
                 }
                 release.complete(null);

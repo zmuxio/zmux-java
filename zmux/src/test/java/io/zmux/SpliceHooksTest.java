@@ -279,13 +279,28 @@ class SpliceHooksTest {
         /** The calling thread's last reading: a domain reads and then schedules on one thread, without a gap. */
         private static final ThreadLocal<long[]> READ = ThreadLocal.withInitial(() -> new long[1]);
         private final ArrayList<Wake> wakes = new ArrayList<>();
-        private final java.util.Map<Long, CompletableFuture<Void>> registrations = new java.util.HashMap<>();
+        private record Registration(long by, CompletableFuture<Void> armed) {}
+        private final ArrayList<Registration> registrations = new ArrayList<>();
         private long now;
         private Runnable afterRead;
 
-        synchronized CompletableFuture<Void> whenScheduled(long at) {
-            if (wakes.stream().anyMatch(wake -> wake.at == at)) return CompletableFuture.completedFuture(null);
-            return registrations.computeIfAbsent(at, ignored -> new CompletableFuture<>());
+        /** The pending wake times, sorted. */
+        synchronized List<Long> pending() { return wakes.stream().map(Wake::at).sorted().toList(); }
+
+        /**
+         * Completes once a wake at or before by is pending: advancing the clock to by then has
+         * something to fire. Not an exact match on by: an owner arms only its earliest deadline,
+         * so the awaited one may stay unarmed behind an earlier timer until that fires, and a wake
+         * of another owner may share its time. Callers advance to a deadline the owner already
+         * fixed (observed, or derived from a time it recorded), so firing early timers on the way
+         * is part of reaching it; each re-arm converts from its own clock reading and lands on its
+         * deadline or runs at once.
+         */
+        synchronized CompletableFuture<Void> whenDueBy(long by) {
+            if (wakes.stream().anyMatch(wake -> wake.at <= by)) return CompletableFuture.completedFuture(null);
+            var armed = new CompletableFuture<Void>();
+            registrations.add(new Registration(by, armed));
+            return armed;
         }
 
         /**
@@ -324,20 +339,44 @@ class SpliceHooksTest {
 
         @Override public Runnable schedule(long at, Runnable runnable) {
             var wake = new Wake(at, runnable);
-            CompletableFuture<Void> registered;
+            List<Registration> due = List.of();
             boolean pending;
             synchronized (this) {
                 pending = at > now;
                 if (pending) wakes.add(wake);
-                registered = registrations.remove(at);
+                due = registrations.stream().filter(r -> at <= r.by).toList();
+                registrations.removeAll(due);
             }
-            if (registered != null) registered.complete(null);
+            due.forEach(r -> r.armed.complete(null));
             if (pending) return () -> cancel(wake);
             runnable.run();
             return () -> {};
         }
 
         private synchronized void cancel(Wake wake) { wakes.remove(wake); }
+
+        /** Work that returns once what the last wakes started has run to quiescence. */
+        interface Settle { void run() throws Exception; }
+
+        /**
+         * Advances by duration one pending wake at a time, settling after each. One jump fires every wake up to the
+         * target at the same reading: a peer's delayed ACK and the stall deadline that waits for it then race across
+         * the two loops, and the deadline can find unacknowledged data whose acknowledgement in time left long before.
+         * Stepping keeps their order: the ACK's wake fires and its record is received before the later deadline.
+         */
+        void advanceInSteps(Duration duration, Settle settle) throws Exception {
+            long target;
+            synchronized (this) { target = now + duration.toNanos(); }
+            for (;;) {
+                long next;
+                synchronized (this) {
+                    next = wakes.stream().mapToLong(Wake::at).filter(at -> at <= target).min().orElse(target);
+                }
+                advance(Duration.ofNanos(next - now()));
+                settle.run();
+                if (next == target) return;
+            }
+        }
 
         void advance(Duration duration) {
             List<Wake> ready;

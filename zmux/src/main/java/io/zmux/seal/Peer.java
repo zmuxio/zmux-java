@@ -19,38 +19,45 @@ import java.util.List;
  * @param pqConfidential whether the handshake and its records resist a passive quantum adversary, the column of its Profile
  * @param pqAuthenticated whether the peer is authenticated against an active quantum adversary: its verdict named a PQ
  *     proof key and the proof verified
+ * @param staticKeyId the {@link KeyId#staticKeyId KeyId} of the static public key this server used in the handshake, the one
+ *     {@link Resolution#staticKey()} chose or {@link ServerConfig#staticKey()}; null on a client
  */
 public record Peer(byte[] staticKey, Credential credential, VerifyVerdict verdict, Object value, Profile profile, RecordMode mode,
-                   List<AppData> appData, boolean pqConfidential, boolean pqAuthenticated) {
+                   List<AppData> appData, boolean pqConfidential, boolean pqAuthenticated, byte[] staticKeyId) {
     public Peer {
         staticKey = staticKey == null ? null : staticKey.clone();
+        staticKeyId = staticKeyId == null ? null : staticKeyId.clone();
         appData = List.copyOf(appData);
     }
 
     @Override public byte[] staticKey() { return staticKey == null ? null : staticKey.clone(); }
 
+    @Override public byte[] staticKeyId() { return staticKeyId == null ? null : staticKeyId.clone(); }
+
     @Override
     public boolean equals(Object o) {
         return o instanceof Peer p && java.util.Arrays.equals(staticKey, p.staticKey) && java.util.Objects.equals(credential, p.credential)
                 && java.util.Objects.equals(verdict, p.verdict) && java.util.Objects.equals(value, p.value) && profile == p.profile
-                && mode == p.mode && appData.equals(p.appData) && pqConfidential == p.pqConfidential && pqAuthenticated == p.pqAuthenticated;
+                && mode == p.mode && appData.equals(p.appData) && pqConfidential == p.pqConfidential && pqAuthenticated == p.pqAuthenticated
+                && java.util.Arrays.equals(staticKeyId, p.staticKeyId);
     }
 
     @Override
     public int hashCode() {
         return java.util.Objects.hash(credential, verdict, value, profile, mode, appData, pqConfidential, pqAuthenticated) * 31
-                + java.util.Arrays.hashCode(staticKey);
+                + java.util.Arrays.hashCode(staticKey) * 31 + java.util.Arrays.hashCode(staticKeyId);
     }
 
     @Override
     public String toString() {
         return "Peer[staticKey=" + (staticKey == null ? "none" : java.util.HexFormat.of().formatHex(staticKey)) + ", credential=" + credential
                 + ", verdict=" + verdict + ", value=" + value + ", profile=" + profile + ", mode=" + mode + ", appData=" + appData
-                + ", pqConfidential=" + pqConfidential + ", pqAuthenticated=" + pqAuthenticated + "]";
+                + ", pqConfidential=" + pqConfidential + ", pqAuthenticated=" + pqAuthenticated
+                + ", staticKeyId=" + (staticKeyId == null ? "none" : java.util.HexFormat.of().formatHex(staticKeyId)) + "]";
     }
 
     /** This peer with the commit's value. */
     Peer withValue(Object v) {
-        return new Peer(staticKey, credential, verdict, v, profile, mode, appData, pqConfidential, pqAuthenticated);
+        return new Peer(staticKey, credential, verdict, v, profile, mode, appData, pqConfidential, pqAuthenticated, staticKeyId);
     }
 }

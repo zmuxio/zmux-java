@@ -345,6 +345,12 @@ public final class ZmuxSession implements AutoCloseable {
         return (CapacitySnapshot) run(op -> capacityOnOwner());
     }
 
+    /** The local attachments a replacement batch draining {@code drain} may add now: the room a capacity change admits. */
+    int replacementJoinRoom(java.util.Set<MemberId> drain) throws IOException {
+        var members = java.util.Set.copyOf(drain);
+        return (Integer) run(op -> core.replacementJoinRoom(members));
+    }
+
     CapacitySnapshot capacityOnOwner() { return CapacityViews.snapshot(core.capacity()); }
 
     boolean validQualityInput(SessionTarget.QualityInput input) {
@@ -1483,6 +1489,20 @@ public final class ZmuxSession implements AutoCloseable {
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    /** Test hook: runs on a capacity attempt's worker after its joins confirmed, before the worker reports it. */
+    volatile Runnable beforeConfirmedReport = () -> {};
+
+    /**
+     * Aborts unless the establishing input was applied before deadline (session time), judged on the owner after the
+     * input it already read.
+     */
+    void abortUnlessEstablishedBefore(long deadline) {
+        driver.post(() -> {
+            var at = core.establishedAt();
+            if (at.isEmpty() || at.getAsLong() - deadline >= 0) abort(0, "");
+        });
     }
 
     /** Starts a close without waiting; the loop bounds the hand-off. */

@@ -304,8 +304,8 @@ class EstablishTest {
         PinAnchor.checkPqAuth(pin, false);
         PinAnchor.checkPqAuth(new PinAnchor(new byte[KeyId.LEN], new byte[KeyId.LEN]), true);
         Gate gate = new Gate() {
-            @Override public byte[] resolve(byte[] h, java.net.SocketAddress src) { return null; }
-            @Override public Credential credential(byte[] h, Profile p, java.net.SocketAddress src) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] h, java.net.SocketAddress src) { return null; }
+            @Override public Credential credential(byte[] h, Profile p, byte[] keyId, java.net.SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, java.net.SocketAddress src) { return null; }
         };
         var cfg = ServerConfig.builder(gate, StaticKey.generate()).build();
@@ -332,13 +332,15 @@ class EstablishTest {
     @Test
     void serverConfigIsValidatedWhenMade() throws Exception {
         Gate gate = new Gate() {
-            @Override public byte[] resolve(byte[] h, java.net.SocketAddress src) { return null; }
-            @Override public Credential credential(byte[] h, Profile p, java.net.SocketAddress src) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] h, java.net.SocketAddress src) { return null; }
+            @Override public Credential credential(byte[] h, Profile p, byte[] keyId, java.net.SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, java.net.SocketAddress src) { return null; }
         };
         StaticKey key = StaticKey.generate();
         assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(null, key).build());
-        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate, null).build());
+        // A key is optional only while every accepted Profile has a Handle to choose one by.
+        assertNull(ServerConfig.builder(gate, null).build().staticKey());
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate, null).acceptedProfiles(Profile.XXHFS_CHACHA).build());
         ServerConfig ok = ServerConfig.builder(gate, key).build();
         assertEquals(ServerConfig.DEFAULT_PROFILES, ok.acceptedProfiles());
         assertTrue(ok.acceptedProfiles().stream().allMatch(Profile::isPskBased));

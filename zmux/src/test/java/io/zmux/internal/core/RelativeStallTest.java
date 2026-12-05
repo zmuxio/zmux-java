@@ -312,10 +312,10 @@ class RelativeStallTest {
         }
         assertTrue(lane.tx.pos() > padding);
         r.at(50_000);
-        long originalRttAt = p.out().snd.rttAt();
+        long originalRttAt = p.out().snd.rtt().sampledAt();
         r.ackPosition(p, first);
         assertTrue(r.path.health.deliveringAfter(p, Replay.ORIGIN, r.session.now(), true));
-        assertEquals(originalRttAt, p.out().snd.rttAt(), "one batch still contributes one RTT sample");
+        assertEquals(originalRttAt, p.out().snd.rtt().sampledAt(), "one batch still contributes one RTT sample");
         long deliveredAt = r.session.now();
         r.at(70_000);
         r.ackPosition(p, padding);

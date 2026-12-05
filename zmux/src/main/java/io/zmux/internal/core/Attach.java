@@ -64,6 +64,7 @@ final class Attach {
     final PathScheduler.Slot sched;
     final Retention.Slot ret;
     final Resume.Slot res;
+    final HoldSettle.Slot hold = new HoldSettle.Slot();
 
     Attach(boolean joinerLocal, int dir, long fate, long suspectFloor, long deadTimeout, long probeInterval, double probeJitter, int out, int in, boolean firstRecord,
            long now) {
@@ -117,6 +118,11 @@ final class Attach {
     void mode(io.zmux.internal.join.Mode m) { mode = m; }
     io.zmux.internal.join.Mode mode() { return mode; }
     boolean handshaking() { return handshaking; }
+    /** Whether this is a live local attachment counted against SteadyAttachments: failed and retired ones are not, even while the peer still counts them toward the join cap. */
+    boolean holdsSteadySlot() {
+        return joinerLocal && !health.retired() && health.out() != OUT_FAILED && (health.out() != OUT_NONE || health.in() != IN_ENDED);
+    }
+
     /** A handshake that still runs; a failed one stays handshaking, since nothing else was allowed on its carrier. */
     boolean joining() { return handshaking && health.out() != OUT_FAILED && health.in() != IN_ENDED; }
     byte[] binding() { return binding; }

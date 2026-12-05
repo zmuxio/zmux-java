@@ -52,6 +52,8 @@ final class BootstrapRace implements AutoCloseable {
         private boolean published;
         private boolean selected;
         private Runnable cancelTimer = () -> {};
+        /** Set before setup is cancelled when the cancellation is the deadline rather than a withdrawal. */
+        volatile boolean deadlineEnded;
 
         private Opening(SessionController.Candidate candidate, SessionController.Lease lease) {
             this.candidate = candidate;
@@ -62,6 +64,7 @@ final class BootstrapRace implements AutoCloseable {
             cancelTimer = clock.schedule(deadline, () -> {
                 publish(this, new CarrierOpener.Opened(List.of(),
                         new java.net.SocketTimeoutException("bootstrap attempt deadline expired")), false);
+                deadlineEnded = true;
                 cancelSetup();
             });
             Thread.ofVirtual().name("zmux-bootstrap-prepare").start(() -> {
@@ -136,7 +139,10 @@ final class BootstrapRace implements AutoCloseable {
     }
 
     void start() {
-        cancelDeadline = clock.schedule(deadline, this::close);
+        cancelDeadline = clock.schedule(deadline, () -> {
+            synchronized (this) { inFlight.forEach(opening -> opening.deadlineEnded = true); }
+            close();
+        });
         Thread.ofVirtual().name("zmux-bootstrap-race").start(this::schedule);
     }
 
@@ -156,7 +162,9 @@ final class BootstrapRace implements AutoCloseable {
                         wait = Time.NEVER;
                         dialAfter = null;
                         boolean eligible = false;
-                        for (var candidate : remaining) {
+                        for (var listed : remaining) {
+                            // The order is fixed for this open; each start takes the candidate's current key.
+                            var candidate = controller.candidate(listed.id());
                             long after = controller.initialDialAfter().getOrDefault(candidate.id(), 0L);
                             long now = clock.now();
                             if (now < after) {
@@ -184,7 +192,8 @@ final class BootstrapRace implements AutoCloseable {
                         }
                         if (!eligible) owner.blocked();
                         if (launch != null) {
-                            remaining.remove(launch.candidate);
+                            String started = launch.candidate.id();
+                            remaining.removeIf(listed -> listed.id().equals(started));
                             inFlight.add(launch);
                             lastStart = clock.now();
                             stagger = true;

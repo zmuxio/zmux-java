@@ -17,6 +17,9 @@ final class Retention {
         /** See {@link PathHealth}. */
         void abandonAcked(Pipe p);
 
+        /** See {@link HoldSettle}: the peer acknowledged p's PIPE_STATUS seq. */
+        void statusAcked(Pipe p, long seq);
+
         /** See {@link PathHealth}. */
         void abandonLost(Pipe p);
 
@@ -253,6 +256,11 @@ final class Retention {
             case ABANDON -> {
                 Pipe p = pipes.get(d.id());
                 if (p != null && p.mp() != null) port.abandonAcked(p);
+            }
+            case STATUS -> {
+                // The peer applied the request, a local hold included; the acknowledgement may come on another pipe's lane.
+                Pipe p = pipes.get(d.id());
+                if (p != null && p.mp() != null && !p.mp().health.retired()) port.statusAcked(p, d.val());
             }
             default -> { }
         }

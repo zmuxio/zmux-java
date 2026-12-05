@@ -49,6 +49,7 @@ final class Errors {
             case NOT_NEGOTIATED -> new NotNegotiatedException("feature");
             case PIPE_ACK_NOT_NEGOTIATED -> new NotNegotiatedException("PIPE_ACK");
             case PIPE_DIRECTION -> new PipeDirectionException(PipeId.of(e.pipe()));
+            case PIPE_NOT_HELD -> new PipeNotHeldException(PipeId.of(e.pipe()));
             case NOT_ESTABLISHED -> new NotEstablishedException();
             case TOO_LATE -> throw new IllegalStateException("the setting must precede the stream's first frame");
             case INVALID -> throw new IllegalStateException("not valid in this state");

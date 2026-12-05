@@ -255,7 +255,7 @@ public final class Seal {
             pad = shape(c.shaper(), c.establishLimits(), p, "finish", unit(p, noise), noise, cost);
             cost.write(io, hs.writeFinish(last.withPadding(pad, false), c.signer()), p.capabilities().writeOverhead());
             Established done = hs.finish();
-            Peer peer = new Peer(reply.peerStatic(), reply.credential(), verdict, null, profile, c.mode(), hs.peerAppData(), profile.pqConfidential(), pqAuth);
+            Peer peer = new Peer(reply.peerStatic(), reply.credential(), verdict, null, profile, c.mode(), hs.peerAppData(), profile.pqConfidential(), pqAuth, null);
             return cost.attach(wrap(io, done, peer));
         } catch (Throwable e) {
             io.fail(); // what the handshake held of the carrier goes with it
@@ -413,14 +413,21 @@ public final class Seal {
             if (!c.acceptedProfiles().contains(h.profile())) throw refuse.of("profile_disabled", null);
             if (mode != RecordMode.SEALED && c.allowRecordMode() == null) throw refuse.of("record_mode", null);
             byte[] psk = null;
+            StaticKey key = c.staticKey();
             if (withPsk) {
+                Resolution resolved;
                 try {
-                    psk = c.gate().resolve(h.handle(), src);
+                    resolved = c.gate().resolve(h.handle(), src);
                 } catch (Exception failed) {
                     throw refuse.of("gate_error", failed);
                 }
-                if (psk == null) throw refuse.of("unknown_handle", null);
+                if (resolved == null) throw refuse.of("unknown_handle", null);
+                psk = resolved.psk();
+                key = Objects.requireNonNullElse(resolved.staticKey(), key);
             }
+            // Only a Handle can lack a key: the configuration requires the default for the Profiles without one.
+            if (key == null) throw refuse.of("no_static_key", null);
+            byte[] keyId = KeyId.staticKeyId(key.publicKey());
             // A carrier without the Bound contract has no Binding to check it with, whatever the client mixed.
             byte[] binding;
             try {
@@ -432,7 +439,7 @@ public final class Seal {
             io.consume(io.buf.length);
             EstablishServer hs;
             try {
-                hs = EstablishServer.create(h, f, psk, binding, c.staticKey()).maxAppData(ClientConfig.appDataLimit(c.maxAppDataBound()));
+                hs = EstablishServer.create(h, f, psk, binding, key).maxAppData(ClientConfig.appDataLimit(c.maxAppDataBound()));
                 hs.readHello();
                 io.checkClientWaited();
             } catch (SecureCarrierException e) {
@@ -447,7 +454,7 @@ public final class Seal {
                 if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()) throw refuse.of("timeout", null);
                 Credential cred;
                 try {
-                    cred = c.gate().credential(h.handle(), h.profile(), src);
+                    cred = c.gate().credential(h.handle(), h.profile(), keyId, src);
                 } catch (Exception failed) {
                     throw refuse.of("gate_error", failed);
                 }
@@ -514,7 +521,7 @@ public final class Seal {
             }
             authenticated = true;
             List<AppData> clientData = c.anchor() != null ? AppData.verified(finish.appData()) : finish.appData();
-            Peer early = new Peer(finish.peerStatic(), finish.credential(), verdict, null, h.profile(), mode, clientData, h.profile().pqConfidential(), pqAuth);
+            Peer early = new Peer(finish.peerStatic(), finish.credential(), verdict, null, h.profile(), mode, clientData, h.profile().pqConfidential(), pqAuth, keyId);
             if (c.allowRecordMode() != null) {
                 boolean exporter = p.capabilities().exporter() != null;
                 if (!c.allowRecordMode().allow(new RecordPolicyInput(exporter, p.isCarrierSecure(), java.util.Optional.ofNullable(p.label()), true), mode, early)) throw refuse.of("record_mode", null);

@@ -187,6 +187,26 @@ final class SessionTestSupport {
         return capacity;
     }
 
+    /**
+     * Rounds of both loops until every record either side sent was received by the other and the clock's pending wakes
+     * held still for a whole pass: what the last fired wakes started (a probe, the ACK it draws) has run.
+     */
+    static void quiesce(Fixture fixture, SpliceHooksTest.ManualClock clock) throws Exception {
+        String last = null;
+        long deadline = Watchdog.deadline();
+        for (;;) {
+            CloseLingerTest.afterRound(fixture.server);
+            CloseLingerTest.afterRound(fixture.client);
+            var c = fixture.client.stats();
+            var s = fixture.server.stats();
+            String state = c.recordsSent() + "/" + s.recordsReceived() + " " + s.recordsSent() + "/" + c.recordsReceived() + " " + clock.pending();
+            if (c.recordsSent() == s.recordsReceived() && s.recordsSent() == c.recordsReceived() && state.equals(last)) return;
+            last = state;
+            String seen = state;
+            Watchdog.remaining(deadline, "the session pair to quiesce", () -> seen);
+        }
+    }
+
     /** {@link #observe(SessionControl, Predicate)} on a host clock, as {@link #awaitCapacity(ZmuxSession, Predicate, Runnable)}. */
     static SessionControl.Snapshot observe(SessionControl control, Predicate<SessionControl.Snapshot> condition, Runnable pump)
             throws Exception {

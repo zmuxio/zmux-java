@@ -43,6 +43,11 @@ public final class SessionCapacity {
             Objects.requireNonNull(variant);
             layout = List.copyOf(layout);
         }
+
+        /** Whether {@code other} registers the same carrier kind, variant and layout; the cache key is not compared. */
+        boolean sameRegistration(CandidateIdentity other) {
+            return kind == other.kind && variant.equals(other.variant) && layout.equals(other.layout);
+        }
     }
 
     private final Session session;
@@ -203,7 +208,8 @@ public final class SessionCapacity {
         public void attribute(CandidateIdentity identity) { this.identity = identity; }
 
         void checkIdentity(String candidate, CandidateIdentity next) {
-            if (this.candidate.equals(candidate) && identity != null && !identity.equals(next)) {
+            // The key is the member's own attribution: another key (a rekeyed candidate, another controller) is no change.
+            if (this.candidate.equals(candidate) && identity != null && !identity.sameRegistration(next)) {
                 throw new IllegalArgumentException("live candidate identity changed");
             }
         }

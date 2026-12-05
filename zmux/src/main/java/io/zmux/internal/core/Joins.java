@@ -396,9 +396,7 @@ public final class Joins {
         int target = 0;
         for (Pipe p : pipes.all()) {
             Attach a = p.mp();
-            if (a == null || !a.joinerLocal || a.health.retired() || a.health.out() == Attach.OUT_FAILED
-                    || (a.health.out() == Attach.OUT_NONE && a.health.in() == Attach.IN_ENDED)) continue;
-            target++;
+            if (a != null && a.holdsSteadySlot()) target++;
         }
         return port.sessionPolicy().limits().steadyAttachments() - target;
     }
@@ -416,20 +414,50 @@ public final class Joins {
 
     int reservedJoins() { return reserved; }
 
-    JoinReservation reserve(int attachments, boolean replacement, int directions, java.util.function.BooleanSupplier grant) {
+    JoinReservation reserve(int attachments, boolean replacement, int removing, int directions,
+                            java.util.function.BooleanSupplier grant) {
         if (keysPending || port.now() < backoffUntil || attachments <= 0) return null;
-        int room = localLimit() - ownAttachments();
         boolean in = (directions & Action.DIR_IN) != 0, out = (directions & Action.DIR_OUT) != 0;
         boolean recovery = port.state() == SessionState.SUSPENDED && lacks(in, out);
-        if (!replacement && !recovery) room = Math.min(room, steadyRoom());
-        if (room == 0 && recovery && reserved == 0 && roomCandidate(true, in, out) != null) room = 1;
-        if (attachments > room - reserved || (grant != null && !grant.getAsBoolean())) return null;
+        int room;
+        if (replacement && !recovery) room = replacementRoom(removing);
+        else {
+            room = localLimit() - ownAttachments();
+            if (!recovery) room = Math.min(room, steadyRoom());
+            if (room == 0 && recovery && reserved == 0 && roomCandidate(true, in, out) != null) room = 1;
+            room -= reserved;
+        }
+        if (attachments > room || (grant != null && !grant.getAsBoolean())) return null;
         var reservation = new JoinReservation(this, attachments);
         reserved += attachments;
         reservations.addLast(reservation);
         port.capacityChanged();
         return reservation;
     }
+
+    /**
+     * The local attachments a replacement batch may add now, where {@code removing} is the number of
+     * local attachments its drained members return. This is the one replacement-capacity rule, shared by
+     * {@link #reserve} and the controller: a replacement first takes free steady slots, then the slots its
+     * drained local attachments return, and the join headroom bounds only what coexists beyond the steady
+     * quota. A failed attachment frees its steady slot but still counts against the peer's join limit until
+     * it retires, so the two counts stay apart.
+     */
+    int replacementRoom(int removing) {
+        int limit = localLimit() - ownAttachments() - reserved;
+        return limit <= 0 ? 0 : Math.min(Math.max(steadyRoom() - reserved, 0) + removing, limit);
+    }
+
+    /** The drained members' attachments that still hold a steady slot: only those return one when the members retire. */
+    int drainedJoins(java.util.Set<io.zmux.MemberId> drain) {
+        int n = 0;
+        for (Pipe p : pipes.all()) {
+            if (p.mp() != null && p.mp().holdsSteadySlot() && drain.contains(p.member().id())) n++;
+        }
+        return n;
+    }
+
+    int replacementRoom(java.util.Set<io.zmux.MemberId> drain) { return replacementRoom(drainedJoins(drain)); }
 
     boolean consume(JoinReservation reservation) {
         if (reservation.owner != this || reservation.remaining == 0) return false;
@@ -487,6 +515,7 @@ public final class Joins {
         p.label(info.label());
         p.variant(info.variant());
         p.setLocalHold(o.hold());
+        if (o.hold()) a.hold.enter(0); // carried by the Hello
         boolean pending = !joinAllowed();
         if (pending) a.joining.held = true;
         if (member != null) p.member(member);

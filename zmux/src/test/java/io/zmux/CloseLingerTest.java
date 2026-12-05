@@ -153,9 +153,18 @@ class CloseLingerTest {
         return signal.toCompletableFuture().get(WATCHDOG.toNanos(), TimeUnit.NANOSECONDS);
     }
 
-    static void closeOnOwner(ZmuxSession session, long code, String reason) {
+    /**
+     * Closes on the owner and returns once the close ran there: a caller reading the clock next
+     * reads the close's own time, not one before a close still queued on the loop.
+     */
+    static void closeOnOwner(ZmuxSession session, long code, String reason) throws Exception {
         // Exercise the real close exchange without the public caller's independent wall-clock flush bound.
-        assertTrue(session.driver.executeCarrier(() -> session.core.close(code, ZmuxSession.reasonBytes(reason))));
+        var ran = new CompletableFuture<Void>();
+        assertTrue(session.driver.executeCarrier(() -> {
+            try { session.core.close(code, ZmuxSession.reasonBytes(reason)); }
+            finally { ran.complete(null); }
+        }));
+        await(ran);
     }
 
     private static void awaitHandoff(ZmuxSession session) throws Exception {

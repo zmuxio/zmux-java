@@ -380,7 +380,7 @@ class LocksAuditTest {
                     assertEquals(Attempt.Cause.RECOVERY, request.cause());
                     if (!staggered) return request.timeout();
                     long stagger = clock.now() + BootstrapRace.STAGGER_NANOS;
-                    clock.whenScheduled(stagger).get(30, TimeUnit.SECONDS);
+                    clock.whenDueBy(stagger).get(30, TimeUnit.SECONDS);
                     clock.advance(Duration.ofNanos(BootstrapRace.STAGGER_NANOS));
                     var alternate = requests.poll(30, TimeUnit.SECONDS);
                     assertNotNull(alternate);
@@ -517,7 +517,7 @@ class LocksAuditTest {
         while (view.blocked() != blocked || (!view.attempts().isEmpty() && blocked == SessionControl.Blocking.NONE)
                 || view.capacity().members().size() != members
                 || !view.capacity().members().stream().allMatch(CapacitySnapshot.Member::complete)) {
-            var armed = clock.whenScheduled(clock.now() + ackDelay.toNanos());
+            var armed = clock.whenDueBy(clock.now() + ackDelay.toNanos());
             var changed = control.awaitSnapshotChange(view);
             CompletableFuture.anyOf(armed, changed).get(30, TimeUnit.SECONDS);
             if (!changed.isDone()) clock.advance(ackDelay);
@@ -616,7 +616,7 @@ class LocksAuditTest {
         Duration ackDelay = Duration.ofMillis(25);
         long deadline = Watchdog.deadline();
         while (!adding.isDone()) {
-            var armed = clock.whenScheduled(clock.now() + ackDelay.toNanos());
+            var armed = clock.whenDueBy(clock.now() + ackDelay.toNanos());
             CompletableFuture.anyOf(adding, armed).get(Watchdog.remaining(deadline, "adding the member", () -> clock), TimeUnit.NANOSECONDS);
             if (armed.isDone()) clock.advance(ackDelay);
         }

@@ -218,6 +218,13 @@ ZmuxSession session = Zmux.open(io, Role.CLIENT, config);
 Peer peer = Seal.peerOf(io).orElseThrow();
 ```
 
+`Gate.resolve` returns a `Resolution`: the Handle's pre-shared key and, optionally,
+its own server `StaticKey`, so one listener can serve several deployments each
+with a key its clients pin. `Resolution.of(psk)` uses the `ServerConfig` key; that
+key may be null only while every accepted Profile has a pre-shared key, and a
+Handle without a key of its own is then refused (`no_static_key`).
+`Gate.credential` and `Peer.staticKeyId()` carry the `KeyId` of the key used.
+
 Both configurations bound the application data a peer sends in the handshake
 (`maxAppData(bytes)`, 256 unless set, or `noMaxAppData()`). Failures of the
 protocol are `SecureCarrierException`, a `ZmuxException` carrying the error

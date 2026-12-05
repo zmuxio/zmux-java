@@ -109,6 +109,56 @@ class SessionControllerTest {
         }
     }
 
+    /** A rekey is atomic and moves only the key of future decisions. */
+    @Test void rekeyCandidatesValidatesAtomically() throws Exception {
+        var kind = CarrierKind.STREAMING;
+        var one = new SessionController.Candidate("one", "old-one", kind, "", 0, false, false, List.of(DUPLEX),
+                (setup, request) -> { throw new AssertionError("unexpected opener"); });
+        var two = new SessionController.Candidate("two", "old-two", kind, "", 0, false, false, List.of(DUPLEX),
+                (setup, request) -> { throw new AssertionError("unexpected opener"); });
+        try (var controller = new SessionController(SessionController.Options.of(UUID.randomUUID().toString(), List.of(one, two)))) {
+            assertThrows(NoEligibleCandidateException.class, () -> controller.rekeyCandidates(Map.of("one", "new-one", "missing", "x")));
+            assertThrows(IllegalArgumentException.class, () -> controller.rekeyCandidates(Map.of("one", "new-one", "two", "")));
+            assertEquals("old-one", controller.candidate("one").cacheKey());
+            assertEquals("old-two", controller.candidate("two").cacheKey());
+            controller.rekeyCandidates(Map.of("one", "new-one"));
+            assertEquals("new-one", controller.candidate("one").cacheKey());
+            assertEquals("old-two", controller.candidate("two").cacheKey());
+            assertEquals(List.of("one", "two"), controller.candidates().stream().map(SessionController.Candidate::id).toList());
+        }
+    }
+
+    /** A live member keeps the key it was attributed under: its feedback is charged there after a rekey. */
+    @Test void rekeyedMemberFeedbackStaysOnItsOwnKey() throws Exception {
+        var clock = new SpliceHooksTest.ManualClock();
+        var domain = domain(clock);
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
+        var kind = CarrierKind.STREAMING;
+        var candidate = new SessionController.Candidate("route", "old", kind, "", 0, false, false, List.of(DUPLEX),
+                (setup, request) -> { throw new AssertionError("unexpected opener"); });
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+                SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).noMaxIdleTimeout().build());
+             var controller = new SessionController(SessionController.Options.of("rekey-feedback", List.of(candidate)).withCache(cache).withClockDomain(domain))) {
+            var feedback = new MemberFeedback(controller, fixture.client);
+            var id = new MemberId(17);
+            fixture.client.run(op -> {
+                feedback.observe(new io.zmux.internal.core.SessionCapacity.MemberHealth(id, "route", Directions.BOTH,
+                        Directions.BOTH, Directions.BOTH, domain.now(), false, false, null));
+                return null;
+            });
+            controller.rekeyCandidates(Map.of("route", "new"));
+            clock.advance(Duration.ofMillis(1));
+            fixture.client.run(op -> {
+                feedback.observe(new io.zmux.internal.core.SessionCapacity.MemberHealth(id, "route", Directions.BOTH,
+                        Directions.NONE, Directions.NONE, domain.now(), true, false, null));
+                return null;
+            });
+            assertTrue(cache.score("old", kind, "").cooldownLevel() > 0, "the drop is charged to the member's own key");
+            assertEquals(0, cache.score("new", kind, "").cooldownLevel());
+            assertEquals(0, cache.score("new", kind, "").attempts());
+        }
+    }
+
     @Test void bootstrapAttributionSurvivesControllerReplacement() throws Exception {
         try (var loops = EventLoops.create(2)) {
             var config = SessionTestSupport.config(loops, 4);
@@ -486,7 +536,7 @@ class SessionControllerTest {
                     assertEquals(0, cache.score(path.cacheKey(), path.kind(), "").cooldownLevel());
                     retry = Math.min(retry, at);
                 }
-                clock.whenScheduled(retry).get(5, TimeUnit.SECONDS);
+                clock.whenDueBy(retry).get(5, TimeUnit.SECONDS);
                 clock.advance(Duration.ofNanos(Math.max(0, retry - clock.now())));
                 assertNotNull(calls.poll(5, TimeUnit.SECONDS));
             }
@@ -713,19 +763,25 @@ class SessionControllerTest {
     }
 
     @Test void replacementBatchObeysHeadroom() throws Exception {
-        assertReplacementBatch(1, 2, 1);
-        assertReplacementBatch(2, 2, 2);
-        assertReplacementBatch(2, 1, 1);
-        assertReplacementBatch(2, 0, 0);
-        assertReplacementBatch(3, 3, 2);
+        assertReplacementBatch(1, 2, 1, 4);
+        assertReplacementBatch(2, 2, 2, 4);
+        assertReplacementBatch(2, 1, 1, 4);
+        assertReplacementBatch(2, 0, 0, 4);
+        assertReplacementBatch(3, 3, 2, 4);
+        assertReplacementBatch(3, 1, 1, 4);
     }
 
-    private static void assertReplacementBatch(int batch, int headroom, int expected) throws Exception {
+    /** A free steady slot admits a replacement without join headroom: controller and admission share one room rule. */
+    @Test void replacementUsesAFreeSteadySlot() throws Exception {
+        assertReplacementBatch(3, 0, 1, 5);
+    }
+
+    private static void assertReplacementBatch(int batch, int headroom, int expected, int steady) throws Exception {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = domain(clock);
-        var limits = CapacityLimits.defaults().withSteadyAttachments(4).withJoinHeadroom(headroom);
+        var limits = CapacityLimits.defaults().withSteadyAttachments(steady).withJoinHeadroom(headroom);
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
-                SessionTestSupport.configBuilder(loops, 4).clockDomain(domain)
+                SessionTestSupport.configBuilder(loops, steady).clockDomain(domain)
                         .sessionPolicy(SessionPolicy.defaults().withLimits(limits)).build())) {
             var candidate = new SessionController.Candidate("extra", "extra", CarrierKind.STREAMING, "", 0, false, false,
                     List.of(DUPLEX), (setup, request) -> {
@@ -841,15 +897,15 @@ class SessionControllerTest {
                 assertEquals(List.of(new SessionControl.ReplacementState("rotation", member,
                         SessionControl.ReplacementOutcome.PENDING, SessionControl.ReplacementReason.PRESENT)), blocked.replacements());
                 assertEquals(1, opens.get());
-                clock.whenScheduled(expires).get(5, TimeUnit.SECONDS);
-                clock.advance(duration);
+                clock.whenDueBy(expires).get(5, TimeUnit.SECONDS);
+                clock.advanceInSteps(duration, () -> SessionTestSupport.quiesce(fixture, clock));
                 var settling = SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.STABILITY);
                 control.setTarget(new SessionTarget(3, target(3, 1).groups(), List.of(intent)));
                 var renewed = SessionTestSupport.observe(control, view -> view.targetRevision() == 3
                         && view.blocked() == SessionControl.Blocking.STABILITY);
                 assertEquals(settling.attempts(), renewed.attempts());
                 assertEquals(2, opens.get());
-                clock.advance(settle);
+                clock.advanceInSteps(settle, () -> SessionTestSupport.quiesce(fixture, clock));
                 var done = SessionTestSupport.observe(control, view -> view.replacements().stream()
                         .anyMatch(r -> r.state() == SessionControl.ReplacementOutcome.DONE));
                 assertEquals(List.of(new SessionControl.ReplacementState("rotation", member,

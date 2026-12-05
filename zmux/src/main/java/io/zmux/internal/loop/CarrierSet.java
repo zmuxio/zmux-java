@@ -546,6 +546,11 @@ final class CarrierSet {
     @SuppressWarnings("StaticAssignmentOfThrowable") // a shared marker cause; the stack of its creation says nothing
     private static final Throwable CLOSE_BOUND = new java.io.IOException("graceful close bounded by the linger timeout");
 
+    /** Applies the input every carrier already holds (see {@link Transport#readPending}); a carrier it ends drops out. */
+    void readPending() {
+        for (Attached a : list.toArray(new Attached[0])) a.t.readPending();
+    }
+
     /** Detaches and closes every transport (the session ended). */
     void closeAll() {
         for (Attached a : new ArrayList<>(list)) remove(a, null);

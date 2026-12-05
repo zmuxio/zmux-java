@@ -36,6 +36,8 @@ public final class CapacityChange implements AutoCloseable {
     private final SessionController.Lease[] controllerLeases;
     private final Joins.JoinReservation reservation;
     private final SessionCapacity.DrainClaim drain;
+    /** The drained members the commit actually retired, set on the owner before the change completes. */
+    private Set<MemberId> drained = Set.of();
     private volatile long ownerDeadline;
     private final Attempt[] attempts;
     private final SessionCapacity.Member[] members;
@@ -91,8 +93,43 @@ public final class CapacityChange implements AutoCloseable {
 
     private void armDeadline() {
         removeDeadline.run();
-        removeDeadline = session.driver.capacityDeadline(ownerDeadline, () -> onCurrent(() -> terminateOnOwner(Status.EXPIRED, null)));
+        removeDeadline = session.driver.capacityDeadline(ownerDeadline, () -> onCurrent(this::deadlineOnOwner));
     }
+
+    /**
+     * The batch's deadline verdict, its only expiry: it runs on the owner after the input already received is applied
+     * (the late-timer rule) and the events it produced. A batch that a commit would accept now is committed through the
+     * commit path; any other rolls back, its unfinished attempts ending as {@link Attempt.Disposition#DEADLINE}.
+     */
+    private void deadlineOnOwner() {
+        if (terminal != null) return;
+        session.core.setNow(session.driver.now());
+        if (recovery != null) {
+            // A recovery alternative commits on its confirmation, as its report would (RecoveryBatch.confirmed):
+            // a member the session holds complete and still needed is that confirmation; alternatives still
+            // pending expire on their own verdicts.
+            var capacity = session.capacityOnOwner();
+            for (int i = 0; i < attempts.length; i++) {
+                var id = members[i] == null ? null : members[i].id();
+                var current = capacity.members().stream().filter(m -> m.id().equals(id)).findFirst().orElse(null);
+                var outcome = attempts[i] == null ? null : attempts[i].result();
+                if (current != null && current.complete() && (outcome == null || outcome.disposition() == Attempt.Disposition.CONFIRMED)
+                        && SessionControl.intersects(need(capacity), current.covered())) {
+                    recovery.confirmed(this);
+                    return;
+                }
+            }
+            terminateOnOwner(Status.EXPIRED, null);
+            return;
+        }
+        try {
+            commitOnOwner(fence == null ? draining -> true : draining -> fence.evidenceValid(session.capacityOnOwner()), true);
+        } catch (io.zmux.internal.core.CoreException notCommittable) {
+            // A drain the session refuses leaves the batch uncommittable: the verdict rolls it back.
+        }
+        if (terminal == null) terminateOnOwner(Status.EXPIRED, null);
+    }
+
 
     record ControlledChange(CapacityChange change, SessionControl.Blocking blocked) {}
 
@@ -156,7 +193,7 @@ public final class CapacityChange implements AutoCloseable {
                 return granted[0].lease() != null;
             };
             Joins.JoinReservation reservation = attachments == 0 ? null
-                    : session.core.reserveJoins(attachments, !request.drain().isEmpty(), directions, grant);
+                    : session.core.reserveJoins(attachments, request.drain(), directions, grant);
             var admitted = granted[0];
             if (attachments != 0 && reservation == null) {
                 if (admitted != null) {
@@ -331,6 +368,7 @@ public final class CapacityChange implements AutoCloseable {
                         session.joinCarrier(joins.get(i), options, Time.NEVER, null);
                     }
                 }
+                session.beforeConfirmedReport.run();
                 finish(attempt, member, Attempt.Disposition.CONFIRMED, null);
             } catch (IOException | RuntimeException | Error failure) {
                 if (failure instanceof JoinRefusedException || failure instanceof PipeRefusedException) disposition = Attempt.Disposition.JOIN_REFUSED;
@@ -425,12 +463,14 @@ public final class CapacityChange implements AutoCloseable {
     private void finish(Attempt attempt, SessionCapacity.Member member,
                         Attempt.Disposition disposition, Throwable error) {
         session.driver.post(() -> onCurrent(() -> {
-            if (terminal != null) return;
-            session.core.setNow(session.driver.now());
-            if (expired()) {
-                terminateOnOwner(Status.EXPIRED, null);
+            // The deadline verdict may have committed the member the session confirmed before this report: it settles.
+            if (terminal == Status.COMMITTED) {
+                session.core.setNow(session.driver.now());
+                finishOnOwner(attempt, member, disposition, error);
                 return;
             }
+            if (terminal != null) return;
+            session.core.setNow(session.driver.now());
             if (fence != null && session.core.sessionPolicy().revision() != request.policyRevision()) {
                 terminateOnOwner(Status.STALE_POLICY, null);
                 return;
@@ -476,60 +516,86 @@ public final class CapacityChange implements AutoCloseable {
     /** Commits the drain after one owner turn has checked policy, confirmation, stability and coverage. */
     public Result commit() throws IOException { return commit(draining -> true); }
 
+    /** The controller's commit: its drain admission is the target's retirement evidence. */
+    Result commitControlled() throws IOException {
+        return commit(draining -> fence.evidenceValid(session.capacityOnOwner()));
+    }
+
+    /**
+     * Commits whenever the batch is committable, whatever the clock: only the deadline verdict expires it, and after
+     * the verdict this returns the verdict's result.
+     */
     Result commit(java.util.function.Predicate<Set<MemberId>> evidenceValid) throws IOException {
-        return (Result) submit(op -> {
+        return (Result) submit(op -> commitOnOwner(evidenceValid, false), null);
+    }
+
+    /**
+     * One commit turn on the owner. At the deadline verdict a batch that would only wait or be rejected is left to the
+     * verdict, which rolls it back as expired.
+     */
+    private Result commitOnOwner(java.util.function.Predicate<Set<MemberId>> evidenceValid, boolean verdict)
+            throws io.zmux.internal.core.CoreException {
             var snapshot = session.capacityOnOwner();
-            if (terminal != null) return new Result(terminal, snapshot, terminal == Status.COMMITTED ? request.drain() : Set.of());
-            if (snapshot.policyRevision() != request.policyRevision()) return rejected(Status.STALE_POLICY, snapshot);
-            if (session.core.now() >= ownerDeadline) return rejected(Status.EXPIRED, snapshot);
-            if (request.drain().stream().anyMatch(id -> snapshot.members().stream().noneMatch(member -> member.id().equals(id))))
-                return rejected(Status.STALE_DECISION, snapshot);
+            if (terminal != null) return new Result(terminal, snapshot, terminal == Status.COMMITTED ? drained : Set.of());
+            if (snapshot.policyRevision() != request.policyRevision()) return rejected(Status.STALE_POLICY, snapshot, verdict);
             if (snapshot.epoch() < request.minEpoch()) return new Result(Status.WAITING_EPOCH, snapshot, Set.of());
             boolean pending = false;
-            boolean drains = !request.drain().isEmpty();
+            // A drained member that left the session meanwhile is already retired: the batch's goal for it is met,
+            // and rejecting would roll back the replacement that covers its slot.
+            var draining = new java.util.LinkedHashSet<MemberId>();
+            for (var id : request.drain()) {
+                if (snapshot.members().stream().anyMatch(member -> member.id().equals(id))) draining.add(id);
+            }
+            boolean drains = !draining.isEmpty();
             boolean settled = true;
             for (int i = 0; i < attempts.length; i++) {
                 var attempt = attempts[i];
                 var outcome = attempt == null ? null : attempt.result();
+                var id = members[i] == null ? null : members[i].id();
+                var current = id == null ? null : snapshot.members().stream().filter(m -> m.id().equals(id)).findFirst().orElse(null);
                 if (outcome == null) {
-                    pending = true;
-                    continue;
+                    // A member the session already holds complete is confirmed; its worker's report follows.
+                    if (current == null || !current.complete()) {
+                        pending = true;
+                        continue;
+                    }
+                } else {
+                    if (outcome.disposition() != Attempt.Disposition.CONFIRMED) return rejected(Status.ATTEMPT_FAILED, snapshot, verdict);
+                    if (current == null || !session.core.pipeGroup(outcome.pipes().stream().mapToLong(PipeId::value).toArray()).alive())
+                        return rejected(Status.ATTEMPT_FAILED, snapshot, verdict);
                 }
-                if (outcome.disposition() != Attempt.Disposition.CONFIRMED) return rejected(Status.ATTEMPT_FAILED, snapshot);
-                var id = members[i].id();
-                var current = snapshot.members().stream().filter(m -> m.id().equals(id)).findFirst().orElse(null);
-                if (current == null || !session.core.pipeGroup(outcome.pipes().stream().mapToLong(PipeId::value).toArray()).alive())
-                    return rejected(Status.ATTEMPT_FAILED, snapshot);
                 if (drains && (!current.complete() || current.stable() != current.expected())) {
                     settled = false;
                     for (var pipe : current.pipes()) session.core.observeStability(pipe.value());
                 }
             }
             if (pending) return new Result(Status.WAITING_CONFIRMATION, snapshot, Set.of());
-            if (drains && !evidenceValid.test(request.drain())) {
+            if (drains && !evidenceValid.test(draining)) {
                 if (SessionControl.missing(snapshot) == Directions.NONE) {
                     return new Result(Status.STALE_DECISION, snapshot, Set.of());
                 }
-                return rejected(Status.STALE_DECISION, snapshot);
+                return rejected(Status.STALE_DECISION, snapshot, verdict);
             }
             if (!settled) return new Result(Status.WAITING_STABILITY, snapshot, Set.of());
             if (drains) {
                 var cleanup = new Retirement(controllerOwner);
                 boolean committed = false;
                 try {
-                    committed = session.core.drainMembers(request.drain(), request.minEpoch(), request.policyRevision(),
+                    committed = session.core.drainMembers(draining, request.minEpoch(), request.policyRevision(),
                             controllerOwner == null ? null : cleanup::reserve);
                     if (!committed) return new Result(cleanup.blocked, snapshot, Set.of());
                 } finally {
                     cleanup.complete(committed);
                 }
             }
+            drained = Set.copyOf(draining);
             terminateOnOwner(Status.COMMITTED, null);
-            return new Result(Status.COMMITTED, session.capacityOnOwner(), request.drain());
-        }, null);
+            return new Result(Status.COMMITTED, session.capacityOnOwner(), drained);
     }
 
-    private Result rejected(Status status, CapacitySnapshot snapshot) {
+    /** Rejects the batch; at the deadline verdict the rejection is the expiry. */
+    private Result rejected(Status status, CapacitySnapshot snapshot, boolean verdict) {
+        if (verdict) status = Status.EXPIRED;
         terminateOnOwner(status, null);
         return new Result(status, snapshot, Set.of());
     }
@@ -635,7 +701,7 @@ public final class CapacityChange implements AutoCloseable {
                     fence.generation(), fence.revision(), batch, session.core.now(), status));
         } else if (fence != null && !request.drain().isEmpty()) {
             session.driver.controlEvent(new SessionEvent.DrainCommitted(fence.generation(), fence.revision(),
-                    batch, session.core.now(), request.drain()));
+                    batch, session.core.now(), drained));
         }
         session.driver.publishCompletion(() -> done.complete(null));
     }

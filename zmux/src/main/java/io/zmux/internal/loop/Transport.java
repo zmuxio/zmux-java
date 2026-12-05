@@ -50,6 +50,13 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
     /** Why the input half failed, as its carrier reported it; null while it has not, or when it ended gracefully. */
     default Throwable inputError() { return null; }
 
+    /**
+     * On the owner: applies the input that already arrived (what the socket or the adapter holds) before a late timer
+     * judges the peer, bounded by what could have been waiting. Nothing by default: a carrier that hands every
+     * record over as it arrives has nothing held back.
+     */
+    default void readPending() {}
+
     /** Carrier halves present; lane identifiers are independent in each direction. */
     int directions();
 

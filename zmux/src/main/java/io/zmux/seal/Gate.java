@@ -8,20 +8,26 @@ import java.net.SocketAddress;
  * {@link io.zmux.CarrierRejectedException}'s cause.
  */
 public interface Gate {
-    /** The pre-shared key of a Handle, null when the Handle is unknown. Runs before any authentication and has no side effect. */
-    byte[] resolve(byte[] handle, SocketAddress src) throws Exception;
+    /**
+     * What the host knows of a Handle: its pre-shared key and, optionally, the static key its clients pin; null when
+     * the Handle is unknown (the reason {@code unknown_handle}). Runs before any authentication, for whoever sends a
+     * Handle, and has no side effect. A host negatively caches what it looks up, unknown Handles included.
+     */
+    Resolution resolve(byte[] handle, SocketAddress src) throws Exception;
 
     /**
      * The node credential for message 2, null for none. {@code handle} is empty on a Profile without a key;
-     * {@code profile} is the handshake's.
+     * {@code profile} is the handshake's; {@code staticKeyId} is the {@link KeyId#staticKeyId KeyId} of the server's
+     * static public key of the handshake, which the credential is to name.
      */
-    Credential credential(byte[] handle, Profile profile, SocketAddress src) throws Exception;
+    Credential credential(byte[] handle, Profile profile, byte[] staticKeyId, SocketAddress src) throws Exception;
 
     /**
      * Accepts a client after message 3 verified, and after the {@link ServerConfig#anchor()} judged it when there is
      * one; {@code request} holds the Handle and the client's whole {@link Peer}. Any server state that should exist only
      * after a successful handshake is committed here; a one-time token is consumed idempotently for one client key.
-     * The result is the session's host value ({@link Peer#value()}); an exception refuses the carrier.
+     * {@link Peer#staticKeyId()} names the server key of the handshake. The result is the session's host value
+     * ({@link Peer#value()}); an exception refuses the carrier.
      * If message 2 carried the session parameters, the peer receives CONNECTION_REFUSED, or an
      * application close carrying the code and reason of a {@link RefusalException}.
      */

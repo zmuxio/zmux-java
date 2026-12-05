@@ -23,6 +23,9 @@ public final class Tiers {
         /** Re-evaluates suspension or resumption when the set of holders changes. */
         void holdChanged();
 
+        /** See {@link HoldSettle}: the local hold of p was set or released. */
+        void localHoldChanged(Pipe p);
+
         /** The usable capacity may have changed (quality floor). */
         void capacityChanged();
 
@@ -474,7 +477,10 @@ public final class Tiers {
         }
         checkTakeover(changedRequest ? p : null);
         pipes.wakeWriters();
-        if (holdChanged) publishHold(p);
+        if (holdChanged) {
+            publishHold(p);
+            port.localHoldChanged(p);
+        }
         return true;
     }
 

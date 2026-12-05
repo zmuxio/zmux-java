@@ -453,6 +453,11 @@ public final class Session {
         return stats.snapshot(ka.budgetTokens(), g);
     }
     public boolean established() { return peerSeen; }
+
+    /** The session time the establishing input was applied at; empty before. */
+    public java.util.OptionalLong establishedAt() {
+        return establishedAt == null ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(establishedAt);
+    }
     boolean isClosing() { return state.compareTo(SessionState.CLOSING) >= 0; }
     /** The session's streams: opening, accepting, identifiers, priorities, release. */
     public StreamTable streams() { return streams; }
@@ -1719,8 +1724,10 @@ public final class Session {
             checkLingerDone();
             return;
         }
-        if (lane == 0 && pendingWriteFailure != null) {
-            closeWith(pendingWriteFailure, null);
+        if (pendingWriteFailure != null) {
+            // The wait after the only carrier's write failure ends with the pipe's inbound side: a lane ending
+            // while others still read keeps it, bounded by the linger.
+            if (failed || allEnded) closeWith(pendingWriteFailure, null);
             return;
         }
         path.inboundEnded(p, failed, allEnded, cause);
@@ -2012,6 +2019,23 @@ public final class Session {
 
     public void cancelPeerAttachedWait(Waiter sig) { path.cancelPeerAttachedWait(sig); }
 
+    /**
+     * One attempt of a wait for the local hold of pipe id to settle: true once it has, false after registering
+     * sig. gen[0] is the generation of the hold waited for, 0 on the first attempt.
+     *
+     * @throws CoreException INVALID once the pipe failed, is going away or unknown, PIPE_NOT_HELD when this end's hold
+     *     is not in force or was released since the first attempt, SESSION once the session ended
+     */
+    public boolean waitHeld(long id, long[] gen, Waiter sig) throws CoreException {
+        if (err != null) throw CoreException.session(err);
+        if (!(path instanceof PathSession mp)) throw CoreException.pipeNotHeld(id);
+        return mp.holdSettle.attempt(id, gen, sig);
+    }
+
+    public void cancelHeldWait(long id, Waiter sig) {
+        if (path instanceof PathSession mp) mp.holdSettle.cancel(id, sig);
+    }
+
     /** One attempt of a wait for pipe id to be removed: true once it is, false after registering sig. */
     public boolean waitPipeRemoved(long id, Waiter sig) {
         Pipe p = pipes.get(id);
@@ -2048,6 +2072,15 @@ public final class Session {
             src[0] = io.zmux.PipeStats.RttSource.PING;
         }
         return v;
+    }
+
+    /** The latest RTT sample of pipe p's outbound direction and when it was taken, from the source that gave the estimate; null before one. */
+    private long[] latestRttOf(Pipe p) {
+        if (p.out() == null) return null;
+        RttEstimator r = p.out().snd.rtt();
+        if (r.has() && r.latest() > 0) return new long[] {r.latest(), r.sampledAt()};
+        if (p.mp() == null && ka.lastRtt() > 0) return new long[] {ka.lastRtt(), ka.lastRttAt()};
+        return null;
     }
 
     /**
@@ -2088,6 +2121,7 @@ public final class Session {
         var lanes = lanesOut > 1 || lanesIn > 1 ? laneStats(p, acks) : java.util.List.<io.zmux.PipeStats.LaneStats>of();
         var src = new io.zmux.PipeStats.RttSource[1];
         long[] rtt = rttOf(p, src);
+        long[] latest = latestRttOf(p);
         boolean eligible = false, saturated = false;
         if (a != null && p.out() != null) {
             Tiers.Gate g = mp().tiers.buildGate();
@@ -2107,14 +2141,14 @@ public final class Session {
         long epoch = id == 0 ? 0 : a == null ? -1 : a.joining.joinedEpoch();
         // The policy allows two epoch periods for an attachment before replacement.
         long replaceBy = a == null || epoch < 0 ? Time.NEVER : Time.add(attachedAt, Time.mul(cfg.epochs().period(), 2));
-        return new io.zmux.PipeStats(io.zmux.PipeId.of(id), io.zmux.internal.join.Mode.record(pipeMode(id)), a == null ? initiator() : a.joinerLocal,
+        return new io.zmux.PipeStats(io.zmux.PipeId.of(id), java.util.Optional.ofNullable(p.member()).map(SessionCapacity.Member::id), io.zmux.internal.join.Mode.record(pipeMode(id)), a == null ? initiator() : a.joinerLocal,
                 a == null ? 0 : a.fate, p.label(), p.carrier(), p.variant(),
                 state.out().toPublic(), state.in().toPublic(),
                 nanos(Time.sub(snapshotTime, attachedAt)),
                 epoch < 0 ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(epoch),
                 replaceBy == Time.NEVER ? java.util.OptionalLong.empty()
                         : java.util.OptionalLong.of(nanoTime + Time.sub(replaceBy, snapshotTime)),
-                path.peerAttached(p), p.holdLocal(), p.holdPeer(),
+                path.peerAttached(p), p.holdLocal(), p.holdPeer(), a != null && p.holdLocal() && a.hold.settled(),
                 a == null ? 0 : a.health.suspects(), a == null ? 0 : a.health.failures(),
                 a == null || a.health.failCode() < 0 ? null : new io.zmux.PipeStats.Failure(a.health.failCode(), a.health.failCause()),
                 a == null ? 0 : a.effPrio(), settingSource(a, a != null && a.tier.sendPrio() != null, peerRequest),
@@ -2127,6 +2161,7 @@ public final class Session {
                 a != null && a.prob.probOn(), a != null && a.prob.reval(), eligible, writable, saturated,
                 src[0], rtt == null ? null : nanos(rtt[0]), rtt == null ? null : nanos(rtt[1]),
                 rtt == null || rtt[2] < 0 ? null : nanos(rtt[2]),
+                latest == null ? null : nanos(latest[0]), latest == null ? null : nanos(Time.sub(snapshotTime, latest[1])),
                 a == null || p.out() == null ? null : nanos(mp().metrics.owd(p)),
                 outLive ? java.util.OptionalLong.of((long) rate) : java.util.OptionalLong.empty(),
                 // queued_bytes: the carrier's part of Q_p only, absent where no lane's adapter reports a count.
@@ -3215,9 +3250,15 @@ public final class Session {
     }
 
     /** Reserves local protocol room after the optional controller grant succeeds in the same owner turn. */
-    public Joins.JoinReservation reserveJoins(int count, boolean replacement, int directions,
+    public Joins.JoinReservation reserveJoins(int count, java.util.Set<io.zmux.MemberId> drain, int directions,
                                                java.util.function.BooleanSupplier grant) throws CoreException {
-        return requireMultipath().joins.reserve(count, replacement, directions, grant);
+        var joins = requireMultipath().joins;
+        return joins.reserve(count, !drain.isEmpty(), joins.drainedJoins(drain), directions, grant);
+    }
+
+    /** The local attachments a replacement batch draining {@code drain} may add now: the rule {@link #reserveJoins} applies. */
+    public int replacementJoinRoom(java.util.Set<io.zmux.MemberId> drain) {
+        return path instanceof PathSession mp ? mp.joins.replacementRoom(drain) : 0;
     }
 
     /** Releases all slots this batch still holds. */

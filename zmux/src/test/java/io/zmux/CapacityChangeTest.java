@@ -49,6 +49,41 @@ public final class CapacityChangeTest {
         }
     }
 
+    /** A drained member that left the session before the commit is already retired: the replacement stays. */
+    @Test
+    @Timeout(60)
+    void aReplacementCommitsWhenItsDrainedMemberAlreadyLeft() throws Exception {
+        try (var loops = EventLoops.create(2);
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)).withStabilityHold(Duration.ofHours(1))).build())) {
+            var initial = fixture.client.capacity();
+            var old = initial.members().getFirst();
+            var spec = new MemberSpec("replacement", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())));
+            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofHours(1),
+                    List.of(spec), Set.of(old.id()), 0);
+            try (var change = fixture.client.beginChange(request)) {
+                Attempt attempt = change.startMember(0, (setup, args) -> {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                    return new CarrierOpener.Opened(List.of(pair[0]));
+                });
+                var result = attempt.completion().get(30, TimeUnit.SECONDS);
+                assertEquals(Attempt.Disposition.CONFIRMED, result.disposition(), () -> String.valueOf(result.error()));
+                // The hold has an hour left: while the old member is present the commit waits for stability.
+                assertEquals(CapacityChange.Status.WAITING_STABILITY, change.commit().status());
+                for (var id : old.pipes()) {
+                    fixture.client.pipes().stream().filter(p -> p.id().equals(id)).findFirst().orElseThrow().abort();
+                }
+                SessionTestSupport.awaitCapacity(fixture.client, capacity -> capacity.members().stream().noneMatch(m -> m.id().equals(old.id())));
+                var committed = change.commit();
+                assertEquals(CapacityChange.Status.COMMITTED, committed.status());
+                assertEquals(Set.of(), committed.draining());
+                var replacement = committed.capacity().members().stream().filter(m -> m.pipes().containsAll(result.pipes())).findFirst().orElseThrow();
+                assertFalse(replacement.draining());
+                assertTrue(replacement.complete());
+            }
+        }
+    }
+
     public static void execute(Map<String, Object> scenario) throws Exception {
         var hold = HostClock.micros(HostContract.object(scenario.get("setup")).get("settle_us"));
         var clock = HostClock.eager();

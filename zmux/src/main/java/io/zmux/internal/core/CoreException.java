@@ -23,7 +23,9 @@ public final class CoreException extends Exception {
         JOIN_REFUSED,
         /** The wait for a pipe ended because this endpoint aborted the pipe (by the application, at its bound, or to make room). */
         PIPE_ABORTED,
-        PIPE_DIRECTION, PIPE_ACK_NOT_NEGOTIATED
+        PIPE_DIRECTION, PIPE_ACK_NOT_NEGOTIATED,
+        /** The wait for a local hold found none in force, or one released meanwhile. */
+        PIPE_NOT_HELD
     }
 
     /** A datagram refused by the sender before queueing. */
@@ -90,6 +92,11 @@ public final class CoreException extends Exception {
     /** The pipe has no send direction. */
     static CoreException pipeDirection(long pipe) {
         return new CoreException(Reason.PIPE_DIRECTION, null, null, 0, pipe);
+    }
+
+    /** The local hold of pipe is not in force, or was released while waited for. */
+    static CoreException pipeNotHeld(long pipe) {
+        return new CoreException(Reason.PIPE_NOT_HELD, null, null, 0, pipe);
     }
 
     /** The peer refused the local join of pipe. */

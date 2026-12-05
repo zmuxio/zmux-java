@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /** Scoring history and retry state shared by carrier choices. Channels and pools use the same candidate key. */
 public final class CarrierCache {
@@ -37,55 +38,66 @@ public final class CarrierCache {
      */
     public record Config(Duration halfLife, Duration dropWindow, Duration performanceWindow, Duration healthReset,
                          Backoff backoff, int maxImportBytes, int maxImportEntries, boolean shortDropResilient,
-                         int maxEntries, Duration maxAge, double minWeight) {
+                         int maxEntries, Duration maxAge, double minWeight,
+                         UnaryOperator<Duration> quantizeRtt) {
         /** Default resident entry bound. */
         public static final int DEFAULT_MAX_ENTRIES = 4096;
         private static final Backoff SHORT_DROP_BACKOFF = new Backoff(Duration.ofSeconds(30), Duration.ofMinutes(30),
                 Backoff.DEFAULT_JITTER, Backoff.DEFAULT_JITTER);
         public static final Config DEFAULT = new Config(Duration.ofHours(6), Duration.ofSeconds(60),
                 Duration.ofSeconds(60), Duration.ofMinutes(10), Backoff.defaults().withRange(Duration.ofMinutes(1), Duration.ofHours(6)),
-                16 << 20, 65536, false, DEFAULT_MAX_ENTRIES, Duration.ZERO, 0);
+                16 << 20, 65536, false, DEFAULT_MAX_ENTRIES, Duration.ZERO, 0, null);
 
         /** Replaces the scoring and retry backoff. */
         public Config withBackoff(Backoff backoff) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Replaces the late-drop frequency window. */
         public Config withDropWindow(Duration dropWindow) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Replaces the healthy interval that resets cooldown. */
         public Config withHealthReset(Duration healthReset) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Bounds imported documents; {@link Integer#MAX_VALUE} is unlimited. */
         public Config withImportBounds(int maxImportBytes, int maxImportEntries) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Bounds resident entries; {@code maxEntries} must be positive. */
         public Config withMaxEntries(int maxEntries) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Removes entries whose newest evidence is at least {@code maxAge} old; {@link Duration#ZERO} disables it. */
         public Config withMaxAge(Duration maxAge) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Removes entries whose decayed outcome weight is below {@code minWeight}; {@code 0} disables it. */
         public Config withMinWeight(double minWeight) {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
-                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight);
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
+        }
+
+        /**
+         * Maps a carrier's RTT before it enters the score, for example into buckets so jitter does not flip the
+         * preferred carrier; null scores the measured RTT. Stored and exported evidence stays as measured. The function
+         * must be pure and return a positive duration for a positive input; a non-positive result scores the measured RTT.
+         */
+        public Config withQuantizeRtt(UnaryOperator<Duration> quantizeRtt) {
+            return new Config(halfLife, dropWindow, performanceWindow, healthReset, backoff, maxImportBytes,
+                    maxImportEntries, shortDropResilient, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         /** Keeps every resident entry. */
@@ -94,7 +106,7 @@ public final class CarrierCache {
         /** Selects the deployment profile that raises the nominal wait after repeated short drops. */
         public Config withShortDropResilience() {
             return new Config(halfLife, dropWindow, performanceWindow, healthReset, SHORT_DROP_BACKOFF,
-                    maxImportBytes, maxImportEntries, true, maxEntries, maxAge, minWeight);
+                    maxImportBytes, maxImportEntries, true, maxEntries, maxAge, minWeight, quantizeRtt);
         }
 
         public Config {
@@ -943,9 +955,18 @@ public final class CarrierCache {
         return sample.value != 0 && sample.anchor.age(now) < validity(sample);
     }
 
-    private double performance(Performance sample, long now, double reference, boolean inverse) {
+    private double performance(Performance sample, long now, double reference, boolean inverse, boolean rtt) {
         if (!fresh(sample, now)) return 1;
-        return Math.clamp(inverse ? reference / sample.value : sample.value / reference, .5, 2);
+        double value = rtt ? scoreRtt(sample.value) : sample.value;
+        return Math.clamp(inverse ? reference / value : value / reference, .5, 2);
+    }
+
+    /** The RTT in seconds the score uses: the measured value mapped by the configured quantizer; a non-positive result keeps it. */
+    private double scoreRtt(double seconds) {
+        UnaryOperator<Duration> q = config.quantizeRtt();
+        if (q == null) return seconds;
+        Duration mapped = q.apply(Duration.ofNanos(Math.round(seconds * 1e9)));
+        return mapped != null && mapped.isPositive() ? seconds(mapped) : seconds;
     }
 
     private Optional<Measurement> measurement(Performance sample, long now) {
@@ -973,7 +994,7 @@ public final class CarrierCache {
         double stability = (1 + survived) / (2 + survived + shortDrop) / (1 + frequency * dropWindow);
         double handshake = (1 + success) / (2 + success + failure);
         double reliability = handshake * stability * stability;
-        double value = reliability * Math.sqrt(performance(entry.rtt, now, .1, true) * performance(entry.rate, now, RATE_REFERENCE, false));
+        double value = reliability * Math.sqrt(performance(entry.rtt, now, .1, true, true) * performance(entry.rate, now, RATE_REFERENCE, false, false));
         long remaining = Math.max(0, Time.sub(entry.cooling.until, now));
         return new Score(value, reliability, h.attempts, success + failure, success, Duration.ofNanos(age),
                 remaining > 0 ? Optional.of(Duration.ofNanos(remaining)) : Optional.empty(),

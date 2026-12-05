@@ -372,10 +372,10 @@ class FirstMessageHandshakeTest {
         byte[] expected = SpecFixtures.hex(fixture.get("handle"));
         byte[] psk = SpecFixtures.hex(fixture.get("psk"));
         return new io.zmux.seal.Gate() {
-            @Override public byte[] resolve(byte[] handle, java.net.SocketAddress source) {
-                return Arrays.equals(handle, expected) ? psk.clone() : null;
+            @Override public io.zmux.seal.Resolution resolve(byte[] handle, java.net.SocketAddress source) {
+                return Arrays.equals(handle, expected) ? io.zmux.seal.Resolution.of(psk) : null;
             }
-            @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, java.net.SocketAddress source) { return null; }
+            @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, byte[] keyId, java.net.SocketAddress source) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest request, java.net.SocketAddress source) { return null; }
         };
     }

@@ -87,8 +87,8 @@ public final class MatrixPeer {
         Scenario s = Scenario.of(sc);
         ZmuxConfig cfg = sessionConfig(s);
         Gate gate = new Gate() {
-            @Override public byte[] resolve(byte[] handle, SocketAddress src) { return Arrays.equals(handle, HP.handle()) ? HP.psk() : null; }
-            @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, SocketAddress src) { return null; }
+            @Override public io.zmux.seal.Resolution resolve(byte[] handle, SocketAddress src) { return Arrays.equals(handle, HP.handle()) ? io.zmux.seal.Resolution.of(HP.psk()) : null; }
+            @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, byte[] keyId, SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "matrix"; }
         };
         var sc0 = ServerConfig.builder(gate, SERVER_KEY).acceptedProfiles(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES, Profile.XXHFS_CHACHA, Profile.XXHFS_AES).allowRecordMode(s.multipath ? ANY_MODE : null).build();

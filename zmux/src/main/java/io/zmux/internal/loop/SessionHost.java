@@ -152,6 +152,12 @@ public abstract class SessionHost implements Executor {
         return timers.earliest();
     }
 
+    /**
+     * Test hook: while set to a loop, records handed to that loop's in-process carriers stay in their inboxes, arrived
+     * and not applied, until the loop reads pending input ({@link Transport#readPending}).
+     */
+    public static volatile SessionHost holdArrivedForTests;
+
     /** Runs one synthetic timer turn on an isolated test fixture's owner. */
     public final java.util.concurrent.CompletableFuture<Void> advanceTimersForTests(long elapsedNanos) {
         var done = new java.util.concurrent.CompletableFuture<Void>();

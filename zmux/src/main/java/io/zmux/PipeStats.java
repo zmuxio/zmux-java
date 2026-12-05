@@ -15,6 +15,7 @@ import java.util.OptionalLong;
  * pipe's addresses are carrier metadata, not statistics.
  *
  * @param pipe the pipe ID
+ * @param member the member owning the pipe; empty without one
  * @param recordMode who protects the carrier's records ({@link RecordMode#UNMANAGED} for a first pipe without the secure carrier)
  * @param local this endpoint joined the attachment (the dialer, for the bootstrap pipe)
  * @param fateGroup its fate group, 0 for none
@@ -52,6 +53,8 @@ import java.util.OptionalLong;
  * @param smoothedRtt estimate of the outbound pipe; null before the first sample
  * @param minRtt the carrier's minimum where it reports one, else the 300 s minimum of the samples
  * @param rttvar the RTT variation estimate
+ * @param latestRtt the most recent RTT sample of this pipe; null before the first
+ * @param sinceLastRtt gauge: the age of that sample on the session clock; null when latestRtt is
  * @param oneWayDelay estimate; null without acknowledgements
  * @param deliveryRate R_p; empty without acknowledgements
  * @param queuedBytes gauge: bytes the outbound carrier holds unsent, the adapter's unsent count over the lanes;
@@ -88,18 +91,19 @@ import java.util.OptionalLong;
  * @param lanesRefused own lanes of the outbound direction the peer refused
  * @param holdLocal whether the local endpoint holds this attachment
  * @param holdPeer whether the peer holds this attachment
+ * @param holdSettled whether this endpoint's hold has settled ({@link ZmuxPipe#waitHeld()}); false without a local hold
  * @param lanes per lane, for a pipe with lanes; empty without
  * @param injection cumulative outbound cover request outcomes
  */
-public record PipeStats(PipeId pipe, RecordMode recordMode, boolean local, long fateGroup, String label, CarrierKind carrier,
+public record PipeStats(PipeId pipe, java.util.Optional<MemberId> member, RecordMode recordMode, boolean local, long fateGroup, String label, CarrierKind carrier,
                         String variant, PipeState.Outbound outbound, PipeState.Inbound inbound, Duration attachedFor,
-                        OptionalLong epoch, OptionalLong replaceBy, boolean peerAttached, boolean holdLocal, boolean holdPeer, long suspectCount,
+                        OptionalLong epoch, OptionalLong replaceBy, boolean peerAttached, boolean holdLocal, boolean holdPeer, boolean holdSettled, long suspectCount,
                         long failureCount, Failure failure,
                         long sendPriority, SettingSource sendPrioritySource, boolean standby, SettingSource standbySource,
                         long receivePriority, boolean receiveStandby, long requestSeq, PeerRequest peerRequest, long weight,
                         OptionalLong probationUntil, boolean inProbation, boolean revalidating, boolean eligible,
                         boolean writable, boolean saturated, RttSource rttSource, Duration smoothedRtt, Duration minRtt,
-                        Duration rttvar, Duration oneWayDelay, OptionalLong deliveryRate, OptionalLong queuedBytes,
+                        Duration rttvar, Duration latestRtt, Duration sinceLastRtt, Duration oneWayDelay, OptionalLong deliveryRate, OptionalLong queuedBytes,
                         Duration queueDelay, OptionalLong bytesInFlight, long bytesSent, long bytesReceived,
                         OptionalLong bytesAcked, long recordsSent, long recordsReceived, long bytesReinjected,
                         OptionalLong bytesLost, OptionalLong recordsLost, Optional<CarrierSample> carrierSample,

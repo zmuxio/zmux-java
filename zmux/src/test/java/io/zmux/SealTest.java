@@ -48,11 +48,11 @@ class SealTest {
 
     static Gate gate(Credential cred) {
         return new Gate() {
-            @Override public byte[] resolve(byte[] handle, SocketAddress src) throws Exception {
+            @Override public io.zmux.seal.Resolution resolve(byte[] handle, SocketAddress src) throws Exception {
                 if (!Arrays.equals(handle, HP.handle())) return null;
-                return HP.psk();
+                return io.zmux.seal.Resolution.of(HP.psk());
             }
-            @Override public Credential credential(byte[] handle, io.zmux.seal.Profile profile, SocketAddress src) { return cred; }
+            @Override public Credential credential(byte[] handle, io.zmux.seal.Profile profile, byte[] keyId, SocketAddress src) { return cred; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "committed"; }
         };
     }
@@ -163,8 +163,8 @@ class SealTest {
             for (var failure : List.of(new Exception("private reason"), new io.zmux.seal.RefusalException(117, "denied"))) {
                 var rejected = new CompletableFuture<RejectInfo>();
                 Gate gate = new Gate() {
-                    @Override public byte[] resolve(byte[] h, SocketAddress src) { return HP.psk(); }
-                    @Override public Credential credential(byte[] h, Profile p, SocketAddress src) { return null; }
+                    @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return io.zmux.seal.Resolution.of(HP.psk()); }
+                    @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
                     @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) throws Exception {
                         throw failure;
                     }
@@ -337,8 +337,8 @@ class SealTest {
             var seen = new java.util.concurrent.atomic.AtomicReference<io.zmux.seal.CommitRequest>();
             Gate base = gate(null);
             Gate recording = new Gate() {
-                @Override public byte[] resolve(byte[] h, SocketAddress src) throws Exception { return base.resolve(h, src); }
-                @Override public Credential credential(byte[] h, io.zmux.seal.Profile p, SocketAddress src) { return null; }
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) throws Exception { return base.resolve(h, src); }
+                @Override public Credential credential(byte[] h, io.zmux.seal.Profile p, byte[] keyId, SocketAddress src) { return null; }
                 @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { seen.set(a); return "value"; }
             };
             Object mine = new Object();
@@ -475,14 +475,55 @@ class SealTest {
         }
     }
 
+    /** The Handle chooses the server key: the client pinning that key connects, and the Gate and Peer name its KeyId. */
+    @Test void aHandlesResolutionChoosesTheStaticKey() throws Exception {
+        byte[] seed = new byte[32];
+        Arrays.fill(seed, (byte) 9);
+        try (EventLoops loops = EventLoops.create(2); StaticKey other = StaticKey.fromScalar(seed)) {
+            ZmuxConfig cfg = sessions(loops).build();
+            byte[] expected = io.zmux.seal.KeyId.staticKeyId(other.publicKey());
+            List<byte[]> credentialKeys = new CopyOnWriteArrayList<>();
+            List<byte[]> peerKeys = new CopyOnWriteArrayList<>();
+            Gate gate = new Gate() {
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) {
+                    return Arrays.equals(h, HP.handle()) ? new io.zmux.seal.Resolution(HP.psk(), other) : null;
+                }
+                @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { credentialKeys.add(keyId); return null; }
+                @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { peerKeys.add(a.peer().staticKeyId()); return "ok"; }
+            };
+            // The default key is absent: only the Handle's Resolution supplies one.
+            var server = ServerConfig.builder(gate, null).build();
+            assertNull(server.staticKey());
+            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build())) {
+                var pinned = ClientConfig.builder().anchor(new PinAnchor(io.zmux.seal.KeyId.of(io.zmux.seal.KeyAlg.X25519, other.publicKey())))
+                        .psk(HP.handle(), HP.psk()).build();
+                try (var c = Zmux.open(establish(tcp(l.localAddress()), pinned), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                    echo(c, s);
+                }
+                assertEquals(1, peerKeys.size());
+                assertArrayEquals(expected, peerKeys.get(0));
+                assertTrue(credentialKeys.stream().allMatch(k -> Arrays.equals(expected, k)));
+                // The client pinning the default key does not match this Handle's key.
+                var wrong = client().handshakeTimeout(Duration.ofSeconds(5)).build();
+                assertThrows(ExecutionException.class, () -> Seal.establish(tcp(l.localAddress()), wrong).toCompletableFuture().get(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    /** A server without a default key cannot accept a Profile that has no Handle to choose a key by. */
+    @Test void aKeylessServerNeedsAPskProfile() {
+        var gate = gate(null);
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate, null).acceptedProfiles(Profile.XXHFS_CHACHA).build());
+    }
+
     @Test void profilesWithoutAKeyAreAcceptedOnlyWhenListed() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = sessions(loops).build();
             List<String> reasons = new CopyOnWriteArrayList<>();
             List<Profile> asked = new CopyOnWriteArrayList<>();
             Gate gate = new Gate() {
-                @Override public byte[] resolve(byte[] h, SocketAddress src) { return null; }
-                @Override public Credential credential(byte[] h, Profile p, SocketAddress src) { asked.add(p); return null; }
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return null; }
+                @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { asked.add(p); return null; }
                 @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "ok"; }
             };
             var anonymous = ClientConfig.builder().anchor(new PinAnchor(io.zmux.seal.KeyId.of(io.zmux.seal.KeyAlg.X25519, NODE.publicKey()))).allowedProfiles(Profile.XXHFS_CHACHA)
@@ -518,8 +559,8 @@ class SealTest {
             List<RejectInfo> reasons = new CopyOnWriteArrayList<>();
             var failure = new Exception("down");
             Gate gate = new Gate() {
-                @Override public byte[] resolve(byte[] h, SocketAddress src) throws Exception { throw failure; }
-                @Override public Credential credential(byte[] h, Profile p, SocketAddress src) { return null; }
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) throws Exception { throw failure; }
+                @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
                 @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "ok"; }
             };
             var refused = new CountDownLatch(1);

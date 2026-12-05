@@ -84,6 +84,7 @@ final class PathSession implements PathLayer {
     final PathScheduler scheduler;
     final Retention retention;
     final Resume resume;
+    final HoldSettle holdSettle;
     private long redundantAt = Time.NEVER;
     private boolean ackChanged;
     private final Outbox outbox;
@@ -114,6 +115,7 @@ final class PathSession implements PathLayer {
         scheduler = new PathScheduler(cfg, stats, conn, sched, tx, lanes, pipes, streams, metrics, w);
         retention = new Retention(cfg, stats, ack, conn, ctl, sched, lanes, life, pipes, streams, metrics, tx.copyBudget(), health, w);
         resume = new Resume(cfg, peer, pipes, w);
+        holdSettle = new HoldSettle(pipes, outbox, port::emit, tiers::requestStatus);
         for (Pipe pp : pipes.all()) {
             Attach a = new Attach(initiator, 2, 0, 0, 0, -1, Double.NaN, Attach.OUT_ACTIVE, Attach.IN_OPEN, false, now);
             if (cfg.firstPipeMode() != null) a.mode(cfg.firstPipeMode());
@@ -212,6 +214,7 @@ final class PathSession implements PathLayer {
     /** Any lane of the pipe was acknowledged further. */
     void laneAdvanced(Pipe p) {
         if (p.mp().health.out() == Attach.OUT_DRAINING) health.checkDrain(p);
+        holdSettle.check(p);
         pipes.wakeWriters();
     }
 
@@ -251,6 +254,7 @@ final class PathSession implements PathLayer {
         tiers.checkTakeover();
         emitPipeState(p);
         resume.checkResumed();
+        holdSettle.joined(p);
     }
 
     /** A local or peer hold changed in this owner step. */
@@ -751,6 +755,7 @@ final class PathSession implements PathLayer {
     @Override
     public void inboundEnded(Pipe p, boolean failed, boolean allEnded, Throwable cause) {
         if (failed || allEnded) health.inboundEnded(p, !failed, cause);
+        holdSettle.check(p); // the peer's outbound ended
     }
 
     @Override public void outboundFailed(long id, Throwable cause) { health.outboundFailed(id, cause); }
@@ -854,6 +859,9 @@ final class PathSession implements PathLayer {
         @Override public boolean busyBackup(Pipe p, long now) { return probation.busyBackup(p, now); }
         @Override public void capacityChanged() { port.capacityChanged(); }
         @Override public void holdChanged() { PathSession.this.holdChanged(); }
+        @Override public void localHoldChanged(Pipe p) { holdSettle.localHoldChanged(p); }
+        @Override public void holdEnded(Pipe p) { holdSettle.ended(p); }
+        @Override public void statusAcked(Pipe p, long seq) { holdSettle.statusAcked(p, seq); }
         @Override public void healthChanged(Pipe p) { syncHealth(p); }
         @Override public void checkLingerDone() { port.checkLingerDone(); }
         @Override public void checkResumed() { resume.checkResumed(); }
@@ -905,13 +913,17 @@ final class PathSession implements PathLayer {
         @Override public void probationSuspect(Pipe p) { probation.probationSuspect(p); }
         @Override public boolean redundant(Stream st) { return scheduler.redundant(st); }
         @Override public void refusedForResources() { joins.refusedForResources(); }
-        @Override public void reinjectPipe(Pipe p) { retention.reinjectPipe(p); }
+        @Override public void reinjectPipe(Pipe p) {
+            retention.reinjectPipe(p);
+            holdSettle.check(p);
+        }
         @Override public boolean reinjectRoom(Pipe p) { return resume.reinjectRoom(p); }
         @Override public long reinjectAllowance(Pipe p) { return resume.reinjectAllowance(p); }
         @Override public void prefixResent(Pipe p, long bytes) { resume.resent(p, bytes); }
         @Override public void resumed() {
             port.resumed();
             joins.epochResumed();
+            holdSettle.resumed();
         }
         @Override public void retire(Pipe p) { health.retire(p); }
         @Override public long sendBufferLimit() { return port.sendBufferLimit(); }

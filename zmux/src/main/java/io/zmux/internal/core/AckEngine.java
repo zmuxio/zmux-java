@@ -442,8 +442,9 @@ final class AckEngine {
         if (last != null) {
             long rtt = Time.sub(now, last.sent());
             long ad = Time.mul(delayMicros, Time.MICROSECOND);
-            boolean late = ad > peerDelay && ps.rttAt != 0 && Time.sub(now, ps.rttAt) < Time.SECOND;
             RttEstimator r = ps.rtt;
+            // Under multipath the attachment's estimator counts: pipe 0 starts it afresh.
+            boolean late = ad > peerDelay && r.sampledAt() != 0 && Time.sub(now, r.sampledAt()) < Time.SECOND;
             // Queue-proven: the range's adjusted RTT exceeded min_rtt by at least 4 x min_rtt, so the
             // path held it back and was busy throughout (a deep carrier or path buffer that never
             // refuses bytes). Its rate sample is a bottleneck sample, also for bytes sent before
@@ -468,7 +469,6 @@ final class AckEngine {
                     hasFwd = true;
                 }
                 if (first && r.has()) p.firstRtt.settle(null);
-                ps.rttAt = now;
                 ps.rttSampleEnd = last.end();
                 port.rttSampled(p, r.min());
             }
@@ -614,7 +614,6 @@ final class AckEngine {
         long ackedElicitEnd() { return ackedElicitEnd; }
         long rttSampleEnd() { return rttSampleEnd; }
 
-        private long rttAt;
         private long elicitEnd;
         /** The send time of the last batch an earlier advance acknowledged, and when that advance arrived (paced). */
         private long prevSent, prevAckAt;
@@ -698,10 +697,6 @@ final class AckEngine {
 
         RateEstimator re() {
             return re;
-        }
-
-        long rttAt() {
-            return rttAt;
         }
 
         long elicitEnd() {

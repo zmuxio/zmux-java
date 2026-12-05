@@ -120,7 +120,7 @@ class ControllerSettlementTest {
                 assertEquals(timeout, first.timeout());
                 long secondDue = origin + stagger.toNanos();
                 SessionTestSupport.observe(control, view -> Long.valueOf(secondDue).equals(view.nextRetry()));
-                get(clock.whenScheduled(secondDue));
+                get(clock.whenDueBy(secondDue));
                 clock.advance(stagger);
                 var second = get(b);
                 assertEquals(timeout.minus(stagger), second.timeout());
@@ -129,7 +129,7 @@ class ControllerSettlementTest {
                 long thirdDue = origin + 2 * stagger.toNanos();
                 SessionTestSupport.observe(control, view -> view.attempts().equals(List.of(first.attempt()))
                         && Long.valueOf(thirdDue).equals(view.nextRetry()));
-                get(clock.whenScheduled(thirdDue));
+                get(clock.whenDueBy(thirdDue));
                 assertFalse(c.isDone());
                 clock.advance(stagger);
                 var third = get(c);
@@ -384,8 +384,10 @@ class ControllerSettlementTest {
             assertEquals("", session.capacity().members().getFirst().candidate());
             var attributed = first.manage(session, target, duplex.id());
             var intermediate = unknown.takeOver(attributed, target);
-            assertThrows(IllegalArgumentException.class, () -> wrong.takeOver(intermediate, target));
-            assertEquals(duplex.id(), first.takeOver(intermediate, target).snapshot().capacity().members().getFirst().candidate());
+            // A different cache key is no conflict: the key is the registration's to change (rekeyCandidates).
+            var rekeyed = wrong.takeOver(intermediate, target);
+            assertEquals(duplex.id(), rekeyed.snapshot().capacity().members().getFirst().candidate());
+            assertEquals(duplex.id(), first.takeOver(rekeyed, target).snapshot().capacity().members().getFirst().candidate());
         }
     }
 

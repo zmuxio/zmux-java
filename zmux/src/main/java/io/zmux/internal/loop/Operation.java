@@ -124,12 +124,25 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
         // Attempted once before the deadline is judged: a zero timeout still sees what holds now.
         attempt();
         if (!timed || isDone()) return;
-        long left = deadline - System.nanoTime();
-        if (left <= 0) { if (settle(new SocketTimeoutException("timed out"))) withdrawNow(); return; }
+        long now = Clock.now();
+        long due = Time.add(now, deadline - System.nanoTime());
+        if (due <= now) { expire(now, due); return; }
         timer = new TimerHeap.Timer() {
-            @Override public void fire(long now) { timer = null; if (settle(new SocketTimeoutException("timed out"))) withdrawNow(); }
+            @Override public void fire(long at) { timer = null; expire(at, due); }
         };
-        driver.loop.schedule(timer, Time.add(Clock.now(), left));
+        driver.loop.schedule(timer, due);
+    }
+
+    /**
+     * Times the operation out at now for its deadline due. Judged late (the loop was held past the deadline), it first
+     * applies the input that already arrived, which may be what the operation waits for.
+     */
+    private void expire(long now, long due) {
+        if (driver.applyArrivedInput(now, due)) {
+            attempt();
+            if (isDone()) return;
+        }
+        if (settle(new SocketTimeoutException("timed out"))) withdrawNow();
     }
 
     /** The core woke the operation, at the end of a loop round. */
@@ -257,18 +270,22 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
         if (deadline == Long.MAX_VALUE) return;
         driver.post(() -> {
             if (isDone()) return;
-            if (deadline - System.nanoTime() <= 0) { expireLane(); return; }
+            long due = Clock.fromNanoTime(deadline);
+            long now = Clock.now();
+            if (due <= now) { expireLane(now, due); return; }
             TimerHeap.Timer t = new TimerHeap.Timer() {
-                @Override public void fire(long now) { expireLane(); }
+                @Override public void fire(long at) { expireLane(at, due); }
             };
-            driver.loop.schedule(t, Clock.fromNanoTime(deadline));
+            driver.loop.schedule(t, due);
             laneTimer = t;
             if (isDone()) disarm(); // Decided meanwhile: released() may have missed the timer.
         });
     }
 
-    private void expireLane() {
+    /** {@link #expire} for a lane operation, which its lane settles: the applied input may already have done so. */
+    private void expireLane(long now, long due) {
         laneTimer = null;
+        if (driver.applyArrivedInput(now, due) && isDone()) return;
         laneExpired = true;
         settle(new SocketTimeoutException("timed out"));
     }
@@ -402,10 +419,16 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
                 if (deadline == Long.MAX_VALUE) { LockSupport.park(this); continue; }
                 long left = deadline - System.nanoTime();
                 if (left > 0) { LockSupport.parkNanos(this, left); continue; }
-                // Expired before the loop attempted it. An operation that carries this deadline is
-                // judged by the loop after its first attempt (a mailbox operation) or by its armed
-                // lane timer, and settling it wakes this thread; one that does not is cancelled now.
-                if ((int) STATE.getVolatile(this) == QUEUED && this.deadline == deadline) { LockSupport.park(this); continue; }
+                // An operation that carries this deadline is judged by the loop: after its first attempt
+                // (a mailbox operation, queued or waiting) or by its armed lane timer, and settling it
+                // wakes this thread. The loop judges after applying the input that already arrived, which
+                // this thread cannot see; one that does not carry the deadline is cancelled now. A loop
+                // that lags past the bound the session allows a lagging loop (its close ceiling) no longer
+                // judges: this thread cancels then, as it does for a close.
+                if (this.deadline == deadline) {
+                    long backstop = deadline + io.zmux.internal.core.Session.closeCeiling() - System.nanoTime();
+                    if (backstop > 0) { LockSupport.parkNanos(this, backstop); continue; }
+                }
             }
             // Interrupted or expired: give up unless the outcome won the race.
             if (cancel()) {

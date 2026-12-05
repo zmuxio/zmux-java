@@ -100,9 +100,11 @@ class CloseHandOffTest {
             long start = clock.now();
             writers[0].pending.get(20, TimeUnit.SECONDS);
             var settled = client.closed();
-            // The loop converts the deadline to a delay and the clock back to a time: advanced in
-            // between, the wake would land later than the bound. Advance once it is armed.
-            clock.whenScheduled(start + bound).get(20, TimeUnit.SECONDS);
+            // The close ran at start; its round end arms the session's earliest deadline (the
+            // hand-off bound, or an earlier timer such as an ACK the stalled writer cannot carry,
+            // which re-arms the bound from the clock's reading when it fires). Advance only after
+            // that round, so no arming reads the clock mid-advance.
+            CloseLingerTest.afterRound(client);
             clock.advance(Duration.ofNanos(bound - 1));
             CloseLingerTest.afterRound(client);
             assertFalse(settled.isDone(), "the close writer is still within its hand-off bound");
