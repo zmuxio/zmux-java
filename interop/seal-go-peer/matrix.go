@@ -90,11 +90,11 @@ func failf(format string, a ...any) {
 // session's host value.
 type matrixGate struct{ handle, psk []byte }
 
-func (g *matrixGate) Resolve(_ context.Context, h []byte, _ netip.AddrPort) ([]byte, error) {
+func (g *matrixGate) Resolve(_ context.Context, h []byte, _ netip.AddrPort) (seal.Resolution, error) {
 	if !bytes.Equal(h, g.handle) {
-		return nil, errors.New("unknown handle")
+		return seal.Resolution{}, errors.New("unknown handle")
 	}
-	return g.psk, nil
+	return seal.Resolution{PSK: g.psk}, nil
 }
 func (g *matrixGate) Credential(context.Context, seal.CredentialRequest) (*proto.Credential, error) {
 	return nil, nil

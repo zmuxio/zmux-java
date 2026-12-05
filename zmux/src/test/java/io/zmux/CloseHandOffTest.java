@@ -97,10 +97,9 @@ class CloseHandOffTest {
             writers[0].held.set(true);
             long bound = io.zmux.internal.core.Session.closeLimit;
             CloseLingerTest.closeOnOwner(client, 0x2a, "stalled");
-            long start = clock.now();
             writers[0].pending.get(20, TimeUnit.SECONDS);
             var settled = client.closed();
-            // The close ran at start; its round end arms the session's earliest deadline (the
+            // The close ran; its round end arms the session's earliest deadline (the
             // hand-off bound, or an earlier timer such as an ACK the stalled writer cannot carry,
             // which re-arms the bound from the clock's reading when it fires). Advance only after
             // that round, so no arming reads the clock mid-advance.

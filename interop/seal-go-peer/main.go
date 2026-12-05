@@ -25,11 +25,11 @@ import (
 
 type gate struct{ handle, psk []byte }
 
-func (g *gate) Resolve(_ context.Context, h []byte, _ netip.AddrPort) ([]byte, error) {
+func (g *gate) Resolve(_ context.Context, h []byte, _ netip.AddrPort) (seal.Resolution, error) {
 	if !bytes.Equal(h, g.handle) {
-		return nil, errors.New("unknown handle")
+		return seal.Resolution{}, errors.New("unknown handle")
 	}
-	return g.psk, nil
+	return seal.Resolution{PSK: g.psk}, nil
 }
 func (g *gate) Credential(context.Context, seal.CredentialRequest) (*proto.Credential, error) {
 	return nil, nil
