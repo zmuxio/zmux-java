@@ -12,7 +12,7 @@ final class PathMetrics {
     private final AckEngine ack;
     private final Features feat;
     private Pipe openAs;
-    /** Scripted measurements may be supplied by the deterministic contract runner. */
+    /** Scripted measurements may be supplied by a deterministic test runner. */
     private java.util.function.LongFunction<Measurement> measured;
     record Measurement(long srtt, long variation, long eta, long deviation) {}
 

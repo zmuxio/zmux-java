@@ -733,8 +733,9 @@ final class RecordWriter {
         int available = Math.min(maxFrames(), bare + (int) Math.min(recMax, room));
         if (ps.owner().noPadding() || !FrameClass.maySend(pipe, FrameKind.PADDING, -1)) available = bare;
         // Keep the existing record intact if the remaining budget has shrunk below its size.
-        //noinspection MathClampMigration
-        int padded = Math.max(bare, Math.min(target, available));
+        // Not Math.clamp: available may fall below bare, and then bare stands.
+        int capped = Math.min(target, available);
+        int padded = Math.max(capped, bare);
         while (padded > bare && cost(bare, padded) > room) padded--;
         if (padded < target) {
             var reason = ps.owner().noPadding() ? RuntimeReason.DISABLED

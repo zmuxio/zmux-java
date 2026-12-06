@@ -34,7 +34,7 @@ public final class Attempt {
 
     }
 
-    private record Terminal(Result result, long at) {}
+    record Terminal(Result result, long at) {}
 
     private volatile long id;
     private final String candidate;
@@ -46,6 +46,7 @@ public final class Attempt {
     private final long generation, batch;
     private final java.util.concurrent.Executor completionExecutor;
     private final Runnable cancel;
+    private final java.util.function.Consumer<Runnable> notifier;
     private volatile Long openerStartedAt;
     private final Cancellation setup = new Cancellation();
     private final CompletableFuture<Void> opening = new CompletableFuture<>();
@@ -56,10 +57,16 @@ public final class Attempt {
     private volatile int expectedReplies;
     private final java.util.concurrent.atomic.AtomicInteger verifiedReplies = new java.util.concurrent.atomic.AtomicInteger();
     private volatile Terminal terminal;
+    /**
+     * The ending the opener's return classified (a refusal), recorded by the worker before it hands the result to the
+     * owner; null until then. Whichever path settles the attempt later keeps it: a deadline verdict that runs between
+     * the return and its report does not replace it. Guarded by this.
+     */
+    private Terminal returned;
     private volatile List<SessionRuntime.JoinAttempt> attachments = List.of();
 
     Attempt(String candidate, Directions need, Cause cause, MemberId member, ClockDomain clock, long generation, long batch,
-            java.util.concurrent.Executor completionExecutor, Runnable cancel) {
+            java.util.concurrent.Executor completionExecutor, Runnable cancel, java.util.function.Consumer<Runnable> notifier) {
         this.candidate = candidate;
         this.need = need;
         this.cause = java.util.Objects.requireNonNull(cause);
@@ -70,6 +77,7 @@ public final class Attempt {
         this.batch = batch;
         this.completionExecutor = completionExecutor;
         this.cancel = cancel;
+        this.notifier = notifier;
     }
 
     /** The attempt ID, or zero before the opener starts. */
@@ -161,13 +169,26 @@ public final class Attempt {
 
     boolean hasVerifiedReplies() { return verifiedReplies.get() == expectedReplies; }
 
-    boolean finish(Disposition disposition, Throwable error, long at) {
-        if (terminal != null) return false;
+    /** Records the opener's classified ending at its return, before the owner applies it; ignored once settled. */
+    synchronized void openerReturned(Disposition disposition, Throwable error, long at) {
+        if (terminal == null && returned == null) returned = new Terminal(new Result(id, generation, batch, disposition, null, List.of(), error), at);
+    }
+
+    /** Settles the attempt; its ending, or null when it had settled already. */
+    synchronized Terminal finish(Disposition disposition, Throwable error, long at) {
+        if (terminal != null) return null;
+        if (returned != null) {
+            // The opener's ending came first: a later settle (the deadline verdict, a close) keeps it.
+            disposition = returned.result().disposition();
+            error = returned.result().error();
+            at = returned.at();
+        }
         var pipes = attachments.stream().map(SessionRuntime.JoinAttempt::assignedPipe)
                 .filter(pipe -> !pipe.equals(PipeId.UNASSIGNED)).toList();
         var result = new Result(id, generation, batch, disposition, pipes.isEmpty() ? null : member, pipes, error);
-        terminal = new Terminal(result, at);
-        return true;
+        var end = new Terminal(result, at);
+        terminal = end;
+        return end;
     }
 
     void publishResult() {
@@ -175,7 +196,8 @@ public final class Attempt {
         var disposition = result.disposition();
         var error = result.error();
         if (disposition != Disposition.CONFIRMED) {
-            Thread.ofVirtual().name("zmux-attempt-cancellation").start(setup::cancel);
+            // Cancelled here, so the opener sees it at once; its callbacks run off the owner.
+            notifier.accept(setup.cancelNow());
         }
         decided.complete(null);
         completionExecutor.execute(() -> {

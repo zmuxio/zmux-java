@@ -32,8 +32,8 @@ public final class ReadBuf {
 
     private final ByteBuffer data;
     private final int capacity;
-    // REFS updates the count atomically without allocating a separate counter.
-    @SuppressWarnings({"unused", "FieldMayBeFinal"}) // accessed through REFS
+    // REFS updates the count atomically without allocating a separate counter. Final would make REFS read-only.
+    @SuppressWarnings("FieldMayBeFinal")
     private volatile int refs = 1;
     private final Consumer<ReadBuf> free;
     private final ReadBuf origin;

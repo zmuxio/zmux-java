@@ -30,6 +30,11 @@ public interface Gate {
      * ({@link Peer#value()}); an exception refuses the carrier.
      * If message 2 carried the session parameters, the peer receives CONNECTION_REFUSED, or an
      * application close carrying the code and reason of a {@link RefusalException}.
+     *
+     * <p>The handshake deadline is checked before the call and does not bound it: once it starts, the listener waits
+     * for its result however long it takes. Closing the listener or its event loop still ends the carrier at once, but
+     * does not interrupt this call; its result is then discarded. An implementation that may block (a database or a remote service) must bound its own time
+     * and throw when the bound passes.
      */
     Object commit(CommitRequest request, SocketAddress src) throws Exception;
 }

@@ -157,13 +157,31 @@ class SpliceHooksTest {
             try (var peer = relay.destination()) {
                 assertEquals(7, await(seen).capsuleType().orElseThrow());
                 assertArrayEquals(new byte[] {7, 0x40, 3, 1, 2, 3}, peer.inputStream().readNBytes(6));
+                // The invalid context ends the relay without a FIN: the splice stops the source with PACKET_ERROR,
+                // so a finish of the source afterwards meets that stop (it once raced the finish called here).
                 relay.endpoint.write(new byte[] {0, 1, 0x40});
-                relay.endpoint.finish();
                 var error = assertThrows(StreamResetException.class, () -> peer.inputStream().read());
                 assertEquals(io.zmux.internal.wire.TransportError.PACKET_ERROR, error.code());
                 peer.finish();
                 assertEquals(new SpliceEnd.PacketError(), await(splice).aToB().end());
+                var stopped = awaitStopped(relay.endpoint);
+                assertEquals(io.zmux.internal.wire.TransportError.PACKET_ERROR, stopped.code());
+                assertThrows(StreamStoppedException.class, relay.endpoint::finish);
             }
+        }
+    }
+
+    /** Writes one byte at a time until the peer's STOP_SENDING reaches the stream, bounded by the watchdog. */
+    private static StreamStoppedException awaitStopped(ZmuxStream stream) throws Exception {
+        long guard = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
+        while (true) {
+            try {
+                stream.write(new byte[1]);
+            } catch (StreamStoppedException stopped) {
+                return stopped;
+            }
+            assertTrue(System.nanoTime() < guard, "the stop never reached the source");
+            java.util.concurrent.locks.LockSupport.parkNanos(100_000);
         }
     }
 
@@ -377,6 +395,9 @@ class SpliceHooksTest {
                 if (next == target) return;
             }
         }
+
+        /** Moves the reading forward and leaves the wakes it passes pending: timers whose owner has not run them yet. */
+        synchronized void jump(Duration duration) { now += duration.toNanos(); }
 
         void advance(Duration duration) {
             List<Wake> ready;

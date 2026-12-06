@@ -174,6 +174,25 @@ public abstract class SessionHost implements Executor {
         runTimers(now);
     }
 
+    /**
+     * Whether owner work (a task or a timer) ran since the host last polled its carriers for input: input may then
+     * have arrived that no poll reported. A host without its own poll is always in that state.
+     */
+    private boolean workSinceInput = true;
+
+    /** The carriers were just polled for input (a select); what it reported is handled before the timers. */
+    protected final void inputPolled() { workSinceInput = false; }
+
+    /** Owner work ran after the last poll. */
+    protected final void workRan() { workSinceInput = true; }
+
+    /**
+     * Whether a timeout decision must read its carriers first: owner work ran after the last poll, so input that
+     * arrived meanwhile was never reported. Rust's rule, input readable in the round is applied before its timers,
+     * with the work that delayed the timers counted as part of the round.
+     */
+    public final boolean workSinceInput() { return workSinceInput; }
+
     /** Fires the due timers and publishes the new heap top once after the batch. */
     protected final void runTimers(long now) {
         runningTimers = true;
@@ -181,6 +200,7 @@ public abstract class SessionHost implements Executor {
             for (TimerHeap.Timer t; (t = timers.pollDue(now)) != null; ) {
                 TimerHeap.Timer ft = t;
                 safe(() -> ft.fire(now));
+                workSinceInput = true;
             }
         } finally {
             runningTimers = false;

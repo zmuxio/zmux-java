@@ -232,8 +232,12 @@ final class SessionTestSupport {
         long deadline = Watchdog.deadline();
         while (!condition.test(snapshot)) {
             var last = snapshot;
-            snapshot = control.awaitSnapshotChange(snapshot)
-                    .get(Watchdog.remaining(deadline, "the awaited control snapshot", () -> last), TimeUnit.NANOSECONDS);
+            try {
+                snapshot = control.awaitSnapshotChange(snapshot)
+                        .get(Watchdog.remaining(deadline, "the awaited control snapshot", () -> last), TimeUnit.NANOSECONDS);
+            } catch (java.util.concurrent.TimeoutException timeout) {
+                throw Watchdog.expired("the awaited control snapshot", () -> last);
+            }
         }
         return snapshot;
     }

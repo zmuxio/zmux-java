@@ -90,5 +90,26 @@ public interface InboundTransform {
          *     the session configuration sees it ({@link Admission.CarrierInfo#sealPskIdentity()})
          */
         Optional<byte[]> firstBytes(RecordMode mode, byte[] pskIdentity, int room);
+
+        /**
+         * The CONNECTION_CLOSE that ends the session whose first bytes {@link #firstBytes} gave, when the layer
+         * refuses the carrier after sending them: encoded by that session as the close of a session that never
+         * started, with its shaping plan, in the framing the first bytes had (a Sealed first pipe: the record's
+         * Frames field, for the layer to protect). Empty when no first bytes were given or nothing goes out.
+         * Called at most once, from the layer's own thread; the session is gone afterwards.
+         *
+         * @param application an application close (a refusal error's code and reason) rather than CONNECTION_REFUSED
+         * @param code the application error code, or the transport error code
+         * @param reason the reason phrase, truncated to the protocol's limit
+         */
+        default Optional<byte[]> refusal(boolean application, long code, String reason) { return Optional.empty(); }
+
+        /**
+         * The layer is about to run the last step of its handshake that can fail (secure-carrier {@code Gate.Commit}):
+         * from here the listener's handshake deadline no longer ends the carrier, so that a carrier whose host state
+         * was committed is never refused afterwards. False when the listener already ended the carrier; the layer
+         * then refuses it without committing. Called at most once, from the layer's own thread.
+         */
+        default boolean committing() { return true; }
     }
 }

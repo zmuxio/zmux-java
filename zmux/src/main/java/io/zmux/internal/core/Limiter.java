@@ -319,7 +319,6 @@ final class Limiter {
      * The sample as the pipe's own queue sees it: RTT_base plus the forward delay above its minimum; the sample
      * itself without a forward delay. The reverse excess, the rest, is kept for the cap.
      */
-    @SuppressWarnings("LongDoubleConversion") // the excess is a double by design; a nanosecond count is far below 2^53
     long forwardU(long now, Ack ev, long srtt) {
         if (!ev.hasFwd()) return ev.rtt();
         if (!fwdHas || ev.fwd() < fwdMin) {
@@ -329,7 +328,7 @@ final class Limiter {
         long base = baseOr(srtt);
         if (!baseHas || ev.rtt() < base) base = ev.rtt();
         long uq = Math.min(base + (ev.fwd() - fwdMin), ev.rtt());
-        rev.update(now, ev.rtt() - uq, Math.max(srtt, unit(srtt)));
+        rev.update(now, (double) (ev.rtt() - uq), Math.max(srtt, unit(srtt)));
         return uq;
     }
 
@@ -339,11 +338,10 @@ final class Limiter {
         return rev.has() ? (long) rev.get() : 0;
     }
 
-    @SuppressWarnings("LongDoubleConversion") // the sample is a double by design; a nanosecond count is far below 2^53
     void rttSample(long now, long u, long raw, long fwd, long sentAt, long srtt, Params p, long aTime) {
         long gap = hasLastSample ? Time.sub(now, lastSample) : 0;
-        recent.update(now, u, Math.max(srtt / 2, gap));
-        recentRaw.update(now, raw, Math.max(srtt / 2, gap));
+        recent.update(now, (double) u, Math.max(srtt / 2, gap));
+        recentRaw.update(now, (double) raw, Math.max(srtt / 2, gap));
         lastSample = now;
         hasLastSample = true;
         if (mode == PROBE && prDrained && sentAt >= prDrainedAt) {

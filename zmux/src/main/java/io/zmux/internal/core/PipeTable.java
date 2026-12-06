@@ -17,7 +17,7 @@ public final class PipeTable {
 
     /** Installs record shaping (the session, once). */
     void shaping(Shaping s) { shaping = s; }
-    private final LongMap<Pipe> byId = new LongMap<>(4);
+    private final LongMap<Pipe> byId = new LongMap<>(Pipe[]::new, 4);
     private final Outbox outbox;
 
     private final java.util.function.LongConsumer carrierReplaced;
@@ -211,11 +211,17 @@ public final class PipeTable {
      * Holds or releases a pipe before its first active record. A held pipe is not sendable for the scheduler or
      * reinjection; a release wakes its writers.
      */
-    public void holdActive(long pipeId, boolean held) {
+    public void holdActive(long pipeId, HoldState state) {
         Pipe p = get(pipeId);
         if (p == null) return;
-        p.activeHeld(held);
-        if (!held && p.out() != null) wake(p);
+        p.holdState(state);
+        if (state == HoldState.NONE && p.out() != null) wake(p);
+    }
+
+    /** The pipe's activation hold; NONE for an unknown pipe. */
+    public HoldState holdState(long pipeId) {
+        Pipe p = get(pipeId);
+        return p == null ? HoldState.NONE : p.holdState();
     }
 
     /** Whether the pipe's lane 0 encoded its local transport parameters. */
@@ -301,6 +307,9 @@ public final class PipeTable {
     private static boolean canCarryClose(Pipe p) {
         if (p.out() == null || p.out().failed()) return false;
         Pipe.OutLane l = p.out().lane(0);
+        // A held pipe that may not write it (hook running or failed) is not waited for; a bootstrap pipe whose hook
+        // runs still takes it once released, the session's only pipe being the one to carry it.
+        if (!p.holdState().mayWrite(HoldState.Kind.CLOSE) && (p.id != 0 || p.holdState() == HoldState.FAILED)) return false;
         return l != null && !l.st.shut() && (p.mp() == null || (p.mp().liveOut() && !p.mp().health.retired() && !p.mp().handshaking()));
     }
 

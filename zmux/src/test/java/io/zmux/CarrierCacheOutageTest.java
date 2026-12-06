@@ -233,4 +233,118 @@ class CarrierCacheOutageTest {
         outage.observe(true);
         assertEquals(1, score("a").cooldownLevel());
     }
+
+    /** A draw that waits for the test: the recovery fraction is drawn off the lock, before its commit. */
+    private static final class GatedDraw implements java.util.random.RandomGenerator {
+        final java.util.concurrent.Semaphore permits = new java.util.concurrent.Semaphore(0);
+        final java.util.concurrent.Semaphore entered = new java.util.concurrent.Semaphore(0);
+        @Override public long nextLong() { return 0; }
+        @Override public double nextDouble() {
+            entered.release();
+            permits.acquireUninterruptibly();
+            return 1;
+        }
+    }
+
+    private static CarrierCache.Attempt started(CarrierCache c, String name) {
+        var attempt = c.acquire(name, KIND, "", true, () -> Long.MIN_VALUE, Long.MAX_VALUE).attempt();
+        assertNotNull(attempt);
+        assertTrue(attempt.start());
+        return attempt;
+    }
+
+    /** While a fraction is drawn the key keeps its committed triple: recovery stays due and nothing is half-written. */
+    @Test void aDrawInProgressNeitherBlocksRecoveryNorShowsAHalfAdvance() throws Exception {
+        var draw = new GatedDraw();
+        var c = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain(), draw);
+        var key = new CarrierCache.Key("a", KIND, "");
+        c.recoveryDemand(key, this, true);
+        var attempt = started(c, "a");
+        var advanced = attempt.terminal(false, true, clock.now(), null);
+        assertTrue(draw.entered.tryAcquire(10, TimeUnit.SECONDS));
+        assertTrue(c.recoveryDue(key), "a draw in progress stopped recovery for every session of the key");
+        assertEquals(Duration.ZERO, c.retryMetrics("a", KIND, "").recoveryNominal(), "a nominal without its wait");
+        draw.permits.release();
+        advanced.get(10, TimeUnit.SECONDS);
+        var m = c.retryMetrics("a", KIND, "");
+        assertEquals(Duration.ofSeconds(1), m.recoveryNominal());
+        assertEquals(Duration.ofSeconds(1), m.recoverySampled());
+        assertEquals(clock.now() + Duration.ofSeconds(1).toNanos(), m.recoveryRetryAt());
+        attempt.close();
+    }
+
+    /** A retraction restores the whole triple held before the outage, even when its advance was still drawing. */
+    @Test void retractionRestoresTheWholePriorTriple() throws Exception {
+        var draw = new GatedDraw();
+        var c = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain(), draw);
+        var key = new CarrierCache.Key("a", KIND, "");
+        c.recoveryDemand(key, this, true);
+        // Before the outage: one committed advance, 1 s.
+        var first = started(c, "a");
+        var done = first.terminal(false, true, clock.now(), null);
+        draw.permits.release();
+        done.get(10, TimeUnit.SECONDS);
+        first.close();
+        var before = c.retryMetrics("a", KIND, "");
+        clock.advance(Duration.ofSeconds(2));
+        // In the outage: one advance committed, a second still drawing when the session reconnects.
+        var outage = new CarrierCache.Outage(c);
+        outage.observe(false);
+        var second = started(c, "a");
+        var committed = second.terminal(false, true, clock.now(), outage.forAttempt());
+        draw.permits.release();
+        committed.get(10, TimeUnit.SECONDS);
+        second.close();
+        assertEquals(Duration.ofSeconds(2), c.retryMetrics("a", KIND, "").recoveryNominal());
+        draw.entered.drainPermits();
+        clock.advance(Duration.ofSeconds(3)); // past the 2 s wait
+        var third = started(c, "a");
+        var drawing = third.terminal(false, true, clock.now(), outage.forAttempt());
+        assertTrue(draw.entered.tryAcquire(10, TimeUnit.SECONDS));
+        outage.connected();
+        draw.permits.release();
+        drawing.get(10, TimeUnit.SECONDS);
+        third.close();
+        var after = c.retryMetrics("a", KIND, "");
+        assertEquals(before.recoveryNominal(), after.recoveryNominal());
+        assertEquals(before.recoverySampled(), after.recoverySampled());
+        assertEquals(before.recoveryRetryAt(), after.recoveryRetryAt());
+    }
+
+    /** The peer's retry-after lives beside the cooling sequence: no replacement of the sequence drops it. */
+    @Test void peerRetryAfterSurvivesEveryCoolingReplacement() {
+        var outage = new CarrierCache.Outage(cache);
+        outage.observe(false);
+        fail("a", outage.forAttempt());
+        cache.retryAfter("a", KIND, "", Duration.ofMinutes(5));
+        cache.resetCooldowns();
+        assertEquals(CarrierCache.Suppression.PEER_RETRY, cache.admission("a", KIND, "", false));
+        outage.connected(); // a retraction replaces the sequence too
+        assertEquals(CarrierCache.Suppression.PEER_RETRY, cache.admission("a", KIND, "", false));
+        clock.advance(Duration.ofMinutes(5));
+        assertNotEquals(CarrierCache.Suppression.PEER_RETRY, cache.admission("a", KIND, "", false));
+    }
+
+    /** The retry gates keep their own reasons in the contract's order: cooling, peer retry, then refusal backoff. */
+    @Test void retryGatesReportCoolingPeerRetryAndRefusalBackoffInOrder() {
+        cache.report("a", KIND, "", CarrierCache.Outcome.REJECTED);
+        assertEquals(CarrierCache.Suppression.REFUSAL_BACKOFF, cache.admission("a", KIND, "", false));
+        cache.retryAfter("a", KIND, "", Duration.ofMinutes(5));
+        assertEquals(CarrierCache.Suppression.PEER_RETRY, cache.admission("a", KIND, "", false), "peer retry first");
+        cache.report("b", KIND, "", CarrierCache.Outcome.FAILED);
+        cache.retryAfter("b", KIND, "", Duration.ofMinutes(5));
+        assertEquals(CarrierCache.Suppression.COOLING, cache.admission("b", KIND, "", false), "cooling first");
+    }
+
+    /** At opener entry the gates are checked in the same order as at reservation: a peer retry before dial-after. */
+    @Test void openerEntryChecksTheGatesInTheReservationOrder() {
+        long[] dialAfter = {Long.MIN_VALUE};
+        var attempt = cache.acquire("a", KIND, "", false, () -> dialAfter[0], Long.MAX_VALUE).attempt();
+        assertNotNull(attempt);
+        cache.retryAfter("a", KIND, "", Duration.ofMinutes(5));
+        dialAfter[0] = clock.now() + Duration.ofMinutes(10).toNanos();
+        assertEquals(CarrierCache.Suppression.PEER_RETRY, attempt.startReason());
+        assertEquals(0, attempt.blockedUntil(), "only a dial-after refusal carries its time");
+        attempt.close();
+    }
 }

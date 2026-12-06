@@ -41,7 +41,6 @@ import javax.net.ssl.SSLEngine;
  */
 public final class ZmuxListener implements AutoCloseable {
     private static final long LISTENER_CLOSED_CODE = 0;
-    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
     private final ServerSocketChannel server;
     private final ZmuxConfig cfg;
     private final Supplier<SSLEngine> tls;
@@ -129,29 +128,27 @@ public final class ZmuxListener implements AutoCloseable {
             public void started(SessionRuntime d, String alpn, CarrierCredential credential, io.zmux.internal.loop.CarrierSetup setup) {
                 offerWhenEstablished(d, new ZmuxSession(d, d.core(), alpn, credential), setup);
             }
-        }, budget, o.instanceId(), o.limits(), o.sourcePrefixV4(), o.sourcePrefixV6());
+        }, budget, o.instanceId(), o.limits());
         Admission adm = o.admission();
         admission = adm;
         // A refused Establish stalls at most this long, with or without an admission.
-        long stallMax = adm == null ? 0 : ZmuxConfig.nanos(adm.stallMax()), stallMin = adm == null ? 0 : ZmuxConfig.nanos(adm.stallMin());
-        if (stallMax == 0) {
-            stallMax = draw(30_000_000_000L, 120_000_000_000L);
-            stallMin = draw(stallMax / 4, stallMax * 3 / 4);
+        long stallMax, stallMin;
+        if (adm != null) {
+            stallMax = ZmuxConfig.nanos(adm.stallMax());
+            stallMin = ZmuxConfig.nanos(adm.stallMin());
+        } else {
+            stallMax = Admission.draw(30_000_000_000L, 120_000_000_000L);
+            stallMin = Admission.draw(stallMax / 4, stallMax * 3 / 4);
         }
         hub.rejectStallMax(stallMax);
         if (adm != null) {
-            long peekTimeout = adm.peekTimeout().isZero() ? draw(5_000_000_000L, 30_000_000_000L) : ZmuxConfig.nanos(adm.peekTimeout());
+            long peekTimeout = adm.peekTimeout().map(ZmuxConfig::nanos).orElse(io.zmux.internal.core.Time.NEVER);
             hub.admission(adm.decider(), adm.peek(), adm.maxPeek(), adm.maxMessage(), peekTimeout, adm.isFallbackOnPeekTimeout(), adm.refusal(), stallMin, stallMax, o.fallback());
         }
         hub.inbound(o.inboundTransform());
         hub.rejection(o.rejection(), o.onReject());
-        limits = o.limits();
+        limits = o.limits().withDefaultPrefixes();
         this.acceptor = server == null ? null : Thread.ofVirtual().name("zmux-acceptor").start(this::acceptLoop);
-    }
-
-    /** Uniform in [lo, hi] from a secure random source. */
-    private static long draw(long lo, long hi) {
-        return lo + Long.remainderUnsigned(RANDOM.nextLong(), hi - lo + 1);
     }
 
     /** A listener without a socket ({@link Zmux#listener}). */
@@ -252,7 +249,10 @@ public final class ZmuxListener implements AutoCloseable {
     /** The configuration of this listener's sessions ({@link ListenerConfig#session()}), which its dialers also use. */
     public ZmuxConfig config() { return cfg; }
 
-    /** The limits in effect: {@link ListenerConfig#limits()} until {@link #setLimits} replaces them. */
+    /**
+     * The limits in effect: {@link ListenerConfig#limits()} until {@link #setLimits} replaces them,
+     * an unset source prefix read back as its default length.
+     */
     public ListenerLimits limits() { return limits; }
 
     /**
@@ -263,7 +263,8 @@ public final class ZmuxListener implements AutoCloseable {
      * longest-suspended sessions beyond it with ZMUX_RESUME_TIMEOUT: their close is queued on
      * each one's loop before this returns; a changed {@link ListenerLimits#firstRecordTimeout()} applies to carriers that
      * arrive after the call. A changed {@link ListenerLimits#memoryBudget()} updates memory
-     * pressure at once. Any thread.
+     * pressure at once. Changed source prefixes count new carriers at once; a carrier already
+     * held keeps the source it was counted under until it leaves. Any thread.
      *
      * @throws IllegalArgumentException if the new memory budget is below committed backing
      *         capacity. All limits stay in effect in that case.
@@ -272,7 +273,7 @@ public final class ZmuxListener implements AutoCloseable {
         java.util.Objects.requireNonNull(l, "limits");
         synchronized (limitsLock) {
             budget.limit(l.memoryBudget().orElse(io.zmux.internal.core.CoreConfig.UNLIMITED));
-            limits = l;
+            limits = l.withDefaultPrefixes();
             hub.limits(l);
         }
     }
@@ -607,6 +608,14 @@ public final class ZmuxListener implements AutoCloseable {
         }
     }
 
+    /** Aborts a session polled from the ready queue, which releases it; false when the queue was empty. */
+    private boolean abortQueued(ZmuxSession polled) {
+        if (polled == null) return false;
+        queued.decrementAndGet();
+        abortUnaccepted(polled);
+        return true;
+    }
+
     private static void abortUnaccepted(ZmuxSession session) {
         session.abort(LISTENER_CLOSED_CODE, "listener closed");
     }
@@ -617,8 +626,7 @@ public final class ZmuxListener implements AutoCloseable {
      */
     void closeAccept() {
         closed = true;
-        //noinspection resource: each polled session is aborted, which releases it
-        for (ZmuxSession s; (s = ready.poll()) != null; ) { queued.decrementAndGet(); abortUnaccepted(s); }
+        for (boolean more = true; more; ) more = abortQueued(ready.poll());
         available.release(); // Wakes one waiting acceptor; each passes the wake-up on.
     }
 

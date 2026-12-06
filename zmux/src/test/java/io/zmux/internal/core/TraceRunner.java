@@ -547,7 +547,7 @@ final class TraceRunner {
         }
         for (RCarrier c : carriers.values()) {
             if (c.source != null && !c.rejected && now >= c.deadline) {
-                admission.release(c.source);
+                admission.release(admission.sourceKey(c.source));
                 c.source = null;
                 c.rejected = true;
             }
@@ -558,7 +558,7 @@ final class TraceRunner {
 
     private static final io.zmux.ListenerLimits LISTENER_LIMITS = io.zmux.ListenerLimits.defaults();
     final CarrierAdmission admission = new CarrierAdmission(LISTENER_LIMITS.maxPendingPerSource(),
-            LISTENER_LIMITS.maxPending().orElseThrow(), CarrierAdmission.DEFAULT_PREFIX_V4, CarrierAdmission.DEFAULT_PREFIX_V6);
+            LISTENER_LIMITS.maxPending().orElseThrow(), io.zmux.ListenerLimits.DEFAULT_SOURCE_PREFIX_V4, io.zmux.ListenerLimits.DEFAULT_SOURCE_PREFIX_V6);
     final CarrierAdmission.SplitPairing<RCarrier> pairing = new CarrierAdmission.SplitPairing<>();
 
     void listenerUp(Map<String, Object> st) {
@@ -601,7 +601,7 @@ final class TraceRunner {
         carriers.put(c.name, c);
         if (st.get("source") instanceof String src) {
             java.net.InetSocketAddress a = io.zmux.TestAddr.literal(src);
-            if (admission.take(a) != CarrierAdmission.TAKEN) {
+            if (admission.take(admission.sourceKey(a)) != CarrierAdmission.TAKEN) {
                 c.rejected = true;
                 return;
             }
@@ -776,7 +776,7 @@ final class TraceRunner {
         c.pendingAuthorization = null;
         c.pj = null;
         if (c.source != null) {
-            admission.release(c.source);
+            admission.release(admission.sourceKey(c.source));
             c.source = null;
         }
     }
@@ -879,7 +879,7 @@ final class TraceRunner {
         c.attached = true;
         c.lane = 0;
         if (c.source != null) {
-            admission.release(c.source);
+            admission.release(admission.sourceKey(c.source));
             c.source = null;
         }
         JoinPipe j = pj.pipe();
@@ -1200,7 +1200,7 @@ final class TraceRunner {
         }
         if (cl.firstRecordLength() == 0) return;
         if (c.source != null) {
-            admission.release(c.source);
+            admission.release(admission.sourceKey(c.source));
             c.source = null;
         }
         c.via = "lane";

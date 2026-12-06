@@ -46,9 +46,13 @@ public final class StaticKey implements AutoCloseable {
         }
     }
 
-    /** The key of a 32-byte private scalar; another length is an {@link IllegalArgumentException}. */
+    /**
+     * The key of a 32-byte private scalar; another length, or an all-zero scalar (no private key at all), is an
+     * {@link IllegalArgumentException}.
+     */
     public static StaticKey fromScalar(byte[] scalar) throws SecureCarrierException {
         if (scalar == null || scalar.length != KEY_LEN) throw new IllegalArgumentException("static key scalar must be 32 bytes");
+        if (allZero(scalar)) throw new IllegalArgumentException("static key scalar is all zero");
         PrivateKey priv = X25519.privateKey(scalar);
         return new StaticKey(priv, scalar.clone(), X25519.publicKey(priv));
     }
@@ -90,6 +94,24 @@ public final class StaticKey implements AutoCloseable {
     @Override
     public String toString() {
         return "StaticKey[" + java.util.HexFormat.of().formatHex(pub) + "]";
+    }
+
+    /**
+     * Why the key cannot serve a handshake, or null when it can: an X25519 key (every StaticKey is one; the type
+     * admits no other curve) that is closed or whose scalar is all zero. The one check of a configured or resolved
+     * key; the reason tells the two apart. In Java the all-zero branch is not reached: {@link #fromScalar} refuses
+     * such a scalar and {@link #close} zeroes one only after marking the key closed. It stays as the shared rule's
+     * statement (the other bindings can hold such a key).
+     */
+    String unusable() {
+        if (closed) return "static key closed";
+        return allZero(scalar) ? "static key has an all-zero scalar" : null;
+    }
+
+    private static boolean allZero(byte[] b) {
+        int acc = 0;
+        for (byte x : b) acc |= x;
+        return acc == 0;
     }
 
     byte[] publicRaw() {

@@ -36,7 +36,7 @@ final class LeadingParameters {
     /** Whether the written bytes are the listener's parameters record, on either framing. */
     static boolean isParameters(java.nio.ByteBuffer all, io.zmux.carrier.Framing framing) {
         if (framing == io.zmux.carrier.Framing.MESSAGES) {
-            byte[] prefix = io.zmux.internal.wire.Records.TRANSPORT_PARAMETERS_PREFIX;
+            byte[] prefix = io.zmux.internal.wire.Records.transportParametersPrefix();
             if (all.remaining() < prefix.length) return false;
             for (int i = 0; i < prefix.length; i++) if (all.get(all.position() + i) != prefix[i]) return false;
             return true;

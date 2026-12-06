@@ -39,8 +39,8 @@ public final class ListenerAdapter {
     /**
      * The duration of a {@link AdmissionVerdict#STALL} for a carrier from source: within the
      * admission's bounds and the same for every carrier of one client (its source prefix,
-     * {@link ListenerConfig#sourcePrefixV4()} and {@link ListenerConfig#sourcePrefixV6()}, the port
-     * ignored) for the listener's lifetime; 0 without an admission.
+     * {@link io.zmux.ListenerLimits#sourcePrefixV4()} and {@link io.zmux.ListenerLimits#sourcePrefixV6()},
+     * the port ignored) while its prefix stays; 0 without an admission.
      */
     public Duration stallDuration(InetSocketAddress source) {
         return Duration.ofNanos(port.stallNanos(source));

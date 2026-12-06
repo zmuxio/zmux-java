@@ -25,6 +25,8 @@ final class Aead {
         this.suite = suite;
         try {
             // The transformation is one of the Suite constants (AES/GCM or ChaCha20-Poly1305), chosen by the suite.
+            // Error Prone wants a constant naming mode and padding; a constant ChaCha20-Poly1305 then trips SpotBugs
+            // CIPHER_INTEGRITY, which knows only block-cipher AEAD modes. Both are authenticated encryption.
             @SuppressWarnings("InsecureCryptoUsage") Cipher c = Cipher.getInstance(suite.transformation);
             this.cipher = c;
         } catch (GeneralSecurityException e) {

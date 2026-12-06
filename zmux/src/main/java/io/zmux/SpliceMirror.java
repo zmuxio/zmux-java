@@ -89,6 +89,18 @@ public final class SpliceMirror implements AutoCloseable {
 
     public long misses() { return misses.get(); }
 
+    /** Samples waiting for the consumer (test instrumentation). */
+    int queuedItems() {
+        lock.lock();
+        try { return queue.size(); } finally { lock.unlock(); }
+    }
+
+    /** Capacity of the distinct roots the queued samples hold (test instrumentation). */
+    long heldBytes() {
+        lock.lock();
+        try { return held.bytes(); } finally { lock.unlock(); }
+    }
+
     @Override public void close() {
         lock.lock();
         try {

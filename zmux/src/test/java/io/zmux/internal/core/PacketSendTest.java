@@ -3,6 +3,7 @@ package io.zmux.internal.core;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.DatagramSendOptions;
+import io.zmux.internal.buffer.CarrierCharge;
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.core.Session.DatagramMode;
 import io.zmux.internal.memory.MemoryBudget;
@@ -115,7 +116,7 @@ class PacketSendTest {
                 throws CoreException {
             a.setNow(now);
             var e = PacketSend.Entry.packet(seq, ByteBuffer.wrap(packet(seq, size)), evictable);
-            a.admitPacket(st, e, maxPacket, options(o), now, mode, false);
+            a.admitPacket(st, e, maxPacket, options(o), mode, false);
             return e;
         }
 
@@ -271,7 +272,7 @@ class PacketSendTest {
         assertEquals(List.of(0L, 1L, 3L), l.capsules());
         assertEquals(1, l.counters().droppedDeadline());
         assertEquals(1, l.a.statsSnapshot().capsulesDroppedDeadline());
-        assertEquals(0, l.a.statsSnapshot().datagramDeadlineDropped(), "a capsule drop is not a datagram drop");
+        assertEquals(0, l.a.statsSnapshot().datagramSendDrops(CoreException.DatagramDrop.DEADLINE), "a capsule drop is not a datagram drop");
     }
 
     /** Z3-T8: a reset or the session's end drops every queued try entry as flow_closed and releases its memory. */
@@ -350,6 +351,22 @@ class PacketSendTest {
         assertEquals(3, l.counters().sentDatagrams() - l.counters().droppedOverflow());
         l.drain();
         assertEquals(3, l.datagrams.size());
+    }
+
+    /** A relay group's datagrams share the stream's one send budget with its queued capsules. */
+    @Test void aDatagramGroupCountsTheStreamsCapsules() throws Exception {
+        var l = new Link(true, 6000, 1200, 0);
+        l.open();
+        l.pump();
+        for (int i = 0; i < 3; i++) l.send(i, 2000, DatagramMode.CAPSULE_ONLY, false, DatagramSendOptions.INHERIT);
+        long capsules = l.st.packet().charge();
+        assertTrue(capsules >= 2000, "capsules held: " + capsules);
+        var data = ByteBuffer.wrap(new byte[4000]);
+        var chunks = new StreamRecv.Chunk[4];
+        for (int i = 0; i < 4; i++) chunks[i] = new StreamRecv.Chunk(data.slice(i * 1000, 1000), null, false);
+        var thrown = assertThrows(CoreException.class, () -> l.a.admitDatagramGroup(l.st, 0, chunks, 1000, 4000,
+                l.options(DatagramSendOptions.INHERIT), DatagramMode.DATAGRAM_ONLY, false, new CarrierCharge[4]));
+        assertEquals(CoreException.DatagramDrop.QUEUE_OVERFLOW, thrown.datagramDrop());
     }
 
     /** Z3-T13 and lock 9: a preferred packet above only the record limit is too large, never a capsule. */

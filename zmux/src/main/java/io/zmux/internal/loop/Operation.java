@@ -51,8 +51,6 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
         }
         catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
     }
-    @SuppressWarnings("StaticAssignmentOfThrowable") // a shared outcome; the stack of its creation is not meaningful
-    private static final CancellationException CANCELLED_OUTCOME = new CancellationException("operation cancelled");
 
     private final SessionRuntime driver;
     private final Step step;
@@ -61,11 +59,13 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     private final long deadline;
     /** Run by the loop (commands) or by the holder of a stream direction's turn (lane I/O). */
     private final boolean onLoop;
-    @SuppressWarnings("unused") private volatile int state;
+    /** Read and written plainly where a volatile access suffices; {@link #STATE} for the atomic transitions. */
+    private volatile int state;
     /** Written before the state becomes DONE; read after observing DONE. */
     private Object outcome;
     private volatile Thread joiner;
-    @SuppressWarnings("unused") private volatile Object listener;
+    /** Set once by {@link #onDone} or {@link #onDoneIndependent}, then {@link #RELEASED}; changed only through {@link #LISTENER}. */
+    private volatile Object listener;
     private static final Object RELEASED = new Object();
     // Loop-only.
     private boolean registered;
@@ -120,25 +120,25 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     /** First attempt: the mailbox delivers it on the loop. */
     @Override
     public void run() {
-        boolean timed = deadline != Long.MAX_VALUE && (int) STATE.getVolatile(this) == QUEUED;
+        boolean timed = deadline != Long.MAX_VALUE && state == QUEUED;
         // Attempted once before the deadline is judged: a zero timeout still sees what holds now.
         attempt();
         if (!timed || isDone()) return;
         long now = Clock.now();
         long due = Time.add(now, deadline - System.nanoTime());
-        if (due <= now) { expire(now, due); return; }
+        if (due <= now) { expire(); return; }
         timer = new TimerHeap.Timer() {
-            @Override public void fire(long at) { timer = null; expire(at, due); }
+            @Override public void fire(long at) { timer = null; expire(); }
         };
         driver.loop.schedule(timer, due);
     }
 
     /**
-     * Times the operation out at now for its deadline due. Judged late (the loop was held past the deadline), it first
-     * applies the input that already arrived, which may be what the operation waits for.
+     * Times the operation out at its deadline. It first applies the input that already
+     * arrived, which may be what the operation waits for.
      */
-    private void expire(long now, long due) {
-        if (driver.applyArrivedInput(now, due)) {
+    private void expire() {
+        if (driver.applyArrivedInput()) {
             attempt();
             if (isDone()) return;
         }
@@ -158,10 +158,10 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     }
 
     private void attempt() {
-        int s = (int) STATE.getVolatile(this);
+        int s = state;
         if (s >= DONE) { withdrawNow(); return; }
         if (s == RUNNING || s == RUNNING_CANCEL || s == SETTLING || !STATE.compareAndSet(this, s, RUNNING)) {
-            if ((int) STATE.getVolatile(this) >= DONE) withdrawNow();
+            if (state >= DONE) withdrawNow();
             return;
         }
         if (registered) { registered = false; if (withdraw != null) withdraw.withdraw(this); }
@@ -196,8 +196,8 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     }
 
     private void finishCancelled() {
-        outcome = CANCELLED_OUTCOME;
-        STATE.setVolatile(this, CANCELLED);
+        outcome = null; // A cancelled operation's outcome is its state.
+        state = CANCELLED;
         released();
     }
 
@@ -219,12 +219,12 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
      */
     boolean settle(Object r) {
         while (true) {
-            int s = (int) STATE.getVolatile(this);
+            int s = state;
             if (s != QUEUED && s != WAITING) return false;
             deciding();
             if (STATE.compareAndSet(this, s, SETTLING)) {
                 outcome = r;
-                STATE.setVolatile(this, DONE);
+                state = DONE;
                 if (!onLoop) withdraw.withdraw(this);
                 else if (driver.loop.inLoop()) withdrawNow();
                 released();
@@ -238,7 +238,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     /** Starts an attempt by the turn holder: false when the operation was cancelled or decided. */
     boolean begin() {
         while (true) {
-            int s = (int) STATE.getVolatile(this);
+            int s = state;
             if (s == RUNNING || s == SETTLING) { Thread.onSpinWait(); continue; } // The previous attempt is about to pause, or a settle to finish.
             if (s != QUEUED && s != WAITING) return false;
             if (STATE.compareAndSet(this, s, RUNNING)) return true;
@@ -252,7 +252,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
 
     /** The attempt must wait; the operation becomes cancellable again. */
     void pause() {
-        STATE.setVolatile(this, WAITING);
+        state = WAITING;
         // A timer that fired in RUNNING could not settle the operation. The turn holder
         // has now published its waiter and can withdraw it with the accepted prefix intact.
         if (laneExpired) settle(new SocketTimeoutException("timed out"));
@@ -261,7 +261,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     /** Ends the attempt with r. */
     void finish(Object r) {
         outcome = r;
-        STATE.setVolatile(this, DONE);
+        state = DONE;
         released();
     }
 
@@ -272,9 +272,9 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
             if (isDone()) return;
             long due = Clock.fromNanoTime(deadline);
             long now = Clock.now();
-            if (due <= now) { expireLane(now, due); return; }
+            if (due <= now) { expireLane(); return; }
             TimerHeap.Timer t = new TimerHeap.Timer() {
-                @Override public void fire(long at) { expireLane(at, due); }
+                @Override public void fire(long at) { expireLane(); }
             };
             driver.loop.schedule(t, due);
             laneTimer = t;
@@ -283,9 +283,9 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     }
 
     /** {@link #expire} for a lane operation, which its lane settles: the applied input may already have done so. */
-    private void expireLane(long now, long due) {
+    private void expireLane() {
         laneTimer = null;
-        if (driver.applyArrivedInput(now, due) && isDone()) return;
+        if (driver.applyArrivedInput() && isDone()) return;
         laneExpired = true;
         settle(new SocketTimeoutException("timed out"));
     }
@@ -317,7 +317,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
      */
     public boolean cancel() {
         while (true) {
-            int s = (int) STATE.getVolatile(this);
+            int s = state;
             switch (s) {
                 case QUEUED, WAITING -> {
                     deciding();
@@ -341,16 +341,16 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     }
 
     public boolean isDone() {
-        return (int) STATE.getVolatile(this) >= DONE;
+        return state >= DONE;
     }
 
     public boolean isCancelled() {
-        return (int) STATE.getVolatile(this) == CANCELLED;
+        return state == CANCELLED;
     }
 
     /** The decided outcome (a value or a Throwable); only after {@link #isDone}. */
     public Object outcome() {
-        return (int) STATE.getVolatile(this) == CANCELLED ? CANCELLED_OUTCOME : outcome;
+        return state == CANCELLED ? new CancellationException("operation cancelled") : outcome;
     }
 
     /**
@@ -358,14 +358,14 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
      * the loop). False when the outcome was decided already: the caller publishes it itself.
      */
     public boolean onDone(Runnable listener) {
-        return LISTENER.compareAndSet(this, null, listener);
+        return this.listener == null && LISTENER.compareAndSet(this, null, listener);
     }
 
     private record Independent(Runnable action) {}
 
     /** Observes the same decision independently of the session's serial completion thread. */
     public boolean onDoneIndependent(Runnable action) {
-        return LISTENER.compareAndSet(this, null, new Independent(action));
+        return listener == null && LISTENER.compareAndSet(this, null, new Independent(action));
     }
 
     /** Between reading the state and claiming the decision; a test interleaves a competing decision here. */

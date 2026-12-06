@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.internal.core.CoreException.DatagramDrop;
+
 import java.time.Duration;
 import java.util.List;
 
@@ -32,7 +34,7 @@ import java.util.List;
  * @param datagramsDroppedLimit datagrams dropped by a datagram limiter, sent or received
  * @param datagramDuplicatesDropped received copies already occupying a sequence position
  * @param datagramStaleDropped received copies outside the sequence window
- * @param datagramDeadlineDropped datagrams discarded at the local send deadline
+ * @param datagramSendDrops of datagramsDroppedSend, the count under each reason
  * @param datagramCopiesSent extra datagram copies dispatched
  * @param datagramCopyBytes payload bytes of extra datagram copies dispatched
  * @param noEffectBudget gauge: the current tokens of the no-effect budget
@@ -76,7 +78,7 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                            long bytesWritten, long bytesRead, long datagramBytesSent, long datagramBytesReceived,
                            long streamsOpenedLocal, long streamsOpenedRemote, long streamsActive, long streamCreditWaits,
                            long datagramsSent, long datagramsReceived, long datagramsSentChannel, long datagramsReceivedChannel,
-                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, long datagramDeadlineDropped, long datagramCopiesSent, long datagramCopyBytes,
+                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, DatagramDrops datagramSendDrops, long datagramCopiesSent, long datagramCopyBytes,
                            long noEffectBudget, Duration smoothedRtt, Duration minRtt, Duration latestRtt,
                            Duration meanDeviation, long bytesReinjected, long bytesOpportunistic, long penalties,
                            long reinjections, long bytesRedundant, long bytesDuplicateReceived, long sendBuffered,
@@ -99,10 +101,43 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
         public long total() { return queueOverflow + deadline + flowClosed; }
     }
 
+    /**
+     * Original datagrams dropped on the send side, by reason; they sum to {@link #datagramsDroppedSend()}. A copy
+     * dropped for want of budget or path counts as a copy degradation instead.
+     *
+     * @param noNativePath the required native representation was unavailable
+     * @param queueOverflow a packet or byte budget refused or evicted it
+     * @param limiter the datagram limiter refused it
+     * @param codel CoDel dropped it after its queue delay stayed above the target
+     * @param deadline its deadline elapsed, before or after it was queued
+     * @param sequenceExhausted the send sequence space ran out
+     * @param flowClosed its stream or session ended before it was sent
+     * @param size no representation fits the negotiated bounds any more
+     * @param carrierRejected the carrier rejected, expired or cancelled the native handoff
+     */
+    public record DatagramDrops(long noNativePath, long queueOverflow, long limiter, long codel, long deadline,
+                                long sequenceExhausted, long flowClosed, long size, long carrierRejected) {
+        public static final DatagramDrops NONE = new DatagramDrops(0, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        static DatagramDrops of(io.zmux.internal.core.SessionStats.Snapshot s) {
+            return new DatagramDrops(s.datagramSendDrops(DatagramDrop.NO_NATIVE_PATH), s.datagramSendDrops(DatagramDrop.QUEUE_OVERFLOW),
+                    s.datagramSendDrops(DatagramDrop.LIMITER), s.datagramSendDrops(DatagramDrop.CODEL), s.datagramSendDrops(DatagramDrop.DEADLINE),
+                    s.datagramSendDrops(DatagramDrop.SEQUENCE_EXHAUSTED), s.datagramSendDrops(DatagramDrop.FLOW_CLOSED),
+                    s.datagramSendDrops(DatagramDrop.SIZE), s.datagramSendDrops(DatagramDrop.CARRIER_REJECTED));
+        }
+
+        /** All reasons. */
+        public long total() {
+            return noNativePath + queueOverflow + limiter + codel + deadline + sequenceExhausted + flowClosed + size
+                    + carrierRejected;
+        }
+    }
+
     public SessionStats {
         carrierCandidates = List.copyOf(carrierCandidates);
         java.util.Objects.requireNonNull(suspendedTime);
         java.util.Objects.requireNonNull(capsulesDroppedSend);
+        java.util.Objects.requireNonNull(datagramSendDrops);
     }
 
     static SessionStats of(io.zmux.internal.core.SessionStats.Snapshot s, CarrierKind carrier, List<CandidateResult> tries,
@@ -113,7 +148,7 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                 s.appBytesWritten(), s.appBytesRead(), s.datagramBytesSent(), s.datagramBytesReceived(),
                 s.streamsOpenedLocal(), s.streamsOpenedRemote(), g.streamsActive(), s.streamCreditWaits(),
                 s.datagramsSent(), s.datagramsReceived(), s.datagramsSentChannel(), s.datagramsReceivedChannel(),
-                s.datagramsDroppedSend(), s.datagramsDroppedRecv(), s.datagramsDroppedLimit(), s.datagramDuplicatesDropped(), s.datagramStaleDropped(), s.datagramDeadlineDropped(), s.datagramCopiesSent(), s.datagramCopyBytes(), s.budgetTokens(),
+                s.datagramsDroppedSend(), s.datagramsDroppedRecv(), s.datagramsDroppedLimit(), s.datagramDuplicatesDropped(), s.datagramStaleDropped(), DatagramDrops.of(s), s.datagramCopiesSent(), s.datagramCopyBytes(), s.budgetTokens(),
                 rtt(g.smoothedRtt()), rtt(g.minRtt()), rtt(g.latestRtt()), rtt(g.meanDeviation()),
                 s.bytesReinjected(), s.bytesOpportunistic(), s.penalties(), s.reinjections(), s.bytesRedundant(),
                 s.bytesDuplicateReceived(), g.sendBuffered(), g.recvBuffered(), g.retained(), g.pipesActive(),

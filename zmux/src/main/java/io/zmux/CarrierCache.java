@@ -167,8 +167,11 @@ public final class CarrierCache {
                         Optional<Duration> cooling, Duration nominalBackoff, long cooldownLevel,
                         double handshake, double stability, Optional<Measurement> rttSeconds, Optional<Measurement> rateBytesPerSecond) {}
 
-    /** Reason a start opportunity did not invoke an opener. */
-    public enum Suppression { ALREADY_IN_FLIGHT, RECOVERY_WAIT, COOLING, RETRY_AFTER, DIAL_AFTER, COVERAGE, UNAUTHORIZED, CAPACITY, DEADLINE, STALE, CANDIDATE_AVOIDED }
+    /**
+     * Internal reason a start opportunity did not invoke an opener. Counters and reports use the spec's closed names,
+     * mapped by {@link SessionControl.Blocking#of}.
+     */
+    enum Suppression { ALREADY_IN_FLIGHT, RECOVERY_WAIT, COOLING, PEER_RETRY, REFUSAL_BACKOFF, DIAL_AFTER, COVERAGE, UNAUTHORIZED, DEADLINE, STALE, CANDIDATE_AVOIDED }
 
     /** Why a fault committed a local cooldown. */
     public enum CooldownReason { ATTEMPT, REJECTED, SHORT_DROP, LATE_DROP }
@@ -209,7 +212,7 @@ public final class CarrierCache {
 
     /** Process-local counters and current local cooldown, excluding hard restrictions. */
     public record RetryMetrics(long attemptedStarts, long faults, Duration recoveryNominal, Duration recoverySampled, Long recoveryRetryAt,
-                               Map<Suppression, Long> suppressions, Optional<Duration> elapsed, Duration remaining) {
+                               Map<SessionControl.Blocking, Long> suppressions, Optional<Duration> elapsed, Duration remaining) {
         public RetryMetrics { suppressions = Map.copyOf(suppressions); }
     }
 
@@ -272,7 +275,7 @@ public final class CarrierCache {
     private static final class Cooling {
         private Anchor anchor = Anchor.EMPTY;
         private long nominal, level, episode;
-        private long until, peerUntil;
+        private long until;
         // The start of the latest committed fault in this process (after a health reset, the later of it and the
         // retry it drew); NEVER without one.
         private long faultAt = Time.NEVER;
@@ -287,7 +290,6 @@ public final class CarrierCache {
             c.level = level;
             c.episode = episode;
             c.until = until;
-            c.peerUntil = peerUntil;
             c.faultAt = faultAt;
             c.refused = refused;
             c.shortDrops.addAll(shortDrops);
@@ -309,6 +311,9 @@ public final class CarrierCache {
         // Written under the cache monitor; a finished journal never becomes active again, so a failure
         // observed after the binding ended is committed as an ordinary fault.
         private volatile boolean active, finished;
+        // Set under the cache monitor when a success retracted the journal: an advance of a failure it covered that
+        // is still drawing is discarded at its commit.
+        private boolean retracted;
 
         Outage(CarrierCache cache) { this.cache = cache; }
 
@@ -350,7 +355,10 @@ public final class CarrierCache {
             synchronized (cache) {
                 retract = active;
                 active = false;
-                if (retract) cache.retract(this);
+                if (retract) {
+                    retracted = true;
+                    cache.retract(this);
+                }
                 keys.clear();
             }
             if (retract) cache.signalChange();
@@ -422,7 +430,7 @@ public final class CarrierCache {
             }
             if (u.cooling != null && u.episode != 0 && e.cooling.episode == u.episode) restore(key, e, u, nano);
             // Restore only while the key still holds exactly the sequence this journal produced.
-            if (u.recovered && e.recoveryDraw == null && e.recoveryNominal == u.lastNominal
+            if (u.recovered && e.recoveryNominal == u.lastNominal
                     && e.recoverySampled == u.lastSampled && e.recoveryAt == u.lastAt) {
                 e.recoveryNominal = u.recoveryNominal;
                 e.recoverySampled = u.recoverySampled;
@@ -433,7 +441,6 @@ public final class CarrierCache {
 
     private void restore(Key key, Entry e, Undo u, long nano) {
         var restored = u.cooling;
-        restored.peerUntil = e.cooling.peerUntil;
         e.cooling = restored;
         armHealth(key, e);
         publish(new CooldownRetracted(key, u.episode, restored.level, restored.until > nano ? restored.until : null, nano));
@@ -483,12 +490,14 @@ public final class CarrierCache {
         private Runnable cancelHealth;
         private History history = new History();
         private Cooling cooling = new Cooling();
+        // The peer's retry-after: process-local and kept beside, never inside, the cooling sequence, so that no
+        // replacement of the sequence (reset, retraction, import) can drop it.
+        private long peerUntil;
         private Performance rtt = Performance.EMPTY, rate = Performance.EMPTY;
         private String url = "";
         private long attemptedStarts, faults;
         private final java.util.Set<Object> recoveryOwners = new java.util.HashSet<>();
         private long recoveryNominal, recoverySampled, recoveryAt;
-        private Object recoveryDraw;
 
         /**
          * The recovery gate for a session whose latest useful start is {@code cutoff}. The cap applies only to a
@@ -502,11 +511,20 @@ public final class CarrierCache {
 
         private void resetRecovery() {
             recoveryNominal = recoverySampled = recoveryAt = 0;
-            recoveryDraw = null;
         }
-        private final EnumMap<Suppression, Long> suppressions = new EnumMap<>(Suppression.class);
+        private final EnumMap<SessionControl.Blocking, Long> suppressions = new EnumMap<>(SessionControl.Blocking.class);
+        // The start opportunity last counted per demand owner and slot, counted once per opportunity. Owners are
+        // weakly held: an ended demand owner's records go with it.
+        private final java.util.WeakHashMap<Object, java.util.Map<Long, Counted>> counted = new java.util.WeakHashMap<>();
 
-        private void suppress(Suppression reason) { suppressions.compute(reason, (key, count) -> count == null ? 1 : increment(count)); }
+        /** Records the opportunity as counted; false when it was already. */
+        private boolean firstCount(StartOpportunity opportunity) {
+            var mark = new Counted(opportunity.epoch(), opportunity.started());
+            var slots = counted.computeIfAbsent(opportunity.owner(), owner -> new java.util.HashMap<>());
+            return !mark.equals(slots.put(opportunity.slot(), mark));
+        }
+
+        private void suppress(SessionControl.Blocking reason) { suppressions.compute(reason, (key, count) -> count == null ? 1 : increment(count)); }
     }
 
     private final Config config;
@@ -515,6 +533,8 @@ public final class CarrierCache {
     private final LongSupplier clock;
     private final java.util.random.RandomGenerator random;
     private final io.zmux.internal.loop.SerialCallbacks sampler = new io.zmux.internal.loop.SerialCallbacks();
+    /** The recovery cadence's nominal sequence: 1, 2, 4 ... 60 s. */
+    static final Backoff RECOVERY_BACKOFF = Backoff.defaults().withRange(Duration.ofSeconds(1), Duration.ofSeconds(60));
     private final HashMap<Key, Entry> entries = new HashMap<>();
     private final Map<io.zmux.carrier.CarrierFaultException.Episode, java.util.Set<Key>> physicalFaults = new java.util.WeakHashMap<>();
     // Pinning state: written only by the setters below, which relink the entry.
@@ -531,35 +551,35 @@ public final class CarrierCache {
     final class Attempt implements AutoCloseable {
         private final Key candidate;
         private final boolean recovery;
-        private final LongSupplier dialAfter;
+        private final HostGates host;
         private final long cutoff;
         private boolean started, closed;
         private long blockedUntil;
 
-        private Attempt(Key candidate, boolean recovery, LongSupplier dialAfter, long cutoff) {
+        private Attempt(Key candidate, boolean recovery, HostGates host, long cutoff) {
             this.candidate = candidate;
             this.recovery = recovery;
-            this.dialAfter = dialAfter;
+            this.host = host;
             this.cutoff = cutoff;
         }
 
         boolean start() { return startReason() == null; }
 
-        Suppression startReason() {
+        Suppression startReason() { return startReason(false, false); }
+
+        /** The session's Join refusal backoff and the attempt's deadline join the gates at opener entry. */
+        Suppression startReason(boolean refusal, boolean expired) {
             synchronized (CarrierCache.this) {
                 var entry = entries.get(candidate);
                 long now = clock.getAsLong();
                 if (closed || started) return Suppression.STALE;
                 use(candidate, entry);
-                var cooling = entry.cooling;
-                long after = dialAfter.getAsLong();
-                if (now < after) {
-                    blockedUntil = after;
-                    return Suppression.DIAL_AFTER;
-                }
-                if (now < cooling.peerUntil) return Suppression.RETRY_AFTER;
-                if (recovery && now < entry.recoveryGate(cutoff)) return Suppression.RECOVERY_WAIT;
-                if (!recovery && now < cooling.until) return Suppression.COOLING;
+                long after = host.dialAfter();
+                // The same fixed order as at reservation; the in-flight token is this attempt's own.
+                var reason = gate(candidate, entry, now, recovery, cutoff, after, host.degradedUntil(), refusal, false).reason();
+                if (reason == null && expired) reason = Suppression.DEADLINE;
+                if (reason == Suppression.DIAL_AFTER) blockedUntil = after;
+                if (reason != null) return reason;
                 entry.attemptedStarts = increment(entry.attemptedStarts);
                 started = true;
                 return null;
@@ -578,17 +598,21 @@ public final class CarrierCache {
 
         void report(Outcome outcome, long at, boolean cooldown) { report(outcome, at, cooldown, null); }
 
-        void report(Outcome outcome, long at, boolean cooldown, Outage outage) {
+        void report(Outcome outcome, long at, boolean cooldown, Outage outage) { report(outcome, at, cooldown, outage, null); }
+
+        /** {@code peerRetry}: the authenticated peer retry the same failure carried, committed with it; null for none. */
+        void report(Outcome outcome, long at, boolean cooldown, Outage outage, Duration peerRetry) {
             update(candidate, outcome, Observation.NOW.withAt(domain.wallTime(at)),
-                    null, cooldown && outcome == Outcome.FAILED, true, outage);
+                    null, cooldown && outcome == Outcome.FAILED, true, outage, peerRetry);
         }
 
-        void cooldownOnly(long at, Outage outage) {
+        void cooldownOnly(long at, Outage outage, Duration peerRetry) {
             synchronized (CarrierCache.this) {
                 var anchor = new Anchor(domain.wallTime(at), at, 0);
                 Entry entry = entry(candidate);
                 use(candidate, entry);
                 cool(candidate, entry, anchor, Outcome.FAILED, null, outage);
+                if (peerRetry != null) retryAfter(entry, peerRetry);
                 evict(candidate);
             }
             signalChange();
@@ -599,9 +623,7 @@ public final class CarrierCache {
         }
 
         CompletableFuture<Void> terminal(boolean confirmed, boolean candidateFailure, long at, Outage outage) {
-            Object draw = new Object();
-            long nominal;
-            Undo undo = null;
+            Entry drawnFor;
             synchronized (CarrierCache.this) {
                 if (!started || closed) return CompletableFuture.completedFuture(null);
                 Entry entry = entries.get(candidate);
@@ -609,41 +631,48 @@ public final class CarrierCache {
                 if (!recovery || !candidateFailure || confirmed || entry.recoveryOwners.isEmpty()) {
                     return CompletableFuture.completedFuture(null);
                 }
-                nominal = Math.clamp(entry.recoveryNominal * 2, Time.SECOND, 60 * Time.SECOND);
-                if (outage != null && outage.live() != null) {
-                    var u = outage.undo(candidate, entry);
-                    if (!u.recovered) {
-                        u.recovered = true;
-                        u.recoveryNominal = entry.recoveryNominal;
-                        u.recoverySampled = entry.recoverySampled;
-                        u.recoveryAt = entry.recoveryAt;
-                    }
-                    u.lastNominal = nominal;
-                    undo = u;
-                }
-                entry.recoveryNominal = nominal;
-                entry.recoveryDraw = draw;
+                drawnFor = entry;
             }
+            // RecoveryCadence, one commit: the fraction is drawn first, off the lock; the advance (nominal, sampled
+            // wait, retry time and the outage journal's undo record) is written in one critical section after the
+            // recheck, so no observer sees a nominal without its wait. A failed recheck discards the fraction.
             var settled = new CompletableFuture<Void>();
-            Undo journaled = undo;
             sampler.execute(() -> {
-                long sampled = sample(nominal, 1, 0);
+                double u = fraction();
+                boolean advanced = false;
                 synchronized (CarrierCache.this) {
                     Entry entry = entries.get(candidate);
-                    if (entry != null && entry.recoveryDraw == draw) {
-                        entry.recoverySampled = sampled;
-                        entry.recoveryAt = Time.add(at, sampled);
-                        entry.recoveryDraw = null;
-                        if (journaled != null) {
-                            journaled.lastSampled = sampled;
-                            journaled.lastAt = entry.recoveryAt;
-                        }
+                    // The recheck: the same key, demand remains, and the failure was not retracted meanwhile.
+                    if (entry == drawnFor && !entry.recoveryOwners.isEmpty() && (outage == null || !outage.retracted)) {
+                        advanceRecovery(entry, at, u, outage);
+                        advanced = true;
                     }
                 }
                 settled.complete(null);
-                signalChange();
+                if (advanced) signalChange();
             });
             return settled;
+        }
+
+        /** The one advance of a key's recovery cadence; callers hold the cache monitor. */
+        private void advanceRecovery(Entry entry, long at, double u, Outage outage) {
+            long nominal = RECOVERY_BACKOFF.nextNominal(entry.recoveryNominal);
+            long sampled = RECOVERY_BACKOFF.fullJitter(nominal, u);
+            if (outage != null && outage.live() != null) {
+                var undo = outage.undo(candidate, entry);
+                if (!undo.recovered) {
+                    undo.recovered = true;
+                    undo.recoveryNominal = entry.recoveryNominal;
+                    undo.recoverySampled = entry.recoverySampled;
+                    undo.recoveryAt = entry.recoveryAt;
+                }
+                undo.lastNominal = nominal;
+                undo.lastSampled = sampled;
+                undo.lastAt = Time.add(at, sampled);
+            }
+            entry.recoveryNominal = nominal;
+            entry.recoverySampled = sampled;
+            entry.recoveryAt = Time.add(at, sampled);
         }
 
         @Override public void close() {
@@ -720,7 +749,7 @@ public final class CarrierCache {
 
     /** Whether the optional {@code maxAge} and {@code minWeight} rules keep the entry. */
     private boolean keep(Key key, Entry e, long now) {
-        if (pinned(key, e) || e.cooling.until > now || e.cooling.peerUntil > now) return true;
+        if (pinned(key, e) || e.cooling.until > now || e.peerUntil > now) return true;
         long maxAge = config.maxAge().toNanos();
         if (maxAge > 0) {
             boolean young = false;
@@ -782,19 +811,31 @@ public final class CarrierCache {
 
     record Reservation(Attempt attempt, Suppression blocked) {}
 
+    /**
+     * A session's own timed gates for one candidate, in the cache's clock domain, 0 for none: the host's dial-after
+     * ({@code dial_after}) and, for an ordinary start, the end of a needed direction's degradation, checked with
+     * ordinary cooldown ({@code cooling}). Recovery ignores the degradation here; it only ranks.
+     */
+    @FunctionalInterface
+    interface HostGates {
+        long dialAfter();
+
+        default long degradedUntil() { return 0; }
+    }
+
     /** {@code cutoff} is the session's latest useful recovery start; it caps the shared cadence wait. */
-    synchronized Reservation acquire(String key, CarrierKind kind, String variant, boolean recovery, LongSupplier dialAfter,
+    synchronized Reservation acquire(String key, CarrierKind kind, String variant, boolean recovery, HostGates host,
                                      long cutoff) {
         Key candidate = key(key, kind, variant);
         var entry = entry(candidate);
         use(candidate, entry);
         long now = clock.getAsLong();
-        var blocked = now < dialAfter.getAsLong() ? Suppression.DIAL_AFTER : admission(candidate, entry, now, recovery, cutoff);
+        var blocked = gate(candidate, entry, now, recovery, cutoff, host.dialAfter(), host.degradedUntil(), false, true).reason();
         if (blocked != null) {
             evict(candidate);
             return new Reservation(null, blocked);
         }
-        var attempt = new Attempt(candidate, recovery, dialAfter, cutoff);
+        var attempt = new Attempt(candidate, recovery, host, cutoff);
         // The acquiring caller owns the attempt after the reservation is returned.
         try {
             inFlight.put(candidate, attempt);
@@ -807,23 +848,74 @@ public final class CarrierCache {
         }
     }
 
-    private Suppression admission(Key key, Entry entry, long now, boolean recovery, long cutoff) {
-        if (inFlight.containsKey(key)) return Suppression.ALREADY_IN_FLIGHT;
-        if (entry == null) return null;
-        if (now < entry.cooling.peerUntil) return Suppression.RETRY_AFTER;
-        if (recovery) return now < entry.recoveryGate(cutoff) ? Suppression.RECOVERY_WAIT : null;
-        return now < entry.cooling.until ? Suppression.COOLING : null;
+    /**
+     * The timed start gates of a key and its in-flight token, checked in their fixed order: the recovery
+     * time gate ({@code recovery_wait}) or ordinary cooldown and, for an ordinary start, the session's direction
+     * degradation ({@code cooling}), the latest peer retry
+     * ({@code peer_retry}), a protocol Join refusal backoff ({@code refusal_backoff}), the host's dial-after
+     * ({@code dial_after}), then the token ({@code in_flight}). The reason is the first that fails; the next possible
+     * start is the latest time over every timed gate that fails, null when none does.
+     */
+    record Gate(Suppression reason, Long next) {
+        static final Gate OPEN = new Gate(null, null);
     }
 
+    private Gate gate(Key key, Entry entry, long now, boolean recovery, long cutoff, long dialAfter, long degradedUntil,
+                      boolean refusal, boolean token) {
+        Suppression reason = null;
+        long next = Long.MIN_VALUE;
+        if (entry != null) {
+            var cooling = entry.cooling;
+            long wait = recovery ? entry.recoveryGate(cutoff) : cooling.refused ? 0 : cooling.until;
+            if (now < wait) {
+                reason = recovery ? Suppression.RECOVERY_WAIT : Suppression.COOLING;
+                next = wait;
+            }
+        }
+        if (!recovery && now < degradedUntil) {
+            if (reason == null) reason = Suppression.COOLING;
+            next = Math.max(next, degradedUntil);
+        }
+        if (entry != null) {
+            var cooling = entry.cooling;
+            if (now < entry.peerUntil) {
+                if (reason == null) reason = Suppression.PEER_RETRY;
+                next = Math.max(next, entry.peerUntil);
+            }
+            if (!recovery && cooling.refused && now < cooling.until) {
+                if (reason == null) reason = Suppression.REFUSAL_BACKOFF;
+                next = Math.max(next, cooling.until);
+            }
+        }
+        if (refusal && reason == null) reason = Suppression.REFUSAL_BACKOFF;
+        if (now < dialAfter) {
+            if (reason == null) reason = Suppression.DIAL_AFTER;
+            next = Math.max(next, dialAfter);
+        }
+        if (reason == null && token && inFlight.containsKey(key)) return new Gate(Suppression.ALREADY_IN_FLIGHT, null);
+        return reason == null ? Gate.OPEN
+                : new Gate(reason, next == Time.NEVER || next == Long.MIN_VALUE ? null : next);
+    }
+
+    /**
+     * The gates of a start not yet reserving: {@code dialAfter} is the host's time for the candidate (0: none);
+     * {@code token} includes the key's in-flight token.
+     */
+    synchronized Gate gate(String key, CarrierKind kind, String variant, boolean recovery, long cutoff, long dialAfter,
+                           long degradedUntil, boolean token) {
+        Key id = key(key, kind, variant);
+        var entry = entries.get(id);
+        if (entry != null) use(id, entry);
+        return gate(id, entry, clock.getAsLong(), recovery, cutoff, dialAfter, degradedUntil, false, token);
+    }
+
+    /** The first failing gate without a host dial-after, the in-flight token included; null when the key may start. */
     synchronized Suppression admission(String key, CarrierKind kind, String variant, boolean recovery) {
         return admission(key, kind, variant, recovery, Time.NEVER);
     }
 
     synchronized Suppression admission(String key, CarrierKind kind, String variant, boolean recovery, long cutoff) {
-        Key id = key(key, kind, variant);
-        var entry = entries.get(id);
-        if (entry != null) use(id, entry);
-        return admission(id, entry, clock.getAsLong(), recovery, cutoff);
+        return gate(key, kind, variant, recovery, cutoff, 0, 0, true).reason();
     }
 
     /** Whether the key holds the shared token, and whether its holder has not yet started its opener. */
@@ -836,15 +928,38 @@ public final class CarrierCache {
 
     synchronized boolean recoveryDue(Key key) {
         var entry = entries.get(key);
-        return entry == null || (entry.recoveryDraw == null && clock.getAsLong() >= entry.recoveryAt);
+        return entry == null || clock.getAsLong() >= entry.recoveryAt;
     }
 
-    synchronized void suppress(String key, CarrierKind kind, String variant, Suppression reason) {
-        Key id = key(key, kind, variant);
+    /**
+     * One start opportunity of a demand owner on a key: the owner's identity (a takeover keeps it), its plan epoch,
+     * how many starts of the key it made, and a slot telling apart the starts of one opportunity that wait at once
+     * (the further starts of an affinity quota behind its attempt); 0 otherwise.
+     */
+    record StartOpportunity(Object owner, long epoch, long started, long slot) {
+        StartOpportunity { Objects.requireNonNull(owner); }
+    }
+
+    private record Counted(long epoch, long started) {}
+
+    /**
+     * Counts a blocked start once per (key, demand owner, opportunity): the one place of the once-per-opportunity
+     * rule; callers report every blocked start and never deduplicate. A recovery start ({@code
+     * recovery} names its demand owner) counts only while that demand holds the key and its start is due: the later
+     * of the scheduled retry and {@code stagger}, the race stagger its transaction applies (0 for none). Waiting for
+     * either is a scheduled delay, no suppression.
+     */
+    synchronized void suppressStart(Key id, StartOpportunity opportunity, SessionControl.Blocking reason, Object recovery,
+                                    long stagger) {
         var entry = entry(id);
-        entry.suppress(reason);
-        use(id, entry);
-        evict(id);
+        try {
+            if (recovery != null && (!entry.recoveryOwners.contains(recovery)
+                    || clock.getAsLong() < Math.max(entry.recoveryAt, stagger))) return;
+            if (entry.firstCount(opportunity)) entry.suppress(reason);
+        } finally {
+            use(id, entry);
+            evict(id);
+        }
     }
 
     /** Observes future commits. Event delivery is asynchronous and can drop items for slow subscribers. */
@@ -877,7 +992,7 @@ public final class CarrierCache {
 
     synchronized long recoveryDelay(String key, CarrierKind kind, String variant, long cutoff) {
         Entry entry = entries.get(key(key, kind, variant));
-        return entry == null ? 0 : Math.max(0, Time.sub(Math.max(entry.recoveryGate(cutoff), entry.cooling.peerUntil),
+        return entry == null ? 0 : Math.max(0, Time.sub(Math.max(entry.recoveryGate(cutoff), entry.peerUntil),
                 clock.getAsLong()));
     }
 
@@ -1001,8 +1116,8 @@ public final class CarrierCache {
                 Duration.ofNanos(entry.cooling.nominal), entry.cooling.level, handshake, stability, measurement(entry.rtt, now), measurement(entry.rate, now));
     }
 
-    private static long remaining(Cooling cooling, long now) {
-        return Math.max(0, Time.sub(Math.max(cooling.until, cooling.peerUntil), now));
+    private static long remaining(Entry entry, long now) {
+        return Math.max(0, Time.sub(Math.max(entry.cooling.until, entry.peerUntil), now));
     }
 
     public boolean backingOff(String key, CarrierKind kind) { return backingOff(key, kind, ""); }
@@ -1015,7 +1130,7 @@ public final class CarrierCache {
 
     synchronized long retryDelay(String key, CarrierKind kind, String variant) {
         Entry entry = entries.get(key(key, kind, variant));
-        return entry == null ? 0 : remaining(entry.cooling, clock.getAsLong());
+        return entry == null ? 0 : remaining(entry, clock.getAsLong());
     }
 
     /**
@@ -1028,12 +1143,6 @@ public final class CarrierCache {
         if (entry.cooling.until == Time.NEVER) return Time.NEVER;
         long since = since(entry.cooling);
         return since == Long.MIN_VALUE ? null : since;
-    }
-
-    /** Whether the key's ordinary wait is a protocol refusal backoff. */
-    synchronized boolean refusalBackoff(Key key) {
-        Entry entry = entries.get(key);
-        return entry != null && entry.cooling.refused && clock.getAsLong() < entry.cooling.until;
     }
 
     private static long since(Cooling c) {
@@ -1082,19 +1191,23 @@ public final class CarrierCache {
             Key id = key(key, kind, variant);
             var entry = entry(id);
             use(id, entry);
-            var cooling = entry.cooling;
             evict(id);
-            cooling.peerUntil = Math.max(cooling.peerUntil, Time.add(clock.getAsLong(), Time.nanos(retry)));
+            retryAfter(entry, retry);
         }
         signalChange();
     }
 
-    private void update(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown) {
-        update(key, outcome, observation, redirect, startCooldown, false, null);
+    private void retryAfter(Entry entry, Duration retry) {
+        entry.peerUntil = Math.max(entry.peerUntil, Time.add(clock.getAsLong(), Time.nanos(retry)));
     }
 
+    private void update(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown) {
+        update(key, outcome, observation, redirect, startCooldown, false, null, null);
+    }
+
+    /** One commit: the outcome and, when it carried one, the peer's retry time; observers see both or neither. */
     private void update(Key key, Outcome outcome, Observation observation, String redirect, boolean startCooldown,
-                        boolean ownerCommit, Outage outage) {
+                        boolean ownerCommit, Outage outage, Duration peerRetry) {
         boolean needsDraw = startCooldown && switch (outcome) {
             case FAILED, REJECTED, SHORT_DROP, LATE_DROP -> true;
             default -> false;
@@ -1111,6 +1224,7 @@ public final class CarrierCache {
         }
         synchronized (this) {
             commit(key, outcome, observation, redirect, startCooldown, draw, outage);
+            if (peerRetry != null) retryAfter(entry(key), peerRetry);
             evict(key);
         }
         signalChange();
@@ -1251,7 +1365,7 @@ public final class CarrierCache {
             resetCooldown(key, entry, new Anchor(now(), clock.getAsLong(), 0));
             cleared = true;
         }
-        if (entry.recoveryNominal != 0 || entry.recoveryAt != 0 || entry.recoveryDraw != null) {
+        if (entry.recoveryNominal != 0 || entry.recoveryAt != 0) {
             entry.resetRecovery();
             cleared = true;
         }
@@ -1262,7 +1376,6 @@ public final class CarrierCache {
         var previous = entry.cooling;
         entry.cooling = new Cooling();
         entry.cooling.anchor = now;
-        entry.cooling.peerUntil = previous.peerUntil;
         long since = since(previous);
         entry.cooling.faultAt = since == Long.MIN_VALUE ? Time.NEVER : since;
         armHealth(key, entry);
@@ -1523,7 +1636,6 @@ public final class CarrierCache {
                 s.cooling.anchor = s.cooling.anchor.reanchor(nano, elapsed);
                 s.cooling.shortDrops.replaceAll(drop -> drop.reanchor(nano, elapsed));
                 s.cooling.until = Time.add(nano, Math.max(0, s.cooling.until - elapsed));
-                s.cooling.peerUntil = e.cooling.peerUntil;
                 e.cooling = s.cooling;
                 armHealth(item.getKey(), e);
             }
@@ -1573,9 +1685,10 @@ public final class CarrierCache {
     }
 
     private static long integer(SnapshotJson.Value v) {
-        //noinspection DeconstructionCanBeUsed record patterns compile to stores SpotBugs reports as dead
-        if (v instanceof SnapshotJson.Int integer) return integer.value();
-        throw invalid(SnapshotError.FORMAT, "expected integer");
+        return switch (v) {
+            case SnapshotJson.Int integer -> integer.value();
+            default -> throw invalid(SnapshotError.FORMAT, "expected integer");
+        };
     }
 
     private static String string(SnapshotJson.Value v) {

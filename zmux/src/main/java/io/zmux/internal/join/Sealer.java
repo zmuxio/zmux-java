@@ -16,6 +16,9 @@ public final class Sealer {
     public static final int MESSAGE_FLOOR = 8192;
 
     private final CipherState cs;
+
+    /** Overwrites the key bytes; the sealer is not used afterwards. */
+    public void destroy() { cs.destroy(); }
     private SecureCarrierException failed;
 
     private Sealer(CipherState cs) {

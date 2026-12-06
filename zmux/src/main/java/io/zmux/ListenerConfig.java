@@ -27,7 +27,6 @@ public final class ListenerConfig {
     private final TlsOptions tls;
     private final int backlog;
     private final ListenerLimits limits;
-    private final int sourcePrefixV4, sourcePrefixV6;
     private final byte[] instanceId;
     private final BiConsumer<Long, Long> memoryPressureListener;
     private final Admission admission;
@@ -42,7 +41,6 @@ public final class ListenerConfig {
     private ListenerConfig(Builder b) {
         session = b.session; tls = b.tls; backlog = b.backlog;
         limits = b.limits.build();
-        sourcePrefixV4 = b.sourcePrefixV4; sourcePrefixV6 = b.sourcePrefixV6;
         instanceId = b.instanceId.clone(); memoryPressureListener = b.memoryPressureListener;
         admission = b.admission; fallback = b.fallback;
         inboundTransform = b.inboundTransform; onReject = b.onReject; rejection = b.rejection;
@@ -61,7 +59,6 @@ public final class ListenerConfig {
         Builder b = new Builder();
         b.session = session; b.tls = tls; b.backlog = backlog;
         b.limits = limits.toBuilder();
-        b.sourcePrefixV4 = sourcePrefixV4; b.sourcePrefixV6 = sourcePrefixV6;
         b.instanceId = instanceId.clone(); b.memoryPressureListener = memoryPressureListener;
         b.admission = admission; b.fallback = fallback;
         b.inboundTransform = inboundTransform; b.onReject = onReject; b.rejection = rejection;
@@ -96,21 +93,10 @@ public final class ListenerConfig {
      */
     public OptionalInt maxPending() { return limits.maxPending(); }
     /**
-     * Carriers of one source (as {@link #sourcePrefixV4()} and {@link #sourcePrefixV6()} aggregate
-     * it) before a session, over the same stages as {@link #maxPending()}; default 8.
+     * Carriers of one source (as {@link ListenerLimits#sourcePrefixV4()} and {@link ListenerLimits#sourcePrefixV6()}
+     * aggregate it) before a session, over the same stages as {@link #maxPending()}; default 8.
      */
     public int maxPendingPerSource() { return limits.maxPendingPerSource(); }
-    /**
-     * The leading bits of an IPv4 source address that name its client, 1 to 32, default 32 (the
-     * address on its own). An IPv4-mapped IPv6 address counts as IPv4. The one aggregation of
-     * everything the listener keeps per source: {@link #maxPendingPerSource()}, the count of a
-     * source's stalled carriers and the stall duration. A shorter prefix groups more clients into
-     * one share, which tightens the bound against one network and also lets its clients crowd
-     * each other out; the defaults suit public listeners.
-     */
-    public int sourcePrefixV4() { return sourcePrefixV4; }
-    /** The leading bits of an IPv6 source address that name its client, 1 to 128, default 64; as {@link #sourcePrefixV4()}. */
-    public int sourcePrefixV6() { return sourcePrefixV6; }
     /** How long a new carrier may take to send its first record; default {@link #DEFAULT_FIRST_RECORD_TIMEOUT}. */
     public Duration firstRecordTimeout() { return limits.firstRecordTimeout(); }
     /** The leading bytes of every 16-byte session locator; random bytes fill the rest. */
@@ -186,8 +172,6 @@ public final class ListenerConfig {
             return this;
         }
         private ListenerLimits.Builder limits = ListenerLimits.builder();
-        private int sourcePrefixV4 = io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V4;
-        private int sourcePrefixV6 = io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V6;
         private byte[] instanceId = new byte[0];
         private BiConsumer<Long, Long> memoryPressureListener;
         private Admission admission;
@@ -262,19 +246,6 @@ public final class ListenerConfig {
 
         /** Carriers of one source before a session ({@link ListenerConfig#maxPendingPerSource()}), default 8; at least 2. */
         public Builder maxPendingPerSource(int n) { limits.maxPendingPerSource(n); return this; }
-
-        /** The IPv4 source prefix ({@link ListenerConfig#sourcePrefixV4()}), default 32; from 1 to 32. */
-        public Builder sourcePrefixV4(int bits) {
-            if (bits < 1 || bits > 32) throw new IllegalArgumentException("sourcePrefixV4 outside 1 to 32");
-            sourcePrefixV4 = bits; return this;
-        }
-
-        /** The IPv6 source prefix ({@link ListenerConfig#sourcePrefixV6()}), default 64; from 1 to 128. */
-        public Builder sourcePrefixV6(int bits) {
-            if (bits < 1 || bits > 128) throw new IllegalArgumentException("sourcePrefixV6 outside 1 to 128");
-            sourcePrefixV6 = bits; return this;
-        }
-
 
         /** How long a new carrier may take to send its first record, default {@link #DEFAULT_FIRST_RECORD_TIMEOUT}; positive. */
         public Builder firstRecordTimeout(Duration d) { limits.firstRecordTimeout(d); return this; }

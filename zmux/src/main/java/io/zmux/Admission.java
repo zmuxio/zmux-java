@@ -24,25 +24,40 @@ import java.util.concurrent.CompletionStage;
  * <p>Built with {@link #builder(int, Decider)}; every setting not called keeps its default.
  */
 public final class Admission {
-    /** The longest prefix: it is read into the carrier's read buffer, which holds a first record of at most this size. */
-    public static final int MAX_PEEK = 65535;
-
     /** The longest first message of a message-framed carrier: the largest record. */
     public static final int MAX_MESSAGE = 65535;
 
+    private static final java.security.SecureRandom RANDOM = new java.security.SecureRandom();
+
     private final int peek, maxPeek, maxMessage;
-    private final Duration peekTimeout, stallMin, stallMax;
+    private final Duration peekTimeout; // null: none
+    private final Duration stallMin, stallMax;
     private final boolean fallbackOnPeekTimeout;
     private final Decider decider;
     private final AdmissionVerdict refusal;
 
     private Admission(Builder b) {
-        peek = b.peek; maxPeek = b.maxPeek; maxMessage = b.maxMessage == 0 ? MAX_MESSAGE : b.maxMessage; peekTimeout = b.peekTimeout; fallbackOnPeekTimeout = b.fallbackOnPeekTimeout;
-        stallMin = b.stallMin; stallMax = b.stallMax; decider = b.decider; refusal = b.refusal;
+        peek = b.peek; maxPeek = b.maxPeek; maxMessage = b.maxMessage == 0 ? MAX_MESSAGE : b.maxMessage; fallbackOnPeekTimeout = b.fallbackOnPeekTimeout;
+        decider = b.decider; refusal = b.refusal;
+        // What is not configured is drawn once, here: every entry of every listener using this admission shares it.
+        peekTimeout = b.noPeekTimeout ? null : b.peekTimeout != null ? b.peekTimeout : Duration.ofNanos(draw(5_000_000_000L, 30_000_000_000L));
+        if (b.stallMax != null) {
+            stallMin = b.stallMin;
+            stallMax = b.stallMax;
+        } else {
+            long max = draw(30_000_000_000L, 120_000_000_000L);
+            stallMax = Duration.ofNanos(max);
+            stallMin = Duration.ofNanos(draw(max / 4, max * 3 / 4));
+        }
+    }
+
+    /** Uniform in [lo, hi] from a secure random source. */
+    static long draw(long lo, long hi) {
+        return lo + Long.remainderUnsigned(RANDOM.nextLong(), hi - lo + 1);
     }
 
     /**
-     * An admission that reads peek bytes (0: none), at most {@link #MAX_PEEK}, of a byte stream before it asks decider;
+     * An admission that reads peek bytes (0: none) of a byte stream before it asks decider;
      * fewer when the carrier ends first; a carrier without a receiving half, or one decided
      * on its HTTP request head, is decided at once. On a message-framed carrier any peek above 0, and every decision
      * deferred from an upgrade's head, reads the first message whole as the prefix, bounded by {@link #maxMessage()}
@@ -53,7 +68,7 @@ public final class Admission {
      */
     public static Builder builder(int peek, Decider decider) {
         Objects.requireNonNull(decider, "decider");
-        if (peek < 0 || peek > MAX_PEEK) throw new IllegalArgumentException("peek outside [0, " + MAX_PEEK + "]");
+        if (peek < 0) throw new IllegalArgumentException("peek negative");
         return new Builder(peek, decider);
     }
 
@@ -69,16 +84,19 @@ public final class Admission {
     /** The bound of the first message of a message-framed carrier, the prefix of its decision. */
     public int maxMessage() { return maxMessage; }
 
-    /** The peek timeout; zero: drawn once per admission between 5 s and 30 s. */
-    public Duration peekTimeout() { return peekTimeout; }
+    /**
+     * The peek timeout, configured or drawn when this admission was built; empty after {@link Builder#noPeekTimeout()}:
+     * the prefix read then waits for the carrier, bounded only by {@link ListenerConfig#maxPending()}.
+     */
+    public java.util.Optional<Duration> peekTimeout() { return java.util.Optional.ofNullable(peekTimeout); }
 
     /** See {@link Builder#fallbackOnPeekTimeout(boolean)}. */
     public boolean isFallbackOnPeekTimeout() { return fallbackOnPeekTimeout; }
 
-    /** The lower bound of a {@link AdmissionVerdict#STALL}'s duration; zero with {@link #stallMax()}: drawn. */
+    /** The lower bound of a {@link AdmissionVerdict#STALL}'s duration, configured or drawn when this admission was built. */
     public Duration stallMin() { return stallMin; }
 
-    /** The upper bound of a {@link AdmissionVerdict#STALL}'s duration; zero: drawn. */
+    /** The upper bound of a {@link AdmissionVerdict#STALL}'s duration, configured or drawn when this admission was built. */
     public Duration stallMax() { return stallMax; }
 
     /** The decision function. */
@@ -90,17 +108,17 @@ public final class Admission {
         private final Decider decider;
         private AdmissionVerdict refusal;
         private int maxPeek, maxMessage;
-        private Duration peekTimeout = Duration.ZERO, stallMin = Duration.ZERO, stallMax = Duration.ZERO;
-        private boolean fallbackOnPeekTimeout;
+        private Duration peekTimeout, stallMin, stallMax; // null: drawn at build
+        private boolean noPeekTimeout, fallbackOnPeekTimeout;
 
         private Builder(int peek, Decider decider) { this.peek = peek; this.decider = decider; }
 
         /**
-         * Bounds {@link Decision#need()} on a byte stream, at most {@link #MAX_PEEK}; not called: peek, so that MORE
+         * Bounds {@link Decision#need()} on a byte stream; not called: peek, so that MORE
          * is invalid. For a positive peek this also bounds the first message together with {@link #maxMessage(int)}.
          */
         public Builder maxPeek(int n) {
-            if (n != 0 && (n < peek || n > MAX_PEEK)) throw new IllegalArgumentException("maxPeek must be zero or between peek and " + MAX_PEEK);
+            if (n != 0 && n < peek) throw new IllegalArgumentException("maxPeek must be zero or at least peek");
             maxPeek = n;
             return this;
         }
@@ -118,11 +136,24 @@ public final class Admission {
 
         /**
          * A positive bound on the reading of the prefix and the decision together, from the end of the outer
-         * handshake; not called: drawn once per admission from a secure random source between 5 s and 30 s.
+         * handshake; not called: drawn once, when the admission is built, from a secure random source between 5 s and
+         * 30 s.
          */
         public Builder peekTimeout(Duration d) {
             if (Objects.requireNonNull(d, "d").isNegative() || d.isZero()) throw new IllegalArgumentException("peekTimeout not positive");
             peekTimeout = d;
+            noPeekTimeout = false;
+            return this;
+        }
+
+        /**
+         * No peek timeout: the prefix read and the decision wait for the carrier, bounded only by
+         * {@link ListenerConfig#maxPending()} and {@link ListenerConfig#maxPendingPerSource()}. A later
+         * {@link #peekTimeout(Duration)} sets one again.
+         */
+        public Builder noPeekTimeout() {
+            peekTimeout = null;
+            noPeekTimeout = true;
             return this;
         }
 
@@ -141,7 +172,8 @@ public final class Admission {
 
         /**
          * The bounds of a {@link AdmissionVerdict#STALL}'s duration, min at most max and max positive; not called:
-         * max is drawn once between 30 s and 120 s and min between a quarter and three quarters of it.
+         * max is drawn once, when the admission is built, between 30 s and 120 s and min between a quarter and three
+         * quarters of it.
          */
         public Builder stall(Duration min, Duration max) {
             Objects.requireNonNull(min, "min");

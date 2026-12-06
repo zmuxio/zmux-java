@@ -475,7 +475,7 @@ class SessionControllerTest {
             SessionTestSupport.leaveReceiveOnly(fixture);
             try (var control = controller.manage(fixture.client, SessionTestSupport.sendRecoveryTarget(key))) {
                 var blocked = SessionTestSupport.observe(control, view -> view.blocked() != SessionControl.Blocking.NONE);
-                assertEquals(SessionControl.Blocking.TOPOLOGY_EXCLUDED, blocked.blocked());
+                assertEquals(SessionControl.Blocking.UNAUTHORIZED, blocked.blocked());
                 assertEquals(0, blocked.capacity().reserved());
                 assertTrue(blocked.attempts().isEmpty());
                 assertFalse(entered.isDone());
@@ -504,6 +504,47 @@ class SessionControllerTest {
         return clock.domain(scheduled);
     }
 
+    /**
+     * One recovery opportunity counts only the blocked candidates ranked before the one it starts: x (tier 0, held by
+     * the host's dial-after) counts, z (tier 2, the same) ranked after the started y does not.
+     */
+    @Test void aRecoveryCountsOnlyTheBlockedCandidatesRankedBeforeItsStart() throws Exception {
+        var clock = new SpliceHooksTest.ManualClock();
+        var domain = domain(clock);
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
+        var started = new java.util.concurrent.CompletableFuture<Void>();
+        var release = new java.util.concurrent.CompletableFuture<Void>();
+        var layout = List.of(DUPLEX);
+        CarrierOpener blockedOpener = (setup, request) -> { throw new AssertionError("a blocked candidate opened"); };
+        var x = new SessionController.Candidate("x", "x", CarrierKind.STREAMING, "", 0, false, false, layout, blockedOpener);
+        var y = new SessionController.Candidate("y", "y", CarrierKind.STREAMING, "", 1, false, false, layout, (setup, request) -> {
+            started.complete(null);
+            release.join();
+            return new CarrierOpener.Opened(List.of());
+        });
+        var z = new SessionController.Candidate("z", "z", CarrierKind.STREAMING, "", 2, false, false, layout, blockedOpener);
+        var quota = SessionTarget.Quota.builder("both").count(1).directions(Directions.BOTH).candidates(List.of("x", "y", "z")).build();
+        var group = new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE);
+        long later = clock.now() + Duration.ofHours(1).toNanos();
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+                SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).resumeTimeout(Duration.ofMinutes(2)).build());
+             var controller = new SessionController(SessionController.Options.of("ranked-suppression", List.of(x, y, z))
+                     .withCache(cache).withClockDomain(domain).withDialAfter(Map.of("x", later, "z", later)))) {
+            fixture.client.pipes().getFirst().abort();
+            awaitCapacity(fixture.client, c -> c.covered() == Directions.NONE);
+            try (var control = controller.manage(fixture.client, new SessionTarget(1, List.of(group), List.of()))) {
+                started.get(10, TimeUnit.SECONDS);
+                assertEquals(1, control.snapshot().generation());
+                assertEquals(1, cache.retryMetrics("x", CarrierKind.STREAMING, "").suppressions()
+                        .getOrDefault(SessionControl.Blocking.DIAL_AFTER, 0L), "x ranked before the start");
+                assertEquals(0, cache.retryMetrics("z", CarrierKind.STREAMING, "").suppressions()
+                        .getOrDefault(SessionControl.Blocking.DIAL_AFTER, 0L), "z ranked after the start");
+            } finally {
+                release.complete(null);
+            }
+        }
+    }
+
     @Test void aRoundOfHookFailuresRetriesOnTheCadence() throws Exception {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = domain(clock);
@@ -525,7 +566,8 @@ class SessionControllerTest {
             try (var control = controller.manage(fixture.client, new SessionTarget(1, List.of(group), List.of()))) {
                 assertEquals("p", calls.poll(5, TimeUnit.SECONDS));
                 assertEquals("q", calls.poll(5, TimeUnit.SECONDS));
-                SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.NO_ELIGIBLE_CANDIDATE
+                // Both wait for their recovery retry: the reason is recovery_wait, not a missing candidate.
+                SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.RECOVERY_WAIT
                         && view.attempts().isEmpty());
                 assertTrue(calls.isEmpty());
                 // Host failures are not charged, but each drew a recovery retry; the round resumes at the earliest.
@@ -698,19 +740,19 @@ class SessionControllerTest {
             try (var control = controller.manage(fixture.client, SessionTestSupport.sendRecoveryTarget(id))) {
                 SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.DIAL_AFTER
                         && view.nextRetry() == initial);
-                assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
+                assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(SessionControl.Blocking.DIAL_AFTER));
                 control.setDialAfter(id, updated);
                 SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.DIAL_AFTER
                         && view.nextRetry() == updated);
                 // Publication of the blocked snapshot precedes registration of the retry timer.
                 retryArmed.get(5, TimeUnit.SECONDS);
-                assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
+                assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(SessionControl.Blocking.DIAL_AFTER));
                 clock.advance(Duration.ofSeconds(67));
 
                 var rescanned = control.awaitSnapshotChange(control.snapshot());
                 control.setDialAfter(id, updated);
                 rescanned.get(5, TimeUnit.SECONDS);
-                assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
+                assertEquals(1L, cache.retryMetrics(id, kind, "").suppressions().get(SessionControl.Blocking.DIAL_AFTER));
                 clock.advance(Duration.ofSeconds(3).minusNanos(1));
                 assertFalse(called.isDone());
                 // Establish the outage before the refusal, independently of receive-side probe callbacks.
@@ -729,7 +771,7 @@ class SessionControllerTest {
                 var unsubscribe = cache.observeChanges(observeRelease);
                 try {
                     observeRelease.run();
-                    assertEquals(CarrierCache.Suppression.RETRY_AFTER, afterRelease.get(5, TimeUnit.SECONDS));
+                    assertEquals(CarrierCache.Suppression.PEER_RETRY, afterRelease.get(5, TimeUnit.SECONDS));
                 } finally {
                     unsubscribe.run();
                 }
@@ -844,7 +886,7 @@ class SessionControllerTest {
                     control.setTarget(empty);
                     assertThrows(IllegalArgumentException.class, () -> control.setTarget(target(1, 0)));
                     current = control.snapshot();
-                    while (current.targetRevision() != 2 || current.blocked() != SessionControl.Blocking.CLEANUP) {
+                    while (current.targetRevision() != 2 || current.blocked() != SessionControl.Blocking.BLOCKED_CLEANUP) {
                         current = control.awaitSnapshotChange(current).get(30, TimeUnit.SECONDS);
                     }
                     assertTrue(current.capacity().members().stream().anyMatch(member -> member.candidate().equals("extra")

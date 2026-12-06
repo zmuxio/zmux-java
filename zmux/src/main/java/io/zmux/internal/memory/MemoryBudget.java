@@ -2,6 +2,7 @@ package io.zmux.internal.memory;
 
 import io.zmux.internal.buffer.ReceiveSizes;
 
+
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.ArrayList;
@@ -18,8 +19,18 @@ public final class MemoryBudget implements SharedMemory {
     private final Object lock = new Object();
     /** Changed by {@link #limit(long)}; every reader reads it here. */
     private volatile long limit;
-    // Writes hold the budget lock; pressure and room estimates can read without taking it.
-    private volatile long used;
+    /**
+     * The committed bytes. Every change goes through {@link #addUsed} with the budget lock held, so
+     * changes never race; pressure and room estimates read it without the lock.
+     */
+    private final AtomicLong used = new AtomicLong();
+
+    /** Changes {@link #used} by delta; the caller holds the budget lock. */
+    private void addUsed(long delta) {
+        assert Thread.holdsLock(lock);
+        used.addAndGet(delta);
+    }
+
     private volatile boolean over;
     private final Runnable onChange;
     private TreeMap<Long, LinkedHashSet<ReceiveAccount>> waiting;
@@ -45,7 +56,7 @@ public final class MemoryBudget implements SharedMemory {
                 }
                 held.refs++;
                 held.bytes += extra;
-                used += extra + privateBytes;
+                addUsed(extra + privateBytes);
             }
             changed = updatePressure();
         }
@@ -57,10 +68,10 @@ public final class MemoryBudget implements SharedMemory {
             boolean returned;
             synchronized (lock) {
                 var held = carriers.get(connection);
-                used -= privateBytes;
+                addUsed(-privateBytes);
                 if (--held.refs == 0) {
                     carriers.remove(connection);
-                    used -= held.bytes;
+                    addUsed(-held.bytes);
                 }
                 returned = updatePressure();
             }
@@ -84,8 +95,8 @@ public final class MemoryBudget implements SharedMemory {
         boolean changed;
         boolean refused;
         synchronized (lock) {
-            if (limit < used) reclaimViews();
-            refused = limit < used;
+            if (limit < used.get()) reclaimViews();
+            refused = limit < used.get();
             if (!refused) this.limit = limit;
             changed = updatePressure();
         }
@@ -93,7 +104,7 @@ public final class MemoryBudget implements SharedMemory {
         if (refused) throw new IllegalArgumentException("memory budget below committed backing capacity");
     }
 
-    @Override public long used() { synchronized (lock) { return used; } }
+    @Override public long used() { synchronized (lock) { return used.get(); } }
 
     @Override public boolean pressure() { return over; }
 
@@ -105,7 +116,7 @@ public final class MemoryBudget implements SharedMemory {
         if (bytes < 0) throw new IllegalArgumentException("negative release");
         boolean changed;
         synchronized (lock) {
-            used -= bytes;
+            addUsed(-bytes);
             changed = updatePressure();
         }
         signal(changed);
@@ -119,7 +130,7 @@ public final class MemoryBudget implements SharedMemory {
         synchronized (lock) {
             granted = Math.min(wanted, roomFor(unitBytes(wanted, cost)) / cost);
             if (granted < minimum) granted = -1;
-            else used += granted * cost;
+            else addUsed(granted * cost);
             changed = updatePressure();
         }
         signal(changed);
@@ -135,14 +146,14 @@ public final class MemoryBudget implements SharedMemory {
             long room = roomFor(fixed + unitBytes(wanted, cost, Long.MAX_VALUE - fixed));
             granted = fixed > room ? -1 : Math.min(wanted, (room - fixed) / cost);
             if (granted < minimum) granted = -1;
-            else used += fixed + granted * cost;
+            else addUsed(fixed + granted * cost);
             changed = updatePressure();
         }
         signal(changed);
         return granted < 0 ? null : new ReceiveAccount(granted, cost, working, loanFloor, receive, send);
     }
 
-    private long room() { long bound = limit; return bound - Math.min(bound, used); }
+    private long room() { long bound = limit; return bound - Math.min(bound, used.get()); }
 
     private static long unitBytes(long units, long unit) {
         return unitBytes(units, unit, Long.MAX_VALUE);
@@ -160,11 +171,10 @@ public final class MemoryBudget implements SharedMemory {
         return room();
     }
 
-    @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"}) // roomFor and limit changes hold the budget monitor
     private void reclaimViews() {
         for (var account : viewCaches) {
             long spare = account.spareViews.getAndSet(ReceiveAccount.RECLAIMING_VIEWS);
-            used -= spare;
+            addUsed(-spare);
             account.optionalPaid -= spare;
         }
         for (var account : viewCaches) account.spareViews.set(0);
@@ -358,7 +368,7 @@ public final class MemoryBudget implements SharedMemory {
                     long want = room >= 4 * VIEW_CACHE && firstWaiting == Long.MAX_VALUE ? Math.max(bytes, VIEW_CACHE) : bytes;
                     long grant = Math.min(want - spare, room);
                     viewCaches.add(this);
-                    used += grant;
+                    addUsed(grant);
                     optionalPaid += grant;
                     spareViews.addAndGet(grant);
                     granted = true;
@@ -391,7 +401,7 @@ public final class MemoryBudget implements SharedMemory {
             synchronized (lock) {
                 if (reclaim && !closed) bytes += spareViews.getAndSet(0);
                 optionalPaid -= bytes;
-                used -= bytes;
+                addUsed(-bytes);
                 changed = updatePressure();
             }
             signal(changed);
@@ -453,9 +463,8 @@ public final class MemoryBudget implements SharedMemory {
             synchronized (lock) { keep = bytes; }
         }
 
-        @SuppressWarnings({"NonAtomicVolatileUpdate", "NonAtomicOperationOnVolatileField"}) // callers hold the enclosing budget monitor
         private boolean book(long previous) {
-            used += charged() - previous;
+            addUsed(charged() - previous);
             return updatePressure();
         }
 
@@ -489,7 +498,7 @@ public final class MemoryBudget implements SharedMemory {
                 viewCaches.remove(this);
                 long spare = spareViews.getAndSet(CLOSED_VIEWS);
                 optionalPaid -= spare;
-                used -= spare;
+                addUsed(-spare);
                 credit = receiveStreams = sendPromised = working = loaned = 0;
                 changed = book(previous);
             }
@@ -500,7 +509,7 @@ public final class MemoryBudget implements SharedMemory {
     private boolean updatePressure() {
         boolean previous = over;
         boolean pressure = limit != SharedMemory.UNLIMITED
-                && (used >= limit || (previous && used >= limit - limit / 4));
+                && (used.get() >= limit || (previous && used.get() >= limit - limit / 4));
         over = pressure;
         return previous != pressure;
     }

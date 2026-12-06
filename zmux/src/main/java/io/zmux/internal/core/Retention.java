@@ -578,7 +578,7 @@ final class Retention {
         r.copyLane = null;
         for (int i = 1; i < p.out().lanes.size(); i++) {
             Pipe.OutLane x = p.out().lanes.get(i);
-            if (x.st.confirmed() && !x.st.refused() && !x.st.shut() && x.boundSt.isEmpty()) {
+            if (x.st.confirmed() && !x.st.refused() && !x.st.shut() && x.bound.isEmpty()) {
                 r.copyLane = x;
                 return x;
             }

@@ -49,8 +49,11 @@ public final class SessionController implements AutoCloseable {
                     found == null || found.receive() == null ? defaults : found.receive());
         }
 
-        MemberSpec member(SessionTarget.Quota quota) {
-            var prefs = preferences(quota);
+        MemberSpec member(SessionTarget.Quota quota) { return member(quota, false); }
+
+        /** The member a quota starts; {@code standby} marks every direction standby. */
+        MemberSpec member(SessionTarget.Quota quota, boolean standby) {
+            var prefs = standby ? preferences(quota).asStandby() : preferences(quota);
             return new MemberSpec(id, attachments.stream().map(spec -> {
                 var options = spec.options().toBuilder();
                 if (spec.directions().sends()) {
@@ -69,21 +72,31 @@ public final class SessionController implements AutoCloseable {
     /** The rank used within each tier and standby level. */
     public enum Choice { STATIC, D160 }
 
-    /** Bounds shared by the controller domain. A zero count selects the corresponding default. */
+    /**
+     * Bounds shared by the controller domain. A zero count or a zero attempt timeout selects the corresponding
+     * default; an attempt timeout above the maximum join deadline ({@link ZmuxConfig#MAX_JOIN_DEADLINE}) is a
+     * configuration error.
+     */
     public record Limits(int maximumPendingOwners, int maximumOpeners, int maximumCleanupAttachments,
                          Duration attemptTimeout) {
         /** The default domain and attempt limits. */
         private static final int DEFAULT_PENDING_OWNERS = 64;
         private static final int DEFAULT_OPENERS = 4;
         private static final int DEFAULT_CLEANUP_ATTACHMENTS = 8;
+        private static final Duration DEFAULT_ATTEMPT_TIMEOUT = Duration.ofSeconds(10);
         public static final Limits DEFAULT = new Limits(DEFAULT_PENDING_OWNERS, DEFAULT_OPENERS,
-                DEFAULT_CLEANUP_ATTACHMENTS, Duration.ofSeconds(10));
+                DEFAULT_CLEANUP_ATTACHMENTS, DEFAULT_ATTEMPT_TIMEOUT);
 
         public Limits {
             if (maximumPendingOwners < 0 || maximumOpeners < 0 || maximumCleanupAttachments < 0
-                    || Objects.requireNonNull(attemptTimeout).isNegative() || attemptTimeout.isZero()) {
+                    || Objects.requireNonNull(attemptTimeout).isNegative()) {
                 throw new IllegalArgumentException("invalid controller limits");
             }
+            if (attemptTimeout.compareTo(ZmuxConfig.MAX_JOIN_DEADLINE) > 0) {
+                throw new IllegalArgumentException("attemptTimeout " + attemptTimeout + " above the maximum join deadline "
+                        + ZmuxConfig.MAX_JOIN_DEADLINE);
+            }
+            if (attemptTimeout.isZero()) attemptTimeout = DEFAULT_ATTEMPT_TIMEOUT;
             if (maximumPendingOwners == 0) maximumPendingOwners = DEFAULT_PENDING_OWNERS;
             if (maximumOpeners == 0) maximumOpeners = DEFAULT_OPENERS;
             if (maximumCleanupAttachments == 0) maximumCleanupAttachments = DEFAULT_CLEANUP_ATTACHMENTS;
@@ -142,7 +155,10 @@ public final class SessionController implements AutoCloseable {
     }
 
     /** A started session and its control binding, when multipath was negotiated. */
-    public record Opened(ZmuxSession session, SessionControl control) {}
+    public record Opened(ZmuxSession session, SessionControl control) {
+        /** Whether the result carries a bound control to the caller. */
+        boolean controlled() { return control != null; }
+    }
 
 
     private static final Map<String, SessionController> DOMAINS = new ConcurrentHashMap<>();
@@ -164,8 +180,8 @@ public final class SessionController implements AutoCloseable {
     private final java.util.Set<BootstrapRace> bootstraps = ConcurrentHashMap.newKeySet();
     private final CompletableFuture<Void> done = new CompletableFuture<>();
     private final AtomicBoolean closing = new AtomicBoolean();
-    private final java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>> availability =
-            new java.util.concurrent.atomic.AtomicReference<>(new CompletableFuture<>());
+    /** The domain's change signal: permits, the queue, the cache and the schedule. */
+    private final ChangeSignal changes = new ChangeSignal();
 
     public SessionController(Options options) {
         this.options = Objects.requireNonNull(options);
@@ -183,7 +199,7 @@ public final class SessionController implements AutoCloseable {
         }
         candidates = java.util.Collections.unmodifiableMap(registered);
         if (!candidates.keySet().containsAll(options.dialAfter().keySet())) throw new IllegalArgumentException("unknown DialAfter candidate");
-        removeCacheListener = cache.observeChanges(this::signalAvailability);
+        removeCacheListener = cache.observeChanges(changes::signal);
         if (DOMAINS.putIfAbsent(options.domain(), this) != null) {
             removeCacheListener.run();
             throw new IllegalStateException("controller already exists for domain");
@@ -212,11 +228,8 @@ public final class SessionController implements AutoCloseable {
         try (race) {
             race.start();
             // The returned session is handed to the caller after bootstrap publishes it.
-            //noinspection resource
             var opened = bootstrap(config, target, race, role);
-            // The opened result carries the control to the caller.
-            //noinspection resource
-            transferred = opened.control() != null;
+            transferred = opened.controlled();
             return opened;
         } finally {
             if (!transferred) owner.withdraw();
@@ -240,7 +253,9 @@ public final class SessionController implements AutoCloseable {
             try {
                 var resources = prepared.resources();
                 if (resources.failure() != null) throw Errors.failure(resources.failure());
-                if (opening.expired()) throw new java.net.SocketTimeoutException("bootstrap attempt deadline expired");
+                // No clock reading here: the opener already returned, so its deadline was judged only by its timer,
+                // whose verdict would have been taken instead. Whether the session counts is decided by when it
+                // established (established_at before the deadline), on the session owner.
                 if (resources.carriers().size() != 1
                         || resources.carriers().getFirst().reader() == null || resources.carriers().getFirst().writer() == null) {
                     throw new IllegalArgumentException("bootstrap needs one duplex carrier");
@@ -259,20 +274,10 @@ public final class SessionController implements AutoCloseable {
                     afterEstablished.run();
                 }
                 session.bindBootstrapAttempt(opening.id);
-                // The session owns the bound control, which is also published in the opened result.
-                //noinspection resource
-                SessionControl control = bind(session, target, candidate.id(), candidate, true, race.owner, null);
-                race.close();
-                if (control != null) control.start();
-                if (closing.get()) throw new java.io.InterruptedIOException("controller closed during bootstrap");
-                session.closed().whenComplete((value, error) -> opening.lifetime.close());
-                report(candidate, CarrierCache.Outcome.USABLE);
-                opening.lease.terminal(true, false);
-                tries.add(new CandidateResult(candidate.kind(), CandidateOutcome.USABLE, false, null, candidate.variant()));
-                session.reportCarrier(tries, candidate.kind(), candidate.variant());
-                opening.lease.cleanup.close();
+                var opened = publish(session, race, opening, tries,
+                        bind(session, target, candidate.id(), candidate, true, race.owner, null));
                 published = true;
-                return new Opened(session, control);
+                return opened;
             } catch (IOException | RuntimeException error) {
                 if (error instanceof NotNegotiatedException notNegotiated) throw notNegotiated;
                 if (error instanceof QueueFullException full) throw full;
@@ -307,6 +312,25 @@ public final class SessionController implements AutoCloseable {
         throw new CarrierChoiceException(tries);
     }
 
+    /**
+     * Publishes an established bootstrap session. The session owns {@code control}, null when none was bound, which
+     * the opened result also carries to the caller.
+     */
+    private Opened publish(ZmuxSession session, BootstrapRace race, BootstrapRace.Opening opening,
+                           List<CandidateResult> tries, SessionControl control) throws IOException {
+        var candidate = opening.candidate;
+        race.close();
+        if (control != null) control.start();
+        if (closing.get()) throw new java.io.InterruptedIOException("controller closed during bootstrap");
+        session.closed().whenComplete((value, error) -> opening.lifetime.close());
+        report(candidate, CarrierCache.Outcome.USABLE);
+        opening.lease.terminal(true, false);
+        tries.add(new CandidateResult(candidate.kind(), CandidateOutcome.USABLE, false, null, candidate.variant()));
+        session.reportCarrier(tries, candidate.kind(), candidate.variant());
+        opening.lease.cleanup.close();
+        return new Opened(session, control);
+    }
+
     /** Binds a negotiated session to one target reconciler. */
     public SessionControl manage(ZmuxSession session, SessionTarget target) throws IOException {
         return manage(session, target, "");
@@ -339,6 +363,11 @@ public final class SessionController implements AutoCloseable {
     /** The handle used for a release or takeover is no longer current. */
     public static final class StaleDecisionException extends IllegalStateException {
         StaleDecisionException() { super("stale quality decision"); }
+    }
+
+    /** An eligibility update of an older generation, or with a repeated or older sequence in the current one. */
+    public static final class EligibilityOrderException extends IllegalStateException {
+        EligibilityOrderException() { super("stale eligibility generation or sequence"); }
     }
 
     /** The binding no longer owns the session. */
@@ -469,10 +498,11 @@ public final class SessionController implements AutoCloseable {
         }
     }
 
-    List<Candidate> upgrades(Candidate current, SessionTarget.Quota quota, CapacitySnapshot capacity) {
+    List<Candidate> upgrades(Candidate current, SessionTarget.Quota quota, CapacitySnapshot capacity,
+                             java.util.Set<String> degraded) {
         if (options.choice() != Choice.D160) return List.of();
         long now = clock().now();
-        return ranked(quota.candidates(), false, now).stream().filter(candidate -> {
+        return ranked(quota.candidates(), false, now, java.util.Set.of(), degraded).stream().filter(candidate -> {
             if (candidate == current || candidate.standby() || candidate.tier() > current.tier()
                     || !includes(capacity.topology().getOrDefault(candidate.id(), Directions.BOTH), candidate.member().directions())) return false;
             return retryDelay(candidate) == 0 && upgradeGate(candidate, current, now);
@@ -484,9 +514,12 @@ public final class SessionController implements AutoCloseable {
      * candidate's times the upgrade ratio. Under {@link Choice#STATIC} every candidate passes.
      */
     boolean upgradeGate(Candidate candidate, Candidate current, long now) {
-        if (options.choice() != Choice.D160) return true;
-        var score = cache.scoreAt(key(candidate), now);
-        return score.attempts() >= 3 && score.reliability() >= cache.scoreAt(key(current), now).reliability() * options.upgradeRatio();
+        return upgradeGate(options.choice(), options.upgradeRatio(), cache.scoreAt(key(candidate), now), cache.scoreAt(key(current), now));
+    }
+
+    /** The automatic upgrade gate over the two candidates' scores. It does not read a pending retry. */
+    static boolean upgradeGate(Choice choice, double ratio, CarrierCache.Score candidate, CarrierCache.Score current) {
+        return choice != Choice.D160 || (candidate.attempts() >= 3 && candidate.reliability() >= current.reliability() * ratio);
     }
 
     /**
@@ -537,7 +570,7 @@ public final class SessionController implements AutoCloseable {
             candidates = java.util.Collections.unmodifiableMap(next);
         }
         for (var control : controls.values()) control.rekeyed();
-        signalAvailability();
+        changes.signal();
     }
 
     Candidate candidate(String id) { return candidates.get(id); }
@@ -558,12 +591,26 @@ public final class SessionController implements AutoCloseable {
         return ranked(ids, recovery, now, java.util.Set.of());
     }
 
-    /** {@code anchors} rank before score comparison within one stage and tier. */
     List<Candidate> ranked(java.util.Collection<String> ids, boolean recovery, long now, java.util.Set<String> anchors) {
+        return ranked(ids, recovery, now, anchors, java.util.Set.of());
+    }
+
+    /**
+     * Within one stage and tier a candidate with a needed direction {@code degraded} ranks after the others, then
+     * {@code anchors} before score comparison.
+     */
+    List<Candidate> ranked(java.util.Collection<String> ids, boolean recovery, long now, java.util.Set<String> anchors,
+                           java.util.Set<String> degraded) {
+        return ranked(ids, recovery, anchors, degraded, candidate -> cache.scoreAt(key(candidate), now));
+    }
+
+    /** {@link #ranked(java.util.Collection, boolean, long, java.util.Set, java.util.Set)} over the given scores. */
+    List<Candidate> ranked(java.util.Collection<String> ids, boolean recovery, java.util.Set<String> anchors,
+                           java.util.Set<String> degraded, java.util.function.Function<Candidate, CarrierCache.Score> scores) {
         record Rank(Candidate candidate, int stage, long waitNanos, double scoreBucket) {}
         var table = candidates;
         return ids.stream().map(table::get).filter(Objects::nonNull).map(candidate -> {
-            var sample = cache.scoreAt(key(candidate), now);
+            var sample = scores.apply(candidate);
             long wait = recovery ? sample.cooling().map(Duration::toNanos).orElse(0L) : 0;
             int stage = candidate.standby() ? 2 : wait > 0 ? 1 : 0;
             double score = recovery || options.choice() == Choice.D160 ? sample.score() : 0;
@@ -571,8 +618,11 @@ public final class SessionController implements AutoCloseable {
             return new Rank(candidate, stage, stage == 1 ? wait : 0, rounded);
         }).sorted(java.util.Comparator.comparingInt(Rank::stage)
                 .thenComparingLong(rank -> rank.candidate().tier())
+                .thenComparing(rank -> degraded.contains(rank.candidate().id()))
                 .thenComparingLong(Rank::waitNanos)
                 .thenComparing(rank -> !anchors.contains(rank.candidate().id()))
+                // Higher score first; a NaN score (no usable score) after every number, as Go ranks it.
+                .thenComparing(rank -> Double.isNaN(rank.scoreBucket()))
                 .thenComparing(Rank::scoreBucket, java.util.Comparator.reverseOrder())
                 .thenComparingInt(rank -> order.get(rank.candidate().id())))
                 .map(Rank::candidate).toList();
@@ -589,14 +639,26 @@ public final class SessionController implements AutoCloseable {
 
     Map<String, Long> initialDialAfter() { return options.dialAfter(); }
 
-    CarrierCache.Suppression admission(Candidate c, boolean recovery, long cutoff) {
-        return cache.admission(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff);
+    /**
+     * The candidate's timed start gates and in-flight token in their fixed order (CarrierCache.Gate):
+     * {@code dialAfter} is the host's time for it, 0 for none.
+     */
+    CarrierCache.Gate gate(Candidate c, boolean recovery, long cutoff, long dialAfter) {
+        return gate(c, recovery, cutoff, dialAfter, 0);
     }
 
-    void suppressStart(Candidate c, CarrierCache.Suppression reason) { suppress(c, reason); }
+    /** With the session's direction degradation of the candidate ending at {@code degradedUntil} (0: none). */
+    CarrierCache.Gate gate(Candidate c, boolean recovery, long cutoff, long dialAfter, long degradedUntil) {
+        return cache.gate(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff, dialAfter, degradedUntil, true);
+    }
 
-    private void suppress(Candidate c, CarrierCache.Suppression reason) {
-        cache.suppress(c.cacheKey(), c.kind(), c.variant(), reason);
+    /** The same gates before a start is planned: the key's in-flight token is the reservation's to report. */
+    CarrierCache.Gate planGate(Candidate c, boolean recovery, long cutoff, long dialAfter) {
+        return planGate(c, recovery, cutoff, dialAfter, 0);
+    }
+
+    CarrierCache.Gate planGate(Candidate c, boolean recovery, long cutoff, long dialAfter, long degradedUntil) {
+        return cache.gate(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff, dialAfter, degradedUntil, false);
     }
 
     long recoveryDelay(Candidate c, long cutoff) { return cache.recoveryDelay(c.cacheKey(), c.kind(), c.variant(), cutoff); }
@@ -631,42 +693,91 @@ public final class SessionController implements AutoCloseable {
     private record Demand(boolean opener, int cleanup) {}
     record Admission(Lease lease, SessionControl.Blocking blocked) {
         Admission { Objects.requireNonNull(blocked); }
+
+        /** Whether no lease was admitted; {@code blocked} says why. */
+        boolean refused() { return lease == null; }
+
+        /** The admitted lease's cleanup reservation. */
+        Cleanup cleanup() { return lease.cleanup; }
     }
     record BlockedStart(Candidate candidate, CarrierCache.Suppression reason, Long retry) {}
 
+    /** A demand owner's start opportunities, as a binding commit hands them on. */
+    private record Opportunities(Object identity, long epoch, java.util.Map<CarrierCache.Key, Long> started) {}
+
     final class Owner {
-        private final java.util.Set<CarrierCache.Key> suppressed = new java.util.HashSet<>();
+        // The demand owner's start opportunities: it names them, the key owner's counter
+        // (CarrierCache.suppressStart) counts each once. An opportunity ends when the target revision changes, when
+        // the demand ends, or on its key when the key's start happened; rescans and wakes recheck it without opening
+        // a new one.
+        private Object starts = new Object(); // the identity in the key owner's counter; a takeover keeps it
+        private long epoch;
+        private long plan = -1; // the target revision planned; a new one opens new opportunities
+        private final java.util.Map<CarrierCache.Key, Long> started = new java.util.HashMap<>();
         private int heldOpeners, heldCleanup;
 
         Occupancy occupancy() {
             synchronized (budget) { return new Occupancy(heldOpeners, heldCleanup, openers, cleanup); }
         }
 
-        void inheritOpportunities(Owner previous, java.util.Set<Candidate> pending) {
-            if (previous.cache() != cache) return;
-            var inherited = previous.suppressedSnapshot();
+        /**
+         * A binding commit hands the demand's opportunities to its successor, now planning {@code to}: no new
+         * opportunity opens at the cut, for an ordinary demand as for a recovery one, provided the successor keeps the
+         * predecessor's groups and replace policy. A successor that changes either starts new
+         * opportunities.
+         */
+        void inheritOpportunities(Owner previous, SessionTarget from, SessionTarget to) {
+            if (previous.cache() != cache || !from.groups().equals(to.groups()) || !from.replace().equals(to.replace())) return;
+            long revision = to.revision();
+            var handed = previous.opportunities();
             synchronized (budget) {
-                suppressed.addAll(inherited);
-                retainOpportunities(pending);
+                starts = handed.identity();
+                epoch = handed.epoch();
+                plan = revision;
+                started.clear();
+                started.putAll(handed.started());
             }
         }
 
-        void retainOpportunities(java.util.Set<Candidate> pending) {
-            var eligible = pending.stream().map(SessionController::key).collect(java.util.stream.Collectors.toSet());
+        private Opportunities opportunities() {
+            synchronized (budget) { return new Opportunities(starts, epoch, java.util.Map.copyOf(started)); }
+        }
+
+        /**
+         * The target revision of the next choice: a new one opens new opportunities. A change of the missing
+         * directions alone does not: a start blocked before it is still the same outstanding start (a probe window
+         * that widens the need from SEND to BOTH counts no blocked start again).
+         */
+        void prepare(long revision) {
             synchronized (budget) {
-                suppressed.removeIf(key -> !recovery.contains(key) && !eligible.contains(key));
+                if (revision == plan) return;
+                plan = revision;
+                epoch++;
+                started.clear();
             }
+        }
+
+        /** The key's start happened: its next blocked start is a new opportunity. */
+        void started(CarrierCache.Key key) {
+            synchronized (budget) { started.merge(key, 1L, Long::sum); }
         }
 
         private CarrierCache cache() { return SessionController.this.cache; }
-        private java.util.Set<CarrierCache.Key> suppressedSnapshot() {
-            synchronized (budget) { return java.util.Set.copyOf(suppressed); }
-        }
 
         private final java.util.Set<CarrierCache.Key> recovery = new java.util.HashSet<>();
+        private long stagger; // the race stagger the recovery transaction applies to its next start; 0 for none
 
+        /** The recovery transaction's race stagger: its starts are not due before it. */
+        void recoveryStagger(long due) {
+            synchronized (budget) { stagger = due; }
+        }
+
+        /** The demand is met: its opportunities end. */
         void endOpportunities() {
-            synchronized (budget) { suppressed.clear(); }
+            synchronized (budget) {
+                epoch++;
+                started.clear();
+            }
         }
 
         void recoveryDemand(java.util.Set<Candidate> next) {
@@ -676,36 +787,54 @@ public final class SessionController implements AutoCloseable {
                 for (var key : wanted) if (recovery.add(key)) cache.recoveryDemand(key, this, true);
                 recovery.removeIf(key -> {
                     if (wanted.contains(key)) return false;
-                    suppressed.remove(key);
+                    started.merge(key, 1L, Long::sum); // the recovery demand ended: a later one is new
                     cache.recoveryDemand(key, this, false);
                     return true;
                 });
             }
         }
 
+        /** Reports a blocked start to the key owner's counter, which counts it once per opportunity. */
         void suppressDue(BlockedStart start) {
+            suppressDue(start, 0);
+        }
+
+        /** Reports the {@code n} starts of the current opportunity that wait behind the key's attempt: one slot each. */
+        void suppressWaiting(Candidate candidate, int n) {
+            for (int slot = 1; slot <= n; slot++) {
+                suppressDue(new BlockedStart(candidate, CarrierCache.Suppression.ALREADY_IN_FLIGHT, null), slot);
+            }
+        }
+
+        private void suppressDue(BlockedStart start, long slot) {
+            suppressDue(start.candidate(), SessionControl.Blocking.of(start.reason()), slot);
+        }
+
+        /**
+         * Counts a start of candidate blocked for reason: the snapshot's own reason, never merged with another
+         * (a gate's suppression through {@link SessionControl.Blocking#of}).
+         */
+        void suppressDue(Candidate candidate, SessionControl.Blocking reason, long slot) {
             synchronized (budget) {
-                var key = key(start.candidate());
-                if (recovery.contains(key) && !cache.recoveryDue(key)) return;
-                if (suppressed.add(key)) suppress(start.candidate(), start.reason());
+                var key = key(candidate);
+                var opportunity = new CarrierCache.StartOpportunity(starts, epoch, started.getOrDefault(key, 0L), slot);
+                boolean recovering = recovery.contains(key);
+                cache.suppressStart(key, opportunity, reason, recovering ? this : null, recovering ? stagger : 0);
             }
         }
 
         private Admission deny(Candidate candidate, SessionControl.Blocking block) {
-            if (candidate != null) suppressDue(new BlockedStart(candidate, CarrierCache.Suppression.CAPACITY, null));
+            if (candidate != null) suppressDue(candidate, block, 0);
             return new Admission(null, block);
         }
 
-        private Admission retry(Candidate candidate, boolean recovery, java.util.function.LongSupplier dialAfter,
+        private Admission retry(Candidate candidate, boolean recovery, CarrierCache.HostGates host,
                                 long cutoff, CarrierCache.Suppression reason) {
-            long now = clock().now();
-            long delay = recovery ? recoveryDelay(candidate, cutoff) : retryDelay(candidate);
-            Long next = delay > 0 ? Time.add(now, delay) : null;
-            if (reason == CarrierCache.Suppression.DIAL_AFTER) next = dialAfter.getAsLong();
+            // The next possible start is the latest over every timed gate that fails, not the reported one's alone.
+            var gate = gate(candidate, recovery, cutoff, host.dialAfter(), host.degradedUntil());
             blocked();
-            suppressDue(new BlockedStart(candidate, reason, next));
-            return new Admission(null, reason == CarrierCache.Suppression.DIAL_AFTER
-                    ? SessionControl.Blocking.DIAL_AFTER : SessionControl.Blocking.NO_ELIGIBLE_CANDIDATE);
+            suppressDue(new BlockedStart(candidate, reason, gate.next()));
+            return new Admission(null, SessionControl.Blocking.of(reason));
         }
 
         void enqueue() {
@@ -724,7 +853,15 @@ public final class SessionController implements AutoCloseable {
          * @return false when the controller no longer accepts work
          */
         boolean blocked() {
-            withdraw();
+            boolean released;
+            synchronized (budget) {
+                // It stays queued without a demand, still counting toward the pending bound, and moves to the tail.
+                if (!pending.containsKey(this)) return !closing.get();
+                released = pending.remove(this) != null;
+                pending.put(this, null);
+            }
+            // Only a demand given up can let another owner proceed.
+            if (released) changes.signal();
             return !closing.get();
         }
 
@@ -733,31 +870,30 @@ public final class SessionController implements AutoCloseable {
                 if (!pending.containsKey(this)) return;
                 pending.remove(this);
             }
-            signalAvailability();
+            changes.signal();
         }
 
         /** {@code cutoff} is the session's latest useful recovery start, or {@link Time#NEVER}. */
         Admission acquire(Candidate candidate, boolean recovery, int attachments, boolean keepPending,
-                          java.util.function.LongSupplier dialAfter, long cutoff) {
+                          CarrierCache.HostGates host, long cutoff) {
             synchronized (budget) {
                 if (closing.get()) return new Admission(null, SessionControl.Blocking.OWNER_CLOSED);
                 if (attachments > options.limits().maximumCleanupAttachments()) {
-                    return deny(candidate, SessionControl.Blocking.CLEANUP);
+                    return deny(candidate, SessionControl.Blocking.BLOCKED_CLEANUP);
                 }
                 try { enqueue(); }
                 catch (QueueFullException full) { return deny(candidate, SessionControl.Blocking.QUEUE_FULL); }
                 var demand = new Demand(candidate != null, attachments);
                 if (demand.opener()) {
-                    var reason = clock().now() < dialAfter.getAsLong() ? CarrierCache.Suppression.DIAL_AFTER
-                            : admission(candidate, recovery, cutoff);
-                    if (reason != null) return retry(candidate, recovery, dialAfter, cutoff, reason);
+                    var reason = gate(candidate, recovery, cutoff, host.dialAfter(), host.degradedUntil()).reason();
+                    if (reason != null) return retry(candidate, recovery, host, cutoff, reason);
                 }
                 var previous = pending.put(this, demand);
-                if (!demand.equals(previous)) signalAvailability();
+                if (!demand.equals(previous)) changes.signal();
                 int freeOpeners = options.limits().maximumOpeners() - openers;
                 int freeCleanup = options.limits().maximumCleanupAttachments() - cleanup;
-                if (demand.opener() && freeOpeners == 0) return deny(candidate, SessionControl.Blocking.EXECUTION);
-                if (attachments > freeCleanup) return deny(candidate, SessionControl.Blocking.CLEANUP);
+                if (demand.opener() && freeOpeners == 0) return deny(candidate, SessionControl.Blocking.BLOCKED_EXECUTION);
+                if (attachments > freeCleanup) return deny(candidate, SessionControl.Blocking.BLOCKED_CLEANUP);
                 boolean openerPriority = false, cleanupPriority = false;
                 for (var entry : pending.entrySet()) {
                     if (entry.getKey() == this) break;
@@ -767,12 +903,12 @@ public final class SessionController implements AutoCloseable {
                     openerPriority |= earlier.opener();
                     cleanupPriority |= earlier.cleanup() != 0;
                 }
-                if (attachments != 0 && cleanupPriority) return deny(candidate, SessionControl.Blocking.CLEANUP);
-                if (demand.opener() && openerPriority) return deny(candidate, SessionControl.Blocking.EXECUTION);
+                if (attachments != 0 && cleanupPriority) return deny(candidate, SessionControl.Blocking.BLOCKED_CLEANUP);
+                if (demand.opener() && openerPriority) return deny(candidate, SessionControl.Blocking.BLOCKED_EXECUTION);
                 CarrierCache.Attempt token = null;
                 if (demand.opener()) {
-                    var reserved = cache.acquire(candidate.cacheKey(), candidate.kind(), candidate.variant(), recovery, dialAfter, cutoff);
-                    if (reserved.blocked() != null) return retry(candidate, recovery, dialAfter, cutoff, reserved.blocked());
+                    var reserved = cache.acquire(candidate.cacheKey(), candidate.kind(), candidate.variant(), recovery, host, cutoff);
+                    if (reserved.blocked() != null) return retry(candidate, recovery, host, cutoff, reserved.blocked());
                     token = reserved.attempt();
                 }
                 pending.remove(this);
@@ -783,7 +919,7 @@ public final class SessionController implements AutoCloseable {
                 }
                 cleanup += attachments;
                 heldCleanup += attachments;
-                signalAvailability();
+                changes.signal();
                 return new Admission(new Lease(this, token, candidate, attachments), SessionControl.Blocking.NONE);
             }
         }
@@ -807,7 +943,7 @@ public final class SessionController implements AutoCloseable {
                 cleanup -= count;
                 owner.heldCleanup -= count;
             }
-            signalAvailability();
+            changes.signal();
             finishClose();
         }
     }
@@ -828,18 +964,25 @@ public final class SessionController implements AutoCloseable {
             cleanup = new Cleanup(owner, attachments);
         }
 
-        boolean start() {
+        boolean start() { return start(false, false) == null; }
+
+        /**
+         * Opener entry: the key's gates in their fixed order, the session's Join refusal backoff ({@code refusal})
+         * after the peer retry, and the attempt's deadline ({@code expired}) after them all. Null when started,
+         * otherwise the first failing gate, recorded unless it is the recovery wait.
+         */
+        CarrierCache.Suppression start(boolean refusal, boolean expired) {
             if (closing.get()) {
-                suppress(CarrierCache.Suppression.STALE);
-                return false;
+                owner.suppressDue(candidate, SessionControl.Blocking.OWNER_CLOSED, 0);
+                return CarrierCache.Suppression.STALE;
             }
-            var blocked = token.startReason();
+            var blocked = token.startReason(refusal, expired);
             if (blocked != null) {
                 if (blocked != CarrierCache.Suppression.RECOVERY_WAIT) suppress(blocked);
-                return false;
+                return blocked;
             }
-            synchronized (budget) { owner.suppressed.remove(key()); }
-            return true;
+            owner.started(key());
+            return null;
         }
 
         long blockedUntil() { return token.blockedUntil(); }
@@ -852,7 +995,7 @@ public final class SessionController implements AutoCloseable {
 
         boolean started() { return token.started(); }
 
-        void openerStarted() { signalAvailability(); }
+        void openerStarted() { changes.signal(); }
 
         void report(CarrierCache.Outcome outcome, long at) {
             report(outcome, at, true, null);
@@ -870,16 +1013,23 @@ public final class SessionController implements AutoCloseable {
                 close();
                 return;
             }
-            var retry = CarrierRetryException.find(result.error());
-            if (retry != null) retryAfter(candidate, retry.retryAfter());
+            var found = CarrierRetryException.find(result.error());
+            var retry = found == null ? null : found.retryAfter();
             boolean confirmed = result.disposition() == Attempt.Disposition.CONFIRMED;
             boolean failed = SessionControl.candidateFailed(result);
+            // The failure's charge and the peer retry it carried are one cache commit: no observer sees the retry
+            // gate without the failure behind it.
+            boolean retryCommitted = false;
+            if (failed && replied && !faultReported) {
+                token.cooldownOnly(at, outage, retry);
+                retryCommitted = true;
+            } else if (failed && !replied && handshake.compareAndSet(false, true)) {
+                token.report(CarrierCache.Outcome.FAILED, at, !faultReported, outage, retry);
+                retryCommitted = true;
+            }
+            if (retry != null && !retryCommitted) retryAfter(candidate, retry);
             // Pacing advances on every failure; attribution decides only the charge.
             var settled = token.terminal(confirmed, SessionControl.recoveryFailed(result.disposition()), at, outage);
-            if (failed) {
-                if (replied && !faultReported) token.cooldownOnly(at, outage);
-                else if (!replied) report(CarrierCache.Outcome.FAILED, at, !faultReported, outage);
-            }
             settled.whenComplete((_, error) -> finished());
         }
 
@@ -887,7 +1037,7 @@ public final class SessionController implements AutoCloseable {
             if (token == null || !returned.compareAndSet(false, true)) return;
             synchronized (budget) { openers--; owner.heldOpeners--; }
             if (finished.get()) token.close();
-            signalAvailability();
+            changes.signal();
             finishClose();
         }
 
@@ -903,13 +1053,10 @@ public final class SessionController implements AutoCloseable {
         }
     }
 
-    void scheduleChanged() { signalAvailability(); }
+    void scheduleChanged() { changes.signal(); }
 
-    private void signalAvailability() {
-        availability.getAndSet(new CompletableFuture<>()).complete(null);
-    }
 
-    CompletableFuture<Void> available() { return availability.get(); }
+    ChangeSignal changes() { return changes; }
 
     /** Observes the lifetime of the controller. */
     public CompletableFuture<Void> done() { return done.copy(); }
@@ -920,7 +1067,7 @@ public final class SessionController implements AutoCloseable {
             removeCacheListener.run();
             synchronized (budget) { pending.clear(); }
         }
-        signalAvailability();
+        changes.signal();
         controls.values().forEach(SessionControl::close);
         bootstraps.forEach(BootstrapRace::close);
         finishClose();

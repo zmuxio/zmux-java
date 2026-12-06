@@ -34,6 +34,12 @@ final class SplicePayload implements AutoCloseable {
 
         long bytes() { return roots.bytes(); }
 
+        /** The group's peak backing (test instrumentation). */
+        long peakBytes() { return roots.peak(); }
+
+        /** Distinct roots the group holds (test instrumentation). */
+        int roots() { return roots.count(); }
+
         byte[] allocate(int size) {
             if (!fits(null, size)) throw new BudgetExceeded();
             return new byte[size];

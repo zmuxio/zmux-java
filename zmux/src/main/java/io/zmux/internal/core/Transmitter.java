@@ -197,6 +197,7 @@ public final class Transmitter {
                 if (pipe.out() == null || pipe.out().failed() || Pacer.held(pipe)
                         || (port.ack() != null && port.ack().historyHeld(pipe))) continue;
                 Pipe.OutLane lane = lanes.laneFor(pipe, stream);
+                if (!lanes.writesOn(pipe, stream, lane)) continue;
                 if (!lane.hasWriter() || !usable(pipe, lane) || lane.tx.closeSent || lane.tx.writing
                         || lane.tx.notWritable || lane.log.room() == 0) continue;
                 if (multipath != null && !multipath.routeStream(pipe, lane, stream)) continue;
@@ -278,7 +279,7 @@ public final class Transmitter {
         for (Stream st = it.next(); st != null; st = it.next()) {
             if (!canSendNow(st)) continue;
             if (p == null || !p.out().lo.offered()) return true;
-            if (lanes.laneFor(p, st) == ol) return true;
+            if (lanes.writesOn(p, st, ol)) return true;
         }
         return false;
     }
@@ -415,10 +416,13 @@ public final class Transmitter {
                            Pipe p, Pipe.OutLane ol, SessionState state) {
         long pipeId = p.id;
         long lane = ol.lane;
-        // A pipe held before its first active record writes nothing, except a bootstrap pipe's parameters.
-        // A pending CONNECTION_CLOSE is never held: it goes out behind the parameters.
-        boolean held = p.activeHeld() && !life.closeNow();
-        if (held && (pipeId != 0 || lane != 0 || ol.tx.tpSent)) return false;
+        // The activation hold decides what the pipe may write (HoldState.mayWrite): Presenting writes the bootstrap
+        // parameters and, once closing, the CONNECTION_CLOSE behind them; Activating and Failed write nothing. The
+        // content a pipe may write follows the parameters in the same batch.
+        HoldState hold = p.holdState();
+        boolean paramsDue = pipeId == 0 && lane == 0 && !ol.tx.tpSent;
+        boolean content = hold.mayWrite(HoldState.Kind.OTHER) || (life.closeNow() && hold.mayWrite(HoldState.Kind.CLOSE));
+        if (!content && !(paramsDue && hold.mayWrite(HoldState.Kind.PARAMETERS))) return false;
         RecordWriter w = writer;
         w.init(b, ol.st.info().framing(), recMax(ol), max, p);
         w.chargeRecordWorkspace(recordWorkspace);
@@ -444,7 +448,7 @@ public final class Transmitter {
             if (life.closePending() && !ol.tx.closeSent) w.neverHold();
             writeParams(w, ol);
         }
-        if (!held && (pipeId != 0 || lane != 0 || ol.tx.tpSent)) writeContent(w, p, ol, lane, state, established, ps, now);
+        if (content) writeContent(w, p, ol, lane, state, established, ps, now);
         w.end();
         if (w.dataSpent() > 0) lanes.tookTurn(p, ol);
         if (pipes.shaping() != null) {
@@ -458,13 +462,14 @@ public final class Transmitter {
         var observer = established && ol.st.confirmed() && ps != null && ps.wantsOutbound() ? ps : null;
         if (w.closed() && !w.laneOnly()) b.shutdownAfter();
         b.releaseStagedCharges();
+        // The batch is the lane's from here, parked parts too: its directions bind now.
+        bindCarried(w, p, ol);
         if (b.extraWrites() != 0) {
             ol.tx.parked = new java.util.ArrayDeque<>();
-            if (!w.touched.isEmpty()) ol.tx.parkedStreams = java.util.List.copyOf(w.touched);
             ol.tx.parkedObserver = observer;
             ol.tx.parkedRetention = p.mp() == null ? null : mp().retention;
             b.partition(ol.tx.parked);
-        } else bindSelected(w, ol);
+        }
         dispatch(b, p, ol, w.firstWrite(), observer, t, unsent);
         w.committed();
         return true;
@@ -479,7 +484,6 @@ public final class Transmitter {
         if (unsent != null) ol.tx.unsent = Math.max(-1, unsent.getAsLong());
         b.committed(ol, ol.st.info().framing(), observer, p.wireObservation());
         afterWrite(sent, b, p, ol);
-        if (!ol.tx.hasParked()) ol.tx.finishParkedStreams();
         if (port.ack() != null) rateMoment(p, ol);
         if (b.shutdown()) port.closeSent();
         ol.tx.writing = true;
@@ -523,15 +527,16 @@ public final class Transmitter {
 
     /** Accounts positions and statistics of a produced batch. */
     void afterBatch(RecordWriter w, Pipe p, Pipe.OutLane ol) {
-        bindSelected(w, ol);
+        bindCarried(w, p, ol);
         afterWrite(w.firstWrite(), w.b(), p, ol);
     }
 
-    private static void bindSelected(RecordWriter w, Pipe.OutLane ol) {
+    /** Binds the directions whose STREAM frames the batch of w carries to ol, up to its end. */
+    private static void bindCarried(RecordWriter w, Pipe p, Pipe.OutLane ol) {
         if (w.touched.isEmpty()) return;
         long end = ol.tx.pos;
         for (int i = 0; i < w.b().messageCount(); i++) end += Batch.positionBytes(w.b().recordSize(i));
-        for (Stream st : w.touched) Lanes.boundEnd(st, end);
+        Lanes.bindBatch(p, ol, w.touched, end);
     }
 
     private void afterWrite(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol) {
@@ -826,6 +831,21 @@ public final class Transmitter {
     /** Writes stream data in priority order; with lanes, only the directions bound to ol. */
     void writeData(RecordWriter w, Pipe p, Pipe.OutLane ol, Stream reserved) {
         Pipe lp = p != null && p.out().lo.offered() ? p : null;
+        if (lp == null) {
+            writeScheduled(w, p, ol, null, reserved);
+            return;
+        }
+        // Placement counts the directions this batch carries as bound to its lane while it is assembled.
+        Pipe.OutDir out = lp.out();
+        out.beginAssembly(w.touched, ol);
+        try {
+            writeScheduled(w, p, ol, lp, reserved);
+        } finally {
+            out.endAssembly();
+        }
+    }
+
+    private void writeScheduled(RecordWriter w, Pipe p, Pipe.OutLane ol, Pipe lp, Stream reserved) {
         PathScheduler.Decision d = p != null && p.mp() != null ? mp().scheduler.decision() : null;
         while (!sched.isEmpty() && w.historyRoom() && w.roomWithoutPlan() > 0) {
             boolean progressed = false;
@@ -835,19 +855,20 @@ public final class Transmitter {
                 if (st == reserved) reserved = null;
                 if (lp != null) {
                     if (!canSendNow(st)) continue;
-                    if (lanes.bind(lp, st, ol) != ol) continue;
+                    if (lanes.wantsDataLane(lp, st)) lanes.want(lp);
+                    // Placed elsewhere; held back on lane 0 for a data lane; or, unbound with every data lane
+                    // taken (this one included), waiting for the lane that can still come rather than share.
+                    if (!lanes.writesOn(lp, st, ol)) continue;
                 }
                 int r = sendChunk(w, st, d);
                 if (r == CHUNK_FULL) return;
                 if (r == CHUNK_SENT) {
                     // Datagrams held for the opening frame go right behind it, on lane 0 where datagrams go.
                     if (p != null && ol.lane == 0 && dg.queued()) dg.write(w, p, st.tab.urgency());
-                    if (lp != null) {
-                        // This direction already owns bytes in the batch being built. Its
-                        // final lane position is known only in afterBatch; do not rebind
-                        // another chunk meanwhile using the previous batch's ACK point.
-                        Lanes.boundEnd(st, Long.MAX_VALUE);
+                    // It binds to ol once the batch goes out on it (bindCarried).
+                    if (lp != null && (w.touched.isEmpty() || w.touched.getLast() != st)) {
                         w.touched.add(st);
+                        lp.out().assembled(st);
                     }
                     progressed = true;
                     break;
@@ -989,13 +1010,6 @@ public final class Transmitter {
         private java.util.ArrayDeque<Batch> parked;
         private Shaping.PipeShape parkedObserver;
         private Retention parkedRetention;
-        private java.util.List<Stream> parkedStreams;
-
-        private void finishParkedStreams() {
-            if (parkedStreams == null) return;
-            for (var stream : parkedStreams) Lanes.boundEnd(stream, pos);
-            parkedStreams = null;
-        }
 
         boolean hasParkedCover(Predicate<CoverIntent> selected) {
             if (parked != null) for (var part : parked) if (part.hasCover(selected)) return true;
@@ -1022,7 +1036,6 @@ public final class Transmitter {
                 if (parkedRetention != null) part.preparedHandoff().descs.forEach(parkedRetention::lost);
                 part.discard();
             }
-            finishParkedStreams();
             parkedRetention = null;
             parked = null;
             parkedObserver = null;

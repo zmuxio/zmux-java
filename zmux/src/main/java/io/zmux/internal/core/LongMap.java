@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /**
  * An open-addressing map from long keys to non-null values, without boxing: linear probing,
@@ -12,18 +13,22 @@ import java.util.Objects;
  */
 public final class LongMap<V> {
     private long[] keys;
-    private Object[] vals;
+    private V[] vals;
     private int size;
     private int mask;
     private final int floor;
+    /** Makes the value table; a typed table needs no cast on read. */
+    private final IntFunction<V[]> table;
 
-    public LongMap() { this(16); }
+    /** A map whose value tables come from table, for example {@code Stream[]::new}. */
+    public LongMap(IntFunction<V[]> table) { this(table, 16); }
 
-    public LongMap(int expected) {
+    public LongMap(IntFunction<V[]> table, int expected) {
+        this.table = Objects.requireNonNull(table, "null table");
         int cap = Integer.highestOneBit(Math.max(4, expected * 2 - 1)) << 1;
         floor = cap;
         keys = new long[cap];
-        vals = new Object[cap];
+        vals = table.apply(cap);
         mask = cap - 1;
     }
 
@@ -36,26 +41,24 @@ public final class LongMap<V> {
 
     public boolean isEmpty() { return size == 0; }
 
-    @SuppressWarnings("unchecked") // vals holds only values of type V
     public V get(long key) {
         for (int i = slot(key, mask);; i = (i + 1) & mask) {
-            Object v = vals[i];
+            V v = vals[i];
             if (v == null) return null;
-            if (keys[i] == key) return (V) v;
+            if (keys[i] == key) return v;
         }
     }
 
     public boolean containsKey(long key) { return get(key) != null; }
 
     /** Associates value with key; returns the previous value or null. */
-    @SuppressWarnings("unchecked") // vals holds only values of type V
     public V put(long key, V value) {
         Objects.requireNonNull(value, "null value");
         int i = slot(key, mask);
         for (;; i = (i + 1) & mask) {
-            Object v = vals[i];
+            V v = vals[i];
             if (v == null) break;
-            if (keys[i] == key) { vals[i] = value; return (V) v; }
+            if (keys[i] == key) { vals[i] = value; return v; }
         }
         keys[i] = key; vals[i] = value;
         if (++size * 2 > keys.length) resize(keys.length * 2);
@@ -63,15 +66,14 @@ public final class LongMap<V> {
     }
 
     /** Removes key; returns its value or null. */
-    @SuppressWarnings("unchecked") // vals holds only values of type V
     public V remove(long key) {
         int i = slot(key, mask);
         for (;; i = (i + 1) & mask) {
-            Object v = vals[i];
+            V v = vals[i];
             if (v == null) return null;
             if (keys[i] == key) break;
         }
-        V old = (V) vals[i];
+        V old = vals[i];
         // Backward shift: move later entries of the probe run into the hole.
         for (int hole = i, j = (i + 1) & mask;; j = (j + 1) & mask) {
             if (vals[j] == null) { vals[hole] = null; break; }
@@ -88,15 +90,15 @@ public final class LongMap<V> {
     public void clear() {
         if (keys.length > floor) {
             keys = new long[floor];
-            vals = new Object[floor];
+            vals = table.apply(floor);
             mask = floor - 1;
         } else java.util.Arrays.fill(vals, null);
         size = 0;
     }
 
     private void resize(int capacity) {
-        long[] oldKeys = keys; Object[] oldVals = vals;
-        keys = new long[capacity]; vals = new Object[capacity]; mask = capacity - 1;
+        long[] oldKeys = keys; V[] oldVals = vals;
+        keys = new long[capacity]; vals = table.apply(capacity); mask = capacity - 1;
         for (int i = 0; i < oldKeys.length; i++) {
             if (oldVals[i] == null) continue;
             int j = slot(oldKeys[i], mask);
@@ -111,10 +113,9 @@ public final class LongMap<V> {
             private int next = advance(0);
             private int advance(int from) { while (from < vals.length && vals[from] == null) from++; return from; }
             @Override public boolean hasNext() { return next < vals.length; }
-            @SuppressWarnings("unchecked") // vals holds only values of type V
             @Override public V next() {
                 if (next >= vals.length) throw new NoSuchElementException();
-                V v = (V) vals[next]; next = advance(next + 1); return v;
+                V v = vals[next]; next = advance(next + 1); return v;
             }
         };
     }

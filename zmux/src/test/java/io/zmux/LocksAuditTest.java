@@ -85,9 +85,13 @@ class LocksAuditTest {
                 var candidate = new SessionController.Candidate("boot", "boot", CarrierKind.STREAMING, "", 0, false, true,
                         List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())), (setup, request) -> {
                             entered.complete(request);
-                            var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                            listener.adapter().handle(pair[1], JoinHint.inBand(null));
-                            return new CarrierOpener.Opened(List.of(pair[0]));
+                            // The listener gets the carrier with the client's first record, not before the client
+                            // session exists: handed over here, its first-record timeout would run while this thread
+                            // builds the client session, and a slow (cold) start ends the carrier with
+                            // CONNECTION_CLOSE NO_ERROR after the listener's parameters, which wait for a reader.
+                            var bootstrap = new SessionTestSupport.MemoryBootstrap();
+                            bootstrap.firstRecord.thenRun(() -> bootstrap.admit(listener));
+                            return new CarrierOpener.Opened(List.of(bootstrap.client()));
                         });
                 try (var controller = controller("boot", List.of(candidate), SessionController.Limits.DEFAULT, null, null);
                      var session = controller.open(config, SessionTarget.empty()).session();
@@ -449,7 +453,7 @@ class LocksAuditTest {
                         "AttemptEnded #1 CONFIRMED"), events.take(4));
                 dials.clear();
                 long outage = clock.now();
-                for (var pipe : fixture.client.pipes()) pipe.abort();
+                abortAll(fixture.client);
                 // No clock advance: the recovery dial follows the outage directly.
                 assertEquals(outage, dials.poll(30, TimeUnit.SECONDS));
                 converged(control, clock, SessionControl.Blocking.NONE, growth ? 2 : 1, growth ? 3 : 1);
@@ -527,6 +531,25 @@ class LocksAuditTest {
         assertEquals(List.of(local, 0, 0), List.of(capacity.localAttachments(), capacity.reserved(), capacity.pendingPeerJoins()),
                 "local, reserved, pending peer joins");
         assertEquals(Directions.BOTH, capacity.covered());
+    }
+
+    /**
+     * Aborts every pipe of the session in one owner-loop task, so the controller observes the whole outage at once and
+     * never an intermediate state (zmux-go abortAllPipes). Aborting the pipes one by one lets the controller see a
+     * member that lost one pipe while another member still carries both directions: that is no outage, and it rightly
+     * starts a REPLACE of the degraded member instead of the recovery this lock is about.
+     */
+    private static void abortAll(ZmuxSession session) throws Exception {
+        var ids = session.pipes().stream().map(pipe -> pipe.id().value()).toList();
+        var done = new CompletableFuture<Void>();
+        assertTrue(session.driver.post(() -> {
+            for (long id : ids) {
+                try { session.core.removePipe(id, false); } catch (io.zmux.internal.core.CoreException gone) { /* Already retired. */ }
+            }
+            done.complete(null);
+        }));
+        done.get(30, TimeUnit.SECONDS);
+        SessionTestSupport.awaitCapacity(session, capacity -> capacity.covered() == Directions.NONE);
     }
 
     /** A growth whose Join is still unconfirmed when its carrier drops with every other one. */

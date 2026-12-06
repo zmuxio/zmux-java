@@ -18,7 +18,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 /**
- * Splice completion progress (splice-hooks.md, Completion progress; vectors P-*): cumulative
+ * Splice completion progress: cumulative
  * per-direction snapshots from the one counter behind the result, ordered per direction, one
  * final notification each before the splice completes, observers detached on failure, and
  * directions independent. Synchronised with latches only; no timing assertions.

@@ -201,6 +201,8 @@ public final class PacketSend {
                     case QUEUE_OVERFLOW -> f.count(OVERFLOW);
                     case FLOW_CLOSED -> f.count(CLOSED);
                     case NO_NATIVE_PATH, SEQUENCE_EXHAUSTED -> f.count(OTHER);
+                    // Counted where they happen, never refused synchronously.
+                    case CODEL, SIZE, CARRIER_REJECTED -> { }
                 }
             }
             default -> {}

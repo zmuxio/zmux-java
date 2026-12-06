@@ -17,7 +17,9 @@ import org.junit.jupiter.api.Test;
 
 class EstablishProfileTest {
     @Test void theSelectedProfileBoundsEstablishBeforeWriting() throws Exception {
-        try (var key = StaticKey.fromScalar(new byte[StaticKey.KEY_LEN])) {
+        byte[] scalar = new byte[StaticKey.KEY_LEN];
+        java.util.Arrays.fill(scalar, (byte) 9); // any key but the all-zero one, which a server refuses
+        try (var key = StaticKey.fromScalar(scalar)) {
             checkProfiles(key);
         }
     }

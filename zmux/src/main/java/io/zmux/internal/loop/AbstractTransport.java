@@ -315,7 +315,9 @@ public abstract non-sealed class AbstractTransport extends PhysicalTransport {
     }
 
     final ByteBuffer inputRoom(boolean idle, int minimum) {
-        return reader.room(in.segmentedInput(), idle, minimum);
+        boolean segmented = in.segmentedInput();
+        if (!segmented) reader.reserve(in.contiguousNeed());
+        return reader.room(segmented, idle, minimum);
     }
 
     private boolean oversized() {

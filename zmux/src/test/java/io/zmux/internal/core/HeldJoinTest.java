@@ -5,12 +5,12 @@ import static io.zmux.internal.join.Framing.STREAM;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.HoldSource;
+import io.zmux.internal.join.Mode;
 import io.zmux.internal.join.Acceptor;
 import io.zmux.internal.join.Hello;
 import io.zmux.internal.join.Kdf;
 import io.zmux.internal.join.ReplyPayload;
 import io.zmux.internal.join.SessionCrypto;
-import io.zmux.internal.join.Mode;
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.PipeStatus;
 import io.zmux.internal.wire.TransportParams;

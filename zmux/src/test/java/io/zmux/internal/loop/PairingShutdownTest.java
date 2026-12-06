@@ -156,8 +156,7 @@ class PairingShutdownTest {
                 @Override public CoreConfig config() { return CoreConfig.builder().role(CoreConfig.Role.RESPONDER).transportRole(CoreConfig.Role.RESPONDER).build(); }
                 @Override public DriverHooks hooks() { return DriverHooks.NONE; }
                 @Override public void started(SessionRuntime driver, String protocol, io.zmux.CarrierCredential credential, CarrierSetup setup) { started.run(); }
-            }, null, new byte[0], io.zmux.ListenerLimits.builder().maxSuspended(0).build(),
-                    io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V4, io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V6);
+            }, null, new byte[0], io.zmux.ListenerLimits.builder().maxSuspended(0).build());
     }
 
     static CarrierSetup reserved(ListenerHub hub) {

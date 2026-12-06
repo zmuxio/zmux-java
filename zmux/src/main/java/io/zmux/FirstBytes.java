@@ -63,11 +63,13 @@ public record FirstBytes(Kind kind, int need) {
     }
 
     /** The first bytes of the encodings of the frame types that may begin a first record. */
-    private static final byte[] LEADS = new byte[FrameType.FIRST_FRAME_TYPES.length];
+    private static final byte[] LEADS;
     static {
+        long[] first = FrameType.firstFrameTypes();
+        LEADS = new byte[first.length];
         for (int i = 0; i < LEADS.length; i++) {
             var e = java.nio.ByteBuffer.allocate(8);
-            VarInt.put(e, FrameType.FIRST_FRAME_TYPES[i]);
+            VarInt.put(e, first[i]);
             LEADS[i] = e.get(0);
         }
     }

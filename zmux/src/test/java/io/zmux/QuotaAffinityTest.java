@@ -49,8 +49,8 @@ public final class QuotaAffinityTest {
         assertEquals(since, cache.returnSince(key), "the hold keeps its origin through the reset");
     }
 
-    /** A protocol refusal backoff reports retry_after on failover; an ordinary fault reports ordinary cooling. */
-    @org.junit.jupiter.api.Test @Timeout(60) void refusalBackoffFailsOverAsRetryAfter() {
+    /** A protocol refusal backoff reports refusal_backoff on failover; an ordinary fault and a degradation report cooling. */
+    @org.junit.jupiter.api.Test @Timeout(60) void refusalBackoffFailsOverAsRefusalBackoff() {
         var clock = new SpliceHooksTest.ManualClock();
         var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT
@@ -63,17 +63,21 @@ public final class QuotaAffinityTest {
         try (var controller = new SessionController(SessionController.Options.of("affinity-refusal", candidates).withCache(cache).withClockDomain(domain))) {
             var capacity = new CapacitySnapshot(0, 0, 0, 0, Directions.BOTH, Directions.BOTH, Directions.BOTH, List.of(), 64, 0, 0, 0, 0, 0, 0,
                     CapacityLimits.defaults(), Map.of());
-            var ports = QuotaAnchors.ports(controller, () -> capacity, c -> 0L);
+            var ports = QuotaAnchors.ports(controller, () -> capacity, c -> 0L, (c, d, now) -> 0L);
             var quota = SessionTarget.Quota.builder("q").count(1).candidates("x", "y").affinity(QuotaAffinity.defaults()).build();
             var x = controller.candidate("x");
             cache.report("x", KIND, "", CarrierCache.Outcome.REJECTED);
-            assertEquals(CarrierCache.Suppression.RETRY_AFTER, ports.unavailable(x, quota));
-            assertEquals(AffinityBlocker.RETRY_AFTER, AffinityBlocker.of(ports.unavailable(x, quota)));
+            assertEquals(CarrierCache.Suppression.REFUSAL_BACKOFF, ports.unavailable(x, quota, ports.degraded(quota, ports.now())));
+            assertEquals(AffinityBlocker.REFUSAL_BACKOFF, AffinityBlocker.of(ports.unavailable(x, quota, ports.degraded(quota, ports.now()))));
             clock.advance(Duration.ofMinutes(2));
-            assertNull(ports.unavailable(x, quota));
+            assertNull(ports.unavailable(x, quota, ports.degraded(quota, ports.now())));
             cache.report("x", KIND, "", CarrierCache.Outcome.FAILED);
-            assertEquals(AffinityBlocker.ORDINARY_COOLING, AffinityBlocker.of(ports.unavailable(x, quota)));
+            assertEquals(AffinityBlocker.COOLING, AffinityBlocker.of(ports.unavailable(x, quota, ports.degraded(quota, ports.now()))));
             assertFalse(new String(cache.export(), java.nio.charset.StandardCharsets.UTF_8).contains("refus"));
+            // A degradation of a needed direction reports cooling.
+            var degraded = QuotaAnchors.ports(controller, () -> capacity, c -> 0L, (c, d, now) -> Long.MAX_VALUE);
+            assertEquals(AffinityBlocker.COOLING, AffinityBlocker.of(degraded.unavailable(controller.candidate("y"), quota, degraded.degraded(quota, degraded.now()))));
+            assertEquals("cooling", AffinityBlocker.COOLING.reason());
         }
     }
 
@@ -182,13 +186,14 @@ public final class QuotaAffinityTest {
         private QuotaAnchors.Ports ports() {
             return new QuotaAnchors.Ports() {
                 private QuotaAnchors.Ports live() {
-                    return QuotaAnchors.ports(controller, Driver.this::capacity, c -> dialAfter.getOrDefault(c.id(), 0L));
+                    return QuotaAnchors.ports(controller, Driver.this::capacity, c -> dialAfter.getOrDefault(c.id(), 0L), (c, d, now) -> 0L);
                 }
                 @Override public long now() { return live().now(); }
                 @Override public SessionController.Candidate candidate(String id) { return live().candidate(id); }
-                @Override public List<SessionController.Candidate> ranked(List<String> ids) { return live().ranked(ids); }
+                @Override public List<SessionController.Candidate> ranked(SessionTarget.Quota q, Map<String, Long> d) { return live().ranked(q, d); }
+                @Override public Map<String, Long> degraded(SessionTarget.Quota q, long now) { return live().degraded(q, now); }
                 @Override public int registration(String id) { return live().registration(id); }
-                @Override public CarrierCache.Suppression unavailable(SessionController.Candidate c, SessionTarget.Quota q) { return live().unavailable(c, q); }
+                @Override public CarrierCache.Suppression unavailable(SessionController.Candidate c, SessionTarget.Quota q, Map<String, Long> d) { return live().unavailable(c, q, d); }
                 @Override public long retryDelay(SessionController.Candidate c) { return live().retryDelay(c); }
                 @Override public Long dialAfter(SessionController.Candidate c, long now) { return live().dialAfter(c, now); }
                 @Override public Long returnSince(SessionController.Candidate c) { return live().returnSince(c); }
@@ -368,8 +373,6 @@ public final class QuotaAffinityTest {
             fail("reconciliation did not settle");
         }
 
-        private int heldCharged;
-
         private void waiting(String reason, Long wake) {
             if (!reason.equals(lastWait) && !reason.equals("no_eligible_candidate")) suppressions.merge(reason, 1L, Long::sum);
             lastWait = reason;
@@ -402,14 +405,13 @@ public final class QuotaAffinityTest {
                             .filter(c -> controller.retryDelay(c) == 0).map(SessionController.Candidate::id).findFirst().orElse(null);
                 }
                 if (chosen == null) {
-                    heldCharged = 0;
                     waiting(host ? "dial_after" : "no_eligible_candidate", wake);
                     return false;
                 }
-                // The other due starts wait behind this attempt on the same key: one suppression each, once.
+                // The other due starts wait behind this attempt on the same key: one suppression each in the
+                // attempt's opportunity; the model plans nothing while it is open, so a rescan adds none.
                 int behind = quota.count() - live.size() - 1;
-                for (int i = Math.min(heldCharged, behind); i < behind; i++) suppressions.merge("in_flight", 1L, Long::sum);
-                heldCharged = behind;
+                if (behind > 0) suppressions.merge("in_flight", (long) behind, Long::sum);
                 lastWait = null;
                 blockedReason = behind > 0 ? "in_flight" : null;
                 starts.add(chosen);
@@ -430,7 +432,7 @@ public final class QuotaAffinityTest {
         }
 
         private static String blocker(CarrierCache.Suppression reason) {
-            return AffinityBlocker.of(reason).name().toLowerCase(java.util.Locale.ROOT);
+            return AffinityBlocker.of(reason).reason();
         }
 
         private static Map<String, Object> event(QuotaAnchors.Change change) {

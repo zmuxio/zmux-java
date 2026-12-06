@@ -10,17 +10,6 @@ import java.io.InterruptedIOException;
 final class Errors {
     private Errors() {}
 
-    /**
-     * Clears the interrupt a library-owned worker (a pool thread) received as an
-     * internal wake-up. Its cause lives in the worker's shared state, so the flag carries
-     * nothing to restore, and clearing it lets the teardown that follows block normally.
-     */
-    static void clearInternalWake() {
-        // The call is the clearing; there is no state to read.
-        //noinspection ResultOfMethodCallIgnored
-        Thread.interrupted();
-    }
-
     static SessionError session(io.zmux.internal.core.SessionError e) {
         return switch (e.kind()) {
             case APPLICATION -> new SessionError.ApplicationClosed(e.code(), e.reason(), e.remote());

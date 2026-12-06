@@ -18,7 +18,7 @@ public final class CarrierAdmission {
     /** A classification: the kind and, once the first record is complete, its length (Size field included), else 0. */
     public record Classified(Kind kind, int firstRecordLength) {}
 
-    private static final byte[] TP = io.zmux.internal.wire.Records.TRANSPORT_PARAMETERS_PREFIX;
+    private static final byte[] TP = io.zmux.internal.wire.Records.transportParametersPrefix();
     private static final byte[] LANE = {(byte) 0xba, 0x05, (byte) 0xa1, (byte) 0xc9};
 
     /**
@@ -78,8 +78,8 @@ public final class CarrierAdmission {
     public static final int FULL = 2;
 
     private int maxPerSource;
-    /** The source prefixes: the leading bits of an IPv4 and of an IPv6 address that name its client. */
-    private final int prefixV4, prefixV6;
+    /** The source prefixes in effect: the leading bits of an IPv4 and of an IPv6 address that name its client. */
+    private int prefixV4, prefixV6;
     /** Negative: unlimited. */
     private int maxTotal;
     private final Map<String, Integer> bySource = new HashMap<>();
@@ -88,30 +88,28 @@ public final class CarrierAdmission {
     private int total, stalled;
     private volatile int peakPending;
 
-    /** The default IPv4 source prefix: the address on its own. */
-    public static final int DEFAULT_PREFIX_V4 = 32;
-    /** The default IPv6 source prefix. */
-    public static final int DEFAULT_PREFIX_V6 = 64;
-
-    /** Uses validated limits and normalized source prefixes from the listener configuration. */
+    /** Uses validated limits and source prefixes (0 to 32, 0 to 128) from the listener's limits. */
     public CarrierAdmission(int maxPerSource, int maxTotal, int prefixV4, int prefixV6) {
-        this.prefixV4 = prefixV4;
-        this.prefixV6 = prefixV6;
-        bounds(maxPerSource, maxTotal);
-    }
-
-    /** Applies validated bounds. Slots already taken stay. */
-    public void bounds(int maxPerSource, int maxTotal) {
-        this.maxPerSource = maxPerSource;
-        this.maxTotal = maxTotal;
+        bounds(maxPerSource, maxTotal, prefixV4, prefixV6);
     }
 
     /**
-     * Takes a slot of source and one of the listener for a new carrier, together: {@link #TAKEN},
-     * or {@link #SOURCE_FULL} or {@link #FULL} with nothing taken. {@link #release} gives both back.
+     * Applies validated bounds and source prefixes. Slots already taken stay under the key
+     * they were taken with; {@link #sourceKey} uses the new prefixes at once.
      */
-    public int take(java.net.InetSocketAddress source) {
-        String k = sourceKey(source);
+    public void bounds(int maxPerSource, int maxTotal, int prefixV4, int prefixV6) {
+        this.maxPerSource = maxPerSource;
+        this.maxTotal = maxTotal;
+        this.prefixV4 = prefixV4;
+        this.prefixV6 = prefixV6;
+    }
+
+    /**
+     * Takes a slot of the source with key k ({@link #sourceKey}, computed once at arrival) and one
+     * of the listener for a new carrier, together: {@link #TAKEN}, or {@link #SOURCE_FULL} or
+     * {@link #FULL} with nothing taken. {@link #release} with the same key gives both back.
+     */
+    public int take(String k) {
         int n = bySource.getOrDefault(k, 0);
         if (n >= maxPerSource) return SOURCE_FULL;
         if (maxTotal > 0 && total >= maxTotal) return FULL;
@@ -121,9 +119,8 @@ public final class CarrierAdmission {
         return TAKEN;
     }
 
-    /** Returns the slots of a carrier that entered a session, was closed or went to a fallback. */
-    public void release(java.net.InetSocketAddress source) {
-        String k = sourceKey(source);
+    /** Returns the slots, taken under key k, of a carrier that entered a session, was closed or went to a fallback. */
+    public void release(String k) {
         Integer n = bySource.get(k);
         if (n == null) return;
         if (n > 1) bySource.put(k, n - 1); else bySource.remove(k);
@@ -131,12 +128,11 @@ public final class CarrierAdmission {
     }
 
     /**
-     * Marks a carrier that holds its slots as stalled; false when its source already has
+     * Marks a carrier that holds its slots under key k as stalled; false when its source already has
      * maxPerSource - 1 stalled carriers (one slot always stays for a new attempt), or the
      * stalled carriers hold half of the listener's slots (rounded down).
      */
-    public boolean stall(java.net.InetSocketAddress source) {
-        String k = sourceKey(source);
+    public boolean stall(String k) {
         int n = stalledBySource.getOrDefault(k, 0);
         if (n >= maxPerSource - 1 || (maxTotal > 0 && stalled >= maxTotal / 2)) return false;
         stalledBySource.put(k, n + 1);
@@ -144,15 +140,14 @@ public final class CarrierAdmission {
         return true;
     }
 
-    /** Ends a stall: its slots go too. */
-    public void unstall(java.net.InetSocketAddress source) {
-        String k = sourceKey(source);
+    /** Ends a stall under key k: its slots go too. */
+    public void unstall(String k) {
         Integer n = stalledBySource.get(k);
         if (n != null) {
             if (n > 1) stalledBySource.put(k, n - 1); else stalledBySource.remove(k);
             stalled--;
         }
-        release(source);
+        release(k);
     }
 
     /** The slots taken in all. */
@@ -165,8 +160,8 @@ public final class CarrierAdmission {
      * The client a source stands for in everything the listener keeps per source (the per-source
      * slots, the count of stalled carriers and the stall duration): an IPv4 address aggregated to
      * its first prefixV4 bits, an IPv6 address to its first prefixV6 bits, an IPv4-mapped IPv6
-     * address as IPv4, the port ignored. The only such function; an unknown source ("") is one
-     * client.
+     * address as IPv4, the port ignored; a prefix of 0 makes the whole family one client. The
+     * only such function, with the prefixes in effect now; an unknown source ("") is one client.
      */
     public String sourceKey(java.net.InetSocketAddress source) {
         if (source == null) return "";

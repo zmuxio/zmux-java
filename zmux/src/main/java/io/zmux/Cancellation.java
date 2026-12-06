@@ -25,12 +25,22 @@ public final class Cancellation implements AutoCloseable {
     }
     public synchronized boolean isCancelled() { return cancelled; }
     /** Cancels once; all callbacks are notified even when one throws. */
-    public void cancel() {
+    public void cancel() { cancelNow().run(); }
+
+    /**
+     * Cancels now and returns the notification of the callbacks registered so far, for the caller to run where it
+     * chooses. A registration closed after this call no longer withdraws its callback: the cancellation claimed it.
+     */
+    Runnable cancelNow() {
         Runnable[] pending;
         synchronized (this) {
-            if (cancelled) return;
+            if (cancelled) return () -> {};
             cancelled = true; pending = listeners.values().toArray(Runnable[]::new); listeners.clear();
         }
+        return () -> runCallbacks(pending);
+    }
+
+    private static void runCallbacks(Runnable[] pending) {
         Throwable failure = null;
         for (Runnable callback : pending) {
             try { callback.run(); }

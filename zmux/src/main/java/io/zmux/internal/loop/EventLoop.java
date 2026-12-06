@@ -169,6 +169,7 @@ public final class EventLoop extends SessionHost {
             }
         }
         wakeupPending.set(true);
+        inputPolled();
         Iterator<SelectionKey> it = selector.selectedKeys().iterator();
         while (it.hasNext()) {
             SelectionKey k = it.next();
@@ -191,6 +192,7 @@ public final class EventLoop extends SessionHost {
             Runnable r = tasks.poll();
             if (r == null) break;
             safe(r);
+            workRan();
         }
         runTimers(timerNow());
         endRound();

@@ -14,9 +14,9 @@ public record GateRequirement(long waitMicros, long slowestRate) {
 
     public static long waitMicros(long rate, long burst, long minTokens) {
         if (rate == 0) return 0;
-        // The recovery quantum has a 64-byte floor even when the burst is smaller.
-        //noinspection MathClampMigration
-        long quantum = Math.max(64, Math.min(burst, rate / 1000));
+        // The recovery quantum has a 64-byte floor even when the burst is smaller: the upper bound is raised to the
+        // floor so the bounds stay ordered.
+        long quantum = Math.clamp(rate / 1000, 64, Math.max(64, burst));
         long need = Math.max(0, Math.subtractExact(quantum, minTokens));
         return Math.ceilDiv(Math.multiplyExact(need, 1_000_000), rate);
     }

@@ -43,9 +43,7 @@ public record DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth,
     public interface JoinPolicy {
         JoinPolicy DEFAULT = new JoinPolicy() { };
 
-        // Internal packages are exported only to this project's modules (qualified export), so these signatures name types that stay unexported.
-        //noinspection ClassEscapesItsScope
-        default boolean allow(Transport c, io.zmux.internal.join.Mode mode, Object peer) { return mode == io.zmux.internal.join.Mode.SEALED; }
+        default boolean allow(Transport c, io.zmux.RecordMode mode, Object peer) { return mode == io.zmux.RecordMode.SEALED; }
 
         default io.zmux.AuthorizeJoin initialAuthorizer() { return null; }
 
@@ -61,8 +59,7 @@ public record DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth,
         default Throwable publicError(io.zmux.internal.core.CoreException terminal) { return terminal; }
 
         /** The record mode of a carrier the local endpoint joins, when its options name none. */
-        //noinspection ClassEscapesItsScope
-        default io.zmux.internal.join.Mode choose(Transport c) { return io.zmux.internal.join.Mode.SEALED; }
+        default io.zmux.RecordMode choose(Transport c) { return io.zmux.RecordMode.SEALED; }
     }
 
     /** Logs a warning through the configured logger, if any; a failing logger is ignored. */

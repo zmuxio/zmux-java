@@ -54,10 +54,16 @@ final class HoldSettle {
         check(p);
     }
 
-    /** An attachment on its way out (failed, draining, abandoned or retired): its hold settles no more. */
+    /**
+     * An attachment on its way out: its hold settles no more. The one list of held attachments: retired,
+     * draining, its outbound half failed or ended (closed), an ABANDON sent, received or queued, or the local
+     * confirmation of a Join it joined failed (the attachment ended while still joining: the peer's was discarded).
+     */
     private static boolean ending(Attach a) {
-        return a.health.retired() || a.health.draining() || a.health.out() == Attach.OUT_FAILED
-                || a.health.abandonSent() || a.health.abandonRecv() || a.health.abandonQueued();
+        int out = a.health.out();
+        return a.health.retired() || a.health.draining() || out == Attach.OUT_FAILED || out == Attach.OUT_CLOSED
+                || a.health.abandonSent() || a.health.abandonRecv() || a.health.abandonQueued()
+                || (a.handshaking() && a.health.in() == Attach.IN_ENDED);
     }
 
     /** Settles the local hold of p once its conditions hold. */

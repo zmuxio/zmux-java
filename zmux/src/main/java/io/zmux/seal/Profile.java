@@ -11,13 +11,13 @@ import io.zmux.internal.join.Suite;
  */
 public enum Profile {
     /** XXhfs+psk0, ML-KEM-768 beside X25519, ChaCha20-Poly1305: a client's default without AES hardware. */
-    XXHFS_PSK0_CHACHA(1, true, Suite.CHACHA, "ChaChaPoly"),
+    XXHFS_PSK0_CHACHA(1, true, false),
     /** {@link #XXHFS_PSK0_CHACHA} with AES-256-GCM: a client's default with AES hardware. */
-    XXHFS_PSK0_AES(3, true, Suite.AES, "AESGCM"),
+    XXHFS_PSK0_AES(3, true, true),
     /** XXhfs without a pre-shared key: it sends the node's credentials to anonymous clients, so a server takes it only when listed. */
-    XXHFS_CHACHA(4, false, Suite.CHACHA, "ChaChaPoly"),
+    XXHFS_CHACHA(4, false, false),
     /** {@link #XXHFS_CHACHA} with AES-256-GCM. */
-    XXHFS_AES(5, false, Suite.AES, "AESGCM");
+    XXHFS_AES(5, false, true);
 
     /** The handshake name a shaper is told for the messages of every Profile. */
     public static final String HANDSHAKE_ESTABLISH = "establish";
@@ -27,15 +27,12 @@ public enum Profile {
 
     private final long value;
     private final boolean psk;
-    @SuppressWarnings("ImmutableEnumChecker") // Suite is an enum of constants
-    private final Suite suite;
-    private final String cipherName;
+    private final boolean aes;
 
-    Profile(long value, boolean psk, Suite suite, String cipherName) {
+    Profile(long value, boolean psk, boolean aes) {
         this.value = value;
         this.psk = psk;
-        this.suite = suite;
-        this.cipherName = cipherName;
+        this.aes = aes;
     }
 
     public long value() {
@@ -56,13 +53,14 @@ public enum Profile {
         return true;
     }
 
+    /** AES-256-GCM, or ChaCha20-Poly1305. */
     Suite suite() {
-        return suite;
+        return aes ? Suite.AES : Suite.CHACHA;
     }
 
     /** The Noise protocol name. */
     public String noiseName() {
-        return "Noise_" + (psk ? "XXhfs+psk0" : "XXhfs") + "_25519+" + MlKem768.NAME + "_" + cipherName + "_SHA256";
+        return "Noise_" + (psk ? "XXhfs+psk0" : "XXhfs") + "_25519+" + MlKem768.NAME + (aes ? "_AESGCM" : "_ChaChaPoly") + "_SHA256";
     }
 
     /** The Profile of a value, or null when it is unknown or reserved. */

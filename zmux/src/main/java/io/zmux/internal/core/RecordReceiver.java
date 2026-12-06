@@ -156,7 +156,7 @@ final class RecordReceiver {
         if (il.rx.expectTp) {
             boolean ok = len >= 9;
             for (int i = 0; ok && i < 8; i++) {
-                ok = data.get(pos + i) == Records.TRANSPORT_PARAMETERS_PREFIX[i];
+                ok = data.get(pos + i) == Records.transportParametersPrefix(i);
             }
             if (!ok) {
                 port.failLocal(WireException.protocol("first message is not QX_TRANSPORT_PARAMETERS"));
@@ -225,7 +225,7 @@ final class RecordReceiver {
             return WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "not a zmux or QMux peer", "value", size);
         }
         for (int i = 0; i < 8 && pos + n + i < limit; i++) {
-            if (ReceiveSpans.get(b, spans, pos + n + i) != Records.TRANSPORT_PARAMETERS_PREFIX[i]) {
+            if (ReceiveSpans.get(b, spans, pos + n + i) != Records.transportParametersPrefix(i)) {
                 return WireException.protocol("not a zmux or QMux peer");
             }
         }

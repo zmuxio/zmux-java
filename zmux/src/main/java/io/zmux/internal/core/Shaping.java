@@ -268,6 +268,9 @@ final class Shaping {
             return Math.max(0, until - from - overlap);
         }
 
+        /** The deliberate hold already spent; queue delay measures exclude it. */
+        long spent() { return spent; }
+
         void reset() { spent = start = end = 0; }
     }
 

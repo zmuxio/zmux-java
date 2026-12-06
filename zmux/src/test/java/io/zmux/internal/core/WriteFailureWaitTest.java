@@ -10,7 +10,7 @@ class WriteFailureWaitTest {
         Session s = new Session(CoreConfig.defaults(), 0);
         var info = new CarrierInfo(Framing.BYTES, false, false, true, false);
         s.pipes().attachBootstrap(info, info);
-        Poke.set(s, "peerSeen", true);
+        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true);
         Poke.set(s, "state", SessionState.ACTIVE);
         Pipe p = s.pipes.get(0);
         p.in().add(new Pipe.InLane(1, false, false));

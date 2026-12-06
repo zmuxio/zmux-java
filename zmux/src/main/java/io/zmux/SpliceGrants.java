@@ -7,7 +7,10 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongConsumer;
 
-/** Requests and cleanup slots belong to their direction, including after its terminal result. */
+/**
+ * Requests and cleanup slots belong to their direction, including after its terminal result. A request holds its slot
+ * until it is adopted or released; the slot is free before any refund of its grant is visible.
+ */
 final class SpliceGrants {
     private final Limiter limiter;
     private final SerialCallbacks owner;
@@ -65,17 +68,25 @@ final class SpliceGrants {
             else if (source != null && !datagram) source.cancel(true);
         }
 
+        /**
+         * Frees the cleanup slot, then refunds a grant nobody adopted. Contract: a refund is visible only once the slot
+         * is free, so whoever the refund wakes can take the slot again.
+         */
         private void release() {
             if (released) return;
             released = true;
-            if (permit != null) {
-                refunded.accept(permit.size());
-                permit.close();
-                permit = null;
-            }
             if (datagram) datagrams--; else reliable--;
+            Permit unused = permit;
+            permit = null;
+            if (unused != null) {
+                refunded.accept(unused.size());
+                unused.close();
+            }
         }
     }
+
+    /** Cleanup slots held by datagram group requests (test instrumentation). */
+    int datagramSlotsInUse() { return datagrams; }
 
     boolean reliableAvailable() { return reliable < reliableLimit; }
 

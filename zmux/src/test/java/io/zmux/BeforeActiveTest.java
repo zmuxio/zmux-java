@@ -416,10 +416,10 @@ class BeforeActiveTest {
                 if (fail) {
                     release.complete(new IOException("refused"));
                     assertThrows(Exception.class, () -> ping.get(30, TimeUnit.SECONDS));
-                    // The held pipe still carries the CONNECTION_CLOSE: the peer sees a remote close, not a lost carrier.
-                    assertTrue(client.awaitClosed(WAIT).remote(), "close not delivered: " + log.entries);
-                    assertEquals(1, log.entries.subList(mark, log.entries.size()).stream().filter("write"::equals).count(),
-                            "more than the close after the mark: " + log.entries);
+                    // Failed: the carrier closes without a record, CONNECTION_CLOSE included; the peer loses it.
+                    assertFalse(client.awaitClosed(WAIT).remote(), "a close was delivered: " + log.entries);
+                    assertEquals(0, log.entries.subList(mark, log.entries.size()).stream().filter("write"::equals).count(),
+                            "a write after the mark: " + log.entries);
                     return;
                 }
                 release.complete(null);
@@ -427,8 +427,168 @@ class BeforeActiveTest {
                     assertNotNull(server);
                     ping.get(30, TimeUnit.SECONDS);
                     log.writeAfterMark.get(30, TimeUnit.SECONDS);
+                    assertNotNull(client.id());
                 }
             }
+        }
+    }
+
+    /**
+     * A bootstrap session that enters Closing while its hook runs (here its idle timeout, the input being paused)
+     * cancels the hook's context at once, not at Closed; the hook's success then writes the pending close.
+     */
+    @Test void closingCancelsTheBootstrapHookAndTheReleaseWritesTheClose() throws Exception {
+        long limit = io.zmux.internal.core.Session.closeLimit;
+        io.zmux.internal.core.Session.closeLimit = TimeUnit.SECONDS.toNanos(60); // Closed only long after
+        try {
+            var cancelledWhileClosing = new CompletableFuture<Boolean>();
+            var log = new Log();
+            BeforeActive hook = point -> {
+                log.add("MARK");
+                var cancelled = new CompletableFuture<Void>();
+                point.cancellation().onCancel(() -> cancelled.complete(null));
+                try {
+                    cancelled.get(10, TimeUnit.SECONDS);
+                    cancelledWhileClosing.complete(true);
+                } catch (Exception notCancelled) {
+                    cancelledWhileClosing.complete(false);
+                }
+            };
+            var admission = Admission.builder(1, Admission.Decider.immediate((info, prefix) ->
+                    new Admission.Decision(AdmissionVerdict.ACCEPT, 0, null))).peekTimeout(WAIT).build();
+            try (var loops = EventLoops.create(2);
+                 var listener = Zmux.listener(ListenerConfig.builder().session(Rig.base(loops).beforeActive(hook)
+                         .beforeActiveTimeout(Duration.ofNanos(-1)).maxIdleTimeout(Duration.ofMillis(300)).build())
+                         .admission(admission).build())) {
+                PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(log.observe(pair[1]), JoinHint.inBand(TestAddr.peer("bootstrap")));
+                try (var client = Zmux.open(pair[0], Role.CLIENT, Rig.base(loops).build())) {
+                    assertTrue(cancelledWhileClosing.get(30, TimeUnit.SECONDS), "the hook was not cancelled at Closing");
+                    // Released: the close that became pending while the hook ran is written after the hook.
+                    log.writeAfterMark.get(30, TimeUnit.SECONDS);
+                    assertNotNull(client.id());
+                }
+            }
+        } finally {
+            io.zmux.internal.core.Session.closeLimit = limit;
+        }
+    }
+
+    /**
+     * Writes of io go out at once; those made once {@code armed} holds (the session's own, after the parameters the
+     * listener wrote) complete only after gate: the carrier is not write-idle, so the hook is not yet due.
+     */
+    private static PipeIo gated(PipeIo io, java.util.function.BooleanSupplier armed, CompletableFuture<Void> gate) {
+        PipeWriter writer = io.writer();
+        return io.withHalves(io.reader(), new PipeWriter() {
+            @Override public void write(OutboundBatch batch, Completion completion) {
+                if (!armed.getAsBoolean()) {
+                    writer.write(batch, completion);
+                    return;
+                }
+                writer.write(batch, new Completion() {
+                    @Override public void completed() { gate.thenRun(completion::completed); }
+                    @Override public void failed(Throwable cause) { gate.thenRun(() -> completion.failed(cause)); }
+                });
+            }
+            @Override public void close() { writer.close(); }
+        });
+    }
+
+    @Test void presentingCloseEndsWithoutTheLinger() throws Exception {
+        // close() returns once CONNECTION_CLOSE was handed to the carrier, behind the held write.
+        presentingEnd(s -> CompletableFuture.runAsync(s::close), true);
+    }
+    @Test void presentingAbortEndsWithoutTheLinger() throws Exception { presentingEnd(s -> s.abort(0, ""), true); }
+    /** A shutdown drains first: the session is not Closing, so the hook may still run once the write completes. */
+    @Test void presentingShutdownEndsWithoutTheLinger() throws Exception {
+        presentingEnd(s -> CompletableFuture.runAsync(() -> {
+            try { s.shutdown(7, "DRAIN"); } catch (IOException ignored) { /* The session ends all the same. */ }
+        }), false);
+    }
+
+    /**
+     * A Presenting bootstrap whose parameters never leave (the peer does not read) is not established though the
+     * peer's parameters were processed (SPEC.md Section 6.1 step 3): the handshake timeout still ends it. Its input is
+     * paused meanwhile, so no peer close would.
+     */
+    @Test void presentingWithUnwrittenParametersEndsAtTheHandshakeTimeout() throws Exception {
+        var clock = new HostClock();
+        try (var loops = EventLoops.create(2)) {
+            PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+            PipeIo stalled = pair[1].withHalves(pair[1].reader(), new PipeWriter() {
+                @Override public void write(OutboundBatch batch, Completion completion) { /* never written */ }
+                @Override public void close() { }
+            });
+            var server = open(stalled, Role.SERVER, ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
+                    .handshakeTimeout(Duration.ofSeconds(1)).beforeActive(point -> { }).build());
+            var role = Zmux.core(Role.CLIENT);
+            try (var client = Zmux.started(Zmux.startExternal(pair[0], ZmuxConfig.builder().eventLoops(loops).build(), role, role), null)) {
+                // Open returns on the peer's parameters: they were processed, the local ones were not written.
+                var held = server.get(30, TimeUnit.SECONDS);
+                clock.advance(Duration.ofSeconds(1).toNanos());
+                assertInstanceOf(SessionError.HandshakeTimeout.class, held.awaitClosed(WAIT));
+                client.abort(0, "");
+            }
+        }
+    }
+
+    private interface End { void apply(ZmuxSession session) throws Exception; }
+
+    /** Waits until the session reached at least state, on its owner. */
+    private static void awaitState(ZmuxSession session, io.zmux.internal.core.SessionState state) throws Exception {
+        long end = System.nanoTime() + WAIT.toNanos();
+        while (((io.zmux.internal.core.SessionState) session.run(op -> session.core.state())).compareTo(state) < 0) {
+            if (System.nanoTime() - end > 0) throw new AssertionError("never reached " + state);
+            Thread.sleep(5);
+        }
+    }
+
+    private static CompletableFuture<ZmuxSession> open(PipeIo io, Role role, ZmuxConfig config) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return Zmux.open(io, role, config);
+            } catch (IOException e) {
+                throw new java.util.concurrent.CompletionException(e);
+            }
+        });
+    }
+
+    /**
+     * A bootstrap session ended while Presenting (Established on the peer's parameters, its own not yet written out,
+     * so the hook is not yet due) never calls the hook, and its held input resumes: it reads the peer's end and
+     * finishes long before the linger would.
+     */
+    private static void presentingEnd(End end, boolean closing) throws Exception {
+        io.zmux.internal.diag.Diagnostics.lingerForTests(Duration.ofMinutes(10));
+        try {
+            var called = new CompletableFuture<Void>();
+            BeforeActive hook = point -> called.complete(null);
+            try (var loops = EventLoops.create(2)) {
+                PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                var gate = new CompletableFuture<Void>();
+                // A single-pipe session: Zmux.open takes the responder's bootstrap carrier itself.
+                var server = open(gated(pair[1], () -> true, gate), Role.SERVER,
+                        ZmuxConfig.builder().eventLoops(loops).beforeActive(hook).build());
+                // The client is not awaited Established: that wait fails once the session ended, and the server's
+                // end may reach the client before its caller checks (ZmuxSession.awaitEstablished).
+                var role = Zmux.core(Role.CLIENT);
+                var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+                var client = Zmux.started(Zmux.startExternal(pair[0], cfg, role, role), null);
+                var held = server.get(30, TimeUnit.SECONDS);
+                end.apply(held);
+                awaitState(held, closing ? io.zmux.internal.core.SessionState.CLOSING : io.zmux.internal.core.SessionState.DRAINING);
+                // The parameters' write completes now, the close goes out behind it.
+                gate.complete(null);
+                try (client) {
+                    assertTrue(client.awaitClosed(WAIT).remote(), "the close did not reach the client");
+                }
+                // Finished on reading the peer's end, not at the ten-minute linger.
+                held.awaitClosed(WAIT);
+                if (closing) assertFalse(called.isDone(), "BeforeActive ran after the close");
+            }
+        } finally {
+            io.zmux.internal.diag.Diagnostics.lingerForTests(Duration.ZERO);
         }
     }
 

@@ -24,7 +24,7 @@ class NextBatchE4Test {
         });
         datagrams.peer(65535, 65535, true);
         long expiry = 5 * Time.MILLISECOND;
-        datagrams.enqueueSingle(null, 0, new byte[3000], 0, expiry, io.zmux.DatagramSendOptions.INHERIT, null);
+        datagrams.enqueueSingle(null, 0, new byte[3000], expiry, io.zmux.DatagramSendOptions.INHERIT, null);
         room[0] = 2000;
         assertFalse(datagrams.sendable(null, room[0]));
         now[0] = expiry - 1;
@@ -33,7 +33,7 @@ class NextBatchE4Test {
         now[0] = expiry;
         datagrams.expireSend(now[0]);
         assertFalse(datagrams.queued());
-        datagrams.enqueueSingle(null, 0, new byte[7], 0, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
+        datagrams.enqueueSingle(null, 0, new byte[7], Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
         assertTrue(datagrams.sendable(null, room[0]));
     }
 }

@@ -95,7 +95,6 @@ final class PathHealth {
     private final SessionStats stats;
     private final Features feat;
     private final PipeTable pipes;
-    private final StreamsView streams;
     private final AckEngine ack;
     private final KeepAlive ka;
     private final Outbox outbox;
@@ -115,14 +114,13 @@ final class PathHealth {
     private int pingCount;
     private long pingWakeAt = Time.NEVER;
 
-    PathHealth(CoreConfig cfg, SessionStats stats, Features feat, PipeTable pipes, StreamsView streams, AckEngine ack, KeepAlive ka, Outbox outbox, PathMetrics metrics,
+    PathHealth(CoreConfig cfg, SessionStats stats, Features feat, PipeTable pipes, AckEngine ack, KeepAlive ka, Outbox outbox, PathMetrics metrics,
                Port port) {
         this.port = port;
         this.cfg = cfg;
         this.stats = stats;
         this.feat = feat;
         this.pipes = pipes;
-        this.streams = streams;
         this.ack = ack;
         this.ka = ka;
         this.outbox = outbox;
@@ -828,9 +826,6 @@ final class PathHealth {
         outbox.action(new Action(Action.Kind.ABORT, p.id, 0, Action.DIR_BIDI));
         if (ack != null) ack.pipeRetired(p);
         pipes.remove(p);
-        for (Stream st : streams.live()) {
-            if (st.snd.bind().laneBound() && st.snd.bind().lanePipe() == p.id) Lanes.pipeGone(st);
-        }
         port.emitRetired(p);
         checkLastPipe(null);
         if (a.joinerLocal && !a.health.resLimited && !a.handshaking()) port.backoffCleared();

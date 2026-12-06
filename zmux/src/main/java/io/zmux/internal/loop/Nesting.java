@@ -1,6 +1,7 @@
 package io.zmux.internal.loop;
 
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -12,7 +13,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class Nesting {
     private static final Object LOCK = new Object();
-    private static final IdentityHashMap<SessionRuntime, IdentityHashMap<SessionRuntime, Integer>> edges = new IdentityHashMap<>();
+    /** Child to parent to edge count; SessionRuntime keeps Object identity equality, so a HashMap keys by identity. */
+    private static final IdentityHashMap<SessionRuntime, HashMap<SessionRuntime, Integer>> edges = new IdentityHashMap<>();
     private Nesting() {}
 
     private static boolean cyclic(SessionRuntime child, Object connection) {
@@ -33,12 +35,11 @@ final class Nesting {
     private static final Runnable NONE = () -> {};
 
     /** Records child's dependency on connection's session; null (nothing recorded) if it would form a cycle. */
-    @SuppressWarnings("ValueClassIdentity") // keyed by session identity; the Integer counts are only summed, never compared
     static Runnable tryAttach(SessionRuntime child, Object connection) {
         if (!(connection instanceof SessionRuntime parent)) return NONE;
         synchronized (LOCK) {
             if (cyclic(child, parent)) return null;
-            edges.computeIfAbsent(child, ignored -> new IdentityHashMap<>()).merge(parent, 1, Integer::sum);
+            edges.computeIfAbsent(child, ignored -> new HashMap<>()).merge(parent, 1, Integer::sum);
         }
         var released = new AtomicBoolean();
         return () -> {

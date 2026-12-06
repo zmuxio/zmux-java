@@ -73,8 +73,8 @@ public final class HandshakePlans {
     /** The zero bytes that take a unit of wire bytes to its planned length under p, at most room. */
     public static int fill(UnitPlan p, int wire, int room) {
         // Not Math.clamp: a negative room is a valid argument here and yields 0, where clamp would throw.
-        //noinspection MathClampMigration
-        return Math.max(Math.min(padFor(p, wire) - wire, room), 0);
+        int n = Math.min(padFor(p, wire) - wire, room);
+        return Math.max(n, 0);
     }
 
     /** The smallest value length whose item reaches gap, cut to fit room; {@link #NO_ITEM} when none is due or none fits. */

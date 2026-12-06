@@ -55,6 +55,8 @@ public final class ZmuxConfig {
     public static final int DEFAULT_JOIN_EARLY_HELLO = 8 << 10;
     /** The default {@link Builder#datagramStreamBytes}: 512 KiB per stream and direction. */
     public static final long DEFAULT_DATAGRAM_STREAM_BYTES = CoreConfig.DEFAULT_DATAGRAM_STREAM_BYTES;
+    /** The default {@link Builder#datagramSendBytes}: 1 MiB per session. */
+    public static final long DEFAULT_DATAGRAM_SEND_BYTES = CoreConfig.DEFAULT_DATAGRAM_SEND_BYTES;
     /** The default {@link Builder#datagramStreamQueue}: 32 datagrams per stream and direction. */
     public static final int DEFAULT_DATAGRAM_STREAM_QUEUE = CoreConfig.DEFAULT_STREAM_DATAGRAMS;
 
@@ -77,7 +79,7 @@ public final class ZmuxConfig {
     final DatagramSendOptions datagramDefaults;
     final DatagramCopyPolicy datagramCopyPolicy;
     final int datagramSendQueue, datagramReceiveQueue, datagramStreamQueue;
-    final long datagramReceiveBytes;
+    final long datagramReceiveBytes, datagramSendBytes;
     final long datagramStreamBytes; // -1: no byte bound
     final long datagramQueueDelay; // nanoseconds, 0: off
     final long sendBuffer, sendBufferMax; // sendBufferMax 0: auto
@@ -115,6 +117,7 @@ public final class ZmuxConfig {
         maxIncomingStreams = b.maxIncomingStreams; maxIncomingUniStreams = b.maxIncomingUniStreams; maxLanes = b.maxLanes;
         datagramSendQueue = b.datagramSendQueue; datagramReceiveQueue = b.datagramReceiveQueue;
         datagramStreamQueue = b.datagramStreamQueue; datagramReceiveBytes = b.datagramReceiveBytes;
+        datagramSendBytes = b.datagramSendBytes;
         datagramStreamBytes = b.datagramStreamBytes; datagramQueueDelay = b.datagramQueueDelay;
         sendBuffer = b.sendBuffer; sendBufferMax = b.sendBufferMax;
         datagrams = b.datagrams;
@@ -186,12 +189,12 @@ public final class ZmuxConfig {
                 return new RecordPolicyInput(c.exporterPresent(), c.bindable(), Optional.ofNullable(c.info().carrier().label()), false);
             }
 
-            @Override public boolean allow(io.zmux.internal.loop.Transport c, io.zmux.internal.join.Mode mode, Object peer) {
-                return allow == null ? mode == io.zmux.internal.join.Mode.SEALED : allow.allow(carrier(c), io.zmux.internal.join.Mode.record(mode), peer);
+            @Override public boolean allow(io.zmux.internal.loop.Transport c, RecordMode mode, Object peer) {
+                return allow == null ? mode == RecordMode.SEALED : allow.allow(carrier(c), mode, peer);
             }
 
-            @Override public io.zmux.internal.join.Mode choose(io.zmux.internal.loop.Transport c) {
-                return policy == null ? io.zmux.internal.join.Mode.SEALED : io.zmux.internal.join.Mode.of(policy.choose(carrier(c)));
+            @Override public RecordMode choose(io.zmux.internal.loop.Transport c) {
+                return policy == null ? RecordMode.SEALED : policy.choose(carrier(c));
             }
         };
     }
@@ -220,8 +223,14 @@ public final class ZmuxConfig {
     public long maxLanes() { return maxLanes; }
     public int datagramSendQueue() { return datagramSendQueue; }
     public int datagramReceiveQueue() { return datagramReceiveQueue; }
-    public int datagramStreamQueue() { return datagramStreamQueue; }
+    /** The packets queued per stream and direction; empty: no per-stream entry bound. */
+    public java.util.OptionalInt datagramStreamQueue() {
+        return datagramStreamQueue < 0 ? java.util.OptionalInt.empty() : java.util.OptionalInt.of(datagramStreamQueue);
+    }
     public long datagramReceiveBytes() { return datagramReceiveBytes; }
+
+    /** {@link Builder#datagramSendBytes}. */
+    public long datagramSendBytes() { return datagramSendBytes; }
     /** The payload bytes queued per stream and direction; empty: no byte bound. */
     public OptionalLong datagramStreamBytes() { return datagramStreamBytes < 0 ? OptionalLong.empty() : OptionalLong.of(datagramStreamBytes); }
     /** The target queueing delay of every datagram queue; empty: no delay bound. */
@@ -416,7 +425,7 @@ public final class ZmuxConfig {
         c.sendBuffer(sendBuffer);
         c.sendBufferMax(sendBufferMax);
         // The per-stream packet budget also bounds a packet stream's capsules, with or without datagrams.
-        c.datagramStreamQueue(datagramStreamQueue);
+        c.datagramStreamQueue(datagramStreamQueue < 0 ? Integer.MAX_VALUE : datagramStreamQueue); // no bound: never reached
         c.datagramStreamBytes(datagramStreamBytes);
         if (datagrams) {
             c.datagrams(true);
@@ -425,6 +434,7 @@ public final class ZmuxConfig {
             c.datagramSendQueue(datagramSendQueue);
             c.datagramReceiveQueue(datagramReceiveQueue);
             c.datagramReceiveBytes(datagramReceiveBytes);
+            c.datagramSendBytes(datagramSendBytes);
             c.datagramQueueDelay(datagramQueueDelay);
         }
         p.maxLanes = maxLanes;
@@ -533,6 +543,7 @@ public final class ZmuxConfig {
         private int datagramSendQueue = CoreConfig.DEFAULT_SEND_DATAGRAMS, datagramReceiveQueue = CoreConfig.DEFAULT_RECEIVE_DATAGRAMS,
                 datagramStreamQueue = CoreConfig.DEFAULT_STREAM_DATAGRAMS;
         private long datagramReceiveBytes = CoreConfig.DEFAULT_DATAGRAM_RECEIVE_BYTES;
+        private long datagramSendBytes = CoreConfig.DEFAULT_DATAGRAM_SEND_BYTES;
         private long datagramStreamBytes = io.zmux.internal.core.CoreConfig.DEFAULT_DATAGRAM_STREAM_BYTES;
         private long datagramQueueDelay = io.zmux.internal.core.CoreConfig.DEFAULT_DATAGRAM_QUEUE_DELAY;
         private long sendBuffer = DEFAULT_SEND_BUFFER, sendBufferMax;
@@ -727,10 +738,26 @@ public final class ZmuxConfig {
         public Builder datagramReceiveQueue(int n) { datagramReceiveQueue = positive(n, "datagramReceiveQueue"); return this; }
 
         /**
-         * Queued packets per stream and direction, default {@link #DEFAULT_DATAGRAM_STREAM_QUEUE}, at
-         * least 1: incoming datagrams, and outgoing datagrams with a packet stream's queued capsules.
+         * Queued packets per stream and direction, default {@link #DEFAULT_DATAGRAM_STREAM_QUEUE} (also selected by
+         * 0): incoming datagrams, and outgoing datagrams with a packet stream's queued capsules. For no per-stream
+         * entry bound call {@link #noDatagramStreamQueue()}.
+         *
+         * @throws IllegalArgumentException if n is negative
          */
-        public Builder datagramStreamQueue(int n) { datagramStreamQueue = positive(n, "datagramStreamQueue"); return this; }
+        public Builder datagramStreamQueue(int n) {
+            if (n < 0) throw new IllegalArgumentException("datagramStreamQueue below 0");
+            datagramStreamQueue = n == 0 ? CoreConfig.DEFAULT_STREAM_DATAGRAMS : n;
+            return this;
+        }
+
+        /**
+         * No entry bound on a stream's datagram queues: {@link #datagramStreamBytes()} bounds them. Outgoing, the
+         * session's send limits ({@link #datagramSendQueue}, {@link #datagramSendBytes}) still apply; incoming
+         * stream datagrams do not count against {@link #datagramReceiveBytes}, so with
+         * {@link #noDatagramStreamBytes()} as well a stream's receive queue has no count or byte bound, only
+         * {@link #datagramQueueDelay} and the receive lifetime drop from it.
+         */
+        public Builder noDatagramStreamQueue() { datagramStreamQueue = -1; return this; }
 
         /**
          * Queued incoming bytes of session datagrams and of datagrams for peer streams not opened
@@ -743,22 +770,42 @@ public final class ZmuxConfig {
         }
 
         /**
+         * The payload bytes the session holds for sending, default {@link #DEFAULT_DATAGRAM_SEND_BYTES} (1 MiB):
+         * the session queue, every stream's send queue, extra copies waiting for dispatch and native submissions
+         * whose carrier outcome is not settled yet, one bound for originals and copies. An original that does not
+         * fit drops the oldest queued originals, as {@link #datagramSendQueue} does; a copy that does not fit is not
+         * made (counted as a copy degraded by budget); a single datagram larger than the bound is kept alone. It is
+         * a memory bound and has no unlimited setting.
+         *
+         * @throws IllegalArgumentException if n is below 1
+         */
+        public Builder datagramSendBytes(long n) {
+            if (n < 1) throw new IllegalArgumentException("datagramSendBytes below 1");
+            datagramSendBytes = n; return this;
+        }
+
+        /**
          * Queued payload bytes per stream and direction, default {@link #DEFAULT_DATAGRAM_STREAM_BYTES},
          * at least 1: the one per-stream budget of incoming datagrams, and of outgoing ones together
          * with a packet stream's capsules not yet written. A packet that would exceed this bound or
          * {@link #datagramStreamQueue()} drops the oldest droppable packets of that stream (queued
          * datagrams and queued try capsules) until both hold, each counted as dropped; a single
-         * packet larger than the bound is kept alone. The default is 512 KiB; for no byte bound call
-         * {@link #noDatagramStreamBytes()}. 0 and negative values are rejected.
+         * packet larger than the bound is kept alone. The default is 512 KiB, also selected by 0; for no byte bound
+         * call {@link #noDatagramStreamBytes()}.
          *
-         * @throws IllegalArgumentException if n is below 1
+         * @throws IllegalArgumentException if n is negative
          */
         public Builder datagramStreamBytes(long n) {
-            if (n < 1) throw new IllegalArgumentException("datagramStreamBytes below 1");
-            datagramStreamBytes = n; return this;
+            if (n < 0) throw new IllegalArgumentException("datagramStreamBytes below 0");
+            datagramStreamBytes = n == 0 ? CoreConfig.DEFAULT_DATAGRAM_STREAM_BYTES : n;
+            return this;
         }
 
-        /** No byte bound on a stream's datagram queue: {@link #datagramStreamQueue()} alone bounds it. */
+        /**
+         * No byte bound on a stream's datagram queues: {@link #datagramStreamQueue()} bounds them, and outgoing the
+         * session's send limits too. With {@link #noDatagramStreamQueue()} as well a stream's receive queue is
+         * unbounded (see there).
+         */
         public Builder noDatagramStreamBytes() { datagramStreamBytes = -1; return this; }
 
         /**

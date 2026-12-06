@@ -60,30 +60,39 @@ final class Duplicates {
         var capacity = session.capacity();
         var request = new ChangeRequest(capacity.policyRevision(), capacity.observed(),
                 java.time.Duration.ofNanos(session.core.joinDeadline()), java.util.List.of(route.member()), java.util.Set.of(), 0);
-        // The attempt completion callback owns the change and cancellation registration after startup.
-        //noinspection resource
-        var change = session.beginChange(request);
+        return rejoin(session.beginChange(request), options);
+    }
+
+    /** Registers the change's cancel on the caller's cancellation, which the caller keeps owning. */
+    private static Cancellation.Registration cancelHook(Cancellation cancellation, CapacityChange change) {
+        return cancellation == null ? () -> {} : cancellation.onCancel(change::cancel);
+    }
+
+    /** Starts the rejoin on its change: the attempt's completion owns the change after startup; a failed startup closes it here. */
+    private static Attempt rejoin(CapacityChange change, DuplicateOptions options) throws IOException {
         try {
-            // The callback closes this registration after the attempt, or startup closes it on failure.
-            //noinspection resource
-            Cancellation.Registration cancellation = options.cancellation() == null
-                    ? () -> {} : options.cancellation().onCancel(change::cancel);
-            try {
-                Attempt attempt = change.startMember(0, route.opener());
-                attempt.completion().whenComplete((result, failure) -> {
-                    try (change; cancellation) {
-                        if (result != null && result.disposition() == Attempt.Disposition.CONFIRMED) change.commit();
-                    } catch (IOException ignored) {
-                        // Duplicate resolution already committed.
-                    }
-                });
-                return attempt;
-            } catch (IOException | RuntimeException | Error failure) {
-                cancellation.close();
-                throw failure;
-            }
+            return startRejoin(change, options.rejoin(), cancelHook(options.cancellation(), change));
         } catch (IOException | RuntimeException | Error failure) {
             change.close();
+            throw failure;
+        }
+    }
+
+    /** The attempt's completion closes the change and the registration; a failed startup closes the registration here. */
+    private static Attempt startRejoin(CapacityChange change, DuplicateOptions.Rejoin route, Cancellation.Registration cancellation)
+            throws IOException {
+        try {
+            Attempt attempt = change.startMember(0, route.opener());
+            attempt.completion().whenComplete((result, failure) -> {
+                try (change; cancellation) {
+                    if (result != null && result.disposition() == Attempt.Disposition.CONFIRMED) change.commit();
+                } catch (IOException ignored) {
+                    // Duplicate resolution already committed.
+                }
+            });
+            return attempt;
+        } catch (IOException | RuntimeException | Error failure) {
+            cancellation.close();
             throw failure;
         }
     }

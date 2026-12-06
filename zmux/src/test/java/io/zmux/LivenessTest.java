@@ -25,6 +25,7 @@ class LivenessTest {
     static final class Recorder implements PipeWriter {
         final PipeWriter inner;
         final java.util.concurrent.LinkedBlockingQueue<byte[]> writes = new java.util.concurrent.LinkedBlockingQueue<>();
+        final java.util.concurrent.CompletableFuture<Void> wrote = new java.util.concurrent.CompletableFuture<>();
         Recorder(PipeWriter inner) { this.inner = inner; }
         @Override public void write(io.zmux.carrier.OutboundBatch data, Completion done) {
             ByteArrayOutputStream one = new ByteArrayOutputStream();
@@ -32,18 +33,45 @@ class LivenessTest {
                 var d = b.duplicate(); byte[] a = new byte[d.remaining()]; d.get(a); one.writeBytes(a);
             }
             writes.add(one.toByteArray());
+            wrote.complete(null);
             inner.write(data, done);
         }
         @Override public void close() { inner.close(); }
         @Override public void abort(Throwable cause) { inner.abort(cause); }
-        /** The first record after the Join's Reply, which is one write. */
+        /**
+         * The first record after the Join's Reply, which is one write. The listener may write the parameters of the
+         * session the carrier would start before it reads the Hello (SPEC.md Section 6.1 rule 4); they then come
+         * first, as one write of their own.
+         */
         byte[] firstRecord() throws InterruptedException {
-            writes.take(); // Join Reply.
+            byte[] reply = writes.take();
+            if (startsWithParameters(reply)) reply = writes.take();
+            assertEquals(io.zmux.internal.join.Frames.REPLY_TYPE, reply[0], "the Join's Reply");
             byte[] b = writes.take();
             long n = VarInt.get(ByteBuffer.wrap(b), 0, b.length);
             int start = VarInt.lengthOf(b[0]);
             return start + n > b.length ? null : Arrays.copyOfRange(b, start, (int) (start + n));
         }
+    }
+
+    static boolean startsWithParameters(byte[] record) {
+        int at = VarInt.lengthOf(record[0]);
+        byte[] tp = type(FrameType.TRANSPORT_PARAMETERS);
+        return record.length >= at + tp.length && Arrays.equals(tp, Arrays.copyOfRange(record, at, at + tp.length));
+    }
+
+    /** Holds the first write until {@code first} completes: the Hello reaches the listener after its parameters. */
+    static PipeWriter after(java.util.concurrent.CompletableFuture<?> first, PipeWriter inner) {
+        return new PipeWriter() {
+            private boolean held = true;
+            @Override public void write(io.zmux.carrier.OutboundBatch data, Completion done) {
+                if (!held) { inner.write(data, done); return; }
+                held = false;
+                first.thenRun(() -> inner.write(data, done));
+            }
+            @Override public void close() { inner.close(); }
+            @Override public void abort(Throwable cause) { inner.abort(cause); }
+        };
     }
 
     static byte[] type(long t) {
@@ -63,7 +91,8 @@ class LivenessTest {
 
     /**
      * The acceptor of a join whose records are delayed delays the pipe's first record whole: once the delay ends it
-     * still leads with the PIPE_ACK snapshot and carries the PIPE_PING.
+     * still leads with the PIPE_ACK snapshot and carries the PIPE_PING. The Hello is held until the listener wrote
+     * the parameters it presents on an unclassified carrier, which then precede the Reply.
      */
     @Test void aDelayedFirstRecordOfAnAcceptedJoinKeepsItsSnapshotAndPing() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
@@ -77,7 +106,8 @@ class LivenessTest {
                     var m = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var rec = new Recorder(m[1].writer());
                     l.adapter().handle(new PipeIo(m[1].reader(), rec, Framing.BYTE_STREAM, "memory", null), JoinHint.inBand(TestAddr.peer("peer"))).closed();
-                    c.addPipe(m[0], PipeOptions.defaults());
+                    c.addPipe(m[0].withHalves(m[0].reader(), after(rec.wrote, m[0].writer())), PipeOptions.defaults());
+                    assertTrue(startsWithParameters(rec.writes.peek()), "the listener presents parameters first");
                     byte[] first = rec.firstRecord();
                     assertNotNull(first, "first join record is complete");
                     byte[] ack = type(FrameType.PIPE_ACK);

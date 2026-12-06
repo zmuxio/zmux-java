@@ -35,15 +35,24 @@ public record HandlePsk(byte[] handle, byte[] psk) {
 
     private static final int PSK_LEN = 32;
 
-    /** {@code salt} is an optional per-deployment value and may be null. */
+    /** {@code domain} and {@code salt} are optional; null is the same as empty. */
     public static HandlePsk derive(byte[] secret, byte[] domain, byte[] salt) throws SecureCarrierException {
+        if (domain == null) domain = new byte[0];
         if (secret == null || secret.length < MIN_SECRET || domain.length > 0xffff) {
             throw new SecureCarrierException(INVALID_CONFIG, "token secret or domain");
         }
         byte[] label = "zmux-seal token".getBytes(US_ASCII);
         byte[] prk = Kdf.extract(salt == null ? label : Kdf.concat(label, salt), secret);
-        return new HandlePsk(
-                Kdf.expand(prk, info("handle", domain), Handshake.HANDLE_LEN), Kdf.expand(prk, info("psk", domain), PSK_LEN));
+        byte[] handle = null, psk = null;
+        try {
+            handle = Kdf.expand(prk, info("handle", domain), Handshake.HANDLE_LEN);
+            psk = Kdf.expand(prk, info("psk", domain), PSK_LEN);
+            return new HandlePsk(handle, psk); // keeps copies
+        } finally {
+            java.util.Arrays.fill(prk, (byte) 0);
+            if (handle != null) java.util.Arrays.fill(handle, (byte) 0);
+            if (psk != null) java.util.Arrays.fill(psk, (byte) 0);
+        }
     }
 
     private static byte[] info(String label, byte[] domain) {

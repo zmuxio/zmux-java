@@ -57,6 +57,23 @@ public record Backoff(Duration min, Duration max, double jitter, double upwardJi
         return io.zmux.internal.spi.RetryTiming.sample(nominal, jitter, upwardJitter, random);
     }
 
+    /**
+     * The nominal wait after {@code previous} (nanoseconds; zero or less: none yet): min first, then doubled up to
+     * max. The one doubling and clamping formula; callers keep no second one.
+     */
+    long nextNominal(long previous) {
+        long lower = min.toNanos(), upper = max.toNanos();
+        if (previous <= 0) return lower;
+        long doubled = previous > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : previous * 2;
+        // lower <= upper: the constructor refuses min above max.
+        return Math.clamp(doubled, lower, upper);
+    }
+
+    /** The full-jitter wait of nominal for a uniform fraction u in [0, 1]: u x nominal, rounded down. */
+    long fullJitter(long nominal, double u) {
+        return io.zmux.internal.spi.RetryTiming.sample(nominal, 1, 0, u);
+    }
+
     /** This backoff with the given first and longest waits. */
     public Backoff withRange(Duration min, Duration max) { return new Backoff(min, max, jitter, upwardJitter); }
 

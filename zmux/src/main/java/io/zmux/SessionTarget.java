@@ -51,16 +51,29 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
     }
 
     /** Overrides a candidate's send and receive settings independently. */
-    public record Preferences(PathPreference send, PathPreference receive) {}
+    public record Preferences(PathPreference send, PathPreference receive) {
+        /** These preferences with both directions standby, tier and weight kept. */
+        Preferences asStandby() {
+            return new Preferences(new PathPreference(send.tier(), true, send.weight()),
+                    new PathPreference(receive.tier(), true, receive.weight()));
+        }
+    }
 
     /**
      * A count of complete members covering the given directions from the listed candidates. A quota with
      * {@linkplain QuotaAffinity affinity} keeps its members on one candidate at a time.
+     *
+     * <p>A nonzero {@code primaryPercent} keeps {@code max(1, floor(n * primaryPercent / 100))} of the {@code n}
+     * complete members matched to the quota as primaries and marks every direction of the others standby. It decides
+     * how many members carry traffic, not how traffic is split among them (that is the weight). Zero, the default,
+     * leaves every member with its candidate's preferences. It can be changed online with a new target revision and
+     * then rewrites the standby flags of the existing members in place.
      */
     public record Quota(String id, int count, Directions directions, List<String> candidates,
-                        Map<String, Preferences> preferences, Optional<QuotaAffinity> affinity) {
+                        Map<String, Preferences> preferences, Optional<QuotaAffinity> affinity, int primaryPercent) {
         public Quota {
-            if (Objects.requireNonNull(id).isEmpty() || count < 0 || Objects.requireNonNull(directions) == Directions.NONE) {
+            if (Objects.requireNonNull(id).isEmpty() || count < 0 || Objects.requireNonNull(directions) == Directions.NONE
+                    || primaryPercent < 0 || primaryPercent > 100) {
                 throw new IllegalArgumentException("invalid member quota");
             }
             candidates = List.copyOf(candidates);
@@ -81,6 +94,7 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
             private List<String> candidates = List.of();
             private Map<String, Preferences> preferences = Map.of();
             private QuotaAffinity affinity;
+            private int primaryPercent;
 
             private Builder(String id) { this.id = Objects.requireNonNull(id); }
 
@@ -95,7 +109,20 @@ public record SessionTarget(long revision, List<Group> groups, List<Replacement>
              */
             public Builder affinity(QuotaAffinity affinity) { this.affinity = Objects.requireNonNull(affinity); return this; }
 
-            public Quota build() { return new Quota(id, count, directions, candidates, preferences, Optional.ofNullable(affinity)); }
+            /**
+             * Sets the primary percent, 0 (off) to 100.
+             *
+             * @throws IllegalArgumentException the percent is outside 0..100
+             */
+            public Builder primaryPercent(int primaryPercent) {
+                if (primaryPercent < 0 || primaryPercent > 100) throw new IllegalArgumentException("invalid primary percent");
+                this.primaryPercent = primaryPercent;
+                return this;
+            }
+
+            public Quota build() {
+                return new Quota(id, count, directions, candidates, preferences, Optional.ofNullable(affinity), primaryPercent);
+            }
         }
     }
 

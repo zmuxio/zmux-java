@@ -18,7 +18,6 @@ import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.wire.WireException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -173,7 +172,7 @@ public final class Datagrams {
         final int offset, length;
         final ReadBuf owner;
         final Stream st;
-        final long context, at, deadline;
+        final long context, deadline;
         final DatagramSendOptions options;
         final CarrierCharge charge;
         private long queuedAt;
@@ -181,19 +180,18 @@ public final class Datagrams {
         private long order;
         private Shaping.PipeShape reserved;
 
-        Out(byte[] payload, Stream st, long context, long at, long deadline, DatagramSendOptions options, CarrierCharge charge) {
-            this(payload, 0, payload.length, null, st, context, at, deadline, options, charge);
+        Out(byte[] payload, Stream st, long context, long deadline, DatagramSendOptions options, CarrierCharge charge) {
+            this(payload, 0, payload.length, null, st, context, deadline, options, charge);
         }
 
         Out(byte[] payload, int offset, int length, ReadBuf owner, Stream st, long context,
-            long at, long deadline, DatagramSendOptions options, CarrierCharge charge) {
+            long deadline, DatagramSendOptions options, CarrierCharge charge) {
             this.payload = payload;
             this.offset = offset;
             this.length = length;
             this.owner = owner;
             this.st = st;
             this.context = context;
-            this.at = at;
             this.deadline = deadline;
             this.options = options;
             this.charge = charge;
@@ -289,12 +287,16 @@ public final class Datagrams {
     }
     private final LinkedHashMap<Pipe, ArrayDeque<Copy>> copies = new LinkedHashMap<>();
     private int copyCount;
+    /** Payload bytes of the queued originals of every queue, and of the extra copies waiting for dispatch. */
+    private long queuedBytes, copyBytes;
     private long sendDeadline = Time.NEVER;
     final CopyBudget budget;
 
     private final LinkedHashMap<Stream, SendFlow> sending = new LinkedHashMap<>();
     private final IdentityHashMap<Stream, SendFlow> nativeFlows = new IdentityHashMap<>();
     private int sendCount, nativeInFlight;
+    /** Payload bytes of native submissions whose carrier outcome is not settled yet. */
+    private long nativeInFlightBytes;
     /** The last admission order given to a stream's packet. */
     private long nextOrder;
     private final ArrayDeque<Queued> recv = new ArrayDeque<>(0);
@@ -305,8 +307,7 @@ public final class Datagrams {
     private final ArrayDeque<Limited> limited = new ArrayDeque<>(0);
     private final IdentityHashMap<byte[], Limited> pending = new IdentityHashMap<>(4);
     /** Every received datagram still held by the core, oldest first, with its stream (null: session). */
-    @SuppressWarnings("ArrayAsKeyOfSetOrMap") // keyed by the held array itself: the core removes it by identity
-    private final LinkedHashMap<byte[], Stream> received = new LinkedHashMap<>();
+    private final HeldOrder received = new HeldOrder();
     /** The bytes of the session datagrams in {@link #received}; stream datagrams count against their stream's bound only. */
     private long receivedBytes;
     // Only receive allocations with a finite flow lifetime have an entry.
@@ -493,26 +494,47 @@ public final class Datagrams {
     // ---- sending ----
 
     /** Queues a validated original. The sequence and encoding are chosen at dispatch. */
-    void enqueueSingle(Stream st, long context, byte[] payload, long submitted, long deadline,
+    void enqueueSingle(Stream st, long context, byte[] payload, long deadline,
                        DatagramSendOptions options, CarrierCharge charge) {
-        enqueueSingle(st, context, payload, 0, payload.length, submitted, deadline, options, charge);
+        enqueueSingle(st, context, payload, 0, payload.length, deadline, options, charge);
     }
 
-    /** {@link #enqueueSingle(Stream, long, byte[], long, long, DatagramSendOptions, CarrierCharge)} of payload[offset, offset+length). */
-    void enqueueSingle(Stream st, long context, byte[] payload, int offset, int length, long submitted, long deadline,
+    /** {@link #enqueueSingle(Stream, long, byte[], long, DatagramSendOptions, CarrierCharge)} of payload[offset, offset+length). */
+    void enqueueSingle(Stream st, long context, byte[] payload, int offset, int length, long deadline,
                        DatagramSendOptions options, CarrierCharge charge) {
-        Out next = new Out(payload, offset, length, null, st, context, submitted, deadline, options, charge);
-        if (sendQueueFull()) {
-            // sendFits allows eviction only when a queued original can make room.
-            var oldest = sending.values().iterator().next();
-            for (var flow : sending.values()) if (flow.queue.getFirst().at < oldest.queue.getFirst().at) oldest = flow;
-            dropHead(oldest);
-        }
-        if (st != null) {
-            makeStreamRoom(st, length);
-            next.order = nextOrder();
-        }
+        // The stream's own budget makes room first, so a stream evicts its own packets before other flows'.
+        if (st != null) makeStreamRoom(st, length);
+        // Then the session's count and send bytes, shared by originals, copies and native in flight: only queued
+        // originals are evicted, oldest admission first. A packet larger than the bound is admitted only alone.
+        long limit = cfg.datagramSendBytes();
+        while (!sending.isEmpty() && (sendQueueFull() || sendBytes() + length > limit)) dropOldest();
+        Out next = new Out(payload, offset, length, null, st, context, deadline, options, charge);
+        if (st != null) next.order = nextOrder();
         enqueue(queuedFlow(st), next);
+    }
+
+    private void dropOldest() {
+        var oldest = sending.values().iterator().next();
+        for (var flow : sending.values()) if (flow.queue.getFirst().queuedAt < oldest.queue.getFirst().queuedAt) oldest = flow;
+        dropHead(oldest, CoreException.DatagramDrop.QUEUE_OVERFLOW);
+    }
+
+    /**
+     * The payload bytes the session holds for sending ({@code send_bytes}): queued originals of
+     * every queue, extra copies waiting for dispatch and native submissions not settled yet.
+     */
+    long sendBytes() {
+        long n = nativeInFlightBytes + queuedBytes + copyBytes;
+        assert n == recountSendBytes() : n + " != " + recountSendBytes();
+        return n;
+    }
+
+    /** {@link #sendBytes} summed afresh from the queues: the check of the running counts. */
+    private long recountSendBytes() {
+        long n = nativeInFlightBytes;
+        for (var flow : sending.values()) n += flow.bytes;
+        for (var queue : copies.values()) for (Copy copy : queue) n += copy.original.length;
+        return n;
     }
 
     /** The next admission order of a stream's packets, datagrams and capsules alike. */
@@ -529,16 +551,13 @@ public final class Datagrams {
         long limit = cfg.datagramStreamBytes();
         PacketSend.Flow packets = st.packet();
         while (true) {
-            SendFlow flow = sending.get(st);
-            if (flow == null) flow = nativeFlows.get(st);
-            long charge = (flow == null ? 0 : flow.bytes + flow.nativeBytes) + (packets == null ? 0 : packets.charge());
-            int count = (flow == null ? 0 : flow.queue.size() + flow.nativeCount) + (packets == null ? 0 : packets.entries());
-            if (count < cfg.datagramStreamQueue() && (limit < 0 || incoming <= limit - charge)) return;
+            SendFlow flow = streamFlow(st);
+            if (streamEntries(st) < cfg.datagramStreamQueue() && (limit < 0 || incoming <= limit - streamCharge(st))) return;
             Out datagram = flow == null || flow.queue.isEmpty() ? null : flow.queue.getFirst();
             PacketSend.Entry capsule = packets == null ? null : packets.oldestEvictable();
             if (datagram == null && capsule == null) return;
             if (capsule == null || (datagram != null && datagram.order < capsule.order())) {
-                dropHead(flow);
+                dropHead(flow, CoreException.DatagramDrop.QUEUE_OVERFLOW);
                 if (packets != null) packets.count(PacketSend.OVERFLOW);
             } else {
                 packets.owner.evict(packets, capsule);
@@ -546,14 +565,33 @@ public final class Datagrams {
         }
     }
 
-    void enqueueGroup(Stream st, long context, StreamRecv.Chunk[] payloads, long submitted, long deadline,
+    private SendFlow streamFlow(Stream st) {
+        SendFlow flow = sending.get(st);
+        return flow == null ? nativeFlows.get(st) : flow;
+    }
+
+    /** The entries of st's one send budget: queued and native in-flight datagrams and queued capsules. */
+    private int streamEntries(Stream st) {
+        SendFlow flow = streamFlow(st);
+        PacketSend.Flow packets = st.packet();
+        return (flow == null ? 0 : flow.queue.size() + flow.nativeCount) + (packets == null ? 0 : packets.entries());
+    }
+
+    /** The payload bytes of st's one send budget (its send charge), datagrams and capsules together. */
+    private long streamCharge(Stream st) {
+        SendFlow flow = streamFlow(st);
+        PacketSend.Flow packets = st.packet();
+        return (flow == null ? 0 : flow.bytes + flow.nativeBytes) + (packets == null ? 0 : packets.charge());
+    }
+
+    void enqueueGroup(Stream st, long context, StreamRecv.Chunk[] payloads, long deadline,
                       DatagramSendOptions options, CarrierCharge[] charges) {
         SendFlow flow = queuedFlow(st);
         for (int i = 0; i < payloads.length; i++) {
             StreamRecv.Chunk chunk = payloads[i];
             ByteBuffer payload = chunk.data();
             enqueue(flow, new Out(payload.array(), payload.arrayOffset() + payload.position(), payload.remaining(),
-                    chunk.buf(), st, context, submitted, deadline, options, charges[i]));
+                    chunk.buf(), st, context, deadline, options, charges[i]));
         }
     }
 
@@ -565,23 +603,25 @@ public final class Datagrams {
     }
 
     boolean sendFits(Stream st, int count, long bytes, boolean group) {
-        // A single datagram makes its own room in the stream's budget (makeStreamRoom).
-        if (!group) return !sendQueueFull() || !sending.isEmpty();
-        long limit = st == null ? -1 : cfg.datagramStreamBytes();
-        SendFlow flow = sending.get(st);
-        if (flow == null) flow = nativeFlows.get(st);
-        int slots = flow == null ? 0 : flow.nativeCount + flow.queue.size();
-        long occupied = flow == null ? 0 : flow.nativeBytes + flow.bytes;
-        return count <= cfg.datagramSendQueue() - sendOccupancy() && count <= cfg.datagramStreamQueue() - slots
-                && (limit < 0 || bytes <= limit - occupied);
+        long held = sendBytes();
+        if (!group) {
+            // A single datagram makes its own room by evicting queued originals (enqueueSingle); copies and native
+            // submissions are never evicted. It fits when what they hold leaves room, or nothing else holds bytes.
+            long fixed = held - queuedBytes;
+            return copyCount + nativeInFlight < cfg.datagramSendQueue()
+                    && (fixed == 0 || bytes <= cfg.datagramSendBytes() - fixed);
+        }
+        boolean bytesFit = bytes <= cfg.datagramSendBytes() - held;
+        if (count > cfg.datagramSendQueue() - sendOccupancy() || !bytesFit) return false;
+        if (st == null) return true;
+        long limit = cfg.datagramStreamBytes();
+        return count <= cfg.datagramStreamQueue() - streamEntries(st) && (limit < 0 || bytes <= limit - streamCharge(st));
     }
 
     CoreException reject(CoreException.DatagramDrop reason) {
         switch (reason) {
-            case DEADLINE -> { stats.datagramDeadline(); stats.datagramDroppedSend(); }
             case LIMITER -> limitedSend();
-            case NO_NATIVE_PATH -> stats.datagramNativeUnavailable();
-            case QUEUE_OVERFLOW, SEQUENCE_EXHAUSTED, FLOW_CLOSED -> stats.datagramDroppedSend();
+            default -> stats.datagramSendDrop(reason);
         }
         return CoreException.datagramDropped(reason);
     }
@@ -592,6 +632,7 @@ public final class Datagrams {
         next.queuedAt = clock.getAsLong();
         flow.queue.add(next);
         flow.bytes += next.length;
+        queuedBytes += next.length;
         sendCount++;
         sendDeadline = Math.min(sendDeadline, next.deadline);
     }
@@ -599,7 +640,7 @@ public final class Datagrams {
     /** A send limiter refused a datagram before queueing it. */
     private void limitedSend() {
         stats.datagramDroppedLimit();
-        stats.datagramDroppedSend();
+        stats.datagramSendDrop(CoreException.DatagramDrop.LIMITER);
     }
 
     private int sendOccupancy() { return sendCount + copyCount + nativeInFlight; }
@@ -615,10 +656,10 @@ public final class Datagrams {
 
     boolean waitsFor(Stream st) { return !st.tab.opened() && sending.containsKey(st); }
 
-    private void dropHead(SendFlow flow) {
+    private void dropHead(SendFlow flow, CoreException.DatagramDrop reason) {
         flow.queue.getFirst().cancelReservation(RuntimeReason.CANCELLED);
         removeHead(flow);
-        droppedSend();
+        droppedSend(reason);
     }
 
     private void removeHead(SendFlow flow) {
@@ -627,6 +668,7 @@ public final class Datagrams {
         out.unreserve();
         out.release();
         flow.bytes -= out.length;
+        queuedBytes -= out.length;
         sendCount--;
         sending.remove(out.st);
         if (!flow.queue.isEmpty()) sending.put(out.st, flow);
@@ -655,8 +697,9 @@ public final class Datagrams {
                 out.cancelReservation(RuntimeReason.APPLICATION_EXPIRED);
                 out.release();
                 flow.bytes -= out.length;
+                queuedBytes -= out.length;
                 sendCount--;
-                stats.datagramDeadline();
+                stats.datagramSendDrop(CoreException.DatagramDrop.DEADLINE);
                 wakeSend();
             }
             if (flow.queue.isEmpty()) it.remove();
@@ -674,6 +717,9 @@ public final class Datagrams {
                     if (shape != null && shape.nativeItem() == copy) shape.cancelNative(RuntimeReason.APPLICATION_EXPIRED);
                     copy.original.release();
                     copyCount--;
+                    copyBytes -= copy.original.length;
+                    stats.datagramCopyPathDrop(1);
+                    wakeSend();
                 } else sendDeadline = Math.min(sendDeadline, deadline);
             }
             if (queue.isEmpty()) paths.remove();
@@ -689,7 +735,11 @@ public final class Datagrams {
         if (pipe.shape() != null) pipe.shape().clearNative();
         var queue = copies.remove(pipe);
         if (queue != null) {
-            for (Copy copy : queue) copy.original.release();
+            for (Copy copy : queue) {
+                copy.original.release();
+                copyBytes -= copy.original.length;
+                wakeSend();
+            }
             copyCount -= queue.size();
         }
     }
@@ -712,9 +762,12 @@ public final class Datagrams {
                 out.cancelReservation(RuntimeReason.CANCELLED);
                 out.release();
                 flow.bytes -= out.length;
+                queuedBytes -= out.length;
                 sendCount--;
-                if (unavailable) stats.datagramNativeUnavailable();
-                else droppedSend();
+                droppedSend(unavailable ? CoreException.DatagramDrop.NO_NATIVE_PATH
+                        : out.dead() ? CoreException.DatagramDrop.FLOW_CLOSED
+                        : exhausted() ? CoreException.DatagramDrop.SEQUENCE_EXHAUSTED
+                        : CoreException.DatagramDrop.SIZE);
             }
             if (flow.queue.isEmpty()) it.remove();
         }
@@ -737,6 +790,11 @@ public final class Datagrams {
         return selected;
     }
 
+    /** Explicit Urgent, or unset Urgent on a stream of urgency 2 or more urgent. */
+    private static boolean urgent(Out out) {
+        return out.options.urgent() != null ? out.options.urgent() : out.st != null && out.st.tab.urgency() <= 2;
+    }
+
     private static long copyCharge(Out original) { return Math.max(1, original.length); }
 
     private void planCopies(Out out, Pipe original, boolean nativePath, long sequence, byte[] encoded, int from) {
@@ -751,18 +809,29 @@ public final class Datagrams {
             case DatagramSendOptions.Copies.Adaptive ignored -> 2;
         };
         int count = Math.min(requested, cfg.copyPolicy().maxCopies());
-        if (count <= 1 || !channels.redundant(out.st, original)) return;
+        if (count <= 1) return;
+        if (!channels.redundant(out.st, original)) {
+            // An explicit request no second path can serve is a path degradation; Adaptive asked for nothing definite.
+            if (!adaptive) stats.datagramCopyPathDrop(count - 1);
+            return;
+        }
         boolean distinct = adaptive || Boolean.TRUE.equals(out.options.distinct());
-        boolean urgent = out.options.urgent() != null ? out.options.urgent()
-                : out.st != null && out.st.tab.urgency() <= 2;
+        boolean urgent = urgent(out);
         var originalPath = adaptive ? new DatagramFeedback.Path(original.id, nativePath) : null;
         var impaired = urgent ? null : originalPath;
         var selected = new HashSet<Pipe>();
         selected.add(original);
         byte[] data = encoded;
         while (selected.size() < count) {
-            if (sendOccupancy() - 1 >= cfg.datagramSendQueue() || budget.remaining(now) < copyCharge(out)) {
-                stats.datagramCopyBudgetDrop();
+            int missing = count - selected.size(); // each requested copy not made counts once, by its first reason
+            // The original still sits in its queue until the caller removes it. A record original is no longer held
+            // then; a native one is held once, as its unsettled submission. Each copy adds its own entry and bytes.
+            int held = sendOccupancy() - 1;
+            long heldBytes = sendBytes() - out.length;
+            if (held + 1 > cfg.datagramSendQueue() || budget.remaining(now) < copyCharge(out)
+                    || heldBytes + out.length > cfg.datagramSendBytes()) {
+                // A nonurgent Adaptive copy is only an opportunity: short budget skips it uncounted.
+                if (!adaptive || urgent) stats.datagramCopyBudgetDrop(missing);
                 return;
             }
             int length = encoded.length - from;
@@ -770,16 +839,17 @@ public final class Datagrams {
                     out.options.carriage(), distinct, adaptive, impaired);
             if (target == null) {
                 if (impaired != null) return;
-                stats.datagramCopyPathDrop();
+                // Only fate evidence stopped it when an eligible pipe exists without the independence requirement.
                 if (distinct && channels.copyPath(out.st, original, selected, length, out.deadline,
-                        out.options.carriage(), false, adaptive, null) != null) stats.datagramCopyIndependenceDrop();
+                        out.options.carriage(), false, adaptive, null) != null) stats.datagramCopyIndependenceDrop(missing);
+                else stats.datagramCopyPathDrop(missing);
                 return;
             }
             Pipe pipe = target.pipe();
             var pair = adaptive ? feedback.bindPair(originalPath,
                     new DatagramFeedback.Path(pipe.id, target.nativePath()), urgent) : null;
             if (adaptive && pair == null) {
-                stats.datagramCopyPathDrop();
+                stats.datagramCopyPathDrop(missing);
                 return;
             }
             if (from != 0 && data == encoded) data = java.util.Arrays.copyOfRange(encoded, from, encoded.length);
@@ -788,6 +858,7 @@ public final class Datagrams {
                     new Copy(out, original, Set.copyOf(selected), sequence, data, pair));
             selected.add(pipe);
             copyCount++;
+            copyBytes += out.length;
             channels.wake(pipe);
         }
     }
@@ -805,14 +876,14 @@ public final class Datagrams {
             boolean distinct = copy.adaptive != null || Boolean.TRUE.equals(original.options.distinct());
             if (!samePair || !channels.copyEligible(original.st, copy.first, pipe, copy.prior,
                     copy.data.length, original.deadline, original.options.carriage(), distinct)) {
-                stats.datagramCopyPathDrop();
+                stats.datagramCopyPathDrop(1);
             } else {
                 if (nativeChannel != nativeFit || (nativeFit && !channel.takes(copy.data.length))) return null;
                 if (!nativeFit && (original.options.carriage() == Carriage.REQUIRE_NATIVE
                         || !fitsRecord(recordLimit, copy.data.length))) {
-                    stats.datagramCopyPathDrop();
+                    stats.datagramCopyPathDrop(1);
                 } else if (budget.remaining(now) < copyCharge(original)) {
-                    stats.datagramCopyBudgetDrop();
+                    if (copy.adaptive == null || urgent(original)) stats.datagramCopyBudgetDrop(1);
                 } else {
                     return copy;
                 }
@@ -827,7 +898,10 @@ public final class Datagrams {
         clearCopyReservation(pipe, copy);
         copy.original.release();
         copyCount--;
+        copyBytes -= copy.original.length;
         if (queue.isEmpty()) copies.remove(pipe);
+        // A copy's entry and bytes are room a sender may wait for, as an original's are.
+        wakeSend();
     }
 
     private static void clearCopyReservation(Pipe pipe, Copy copy) {
@@ -875,7 +949,7 @@ public final class Datagrams {
             var flow = select(pipe, writer.recordLimit(), channel, false, urgency);
             if (flow == null) return false;
             Out out = flow.queue.getFirst();
-            if (sojournDrop(out, flow)) { dropHead(flow); continue; }
+            if (sojournDrop(out, flow)) { dropHead(flow, CoreException.DatagramDrop.CODEL); continue; }
             byte[] data = encode(out);
             int recordLimit = writer.recordLimit();
             Pipe.OutLane lane = pipe.out().lane(writer.b().lane());
@@ -908,11 +982,11 @@ public final class Datagrams {
     }
 
     private boolean sojournDrop(Out out, SendFlow flow) {
-        return flow.codel.drop(out.at, clock.getAsLong(), cfg.datagramQueueDelay(), flow.queue.size() == 1);
+        return flow.codel.drop(Time.add(out.queuedAt, out.delay.spent()), clock.getAsLong(), cfg.datagramQueueDelay(), flow.queue.size() == 1);
     }
 
-    private void droppedSend() {
-        stats.datagramDroppedSend();
+    private void droppedSend(CoreException.DatagramDrop reason) {
+        stats.datagramSendDrop(reason);
         wakeSend();
     }
 
@@ -970,7 +1044,7 @@ public final class Datagrams {
             if (flow == null) return count;
             Out out = flow.queue.getFirst();
             if (sojournDrop(out, flow)) {
-                dropHead(flow);
+                dropHead(flow, CoreException.DatagramDrop.CODEL);
                 reserved = null;
                 continue;
             }
@@ -1011,6 +1085,7 @@ public final class Datagrams {
             sent.add(new ChannelSent(out.st, out.length, pipe.id, sequence, flow, out.deadline, bytes.length,
                     shape, out.charge, receipt, padding, pipe.wireObservation().submit(bytes.length)));
             nativeInFlight++;
+            nativeInFlightBytes += out.length;
             if (flow != null) {
                 flow.nativeCount++;
                 flow.nativeBytes += out.length;
@@ -1090,6 +1165,7 @@ public final class Datagrams {
                     accepted ? ticket.padding : 0, outcome == io.zmux.carrier.CarrierChannel.Outcome.UNKNOWN);
         } finally {
             nativeInFlight--;
+            nativeInFlightBytes -= ticket.payload;
             var flow = ticket.flow;
             if (flow != null) {
                 flow.nativeBytes -= ticket.payload;
@@ -1103,7 +1179,10 @@ public final class Datagrams {
         }
         if (ticket.sequence >= 0) feedback.completed(ticket.pipe, ticket.sequence, accepted);
         if (!accepted) {
-            stats.datagramDroppedSend();
+            // A dispatched copy the carrier rejected, expired or cancelled is one copy degradation under path; the
+            // original it copied was sent: no send drop.
+            if (ticket.copy) stats.datagramCopyPathDrop(1);
+            else stats.datagramSendDrop(CoreException.DatagramDrop.CARRIER_REJECTED);
             return true;
         }
         stats.datagramSentChannel();
@@ -1442,12 +1521,12 @@ public final class Datagrams {
     /** Under a receive limiter: keeps the session datagrams within the session queue's count, oldest first. */
     private void trimCount(Stream stream) {
         int count = 0;
-        for (Stream target : received.values()) if (target == stream) count++;
+        for (HeldOrder.Node n = received.first(); n != null; n = n.next) if (n.stream == stream) count++;
         int max = cfg.datagramReceiveQueue();
         while (count > max) {
-            for (var entry : received.entrySet()) {
-                if (entry.getValue() == stream) {
-                    evict(entry.getKey(), stream);
+            for (HeldOrder.Node n = received.first(); n != null; n = n.next) {
+                if (n.stream == stream) {
+                    evict(n.bytes, stream);
                     break;
                 }
             }
@@ -1466,7 +1545,7 @@ public final class Datagrams {
             byte[] oldest = null;
             // Without the limiter every session datagram is in recv, oldest first.
             if (!cfg.datagramReceiveLimited()) oldest = recv.isEmpty() ? null : recv.peek().e();
-            else for (var entry : received.entrySet()) if (entry.getValue() == null) { oldest = entry.getKey(); break; }
+            else for (HeldOrder.Node n = received.first(); n != null; n = n.next) if (n.stream == null) { oldest = n.bytes; break; }
             if (oldest == null) return;
             evict(oldest, null);
         }
@@ -1552,6 +1631,12 @@ public final class Datagrams {
         st.counters.datagramReturned(data.length - prefix);
     }
 
+    /** Datagrams of st queued for the application (test instrumentation). */
+    public int queued(Stream st) {
+        PerStream ps = streams.get(st);
+        return ps == null ? 0 : ps.q.size();
+    }
+
     public void waitReceive(Stream st, Waiter w) {
         streams.computeIfAbsent(st, k -> new PerStream()).waiters.add(w);
     }
@@ -1588,8 +1673,10 @@ public final class Datagrams {
     void dropStream(Stream st) {
         PerStream ps = streams.remove(st);
         if (ps != null) for (Queued q : ps.q) untrack(q.e());
-        for (var entry : new ArrayList<>(received.entrySet())) {
-            if (entry.getValue() == st) evict(entry.getKey(), st);
+        // evict unlinks the node it is given; next is read before.
+        for (HeldOrder.Node n = received.first(), next; n != null; n = next) {
+            next = n.next;
+            if (n.stream == st) evict(n.bytes, st);
         }
     }
 
@@ -1610,9 +1697,72 @@ public final class Datagrams {
         sending.clear();
         copies.clear();
         sendCount = copyCount = 0;
+        queuedBytes = copyBytes = 0;
         sendDeadline = Time.NEVER;
         streams.clear();
         receivedBytes = 0;
         streamBytes = 0;
+    }
+
+    /**
+     * The received datagrams the core holds, by array identity, oldest first: an identity index
+     * over an intrusive list, one node per datagram as a linked map entry would be.
+     */
+    private static final class HeldOrder {
+        static final class Node {
+            private final byte[] bytes;
+            private Stream stream;
+            private Node prev;
+            private Node next;
+
+            Node(byte[] bytes, Stream stream) {
+                this.bytes = bytes;
+                this.stream = stream;
+            }
+        }
+
+        private final IdentityHashMap<byte[], Node> index = new IdentityHashMap<>();
+        private Node head;
+        private Node tail;
+
+        Node first() { return head; }
+
+        boolean containsKey(byte[] bytes) { return index.containsKey(bytes); }
+
+        Stream get(byte[] bytes) {
+            Node n = index.get(bytes);
+            return n == null ? null : n.stream;
+        }
+
+        /** Adds bytes at the tail; a present one keeps its place and takes stream. */
+        void put(byte[] bytes, Stream stream) {
+            Node n = index.get(bytes);
+            if (n != null) {
+                n.stream = stream;
+                return;
+            }
+            n = new Node(bytes, stream);
+            index.put(bytes, n);
+            n.prev = tail;
+            if (tail == null) head = n;
+            else tail.next = n;
+            tail = n;
+        }
+
+        Stream remove(byte[] bytes) {
+            Node n = index.remove(bytes);
+            if (n == null) return null;
+            if (n.prev == null) head = n.next;
+            else n.prev.next = n.next;
+            if (n.next == null) tail = n.prev;
+            else n.next.prev = n.prev;
+            return n.stream;
+        }
+
+        void clear() {
+            index.clear();
+            head = null;
+            tail = null;
+        }
     }
 }

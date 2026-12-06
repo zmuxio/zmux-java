@@ -51,11 +51,12 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
     default Throwable inputError() { return null; }
 
     /**
-     * On the owner: applies the input that already arrived (what the socket or the adapter holds) before a late timer
-     * judges the peer, bounded by what could have been waiting. Nothing by default: a carrier that hands every
-     * record over as it arrives has nothing held back.
+     * On the owner: applies the input that already arrived (what the socket or the adapter holds) before a timer
+     * judges the peer, bounded by what could have been waiting. A socket is read when its last read was capped, or
+     * when {@code late}: owner work ran after the last select, so input may have arrived that no select reported.
+     * Nothing by default: a carrier that hands every record over as it arrives has nothing held back.
      */
-    default void readPending() {}
+    default void readPending(boolean late) {}
 
     /** Carrier halves present; lane identifiers are independent in each direction. */
     int directions();

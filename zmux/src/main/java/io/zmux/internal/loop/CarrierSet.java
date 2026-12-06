@@ -308,7 +308,7 @@ final class CarrierSet {
         CarrierSetup setup = t.setup();
         var binding = CarrierSetup.binding(t);
         a = new Attached(binding, pipe, lane, nesting == null ? () -> {} : nesting, setup.attach(t, parent), hold, given);
-        if (hold) rt.core.holdActive(pipe, true);
+        if (hold) rt.core.holdActive(pipe, io.zmux.internal.core.HoldState.ACTIVATING);
         if (lane == 0) {
             // A split transport lists its inbound resource first, separately from the sending connection.
             rt.core.pipes().setQualityCarriers(pipe, t.physicalConnections().getFirst(), t.carrierIdentity());
@@ -371,7 +371,7 @@ final class CarrierSet {
             return false;
         }
         startChannel(a);
-        rt.core.holdActive(a.pipe, false);
+        rt.core.holdActive(a.pipe, io.zmux.internal.core.HoldState.NONE);
         a.enqueue();
         return true;
     }
@@ -539,16 +539,16 @@ final class CarrierSet {
         @Override public void run() {
             var abort = action;
             disarm();
-            if (abort != null) abort.accept(CLOSE_BOUND);
+            if (abort != null) abort.accept(closeBound());
         }
     }
 
-    @SuppressWarnings("StaticAssignmentOfThrowable") // a shared marker cause; the stack of its creation says nothing
-    private static final Throwable CLOSE_BOUND = new java.io.IOException("graceful close bounded by the linger timeout");
+    /** A fresh cause per close: a shared one would collect suppressed exceptions across sessions. */
+    private static Throwable closeBound() { return new java.io.IOException("graceful close bounded by the linger timeout"); }
 
     /** Applies the input every carrier already holds (see {@link Transport#readPending}); a carrier it ends drops out. */
-    void readPending() {
-        for (Attached a : list.toArray(new Attached[0])) a.t.readPending();
+    void readPending(boolean late) {
+        for (Attached a : list.toArray(new Attached[0])) a.t.readPending(late);
     }
 
     /** Detaches and closes every transport (the session ended). */

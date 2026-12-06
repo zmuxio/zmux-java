@@ -56,6 +56,11 @@ public final class CipherState {
         this.n = n;
     }
 
+    /** Overwrites the key bytes this state holds; the state is not used afterwards. */
+    void destroy() {
+        if (key != null) Arrays.fill(key, (byte) 0);
+    }
+
     byte[] key() {
         return key;
     }

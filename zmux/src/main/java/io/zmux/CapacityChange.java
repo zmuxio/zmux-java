@@ -48,7 +48,7 @@ public final class CapacityChange implements AutoCloseable {
     private volatile Status terminal;
 
     private record ControllerAttempt(Directions need, Attempt.Cause cause, SessionController.Candidate candidate,
-                                     java.util.function.LongSupplier dialAfter) {}
+                                     CarrierCache.HostGates host) {}
 
     private CapacityChange(ZmuxSession session, ChangeRequest request, SessionController.Owner controllerOwner,
                            SessionController.Lease controllerLease, Joins.JoinReservation reservation,
@@ -98,7 +98,7 @@ public final class CapacityChange implements AutoCloseable {
 
     /**
      * The batch's deadline verdict, its only expiry: it runs on the owner after the input already received is applied
-     * (the late-timer rule) and the events it produced. A batch that a commit would accept now is committed through the
+     * and the events it produced. A batch that a commit would accept now is committed through the
      * commit path; any other rolls back, its unfinished attempts ending as {@link Attempt.Disposition#DEADLINE}.
      */
     private void deadlineOnOwner() {
@@ -131,11 +131,26 @@ public final class CapacityChange implements AutoCloseable {
     }
 
 
-    record ControlledChange(CapacityChange change, SessionControl.Blocking blocked) {}
+    record ControlledChange(CapacityChange change, SessionControl.Blocking blocked) {
+        /** Whether no change was admitted; {@code blocked} says why. */
+        boolean refused() { return change == null; }
+    }
+
+    /** A later member of a controlled batch was refused its grant; {@code blocked} is the grant's first failing gate. */
+    static final class MemberRefused extends IOException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
+        final SessionControl.Blocking blocked;
+
+        MemberRefused(SessionControl.Blocking blocked) {
+            super("batch member refused: " + blocked);
+            this.blocked = blocked;
+        }
+    }
 
     static ControlledChange begin(ZmuxSession session, ChangeRequest request, SessionController.Owner owner,
                                   SessionController.Candidate candidate, boolean recovery,
-                                  java.util.function.LongSupplier dialAfter, SessionControl.Fence fence,
+                                  CarrierCache.HostGates host, SessionControl.Fence fence,
                                   SessionControl.RecoveryBatch race) throws IOException {
         Objects.requireNonNull(request);
         long operationDeadline = owner == null ? Time.add(session.driver.now(), Time.nanos(request.timeout())) : Time.NEVER;
@@ -175,22 +190,22 @@ public final class CapacityChange implements AutoCloseable {
             if (request.drain().stream().anyMatch(id -> snapshot.members().stream().noneMatch(member -> member.id().equals(id)))) {
                 return new CapacityChangeException(CapacityChangeException.Reason.UNKNOWN_MEMBER);
             }
+            // A member another transaction already drains is occupied capacity.
             if (!session.core.drainClaimAvailable(request.drain())) {
-                return new CapacityChangeException(CapacityChangeException.Reason.MEMBER_BUSY);
+                return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
             }
             var granted = new SessionController.Admission[1];
             java.util.function.BooleanSupplier grant = owner == null || candidate == null ? null : () -> {
                 if (!session.core.sessionPolicy().allows(candidate.id(), directions)) {
-                    granted[0] = new SessionController.Admission(null, SessionControl.Blocking.TOPOLOGY_EXCLUDED);
+                    granted[0] = new SessionController.Admission(null, SessionControl.Blocking.UNAUTHORIZED);
                 } else if (attachments > snapshot.limits().localCarriers() - snapshot.localCarriers()) {
-                    granted[0] = new SessionController.Admission(null, SessionControl.Blocking.CAPACITY);
+                    granted[0] = new SessionController.Admission(null, SessionControl.Blocking.BLOCKED_CAPACITY);
                 } else {
-                    granted[0] = owner.acquire(candidate, recovery, request.add().getFirst().attachments().size(), false, dialAfter,
+                    granted[0] = owner.acquire(candidate, recovery, request.add().getFirst().attachments().size(), false, host,
                             recovery ? session.core.recoveryCutoff(Time.nanos(request.timeout())) : Time.NEVER);
                 }
                 // The successful grant passes its lease to the capacity change below.
-                //noinspection resource
-                return granted[0].lease() != null;
+                return !granted[0].refused();
             };
             Joins.JoinReservation reservation = attachments == 0 ? null
                     : session.core.reserveJoins(attachments, request.drain(), directions, grant);
@@ -198,7 +213,7 @@ public final class CapacityChange implements AutoCloseable {
             if (attachments != 0 && reservation == null) {
                 if (admitted != null) {
                     var blocked = Objects.requireNonNull(admitted.blocked());
-                    if (owner != null && (blocked == SessionControl.Blocking.CAPACITY || blocked == SessionControl.Blocking.TOPOLOGY_EXCLUDED)) owner.blocked();
+                    if (owner != null && (blocked == SessionControl.Blocking.BLOCKED_CAPACITY || blocked == SessionControl.Blocking.UNAUTHORIZED)) owner.blocked();
                     return new ControlledChange(null, blocked);
                 }
                 return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
@@ -230,13 +245,14 @@ public final class CapacityChange implements AutoCloseable {
     }
 
     Attempt startControllerMember(int index, CarrierOpener opener, Directions need, Attempt.Cause cause,
-                                  SessionController.Candidate candidate, java.util.function.LongSupplier dialAfter) throws IOException {
-        return startMember(index, opener, new ControllerAttempt(need, cause, candidate, dialAfter));
+                                  SessionController.Candidate candidate, CarrierCache.HostGates host) throws IOException {
+        return startMember(index, opener, new ControllerAttempt(need, cause, candidate, host));
     }
 
     private Attempt startMember(int index, CarrierOpener opener, ControllerAttempt controlled) throws IOException {
         Objects.requireNonNull(opener);
         return (Attempt) submit(op -> {
+            // Before the member starts the awaited event cannot have happened: refusing at the deadline is allowed.
             if (terminal != null || expired()) return new CapacityChangeException(CapacityChangeException.Reason.EXPIRED);
             if (attempts[index] != null) return new IllegalStateException("member index already claimed");
             if (session.core.sessionPolicy().revision() != request.policyRevision()) {
@@ -248,12 +264,15 @@ public final class CapacityChange implements AutoCloseable {
             }
             try {
                 controllerOwner.enqueue();
+            } catch (SessionController.QueueFullException full) {
+                return new MemberRefused(SessionControl.Blocking.QUEUE_FULL);
             } catch (IllegalStateException closed) {
-                return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
+                return new MemberRefused(SessionControl.Blocking.OWNER_CLOSED);
             }
-            var lease = controllerOwner.acquire(controlled.candidate(), false, spec.attachments().size(),
-                    false, controlled.dialAfter(), Time.NEVER).lease();
-            if (lease == null) return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
+            var admission = controllerOwner.acquire(controlled.candidate(), false, spec.attachments().size(),
+                    false, controlled.host(), Time.NEVER);
+            var lease = admission.lease();
+            if (lease == null) return new MemberRefused(admission.blocked());
             try {
                 return launchMember(index, spec, opener, controlled, lease);
             } catch (CoreException | RuntimeException | Error failure) {
@@ -272,7 +291,7 @@ public final class CapacityChange implements AutoCloseable {
         var cause = controlled == null ? Attempt.Cause.MANUAL : controlled.cause();
         var attempt = new Attempt(spec.candidate(), need, cause, member.id(), session.driver.clockDomain(),
                 fence == null ? 0 : fence.generation(), batch, session.driver::publishCompletion,
-                () -> session.driver.post(() -> onCurrent(() -> cancelAttemptOnOwner(index))));
+                () -> session.driver.post(() -> onCurrent(() -> cancelAttemptOnOwner(index))), session.cancellationNotifier);
         attempt.expectReplies(spec.attachments().size());
         // The worker submits its start back to this owner. Publish the slot only once launch succeeds.
         Thread.ofVirtual().name("zmux-capacity-attempt").start(() -> execute(attempt, member, spec, opener, controlled, lease));
@@ -322,10 +341,9 @@ public final class CapacityChange implements AutoCloseable {
                 CarrierOpener.Opened result;
                 try {
                     if (lease != null) session.awaitOpenerStartGate();
-                    if (!startOpener(attempt, spec, controlled, lease)) {
-                        long after = lease == null ? 0 : lease.blockedUntil();
-                        if (after != 0) finish(attempt, member, Attempt.Disposition.DIAL_AFTER, new DialAfterException(spec.candidate(), after));
-                        else finish(attempt, member, expired() ? Attempt.Disposition.DEADLINE : Attempt.Disposition.NO_LONGER_NEEDED, null);
+                    // A refused start already ended the attempt on the owner, with the refusal's own reason.
+                    if (!startOpener(attempt, member, spec, controlled, lease)) {
+                        session.afterStartRefused.run();
                         return;
                     }
                     if (attempt.result() != null) return;
@@ -339,6 +357,9 @@ public final class CapacityChange implements AutoCloseable {
                 }
                 opened.addAll(result.carriers());
                 if (result.failure() != null) {
+                    // Recorded before the hand-off, so that a deadline verdict running before the report keeps it.
+                    attempt.openerReturned(Attempt.Disposition.DIAL_FAILED, result.failure(), session.driver.now());
+                    session.afterOpenerReturned.run();
                     finish(attempt, member, Attempt.Disposition.DIAL_FAILED, result.failure());
                     return;
                 }
@@ -414,30 +435,71 @@ public final class CapacityChange implements AutoCloseable {
         };
     }
 
-    private boolean startOpener(Attempt attempt, MemberSpec spec, ControllerAttempt controlled,
-                                SessionController.Lease lease) throws IOException {
+    /**
+     * Starts the opener on the owner, or refuses the start and ends the attempt in the same owner turn: the refusal is
+     * applied before any later deadline verdict, so it keeps its own reason (a dial-after keeps its retry time) however
+     * late the worker resumes.
+     */
+    private boolean startOpener(Attempt attempt, SessionCapacity.Member member, MemberSpec spec,
+                                ControllerAttempt controlled, SessionController.Lease lease) throws IOException {
         return (boolean) submit(op -> {
-            if (terminal != null) return suppress(lease, terminal == Status.EXPIRED
+            if (terminal != null) return refuse(attempt, member, spec, lease, terminal == Status.EXPIRED
                     ? CarrierCache.Suppression.DEADLINE : CarrierCache.Suppression.STALE);
             var capacity = session.capacityOnOwner();
-            if (expired()) return suppress(lease, CarrierCache.Suppression.DEADLINE);
-            if (session.core.joinBackedOff()) return suppress(lease, CarrierCache.Suppression.RETRY_AFTER);
+            // The opener-entry gates in their fixed order: binding above, then authorization, topology,
+            // the key's timed gates with the session's Join refusal backoff after the peer retry, the host's
+            // dial-after, the in-flight token and last the deadline. Before a start the awaited event cannot have
+            // happened, so this check may refuse at the deadline.
             if (capacity.policyRevision() != request.policyRevision()
                     || !SessionController.includes(capacity.topology().getOrDefault(spec.candidate(), Directions.BOTH),
-                            spec.directions())) return suppress(lease, CarrierCache.Suppression.UNAUTHORIZED);
+                            spec.directions())) return refuse(attempt, member, spec, lease, CarrierCache.Suppression.UNAUTHORIZED);
             if (controlled != null) {
                 if (controlled.need() != null && !SessionControl.intersects(controlled.need(), need(capacity)))
-                    return suppress(lease, CarrierCache.Suppression.COVERAGE);
+                    return refuse(attempt, member, spec, lease, CarrierCache.Suppression.COVERAGE);
             }
-            boolean started = attempt.beginOpener(() -> lease == null || lease.start(),
+            boolean refusal = session.core.joinBackedOff();
+            boolean expired = expired();
+            if (lease == null && (refusal || expired)) {
+                // A manual start has no key to record the refusal on.
+                endRefused(attempt, member, spec, null, expired && !refusal ? CarrierCache.Suppression.DEADLINE
+                        : CarrierCache.Suppression.REFUSAL_BACKOFF);
+                return false;
+            }
+            var blocked = new CarrierCache.Suppression[1];
+            boolean started = attempt.beginOpener(() -> lease == null || (blocked[0] = lease.start(refusal, expired)) == null,
                     () -> suppress(lease, CarrierCache.Suppression.STALE), session::nextCapacityAttempt);
             if (started) {
                 if (fence != null) session.driver.controlEvent(new SessionEvent.AttemptStarted(fence.generation(),
                         fence.revision(), batch, attempt.snapshot(), attempt.openerStartedAt()));
                 attempt.started();
+            } else {
+                endRefused(attempt, member, spec, lease, blocked[0]);
             }
             return started;
         }, false);
+    }
+
+    /** Records a refused start and ends the attempt with it; on the owner. */
+    private boolean refuse(Attempt attempt, SessionCapacity.Member member, MemberSpec spec,
+                           SessionController.Lease lease, CarrierCache.Suppression reason) {
+        suppress(lease, reason);
+        endRefused(attempt, member, spec, lease, reason);
+        return false;
+    }
+
+    /**
+     * Ends a refused start on the owner. Its reason is what the owner decided now: a host dial-after with its retry
+     * time, the deadline only when the verdict ran or the pre-start check refused at it, otherwise no longer needed.
+     */
+    private void endRefused(Attempt attempt, SessionCapacity.Member member, MemberSpec spec,
+                            SessionController.Lease lease, CarrierCache.Suppression reason) {
+        long after = lease == null ? 0 : lease.blockedUntil();
+        if (after != 0) {
+            applyEnding(attempt, member, Attempt.Disposition.DIAL_AFTER, new DialAfterException(spec.candidate(), after));
+        } else {
+            applyEnding(attempt, member, reason == CarrierCache.Suppression.DEADLINE
+                    ? Attempt.Disposition.DEADLINE : Attempt.Disposition.NO_LONGER_NEEDED, null);
+        }
     }
 
     private static boolean suppress(SessionController.Lease lease, CarrierCache.Suppression reason) {
@@ -451,6 +513,8 @@ public final class CapacityChange implements AutoCloseable {
             private boolean admitted;
 
             @Override public boolean getAsBoolean() {
+                // Admission runs before the Join is sent, while the awaited event is still false: it may
+                // refuse at the deadline.
                 if (attempt.result() != null || expired() || (fence != null && !fence.current())
                         || session.core.sessionPolicy().revision() != request.policyRevision()) return false;
                 if (!admitted) admitted = controlled.need() == null
@@ -462,49 +526,57 @@ public final class CapacityChange implements AutoCloseable {
 
     private void finish(Attempt attempt, SessionCapacity.Member member,
                         Attempt.Disposition disposition, Throwable error) {
-        session.driver.post(() -> onCurrent(() -> {
-            // The deadline verdict may have committed the member the session confirmed before this report: it settles.
-            if (terminal == Status.COMMITTED) {
-                session.core.setNow(session.driver.now());
-                finishOnOwner(attempt, member, disposition, error);
-                return;
-            }
-            if (terminal != null) return;
+        session.driver.post(() -> onCurrent(() -> applyEnding(attempt, member, disposition, error)));
+    }
+
+    /** Applies an attempt's ending on the owner; after the deadline verdict it changes nothing but a committed batch. */
+    private void applyEnding(Attempt attempt, SessionCapacity.Member member,
+                             Attempt.Disposition disposition, Throwable error) {
+        // The deadline verdict may have committed the member the session confirmed before this report: it settles.
+        if (terminal == Status.COMMITTED) {
             session.core.setNow(session.driver.now());
-            if (fence != null && session.core.sessionPolicy().revision() != request.policyRevision()) {
-                terminateOnOwner(Status.STALE_POLICY, null);
+            finishOnOwner(attempt, member, disposition, error);
+            return;
+        }
+        if (terminal != null) return;
+        session.core.setNow(session.driver.now());
+        if (fence != null && session.core.sessionPolicy().revision() != request.policyRevision()) {
+            terminateOnOwner(Status.STALE_POLICY, null);
+            return;
+        }
+        if (recovery != null && disposition == Attempt.Disposition.CONFIRMED) {
+            var capacity = session.capacityOnOwner();
+            var current = capacity.members().stream().filter(m -> m.id().equals(member.id())).findFirst().orElse(null);
+            if (current == null || !current.complete() || !SessionControl.intersects(need(capacity), current.covered())) {
+                terminateOnOwner(Status.CANCELLED, Attempt.Disposition.NO_LONGER_NEEDED);
                 return;
             }
-            if (recovery != null && disposition == Attempt.Disposition.CONFIRMED) {
-                var capacity = session.capacityOnOwner();
-                var current = capacity.members().stream().filter(m -> m.id().equals(member.id())).findFirst().orElse(null);
-                if (current == null || !current.complete() || !SessionControl.intersects(need(capacity), current.covered())) {
-                    terminateOnOwner(Status.CANCELLED, Attempt.Disposition.NO_LONGER_NEEDED);
-                    return;
-                }
-                if (finishOnOwner(attempt, member, disposition, error)) recovery.confirmed(this);
-            } else if (finishOnOwner(attempt, member, disposition, error) && fence != null
-                    && disposition != Attempt.Disposition.CONFIRMED) {
-                terminateOnOwner(Status.ATTEMPT_FAILED, null);
-            }
-        }));
+            if (finishOnOwner(attempt, member, disposition, error)) recovery.confirmed(this);
+        } else if (finishOnOwner(attempt, member, disposition, error) && fence != null
+                && disposition != Attempt.Disposition.CONFIRMED) {
+            terminateOnOwner(Status.ATTEMPT_FAILED, null);
+        }
     }
 
     private boolean finishOnOwner(Attempt attempt, SessionCapacity.Member member,
                                   Attempt.Disposition disposition, Throwable error) {
-        long finishedAt = session.core.now();
-        if (!attempt.finish(disposition, error, finishedAt)) return false;
+        var settled = attempt.finish(disposition, error, session.core.now());
+        if (settled == null) return false;
+        // The attempt keeps an ending its opener recorded first: what it settled as is its result.
+        var result = settled.result();
+        disposition = result.disposition();
+        long finishedAt = settled.at();
         if (disposition != Attempt.Disposition.CONFIRMED) session.core.rollbackMember(member.id());
         if (fence != null) {
             session.driver.controlEvent(new SessionEvent.AttemptEnded(fence.generation(), fence.revision(),
-                    batch, attempt.result(), finishedAt));
+                    batch, result, finishedAt));
         }
         var lease = controllerLeases[java.util.Arrays.asList(attempts).indexOf(attempt)];
         if (lease != null) {
             if (fence != null && disposition != Attempt.Disposition.CONFIRMED) fence.demand();
             var control = session.control.get();
             var outage = control == null ? null : control.outageForAttempt();
-            lease.settle(attempt.result(), attempt.hasVerifiedReplies(), member.faultReported(), finishedAt,
+            lease.settle(result, attempt.hasVerifiedReplies(), member.faultReported(), finishedAt,
                     outage == null ? null : outage.forAttempt());
             if (disposition == Attempt.Disposition.CONFIRMED && outage != null) outage.connected();
             if (disposition == Attempt.Disposition.CONFIRMED) lease.cleanup.close();
@@ -614,16 +686,14 @@ public final class CapacityChange implements AutoCloseable {
                 return true;
             }
             var admission = owner.acquire(null, false, pipes.size(), false, () -> 0, Time.NEVER);
-            // This admission transfers its cleanup lease to the retirement tracker below.
-            //noinspection resource
-            if (admission.lease() == null) {
+            if (admission.refused()) {
                 blocked = admission.blocked() == SessionControl.Blocking.QUEUE_FULL ? Status.QUEUE_FULL : Status.BLOCKED_CLEANUP;
                 return false;
             }
             retiring = pipes;
-            // Cleanup stays reserved until the retiring pipes finish closing or the change is rolled back.
-            //noinspection resource
-            cleanup = admission.lease().cleanup;
+            // The admission transfers its cleanup, which stays reserved until the retiring pipes finish closing or
+            // the change is rolled back.
+            cleanup = admission.cleanup();
             return true;
         }
 
@@ -706,6 +776,11 @@ public final class CapacityChange implements AutoCloseable {
         session.driver.publishCompletion(() -> done.complete(null));
     }
 
+    /**
+     * The clock against the owner deadline, only for checks made while the awaited event is still false (before a
+     * start, before a Join is sent). Whether the batch or an attempt ended by its deadline is the verdict's record
+     * ({@link Status#EXPIRED}), never this reading.
+     */
     private boolean expired() { return session.driver.now() >= ownerDeadline; }
 
     private static int directions(Directions directions) {

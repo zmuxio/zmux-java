@@ -56,15 +56,25 @@ public final class RedialHostContractTest {
                 send = sent.member();
                 sendPipe = sent.pipes().getFirst();
                 add(opened, new MemberSpec("receive", RECEIVE));
-                opened.client.pipes().stream().filter(pipe -> pipe.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow().abort();
-                awaitCapacity(opened.client, capacity -> capacity.members().stream().anyMatch(member ->
-                        member.pipes().contains(PipeId.BOOTSTRAP) && member.covered() == Directions.NONE));
+                abortBootstrap(opened.client, () -> null);
             } catch (Exception | Error failure) {
                 if (opened != null) opened.close();
                 loops.close();
                 throw failure;
             }
             fixture = opened;
+        }
+
+        /**
+         * Aborts pipe 0 and waits until it covers nothing. Its retirement may come first: the peer can acknowledge the
+         * PIPE_ABANDON at once, when the end of the carrier reaches it in the same round, and a retired pipe is no longer
+         * listed. afterAbort runs between the abort and the wait.
+         */
+        static void abortBootstrap(ZmuxSession client, java.util.concurrent.Callable<?> afterAbort) throws Exception {
+            client.pipes().stream().filter(pipe -> pipe.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow().abort();
+            afterAbort.call();
+            awaitCapacity(client, capacity -> capacity.members().stream().noneMatch(member ->
+                    member.pipes().contains(PipeId.BOOTSTRAP) && member.covered() != Directions.NONE));
         }
 
         ZmuxSession session() { return fixture.client; }

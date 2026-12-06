@@ -210,6 +210,12 @@ final class SplicePolicy {
         return new QueueCharge(roots, 1);
     }
 
+    /** Whether a datagram group's children fit the direction's remaining item room, queued or not. */
+    synchronized boolean itemsFit(SpliceGroup group) {
+        QueueCharge old = group.queueCharge;
+        return group.output.size() <= limits.maxQueuedUnits() - queuedUnits + (old == null ? 0 : old.items());
+    }
+
     synchronized boolean queue(SpliceGroup group) {
         var roots = new IdentityHashMap<Object, SpliceRoots.Size>();
         for (var item : group.output) item.roots(roots);
@@ -229,6 +235,9 @@ final class SplicePolicy {
         queuedUnits += items;
         return true;
     }
+
+    /** Capacity of the distinct roots queued work holds (test instrumentation). */
+    synchronized long queuedRootBytes() { return queueRoots.bytes(); }
 
     synchronized void releaseQueue(QueueCharge charge) {
         queuedUnits -= charge.items();

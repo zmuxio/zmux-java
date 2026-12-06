@@ -53,12 +53,14 @@ public final class AttachmentRelease implements AutoCloseable {
     }
 
     public CompletableFuture<Void> completion() { return lifetime.done.copy(); }
-    // The fork is handed to until/untilClosed, which own it and close it when work ends.
-    @SuppressWarnings("resource")
-    public void track(CompletionStage<?> work) { fork().until(work); }
-    // The fork is handed to until/untilClosed, which own it and close it when work ends.
-    @SuppressWarnings("resource")
-    public void track(Resource carrier) { fork().untilClosed(carrier); }
+    public void track(CompletionStage<?> work) { handOver(fork(), work); }
+    public void track(Resource carrier) { handOver(fork(), carrier); }
+
+    /** Gives share to work: {@link #until} owns it from here and closes it when the work ends. */
+    public static void handOver(AttachmentRelease share, CompletionStage<?> work) { share.until(work); }
+
+    /** Gives share to carrier: {@link #untilClosed} owns it from here and closes it once the carrier closed. */
+    public static void handOver(AttachmentRelease share, Resource carrier) { share.untilClosed(carrier); }
 
     public void untilClosed(Resource carrier) {
         if (!active()) return;

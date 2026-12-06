@@ -37,7 +37,7 @@ class NextBatchE3Test {
         session.pipes().setCarrierConn(second.id, connection);
         session.datagramIndependence(Set.of(pair));
 
-        datagrams.enqueueSingle(null, 0, new byte[0], 0, Time.NEVER, urgent, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, urgent, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertFalse(datagrams.write(writer, second, 7), "one physical connection has shared fate");
 
@@ -47,14 +47,14 @@ class NextBatchE3Test {
         Poke.set(first.mp().link, "lastAdvance", 0);
         long now = 11 * Time.SECOND;
         session.setNow(now);
-        datagrams.enqueueSingle(null, 0, new byte[0], now, Time.NEVER, adaptive, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, adaptive, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertFalse(datagrams.write(writer, second, 7));
 
-        datagrams.enqueueSingle(null, 0, new byte[0], now, Time.NEVER, urgent, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, urgent, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertTrue(datagrams.write(writer, second, 7));
-        datagrams.enqueueSingle(null, 0, new byte[0], now, Time.NEVER, adaptive, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, adaptive, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertFalse(datagrams.write(writer, second, 7), "Urgent cannot latch");
     }
@@ -74,7 +74,7 @@ class NextBatchE3Test {
             writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
             for (int count : new int[]{1, 2, 2}) {
                 var opts = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(count), null, false);
-                datagrams.enqueueSingle(null, 0, new byte[0], 0, Time.NEVER, opts, null);
+                datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
                 assertTrue(datagrams.write(writer, first, 7));
                 datagrams.write(writer, second, 7);
             }
@@ -96,11 +96,11 @@ class NextBatchE3Test {
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, 0, 1, 100, 5, 0));
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(alternate, 0, 1, 100, 0, 0));
         var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, false, false);
-        datagrams.enqueueSingle(null, 0, new byte[0], 0, Time.NEVER, opts, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         assertTrue(datagrams.write(writer, first, 7));
-        assertEquals(1, session.stats().datagramCopyBudgetDropped());
+        assertEquals(0, session.stats().datagramCopyBudgetDropped(), "a nonurgent Adaptive copy is not counted against the budget");
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, 1, 1, 100, 2, 1));
         assertFalse(datagrams.feedback.impairment(primary, alternate, 1));
     }
@@ -121,20 +121,20 @@ class NextBatchE3Test {
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
 
-        datagrams.enqueueSingle(null, 0, new byte[0], 0, Time.NEVER, opts, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertTrue(datagrams.write(writer, second, 7));
 
-        // datagram.md clears the latch when an evaluation has no usable alternative.
+        // The latch clears when an evaluation has no usable alternative.
         session.setWritable(second.id, 0, false, Time.MILLISECOND);
-        datagrams.enqueueSingle(null, 0, new byte[0], Time.MILLISECOND, Time.NEVER, opts, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertFalse(datagrams.queued());
 
         session.setWritable(second.id, 0, true, 2 * Time.MILLISECOND);
         long now = 2 * Time.MILLISECOND;
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, now, 1, 100, 3, now));
-        datagrams.enqueueSingle(null, 0, new byte[0], now, Time.NEVER, opts, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertFalse(datagrams.write(writer, second, 7), "recovery requires the entry threshold again");
     }
@@ -148,7 +148,7 @@ class NextBatchE3Test {
         var datagrams = session.datagrams();
         datagrams.peer(4, 65535, true);
         var opts = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, true);
-        datagrams.enqueueSingle(null, 0, new byte[0], 0, Time.NEVER, opts, null);
+        datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         assertTrue(datagrams.write(writer, first, 7));
@@ -170,7 +170,7 @@ class NextBatchE3Test {
         var options = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, false);
         var datagrams = session.datagrams();
         datagrams.peer(65535, 65535, true);
-        datagrams.enqueueSingle(null, 0, new byte[3], 0, Time.NEVER, options, null);
+        datagrams.enqueueSingle(null, 0, new byte[3], Time.NEVER, options, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         assertTrue(datagrams.write(writer, first, 7));
@@ -190,7 +190,7 @@ class NextBatchE3Test {
         datagrams.peer(65535, 65535, true);
 
         session.datagramIndependence(Set.of(pair));
-        datagrams.enqueueSingle(null, 0, new byte[3], 0, Time.NEVER, options, null);
+        datagrams.enqueueSingle(null, 0, new byte[3], Time.NEVER, options, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         assertTrue(datagrams.write(writer, first, 7));
@@ -201,7 +201,7 @@ class NextBatchE3Test {
         assertEquals(1, session.stats().datagramsSent());
 
         session.datagramIndependence(Set.of(pair));
-        datagrams.enqueueSingle(null, 0, new byte[3], 0, Time.NEVER, options, null);
+        datagrams.enqueueSingle(null, 0, new byte[3], Time.NEVER, options, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertTrue(datagrams.write(writer, second, 7));
         assertEquals(3, session.stats().datagramsSent());

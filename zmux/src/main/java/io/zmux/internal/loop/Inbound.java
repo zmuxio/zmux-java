@@ -21,6 +21,12 @@ public interface Inbound {
     /** Whether the inbound can consume a byte record that spans separately owned blocks. */
     default boolean segmentedInput() { return false; }
 
+    /**
+     * The contiguous unread bytes the inbound waits for before it can act, when that may exceed a read block
+     * (an admission's peek); 0 for none. The read buffer grows to hold them.
+     */
+    default int contiguousNeed() { return 0; }
+
     default int bytes(Transport t, ReceiveSpans spans) {
         throw new UnsupportedOperationException("inbound requires contiguous records");
     }

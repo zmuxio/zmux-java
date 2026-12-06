@@ -245,8 +245,7 @@ class ExternalTransportTest {
                 @Override public io.zmux.internal.core.CoreConfig config() { return io.zmux.internal.core.CoreConfig.defaults(); }
                 @Override public DriverHooks hooks() { return DriverHooks.NONE; }
                 @Override public void started(SessionRuntime driver, String protocol, io.zmux.CarrierCredential credential, CarrierSetup setup) { fail("incomplete first record started a session"); }
-            }, null, new byte[0], io.zmux.ListenerLimits.builder().maxSuspended(0).build(),
-                    io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V4, io.zmux.internal.core.CarrierAdmission.DEFAULT_PREFIX_V6);
+            }, null, new byte[0], io.zmux.ListenerLimits.builder().maxSuspended(0).build());
             try {
                 if (knownLane) ListenerHub.laneInput(loop, PipeIo.of(reader, null));
                 else { hub.external(loop, PipeIo.of(reader, null), io.zmux.JoinHint.inBand(null), false, null, ListenerHub.Entry.Stream.CARRIER, null, PairingShutdownTest.reserved(hub)); }

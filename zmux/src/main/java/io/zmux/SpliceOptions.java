@@ -3,6 +3,8 @@ package io.zmux;
 import io.zmux.internal.wire.Capsule;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.concurrent.CompletionStage;
 import io.zmux.helper.Limiter;
 import java.util.Objects;
 import java.util.Optional;
@@ -31,8 +33,11 @@ public final class SpliceOptions {
     final BiConsumer<SpliceUnit.Direction, SpliceController.Event> events;
     /** The completion progress observer of both directions; null: none. */
     final Consumer<SpliceProgress> progress;
-    enum Work { BOUNDARY_READ, HOOK_VIEW, HOOK_DISPATCH, TIMER }
+    /** Test instrumentation: per-unit work a direction performs, and each source read result it processes. */
+    enum Work { BOUNDARY_READ, HOOK_VIEW, HOOK_DISPATCH, TIMER, SOURCE_READ }
     final BiConsumer<SpliceUnit.Direction, Work> probe;
+    /** Test instrumentation: receives each direction's {@link SpliceProbe} reader once, when the direction starts. */
+    final BiConsumer<SpliceUnit.Direction, Supplier<CompletionStage<SpliceProbe>>> inspect;
 
     private SpliceOptions(Builder b) {
         maxPacketPayload = b.maxPacketPayload;
@@ -50,6 +55,7 @@ public final class SpliceOptions {
         events = b.events;
         progress = b.progress;
         probe = b.probe;
+        inspect = b.inspect;
     }
 
     public static Builder builder() { return new Builder(); }
@@ -176,6 +182,12 @@ public final class SpliceOptions {
         private BiConsumer<SpliceUnit.Direction, Work> probe;
         Builder probe(BiConsumer<SpliceUnit.Direction, Work> observer) {
             probe = observer;
+            return this;
+        }
+
+        private BiConsumer<SpliceUnit.Direction, Supplier<CompletionStage<SpliceProbe>>> inspect;
+        Builder inspect(BiConsumer<SpliceUnit.Direction, Supplier<CompletionStage<SpliceProbe>>> observer) {
+            inspect = observer;
             return this;
         }
 

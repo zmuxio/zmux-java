@@ -184,7 +184,6 @@ public final class PipeChannel implements ByteChannel {
             Reader(ReadableByteChannel source) { this.source = source; }
             @Override public java.util.concurrent.CompletionStage<Void> released() { return released.minimalCompletionStage(); }
             // The read thread ends on any failure, an interrupt included, and reports it to the sink.
-            @SuppressWarnings("InterruptedExceptionSwallowed")
             @Override public synchronized void start(Sink sink) {
                 if (claimed) throw new IllegalStateException("reader already started");
                 claimed = true;
@@ -199,10 +198,16 @@ public final class PipeChannel implements ByteChannel {
                             sink.onChunk(Chunk.of(b.flip()), consumed::countDown);
                             consumed.await(); // the backpressure
                         }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        ended(sink, e);
                     } catch (Throwable e) {
-                        if (source.isOpen()) sink.onError(e); else sink.onEnd();
+                        ended(sink, e);
                     } finally { released.complete(null); }
                 });
+            }
+            private void ended(Sink sink, Throwable e) {
+                if (source.isOpen()) sink.onError(e); else sink.onEnd();
             }
             @Override public void close() {
                 boolean unused;

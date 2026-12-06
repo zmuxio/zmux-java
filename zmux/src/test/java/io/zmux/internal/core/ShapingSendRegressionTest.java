@@ -167,7 +167,7 @@ class ShapingSendRegressionTest {
             assertEquals(limit, tickets.size());
             assertFalse(session.datagrams().sendQueueFull());
             // In-flight tickets fill the stream's budget and are never evicted; with nothing
-            // evictable left the next datagram is admitted anyway (datagram.md, Per-stream budget).
+            // evictable left the next datagram is admitted anyway.
             long dropped = session.statsSnapshot().datagramsDroppedSend();
             session.sendDatagram(stream, 0, payload);
             assertEquals(dropped, session.statsSnapshot().datagramsDroppedSend());

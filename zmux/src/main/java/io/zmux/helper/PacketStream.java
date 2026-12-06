@@ -427,13 +427,6 @@ public final class PacketStream implements AutoCloseable {
         }
     }
 
-    /** Clears the interrupt that stopped the datagram reader; the capsules already decide how the stream ends. */
-    private static void clearInterrupt() {
-        // The call is the clearing; there is no state to read.
-        //noinspection ResultOfMethodCallIgnored
-        Thread.interrupted();
-    }
-
     private void readDatagrams() {
         StreamDatagram held = null;
         try {
@@ -447,8 +440,9 @@ public final class PacketStream implements AutoCloseable {
         } catch (IOException | InterruptedException error) {
             // The capsules decide how the packet stream ends.
         }
+        // An interrupt that stopped the reader is held off while the arrived datagrams drain, and restored after.
+        boolean interrupted = Thread.interrupted();
         try {
-            clearInterrupt();
             if (held != null) offer(held);
             boolean ended;
             lock.lock();
@@ -464,6 +458,7 @@ public final class PacketStream implements AutoCloseable {
             }
         } finally {
             datagramsDone();
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 

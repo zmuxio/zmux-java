@@ -152,13 +152,12 @@ final class Pacer {
     }
 
     /** An acknowledgement advanced p's cumulative point. */
-    @SuppressWarnings("LongDoubleConversion") // the sample is a double by design; a byte count is far below 2^53
     void onAck(Pipe p, long rtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long now) {
         Limiter l = limiterOf(p, now);
         if (l == null) return;
         AckEngine.Send ps = p.out().snd;
         long held = heldBytes(p);
-        l.heldMin.update(now, held, l.baseOr(srttOf(p)));
+        l.heldMin.update(now, (double) held, l.baseOr(srttOf(p)));
         var ev = new Limiter.Ack(rtt, rttSentAt, fwd, hasFwd, rate, roundEnd, ps.cum(), Math.max(ps.elicitEnd(), ps.cum()), l.leftOut(held));
         boolean was = l.held();
         l.onAck(now, ev, ps.re(), srttOf(p), params);

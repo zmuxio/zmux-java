@@ -80,17 +80,10 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
     private final CarrierSetup uplink, downlink;
     private ListenerHub.AdmissionSlots.Lease slots;
     private Runnable cancellation;
-    // Not a record: a record would publish the table lock through an accessor, and only this class may lock it.
-    @SuppressWarnings("ClassCanBeRecord")
-    private static final class Token {
-        private final io.zmux.internal.core.CarrierAdmission.SplitPairing.Token<?> entry;
-        private final Object tableLock;
-        Token(io.zmux.internal.core.CarrierAdmission.SplitPairing.Token<?> entry, Object tableLock) {
-            this.entry = entry;
-            this.tableLock = tableLock;
-        }
-        void seal() { synchronized (tableLock) { entry.seal(); } }
-        void retire() { synchronized (tableLock) { entry.close(); } }
+    /** A pairing table entry and the listener whose lock guards the table. */
+    private record Token(io.zmux.internal.core.CarrierAdmission.SplitPairing.Token<?> entry, ListenerHub table) {
+        void seal() { table.sealPairing(entry); }
+        void retire() { table.retirePairing(entry); }
     }
     private Token token;
     private sealed interface Holding permits Empty, Input, SocketInput, Owned, Attached {}
@@ -247,10 +240,10 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
         downlink = down;
     }
 
-    void reserveToken(io.zmux.internal.core.CarrierAdmission.SplitPairing.Token<?> reservation, Object tableLock) {
+    void reserveToken(io.zmux.internal.core.CarrierAdmission.SplitPairing.Token<?> reservation, ListenerHub table) {
         synchronized (lock) {
             if (token != null) throw new IllegalStateException("already paired");
-            token = new Token(reservation, tableLock);
+            token = new Token(reservation, table);
         }
     }
 
@@ -625,12 +618,8 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
         complete(Event.LOST, new IOException("physical carrier closed during setup"), right);
     }
 
-    // The fork is handed to untilClosed/until, which own it and close it when the work ends.
-    @SuppressWarnings("resource")
-    void track(Transport carrier) { cleanup().untilClosed(carrier); }
-    // The fork is handed to untilClosed/until, which own it and close it when the work ends.
-    @SuppressWarnings("resource")
-    void track(java.util.concurrent.CompletionStage<?> work) { cleanup().until(work); }
+    void track(Transport carrier) { AttachmentRelease.handOver(cleanup(), carrier); }
+    void track(java.util.concurrent.CompletionStage<?> work) { AttachmentRelease.handOver(cleanup(), work); }
 
     AttachmentRelease attach(Transport carrier, AttachmentRelease parent) {
         AttachmentRelease guard;
@@ -733,11 +722,10 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
     }
 
     /** The host stage retains only this clearable link after withdrawal. */
-    // A mutable cell cleared on withdrawal, not a value carrier: it wraps the setup itself.
-    @SuppressWarnings("ClassCanBeRecord")
-    private static final class FallbackReturn implements java.util.function.BiConsumer<Object, Throwable> {
-        private final java.util.concurrent.atomic.AtomicReference<CarrierSetup> owner;
-        FallbackReturn(CarrierSetup setup) { owner = new java.util.concurrent.atomic.AtomicReference<>(setup); }
+    // The cell is cleared on withdrawal, so the host stage no longer reaches the setup.
+    private record FallbackReturn(java.util.concurrent.atomic.AtomicReference<CarrierSetup> owner)
+            implements java.util.function.BiConsumer<Object, Throwable> {
+        FallbackReturn(CarrierSetup setup) { this(new java.util.concurrent.atomic.AtomicReference<>(setup)); }
         @Override public void accept(Object ignored, Throwable error) {
             CarrierSetup setup = owner.getAndSet(null);
             if (setup == null) return;
@@ -859,7 +847,7 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
             // awaiting Confirm. Its setup result still reports the winning withdrawal.
             closeCause = event == Event.FAIL || (withdrawn && event != Event.REJECT) ? error : null;
             handback = null;
-            if (fallbackReturn != null) fallbackReturn.owner.set(null);
+            if (fallbackReturn != null) fallbackReturn.owner().set(null);
             fallbackReturn = null;
             abort = lost == null ? null : cancellation;
             // A candidate session already drives the transport. Its close can arrive from

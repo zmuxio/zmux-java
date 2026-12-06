@@ -8,4 +8,56 @@ public final class CoreProbe {
     public static long peerStreamCredit(Session s, boolean bidi) {
         return s.streams().localLimit(bidi ? 0 : 1);
     }
+
+    /** Sends a PIPE_ACK at the next write, as a PIPE_PING answered or a pipe ending would. */
+    public static void ackNow(Session s) {
+        ack(s).ackNow();
+        s.pipes().wakeWriters();
+    }
+
+    /** Whether a PIPE_ACK covering inbound bytes of a pipe the peer joined went out. */
+    public static boolean joinedPipeAcked(Session s) {
+        for (Pipe p : s.pipes().all()) {
+            if (p.id == 0 || p.in() == null) continue;
+            for (Pipe.InLane lane : p.in().lanes) if (lane.ack.reported() > 0) return true;
+        }
+        return false;
+    }
+
+    /** This endpoint's zmux_max_ack_delay. */
+    public static long ackDelay(Session s) {
+        return ack(s).delay();
+    }
+
+    /** The peer refused a local join for resources: the session's Join refusal backoff starts. On the owner. */
+    public static void refuseJoinForResources(Session s) {
+        s.mp().joins.refusedForResources();
+    }
+
+    /** Queues a PIPE_PING on a pipe, as the probe timer would. On the owner. */
+    public static void ping(Session s, long pipe) {
+        s.mp().health.requestPing(s.pipes().get(pipe), s.now());
+        s.pipes().wakeWriters();
+    }
+
+    /** Whether a pipe has sent frames its peer has not acknowledged yet. On the owner. */
+    public static boolean unacked(Session s, long pipe) {
+        return s.pipes().get(pipe).mp().link.unacked();
+    }
+
+    /**
+     * Whether any attached pipe has a frame its peer has not acknowledged or a write its carrier has not completed:
+     * either starts a stall clock. On the owner.
+     */
+    public static boolean anyStallPending(Session s) {
+        for (Pipe p : s.pipes().all()) {
+            if (p.mp() == null || p.mp().retired()) continue;
+            if (p.mp().link.unacked() || s.mp().health.writeStall(p) != PathHealth.NO_STALL) return true;
+        }
+        return false;
+    }
+
+    private static AckEngine ack(Session s) {
+        return (AckEngine) Poke.get((PathSession) s.path(), "ack");
+    }
 }

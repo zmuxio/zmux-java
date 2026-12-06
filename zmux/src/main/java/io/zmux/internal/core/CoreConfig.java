@@ -38,6 +38,7 @@ public record CoreConfig(
         int datagramReceiveQueue,
         int datagramStreamQueue,
         long datagramReceiveBytes,
+        long datagramSendBytes,
         long datagramStreamBytes,
         long datagramQueueDelay,
         boolean datagramReceiveLimited,
@@ -81,6 +82,8 @@ public record CoreConfig(
     public static final int DEFAULT_RECEIVE_DATAGRAMS = 128;
     public static final int DEFAULT_STREAM_DATAGRAMS = 32;
     public static final long DEFAULT_DATAGRAM_RECEIVE_BYTES = 1L << 20;
+    /** The session's send byte bound of datagrams ({@code send_bytes}). */
+    public static final long DEFAULT_DATAGRAM_SEND_BYTES = 1L << 20;
     public static final int DEFAULT_DATAGRAM_WINDOW = 1024;
 
     /** The per-stream datagram byte bound by default: 32 datagrams of 9000 bytes fit. */
@@ -237,6 +240,7 @@ public record CoreConfig(
         b.datagramReceiveQueue = datagramReceiveQueue;
         b.datagramStreamQueue = datagramStreamQueue;
         b.datagramReceiveBytes = datagramReceiveBytes;
+        b.datagramSendBytes = datagramSendBytes;
         b.datagramStreamBytes = datagramStreamBytes;
         b.datagramQueueDelay = datagramQueueDelay;
         b.datagramReceiveLimited = datagramReceiveLimited;
@@ -321,6 +325,7 @@ public record CoreConfig(
         private int datagramReceiveQueue = DEFAULT_RECEIVE_DATAGRAMS;
         private int datagramStreamQueue = DEFAULT_STREAM_DATAGRAMS;
         private long datagramReceiveBytes = DEFAULT_DATAGRAM_RECEIVE_BYTES;
+        private long datagramSendBytes = DEFAULT_DATAGRAM_SEND_BYTES;
         private long datagramStreamBytes = DEFAULT_DATAGRAM_STREAM_BYTES;
         private long datagramQueueDelay = DEFAULT_DATAGRAM_QUEUE_DELAY;
         private boolean datagramReceiveLimited;
@@ -361,7 +366,7 @@ public record CoreConfig(
         private Builder() { }
 
         public CoreConfig build() {
-            return new CoreConfig(role, transportRole, local, random, localIdleTimeout, handshakeTimeout, joinTimeout, stagedUni, uniTarget, streamWindowCap, connWindowCap, latencyBudget, memoryBudget, budget, noAutotune, windowPredicate, sendBuffer, sendBufferMax, datagrams, datagramSendQueue, datagramReceiveQueue, datagramStreamQueue, datagramReceiveBytes, datagramStreamBytes, datagramQueueDelay, datagramReceiveLimited, datagramWindow, datagramHoldPackets, datagramHoldNanos, datagramDefaults, copyPolicy, sessionPolicy, resume, policy, spreadChunk, probation, rttEvidenceValidity, minRttEvidenceValidity, queueDelayWindow, peerQualityMaxAge, overflowDelay, redundancy, psk, exporter, deferredPsk, declaredEndToEnd, secureFirstPipe, firstPipeMode, joinEarlyHello, new Live(keepAlive, suspectFloor, deadTimeout, standbyProbe, probeInterval, probeJitter), shapingLimits, shapingBudget, shaper, epochs, test);
+            return new CoreConfig(role, transportRole, local, random, localIdleTimeout, handshakeTimeout, joinTimeout, stagedUni, uniTarget, streamWindowCap, connWindowCap, latencyBudget, memoryBudget, budget, noAutotune, windowPredicate, sendBuffer, sendBufferMax, datagrams, datagramSendQueue, datagramReceiveQueue, datagramStreamQueue, datagramReceiveBytes, datagramSendBytes, datagramStreamBytes, datagramQueueDelay, datagramReceiveLimited, datagramWindow, datagramHoldPackets, datagramHoldNanos, datagramDefaults, copyPolicy, sessionPolicy, resume, policy, spreadChunk, probation, rttEvidenceValidity, minRttEvidenceValidity, queueDelayWindow, peerQualityMaxAge, overflowDelay, redundancy, psk, exporter, deferredPsk, declaredEndToEnd, secureFirstPipe, firstPipeMode, joinEarlyHello, new Live(keepAlive, suspectFloor, deadTimeout, standbyProbe, probeInterval, probeJitter), shapingLimits, shapingBudget, shaper, epochs, test);
         }
 
         public Builder localIdleTimeout(long v) { localIdleTimeout = v; return this; }
@@ -452,6 +457,7 @@ public record CoreConfig(
         public Builder datagramStreamQueue(int v) { datagramStreamQueue = v; return this; }
 
         public Builder datagramReceiveBytes(long v) { datagramReceiveBytes = v; return this; }
+        public Builder datagramSendBytes(long v) { datagramSendBytes = v; return this; }
 
         /** Payload bytes queued per stream and direction; -1: no byte bound. */
         public Builder datagramStreamBytes(long v) { datagramStreamBytes = v; return this; }

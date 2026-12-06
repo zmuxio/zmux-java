@@ -47,6 +47,11 @@ final class Established {
         return firstBytes;
     }
 
+    /** Overwrites the keys of a result discarded unused (a refusal after the handshake finished). */
+    void destroy() {
+        result.destroy();
+    }
+
     public byte[] exporterSecret() {
         return result.exporterSecret();
     }

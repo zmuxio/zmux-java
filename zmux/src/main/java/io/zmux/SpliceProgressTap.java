@@ -6,7 +6,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
- * One splice direction's completion accumulator (splice-hooks.md, Completion progress): the only
+ * One splice direction's completion accumulator: the only
  * source of the direction's result fields {@code bytes} and {@code datagramBytes}, and the
  * optional progress observer fed from it.
  *

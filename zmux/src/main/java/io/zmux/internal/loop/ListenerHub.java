@@ -167,6 +167,12 @@ public final class ListenerHub {
     private final byte[] instanceId;
     private final AdmissionSlots admission;
     private final CarrierAdmission.SplitPairing<PairHalf> pairing = new CarrierAdmission.SplitPairing<>();
+
+    /** Stops a pairing reservation matching, under the lock that guards {@link #pairing}. */
+    synchronized void sealPairing(CarrierAdmission.SplitPairing.Token<?> reservation) { reservation.seal(); }
+
+    /** Retires a pairing reservation after its cleanup, under the lock that guards {@link #pairing}. */
+    synchronized void retirePairing(CarrierAdmission.SplitPairing.Token<?> reservation) { reservation.close(); }
     /** Changed by {@link #limits}; read by carrier loops. */
     private volatile long firstRecordTimeout;
     private final ConcurrentHashMap<String, SessionRuntime> sessions = new ConcurrentHashMap<>();
@@ -236,15 +242,17 @@ public final class ListenerHub {
     }
 
 
-    /** Creates the listener with already validated limits and normalized prefixes. */
-    public ListenerHub(Owner owner, MemoryBudget budget, byte[] instanceId, io.zmux.ListenerLimits limits,
-                       int sourcePrefixV4, int sourcePrefixV6) {
+    private static int prefixV4(io.zmux.ListenerLimits l) { return l.sourcePrefixV4().orElse(io.zmux.ListenerLimits.DEFAULT_SOURCE_PREFIX_V4); }
+    private static int prefixV6(io.zmux.ListenerLimits l) { return l.sourcePrefixV6().orElse(io.zmux.ListenerLimits.DEFAULT_SOURCE_PREFIX_V6); }
+
+    /** Creates the listener with already validated limits. */
+    public ListenerHub(Owner owner, MemoryBudget budget, byte[] instanceId, io.zmux.ListenerLimits limits) {
         this.maxSuspended = limits.maxSuspended();
         this.instanceId = instanceId.clone();
         this.owner = owner;
         this.budget = budget;
         this.admission = new AdmissionSlots(new CarrierAdmission(limits.maxPendingPerSource(),
-                limits.maxPending().orElse(-1), sourcePrefixV4, sourcePrefixV6));
+                limits.maxPending().orElse(-1), prefixV4(limits), prefixV6(limits)));
         this.firstRecordTimeout = Time.nanos(limits.firstRecordTimeout());
     }
 
@@ -574,10 +582,8 @@ public final class ListenerHub {
             if (!down.setup.ownerLoop().tryExecute(() -> {
                 synchronized (ListenerHub.this) { if (done || down.done) return; }
                 down.stopTimers();
-                ExternalTransport moved = (ExternalTransport) down.setup.move(loop);
-                // moveTo returns null for a carrier that cannot move (closed, writing, a session on it); the analyzer does not follow that.
-                //noinspection ConstantValue
-                if (moved == null) { fail(Outcome.REJECTED); return; }
+                // move returns null for a carrier that cannot move (closed, writing, a session on it).
+                if (!(down.setup.move(loop) instanceof ExternalTransport moved)) { fail(Outcome.REJECTED); return; }
                 if (!loop.tryExecute(() -> finishPair(down))) { moved.reject(null); fail(Outcome.REFUSED); }
             })) fail(Outcome.REFUSED);
         }
@@ -631,31 +637,33 @@ public final class ListenerHub {
 
         AdmissionSlots(CarrierAdmission limits) { this.limits = limits; }
 
+        /** A carrier's slots, under the source key computed once at its arrival. */
         final class Lease implements AutoCloseable {
-            final InetSocketAddress source;
+            final String key;
             private boolean held = true;
-            Lease(InetSocketAddress source) { this.source = source; }
+            Lease(String key) { this.key = key; }
             @Override public void close() {
                 synchronized (AdmissionSlots.this) {
                     if (!held) return;
                     held = false;
-                    if (stalled.remove(this) == null) limits.release(source);
-                    else limits.unstall(source);
+                    if (stalled.remove(this) == null) limits.release(key);
+                    else limits.unstall(key);
                 }
             }
         }
 
         synchronized int reserve(CarrierSetup setup, InetSocketAddress source) {
             if (closed) return CarrierAdmission.SOURCE_FULL;
-            int result = limits.take(source);
+            String key = limits.sourceKey(source);
+            int result = limits.take(key);
             if (result == CarrierAdmission.FULL && !stalled.isEmpty()) {
                 var oldest = stalled.firstEntry();
                 oldest.getKey().close();
                 var evicted = oldest.getValue();
                 evicted.loop.tryExecute(() -> evicted.finish(false));
-                result = limits.take(source);
+                result = limits.take(key);
             }
-            if (result == CarrierAdmission.TAKEN) setup.reserveSlots(new Lease(source));
+            if (result == CarrierAdmission.TAKEN) setup.reserveSlots(new Lease(key));
             return result;
         }
 
@@ -663,17 +671,18 @@ public final class ListenerHub {
             var setup = entry.setup;
             if (closed || !setup.canStall()) return false;
             var lease = setup.slotKey();
-            if (lease == null && limits.take(source) == CarrierAdmission.TAKEN) {
-                setup.reserveSlots(new Lease(source));
+            String key = lease == null ? limits.sourceKey(source) : null;
+            if (key != null && limits.take(key) == CarrierAdmission.TAKEN) {
+                setup.reserveSlots(new Lease(key));
                 lease = setup.slotKey();
             }
-            if (lease == null || !lease.held || !limits.stall(lease.source)) return false;
+            if (lease == null || !lease.held || !limits.stall(lease.key)) return false;
             stalled.put(lease, entry);
             return true;
         }
 
-        synchronized void bounds(int source, int total) { limits.bounds(source, total); }
-        String sourceKey(InetSocketAddress source) { return limits.sourceKey(source); }
+        synchronized void bounds(int source, int total, int prefixV4, int prefixV6) { limits.bounds(source, total, prefixV4, prefixV6); }
+        synchronized String sourceKey(InetSocketAddress source) { return limits.sourceKey(source); }
     }
 
     /** Counts a carrier refused its slots: a source without one is refused, a full listener rejects. */
@@ -1008,6 +1017,12 @@ public final class ListenerHub {
             setup.borrow().start(this);
         }
 
+        /** A byte stream's prefix asked for must fit the read buffer whole, however large the peek. */
+        @Override
+        public int contiguousNeed() {
+            return done || messages ? 0 : want;
+        }
+
         /** Whether what was seen is enough to decide: a whole first message, or the prefix asked for. */
         private boolean enough() {
             if (!messages) {
@@ -1090,7 +1105,9 @@ public final class ListenerHub {
             decidingNow = true;
             prefixLength = messages ? messagePrefix() : Math.min(want, seen.length);
             ByteBuffer prefix = ByteBuffer.wrap(seen, prefixAt, prefixLength).slice().asReadOnlyBuffer();
-            var deadline = new Admission.Deadline(System.nanoTime() + Math.max(0, due - Clock.now()), setup::interrupted);
+            // No peek timeout: a deadline as far as the nanoTime clock reaches without wrapping.
+            long left = due == Time.NEVER ? Long.MAX_VALUE / 2 : Math.max(0, due - Clock.now());
+            var deadline = new Admission.Deadline(System.nanoTime() + left, setup::interrupted);
             var f = setup.stage(() -> decider.decide(info, prefix, deadline));
             pending = f;
             if (Clock.now() >= due) { refuse(counts.peekTimedOut); return; }
@@ -1477,6 +1494,8 @@ public final class ListenerHub {
             // attaches its bootstrap pipe as usual, without them.
             p.prepared = early;
             p.paramsOut = true;
+            // The commit point: the session's handshake timeout starts here, not when its parameters were made.
+            early.session().handshakeStartsAt(early.chosen().hooks().clockDomain().now());
         } else {
             p.presentNext = c.directions() == Action.DIR_BIDI && c.info().carrier().kind() != io.zmux.CarrierKind.SPLIT;
         }
@@ -1711,9 +1730,9 @@ public final class ListenerHub {
             long now = made.chosen().hooks().clockDomain().now();
             core.setNow(now);
             // The parameters alone: whatever follows them waits for the session to start.
-            core.pipes().holdActive(0, true);
+            core.pipes().holdActive(0, io.zmux.internal.core.HoldState.PRESENTING);
             boolean wrote = core.pollTransmit(0, 0, out, Session.DEFAULT_BATCH, now);
-            core.pipes().holdActive(0, false);
+            core.pipes().holdActive(0, io.zmux.internal.core.HoldState.NONE);
             if (wrote) {
                 paramsOut = true;
                 locatorPresented(core);
@@ -2234,7 +2253,7 @@ public final class ListenerHub {
         this.firstRecordTimeout = Time.nanos(limits.firstRecordTimeout());
         java.util.List<SessionRuntime> over;
         synchronized (this) {
-            admission.bounds(limits.maxPendingPerSource(), limits.maxPending().orElse(-1));
+            admission.bounds(limits.maxPendingPerSource(), limits.maxPending().orElse(-1), prefixV4(limits), prefixV6(limits));
             this.maxSuspended = limits.maxSuspended();
             var suspended = resources.entrySet().stream()
                     .filter(e -> e.getValue().state() == io.zmux.internal.core.SessionState.SUSPENDED)
@@ -2395,7 +2414,15 @@ public final class ListenerHub {
             var deadline = new Admission.Deadline(System.nanoTime() + Math.max(0, due - Clock.now()), setup::interrupted);
             processing = c.setup().cleanup();
             if (!processing.active()) { fail(new java.io.IOException("carrier setup ended"), null); return; }
-            var context = new io.zmux.InboundTransform.Context(hint, java.util.Optional.ofNullable(v.value()), deadline, this::present);
+            var context = new io.zmux.InboundTransform.Context(hint, java.util.Optional.ofNullable(v.value()), deadline, new io.zmux.InboundTransform.Presenter() {
+                @Override public java.util.Optional<byte[]> firstBytes(io.zmux.RecordMode mode, byte[] pskIdentity, int room) {
+                    return present(mode, pskIdentity, room);
+                }
+                @Override public java.util.Optional<byte[]> refusal(boolean application, long code, String reason) {
+                    return presentRefusal(application, code, reason);
+                }
+                @Override public boolean committing() { return enterCommit(); }
+            });
             var f = c.setup().stage(() -> transform.transform(given, context));
             pending = f;
             f.whenComplete((r, e) -> {
@@ -2429,18 +2456,31 @@ public final class ListenerHub {
             java.util.Objects.requireNonNull(mode, "mode");
             if (mode == io.zmux.RecordMode.UNMANAGED || given.reader() == null || given.writer() == null) return java.util.Optional.empty();
             byte[] identity = pskIdentity == null ? null : pskIdentity.clone();
-            var f = new CompletableFuture<java.util.Optional<byte[]>>();
+            return onLoop(() -> presentOnLoop(mode, identity, room), java.util.Optional.empty());
+        }
+
+        /**
+         * Runs call on the loop and waits for it, or runs it at once when the layer called on the loop itself (a
+         * synchronous transform): waiting there would wait for itself. A loop that no longer accepts work, a
+         * failure or an interrupt give fallback. A task the loop accepted runs even while it closes (it drains them).
+         */
+        private <T> T onLoop(java.util.function.Supplier<T> call, T fallback) {
+            if (loop.inLoop()) {
+                try { return call.get(); }
+                catch (RuntimeException failed) { return fallback; }
+            }
+            var f = new CompletableFuture<T>();
             if (!loop.tryExecute(() -> {
-                try { f.complete(presentOnLoop(mode, identity, room)); }
-                catch (RuntimeException failed) { f.complete(java.util.Optional.empty()); }
-            })) return java.util.Optional.empty();
+                try { f.complete(call.get()); }
+                catch (RuntimeException failed) { f.complete(fallback); }
+            })) return fallback;
             try {
                 return f.get();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return java.util.Optional.empty();
+                return fallback;
             } catch (java.util.concurrent.ExecutionException e) {
-                return java.util.Optional.empty();
+                return fallback;
             }
         }
 
@@ -2457,8 +2497,52 @@ public final class ListenerHub {
             // Whole or not at all: the record goes at completion when it does not fit.
             if (record.length > room) { made.session().abandon(); return java.util.Optional.empty(); }
             presented = made;
+            presentedFramed = messageFramed;
             locatorPresented(made.session());
             return java.util.Optional.of(record);
+        }
+
+        /** Whether the presented parameters went as a message-framed record (no Size). */
+        private boolean presentedFramed;
+
+        /** {@link io.zmux.InboundTransform.Presenter#refusal}, on the layer's thread. */
+        private java.util.Optional<byte[]> presentRefusal(boolean application, long code, String reason) {
+            return onLoop(() -> refusalOnLoop(application, code, reason), java.util.Optional.empty());
+        }
+
+        /**
+         * The presented session's close as a session that never started: its core encodes the CONNECTION_CLOSE on a
+         * bootstrap pipe of the presented framing, through its shaping, and the session is released.
+         */
+        private java.util.Optional<byte[]> refusalOnLoop(boolean application, long code, String reason) {
+            Prepared made = presented;
+            if (made == null) return java.util.Optional.empty();
+            presented = null;
+            Session s = made.session();
+            try {
+                var base = setup.borrow() == null ? null : setup.borrow().info().carrier();
+                var framing = presentedFramed ? io.zmux.internal.core.Framing.RECORDS : io.zmux.internal.core.Framing.BYTES;
+                var info0 = base == null ? new io.zmux.internal.core.CarrierInfo(framing, false, false, false, false)
+                        : new io.zmux.internal.core.CarrierInfo(framing, false, base.minRtt(), false, base.lowWater());
+                s.attachBootstrap(info0, info0);
+                s.closeRefused(application, code, reason);
+                var out = new io.zmux.internal.core.Batch();
+                java.io.ByteArrayOutputStream record = new java.io.ByteArrayOutputStream();
+                long now = s.now();
+                while (s.pollTransmit(0, 0, out, Session.DEFAULT_BATCH, now)) {
+                    for (int i = 0; i < out.segmentCount(); i++) {
+                        var seg = out.segment(i);
+                        byte[] b = new byte[seg.remaining()];
+                        seg.get(b);
+                        record.writeBytes(b);
+                    }
+                    s.writeDone(out, null, now);
+                    if (presentedFramed) break; // one record: the layer protects it as one message
+                }
+                return record.size() == 0 ? java.util.Optional.empty() : java.util.Optional.of(record.toByteArray());
+            } finally {
+                release(made);
+            }
         }
 
         /** The carrier is no session's: a session made for its handshake ends unseen. */
@@ -2468,7 +2552,19 @@ public final class ListenerHub {
             if (made != null) release(made);
         }
 
+        /** Set on the loop once the layer runs its commit: the handshake deadline no longer ends the carrier. */
+        private boolean committing;
+
+        /** {@link io.zmux.InboundTransform.Presenter#committing}, on the layer's thread. */
+        private boolean enterCommit() {
+            return onLoop(() -> {
+                if (!done) committing = true;
+                return committing;
+            }, false);
+        }
+
         @Override public void fire(long now) {
+            if (committing) return; // the commit's result decides; the deadline was judged before it
             if (!end()) return;
             dropPresented();
             setup.cancelStage(pending, null);

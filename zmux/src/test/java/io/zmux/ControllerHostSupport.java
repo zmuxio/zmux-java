@@ -34,13 +34,7 @@ final class ControllerHostSupport {
 
     /** The contract's name of what blocks a controller demand, or null for none. */
     static String reason(SessionControl.Blocking blocked) {
-        return switch (blocked) {
-            case NONE -> null;
-            case CAPACITY -> "blocked_capacity";
-            case EXECUTION -> "blocked_execution";
-            case CLEANUP -> "blocked_cleanup";
-            default -> blocked.name().toLowerCase(java.util.Locale.ROOT);
-        };
+        return blocked.reason().orElse(null);
     }
 
     static List<String> names(Directions directions) {
@@ -88,7 +82,7 @@ final class ControllerHostSupport {
     static void awaitDomain(SessionController controller, Predicate<SessionController> condition) throws Exception {
         long deadline = Watchdog.deadline();
         for (;;) {
-            var changed = controller.available();
+            var changed = controller.changes().after(controller.changes().version());
             if (condition.test(controller)) return;
             changed.get(Watchdog.remaining(deadline, "the controller's resource view", () -> occupancy(controller)), TimeUnit.NANOSECONDS);
         }

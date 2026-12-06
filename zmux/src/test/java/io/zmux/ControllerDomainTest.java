@@ -1,6 +1,8 @@
 package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
+
+import io.zmux.internal.core.Time;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
@@ -55,6 +57,47 @@ class ControllerDomainTest {
         }
     }
 
+    /**
+     * An owner blocked by its own retry stays queued, counting toward the pending bound, and keeps its place on its
+     * next acquisition: a new owner beyond the bound is refused meanwhile.
+     */
+    @Test void aSelfBlockedOwnerKeepsCountingTowardThePendingBound() throws Exception {
+        var x = candidate("x");
+        var options = SessionController.Options.of("self-blocked", List.of(x))
+                .withLimits(new SessionController.Limits(1, 0, 0, Duration.ofSeconds(10)));
+        try (var controller = new SessionController(options)) {
+            var blocked = controller.new Owner();
+            long later = controller.clock().now() + Duration.ofHours(1).toNanos();
+            var first = blocked.acquire(x, false, 1, false, () -> later, Time.NEVER);
+            assertEquals(SessionControl.Blocking.DIAL_AFTER, first.blocked());
+            assertEquals(1, controller.pendingOwners(), "the blocked owner left the queue");
+            assertThrows(SessionController.QueueFullException.class, controller.new Owner()::enqueue);
+            assertEquals(SessionControl.Blocking.DIAL_AFTER, blocked.acquire(x, false, 1, false, () -> later, Time.NEVER).blocked(),
+                    "a blocked owner coming back is no new pending owner");
+        }
+    }
+
+    /** The attempt limit: zero selects the 10 s default, beyond the maximum join deadline is a configuration error. */
+    @Test void theAttemptTimeoutDefaultsAtZeroAndStaysWithinTheJoinDeadline() {
+        assertEquals(Duration.ofSeconds(10), SessionController.Limits.DEFAULT.withAttemptTimeout(Duration.ZERO).attemptTimeout());
+        assertEquals(ZmuxConfig.MAX_JOIN_DEADLINE,
+                SessionController.Limits.DEFAULT.withAttemptTimeout(ZmuxConfig.MAX_JOIN_DEADLINE).attemptTimeout());
+        assertThrows(IllegalArgumentException.class,
+                () -> SessionController.Limits.DEFAULT.withAttemptTimeout(ZmuxConfig.MAX_JOIN_DEADLINE.plusNanos(1)));
+    }
+
+    /** The blocking reasons are the contract's closed set, each with its stable name. */
+    @Test void blockingReasonsAreTheClosedSet() {
+        var names = new java.util.TreeSet<String>();
+        for (var b : SessionControl.Blocking.values()) if (b != SessionControl.Blocking.NONE) names.add(b.reason().orElseThrow());
+        assertTrue(SessionControl.Blocking.NONE.reason().isEmpty());
+        assertEquals(new java.util.TreeSet<>(List.of("blocked_capacity", "blocked_execution", "blocked_cleanup", "queue_full",
+                "no_join_capacity", "unauthorized", "no_eligible_candidate", "candidate_avoided", "recovery_wait", "cooling",
+                "peer_retry", "refusal_backoff", "dial_after",
+                "in_flight", "confirmation", "stability", "coverage", "epoch", "stale_target", "stale_decision", "deadline",
+                "owner_closed")), names);
+    }
+
     @Test void defaultsAndQueueBoundary() throws Exception {
         var options = SessionController.Options.of("domain-queue", List.of());
         assertEquals(64, options.limits().maximumPendingOwners());
@@ -90,9 +133,9 @@ class ControllerDomainTest {
             try (var controller = new SessionController(options);
                  var occupying = controller.new Owner().acquire(busy, false, 1, false, () -> 0, Long.MAX_VALUE).lease();
                  var aControl = controller.manage(a.client, new SessionTarget(1, List.of(group("p", 2), group("q", 1)), List.of()))) {
-                SessionTestSupport.observe(aControl, state -> state.blocked() == SessionControl.Blocking.EXECUTION);
+                SessionTestSupport.observe(aControl, state -> state.blocked() == SessionControl.Blocking.BLOCKED_EXECUTION);
                 try (var bControl = controller.manage(b.client, new SessionTarget(1, List.of(group("r", 1)), List.of()))) {
-                    SessionTestSupport.observe(bControl, state -> state.blocked() == SessionControl.Blocking.EXECUTION);
+                    SessionTestSupport.observe(bControl, state -> state.blocked() == SessionControl.Blocking.BLOCKED_EXECUTION);
                     occupying.hostReturned();
                     for (String id : List.of("p", "r", "q", "p")) {
                         assertEquals(id, starts.poll(5, java.util.concurrent.TimeUnit.SECONDS));
@@ -270,8 +313,8 @@ class ControllerDomainTest {
             var other = controller.new Owner();
             CompletableFuture<Void> hasRoom;
             try {
-                assertEquals(SessionControl.Blocking.CLEANUP, other.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
-                hasRoom = controller.available();
+                assertEquals(SessionControl.Blocking.BLOCKED_CLEANUP, other.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+                hasRoom = controller.changes().after(controller.changes().version());
             } finally {
                 writer.released.complete(null);
             }
@@ -297,7 +340,7 @@ class ControllerDomainTest {
                     leases.add(admission.lease());
                 }
                 var last = controller.new Owner();
-                assertEquals(SessionControl.Blocking.EXECUTION, last.acquire(candidates.getLast(), false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+                assertEquals(SessionControl.Blocking.BLOCKED_EXECUTION, last.acquire(candidates.getLast(), false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
                 leases.getFirst().hostReturned();
                 var next = last.acquire(candidates.getLast(), false, 1, false, () -> 0, Long.MAX_VALUE);
                 assertNotNull(next.lease());
@@ -316,15 +359,15 @@ class ControllerDomainTest {
             var second = controller.new Owner();
             first.enqueue();
             second.enqueue();
-            assertEquals(SessionControl.Blocking.CLEANUP, first.acquire(split, false, 2, false, () -> 0, Long.MAX_VALUE).blocked());
+            assertEquals(SessionControl.Blocking.BLOCKED_CLEANUP, first.acquire(split, false, 2, false, () -> 0, Long.MAX_VALUE).blocked());
             retiring.cleanup.releaseOne();
-            assertEquals(SessionControl.Blocking.CLEANUP, second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+            assertEquals(SessionControl.Blocking.BLOCKED_CLEANUP, second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
             retiring.cleanup.releaseOne();
             try (var active = first.acquire(split, false, 2, false, () -> 0, Long.MAX_VALUE).lease()) {
                 assertNotNull(active);
                 active.hostReturned();
                 active.finished();
-                assertEquals(SessionControl.Blocking.CLEANUP, second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+                assertEquals(SessionControl.Blocking.BLOCKED_CLEANUP, second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
                 active.cleanup.releaseOne();
                 try (var admitted = second.acquire(single, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
                     assertNotNull(admitted);
@@ -342,8 +385,8 @@ class ControllerDomainTest {
              var host = controller.new Owner().acquire(occupied, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {
             var first = controller.new Owner();
             var later = controller.new Owner();
-            assertEquals(SessionControl.Blocking.EXECUTION, first.acquire(waiting, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
-            assertEquals(SessionControl.Blocking.CLEANUP, later.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+            assertEquals(SessionControl.Blocking.BLOCKED_EXECUTION, first.acquire(waiting, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
+            assertEquals(SessionControl.Blocking.BLOCKED_CLEANUP, later.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).blocked());
             host.hostReturned();
             try (var granted = first.acquire(waiting, false, 1, false, () -> 0, Long.MAX_VALUE).lease();
                  var cleanup = later.acquire(null, false, 1, false, () -> 0, Long.MAX_VALUE).lease()) {

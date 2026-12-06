@@ -81,7 +81,8 @@ public final class RecvLane {
     private volatile CoreException closedWith;
     /** Set by the application's stop: reads fail at once, before the loop closes the lane. */
     private volatile boolean stopped;
-    @SuppressWarnings("unused") private volatile SendLane.Resumable waiter;
+    /** Set plainly by the waiting thread; taken out only through {@link #WAITER}. */
+    private volatile SendLane.Resumable waiter;
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final Mailbox.Command report = this::reported;
     // Turn holder only.
@@ -244,7 +245,7 @@ public final class RecvLane {
 
     /** Asks for more data; false when r was resumed already. */
     private boolean awaitData(SendLane.Resumable r) {
-        WAITER.setVolatile(this, r);
+        waiter = r;
         if (r instanceof Operation<?> op) op.pause();
         if (unreported > 0 || read.get() + dropped.get() > 0) report();
         return !(available() && WAITER.compareAndSet(this, r, null));

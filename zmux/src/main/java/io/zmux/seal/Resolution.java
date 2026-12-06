@@ -11,12 +11,16 @@ import java.util.Objects;
  * key; a Profile without a pre-shared key has no Handle to choose by and always uses {@link ServerConfig#staticKey()}.
  * The host keeps the ownership of the key: the handshake never closes it.
  *
- * @param psk the Handle's pre-shared key, copied in and out
+ * @param psk the Handle's pre-shared key, {@value Handshake#PSK_LEN} bytes, copied in and out; the server keeps its
+ *            own copy, so the caller may change or zero its array once the Resolution is made
  * @param staticKey the X25519 server key this Handle's clients pin; null: {@link ServerConfig#staticKey()}
  */
 public record Resolution(byte[] psk, StaticKey staticKey) {
     public Resolution {
         psk = Objects.requireNonNull(psk, "psk").clone();
+        if (psk.length != Handshake.PSK_LEN) {
+            throw new IllegalArgumentException("pre-shared key must be " + Handshake.PSK_LEN + " bytes, not " + psk.length);
+        }
     }
 
     /** A Resolution with the pre-shared key and the server's default static key. */
@@ -25,6 +29,9 @@ public record Resolution(byte[] psk, StaticKey staticKey) {
     }
 
     @Override public byte[] psk() { return psk.clone(); }
+
+    /** Why the named static key cannot serve, or null: none named, or it is usable. The key stays the host's. */
+    String unusableKey() { return staticKey == null ? null : staticKey.unusable(); }
 
     @Override
     public boolean equals(Object o) {

@@ -34,6 +34,7 @@ public final class DatagramDroppedException extends IOException {
                 case QUEUE_OVERFLOW -> QUEUE_OVERFLOW;
                 case SEQUENCE_EXHAUSTED -> SEQUENCE_EXHAUSTED;
                 case FLOW_CLOSED -> FLOW_CLOSED;
+                case CODEL, SIZE, CARRIER_REJECTED -> throw new IllegalArgumentException("not raised: " + outcome);
             };
         }
     }

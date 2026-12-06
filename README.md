@@ -541,6 +541,17 @@ larger than the byte bound is kept alone. `datagramReceiveBytes` bounds the
 session queue and the datagrams held for streams not opened yet; stream queues
 do not count against it.
 
+The send side has one byte bound for the whole session, `datagramSendBytes`
+(default 1 MiB, at least 1; it has no unlimited setting): the payload bytes
+held for sending in the session queue, every stream's send queue, extra copies
+waiting for dispatch and native submissions not settled yet, originals and
+copies together. An original that does not fit drops the oldest queued
+originals; a copy that does not fit is not made and counts in
+`datagramCopyBudgetDropped()`. A single datagram larger than the bound is kept
+alone. Copy degradation is counted per copy not made, under one of
+`datagramCopyBudgetDropped()`, `datagramCopyPathDropped()` and
+`datagramCopyIndependenceDropped()`.
+
 Every datagram queue, the send queue included, also bounds how long its
 datagrams wait (`datagramQueueDelay`, default 20 ms; `noDatagramQueueDelay()`
 turns it off): once the datagrams leaving a queue have waited longer for
@@ -609,12 +620,22 @@ result values before the splice completes; it changes no relay path.
 limits, and the bounds of carriers before a session: `maxPending` (default
 1024, `noMaxPending()` for none) for the whole listener and
 `maxPendingPerSource` (default 8) per source. A source is counted by its
-prefix: `sourcePrefixV4` (1 to 32, default 32, the address on its own) and
-`sourcePrefixV6` (1 to 128, default 64), ports ignored, an IPv4-mapped IPv6
-address as IPv4; a value outside its range is a configuration error. The same
+prefix, set in `ListenerLimits`: `sourcePrefixV4` (0 to 32; unset: 32, the
+address on its own) and `sourcePrefixV6` (0 to 128; unset: 64), ports ignored,
+an IPv4-mapped IPv6 address as IPv4; 0 counts every source of the family as
+one, and a value outside its range is a configuration error. The same
 aggregation serves everything the listener keeps per source: the per-source
 slots, the count of a source's stalled carriers and the stall duration. A
-shorter prefix groups more clients into one share. A carrier holds a slot of both
+shorter prefix groups more clients into one share. These bounds, the prefixes
+included, change while the listener runs:
+
+```java
+listener.setLimits(listener.limits().toBuilder().sourcePrefixV4(24).build());
+```
+
+New carriers count under the new prefixes at once; a carrier already held
+keeps the source it was counted under until it leaves. `limits()` reads an
+unset prefix back as its default length. A carrier holds a slot of both
 from its arrival, through its handshake, admission, transform, pairing,
 classification, join verification or new session's parameters, and any stall,
 until it enters a session, is closed or goes to a fallback. When the listener's

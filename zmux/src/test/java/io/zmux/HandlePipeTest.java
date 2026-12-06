@@ -10,6 +10,7 @@ import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeReader;
 import io.zmux.internal.wire.TransportError;
 import java.io.IOException;
+import java.time.Duration;
 import java.io.InterruptedIOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -83,10 +84,14 @@ class HandlePipeTest {
         var release = new CompletableFuture<Void>();
         try (var loops = EventLoops.create(1); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var config = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout().build();
-            try (var listener = Zmux.listener(ListenerConfig.of(config))) {
+            // The parameters' write completes only once the client reads them, and the dial starts after the
+            // admission: a 2 s first-record bound would close the carrier under a slow dialing thread.
+            try (var listener = Zmux.listener(ListenerConfig.builder().session(config).firstRecordTimeout(Duration.ofMinutes(2)).build())) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var h = listener.adapter().admitFirst(pair[1], JoinHint.inBand(null),
                         new TestUpgrade(() -> CompletableFuture.completedFuture(null), release), null);
+                // A slow dialing thread: the listener's clock runs on before the client reads its parameters.
+                for (int i = 0; i < 2; i++) loops.group().next().advanceTimersForTests(TimeUnit.SECONDS.toNanos(3)).get(5, TimeUnit.SECONDS);
                 var dial = workers.submit(() -> Zmux.open(pair[0], Role.CLIENT, config));
                 h.awaitSetup();
                 try (var client = dial.get(5, TimeUnit.SECONDS); var server = listener.accept()) {
@@ -435,7 +440,11 @@ class HandlePipeTest {
         // HS-04, HS-31, HS-52, HS-58.
         try (EventLoops serving = EventLoops.create(1); EventLoops arriving = EventLoops.create(1);
              var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ListenerEntryTest.config(serving);
+            // Session time stands still: the reader's acknowledgement delay cannot confirm the lane
+            // that is reset below, however long the test thread takes to get there (MULTIPATH.md:
+            // a confirmed lane that ends fails its pipe, one not yet confirmed is only refused).
+            var clock = new SpliceHooksTest.ManualClock();
+            var cfg = ListenerEntryTest.config(serving, clock.domain());
             try (var boot = Zmux.listener(ListenerConfig.of(cfg));
                  var lanes = Zmux.listener(ListenerConfig.of(ListenerEntryTest.config(arriving)))) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -464,12 +473,20 @@ class HandlePipeTest {
                         if (i == 1) {
                             io.zmux.internal.loop.CarrierActionsTest.openOutputLane(client.driver);
                             handled.await();
+                            // A slow test thread: the reader's acknowledgement delay has passed before the reset.
+                            server.driver.loop().advanceTimersForTests(TimeUnit.SECONDS.toNanos(1)).get(5, TimeUnit.SECONDS);
+                            for (int turn = 0; turn < 3; turn++) {
+                                var turned = new CountDownLatch(2);
+                                server.driver.loop().execute(turned::countDown);
+                                client.driver.loop().execute(turned::countDown);
+                                assertTrue(turned.await(5, TimeUnit.SECONDS));
+                            }
                             io.zmux.internal.loop.CarrierActionsTest.resetInputLane(server.driver, i);
                             handled.closed().get(5, TimeUnit.SECONDS);
                             try (var sender = client.openStream()) {
                                 sender.write(new byte[]{12});
                                 sender.finish();
-                                try (var receiver = server.acceptStream()) { assertArrayEquals(new byte[]{12}, receiver.readAll(2)); }
+                                try (var receiver = server.acceptStream(java.time.Duration.ofSeconds(5))) { assertArrayEquals(new byte[]{12}, receiver.readAll(2)); }
                             }
                             continue;
                         }
@@ -823,7 +840,13 @@ class HandlePipeTest {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 try (var listener = Zmux.listener(ListenerConfig.of(cfg))) {
                     if (alreadyClosed) listener.closeAccept();
-                    var opening = workers.submit(() -> Zmux.open(pair[0], Role.CLIENT, cfg));
+                    // The client reads nothing before the listener's close is on the wire: its parameters
+                    // and the close then arrive together, the order a slow dialing thread can also see.
+                    // Zmux.open would then fail its wait for establishment, as documented; the close code
+                    // is what HS-35 fixes, so the client session is taken before it is established.
+                    var held = new HeldInput(pair[0].reader());
+                    var opening = workers.submit(() -> Zmux.started(Zmux.startExternal(pair[0].withHalves(held, pair[0].writer()), cfg,
+                            io.zmux.internal.core.CoreConfig.Role.INITIATOR, io.zmux.internal.core.CoreConfig.Role.INITIATOR, cfg.hooks), null));
                     var handled = listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     if (alreadyClosed) assertThrows(IOException.class, handled::awaitSetup);
                     else {
@@ -838,6 +861,30 @@ class HandlePipeTest {
                 }
             }
         }
+    }
+
+    /** Holds what the carrier delivers until it ends, then hands it on as one chunk followed by the end. */
+    static final class HeldInput implements PipeReader {
+        private final PipeReader inner;
+        private final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        HeldInput(PipeReader inner) { this.inner = inner; }
+        @Override public void start(Sink sink) {
+            inner.start(new Sink() {
+                @Override public void onChunk(io.zmux.Chunk chunk, Runnable consumed) {
+                    synchronized (bytes) { bytes.writeBytes(chunk.copy()); }
+                    chunk.close();
+                    consumed.run();
+                }
+                @Override public void onEnd() { release(); sink.onEnd(); }
+                @Override public void onError(Throwable cause) { release(); sink.onError(cause); }
+                private void release() {
+                    byte[] all;
+                    synchronized (bytes) { all = bytes.toByteArray(); }
+                    if (all.length > 0) sink.onChunk(io.zmux.Chunk.of(java.nio.ByteBuffer.wrap(all)), () -> {});
+                }
+            });
+        }
+        @Override public void close() { inner.close(); }
     }
 
     @Test void requestEntryRequiresAnAcceptanceHeadOperation() throws Exception {

@@ -136,7 +136,7 @@ class SpliceChargeTest {
 
             var charged = new ArrayList<Long>();
             var charge = new CarrierCharge(3, true, charged::add);
-            datagrams.enqueueSingle(null, 0, new byte[3], 0, Time.NEVER, options, charge);
+            datagrams.enqueueSingle(null, 0, new byte[3], Time.NEVER, options, charge);
             charge.release();
             var original = datagramBatch(datagrams, first);
             var copy = datagramBatch(datagrams, second);

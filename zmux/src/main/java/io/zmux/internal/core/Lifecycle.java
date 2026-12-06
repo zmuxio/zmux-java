@@ -57,6 +57,13 @@ final class Lifecycle {
         deadlineChanged.run();
     }
 
+    /** Moves a running handshake deadline to {@code deadline}; nothing once established or expired. */
+    void restartHandshake(long deadline) {
+        if (handshake == Time.NEVER) return;
+        handshake = deadline;
+        deadlineChanged.run();
+    }
+
     /** True once when the handshake deadline passed at t. */
     boolean handshakeDue(long t) {
         if (t < handshake) return false;

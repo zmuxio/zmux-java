@@ -51,7 +51,7 @@ class DatagramsTest {
         Datagrams dg = new Datagrams(CoreConfig.builder().datagrams(true).build(), stats, new Outbox(), () -> 0L);
         dg.recordCap(() -> cap[0]);
         dg.peer(65535, 65535, false);
-        dg.enqueueSingle(null, 0, new byte[3000], 0, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
+        dg.enqueueSingle(null, 0, new byte[3000], Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
         cap[0] = 5000;
         assertFalse(dg.sendable(smallPipe, 1000), "the small pipe has nothing to write: it must not ask to be polled");
         assertTrue(dg.sendable(largePipe, 5000));
@@ -74,7 +74,7 @@ class DatagramsTest {
         Datagrams dg = new Datagrams(CoreConfig.builder().datagrams(true).build(), stats, new Outbox(), () -> 0L);
         dg.recordCap(() -> caps[1]);
         dg.peer(65535, 65535, false);
-        dg.enqueueSingle(null, 0, new byte[3000], 0, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
+        dg.enqueueSingle(null, 0, new byte[3000], Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
         caps[0] = 1000; caps[1] = 2000; // the larger pipe left
         assertFalse(dg.sendable(null, 1000), "dropping a queued datagram needs no carrier write");
         RecordWriter w = new RecordWriter();

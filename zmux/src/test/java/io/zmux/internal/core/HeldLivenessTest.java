@@ -1,9 +1,10 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.join.Mode;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.CapacityLimits;
-import io.zmux.internal.join.Mode;
 import io.zmux.internal.wire.TransportError;
 import java.util.Map;
 import org.junit.jupiter.api.Test;

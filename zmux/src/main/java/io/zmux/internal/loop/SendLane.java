@@ -65,7 +65,7 @@ public final class SendLane {
         final int from;
         volatile int to;
         final Operation<?> fin;
-        // CHARGE atomically detaches the charge so only one caller can claim it.
+        // CHARGE atomically detaches the charge so only one caller can claim it. Final would make CHARGE read-only.
         @SuppressWarnings("FieldMayBeFinal")
         private volatile CarrierCharge.Slice charge;
         volatile Entry next;
@@ -118,7 +118,8 @@ public final class SendLane {
     private volatile CoreException terminal;
     /** The application is done with this part: it finished or reset it; on the loop. */
     boolean appDone;
-    @SuppressWarnings("unused") private volatile Resumable waiter;
+    /** Set plainly by the waiting thread; taken out only through {@link #WAITER}. */
+    private volatile Resumable waiter;
     private final AtomicBoolean dirty = new AtomicBoolean();
     private final Mailbox.Command drain = new Mailbox.Command() {
         @Override public void run() { drain(); }
@@ -328,7 +329,7 @@ public final class SendLane {
 
     /** Asks the loop for more lease and parks r until it is resumed; false when r was resumed already. */
     private boolean awaitLease(Resumable r) {
-        WAITER.setVolatile(this, r);
+        waiter = r;
         if (r instanceof Operation<?> op) op.pause(); // After publishing: a cancel then finds it.
         if (!dirty.get() && dirty.compareAndSet(false, true) && !driver.mailbox().offer(drain)) dirty.set(false);
         // The loop may have granted (or ended the lane) before seeing the waiter.

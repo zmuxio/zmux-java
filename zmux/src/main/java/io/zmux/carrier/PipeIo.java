@@ -250,8 +250,7 @@ public final class PipeIo {
     }
 
     /** Synthetic identity for charging and nesting a split across connections, with its sender identified separately. */
-    // Identity matters: two splits over the same sender are distinct connections, so this cannot be a record.
-    @SuppressWarnings("ClassCanBeRecord")
+    // Identity matters: two splits over the same sender are distinct connections, so this is not a record.
     private static final class SplitConnection {
         final Object outbound;
         private final Object incomingResource, outgoingResource;

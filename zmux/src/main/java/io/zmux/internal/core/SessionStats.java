@@ -19,8 +19,7 @@ public final class SessionStats {
     private long datagramsDroppedLimit;
     private long datagramDuplicatesDropped;
     private long datagramStaleDropped;
-    private long datagramDeadlineDropped;
-    private long datagramNativeDropped;
+    private final java.util.EnumMap<CoreException.DatagramDrop, Long> datagramSendDrops = new java.util.EnumMap<>(CoreException.DatagramDrop.class);
     private long datagramCopiesSent, datagramCopyBytes;
     private long datagramCopyBudgetDropped;
     private long datagramCopyPathDropped;
@@ -76,7 +75,12 @@ public final class SessionStats {
 
     void datagramReceived() { version++; datagramsReceived++; }
 
-    void datagramDroppedSend() { version++; datagramsDroppedSend++; }
+    /** An original datagram was dropped on the send side for reason; it counts in the total and under its reason. */
+    void datagramSendDrop(CoreException.DatagramDrop reason) {
+        version++;
+        datagramsDroppedSend++;
+        datagramSendDrops.merge(reason, 1L, Long::sum);
+    }
 
     void capsuleSent(long payload) { version++; capsulesSent++; capsuleBytesSent += payload; }
 
@@ -97,17 +101,15 @@ public final class SessionStats {
 
     void datagramCopy(long bytes) { version++; datagramCopiesSent++; datagramCopyBytes += bytes; }
 
-    void datagramCopyBudgetDrop() { datagramCopyBudgetDropped++; }
+    void datagramCopyBudgetDrop(int copies) { datagramCopyBudgetDropped += copies; }
     public long datagramCopyBudgetDropped() { return datagramCopyBudgetDropped; }
-    void datagramCopyPathDrop() { version++; datagramCopyPathDropped++; }
-    long datagramCopyPathDropped() { return datagramCopyPathDropped; }
-    void datagramCopyIndependenceDrop() { datagramCopyIndependenceDropped++; }
+    void datagramCopyPathDrop(int copies) { version++; datagramCopyPathDropped += copies; }
+    public long datagramCopyPathDropped() { return datagramCopyPathDropped; }
+    void datagramCopyIndependenceDrop(int copies) { datagramCopyIndependenceDropped += copies; }
     public long datagramCopyIndependenceDropped() { return datagramCopyIndependenceDropped; }
-    void datagramDeadline() { version++; datagramDeadlineDropped++; }
 
-    void datagramNativeUnavailable() { version++; datagramNativeDropped++; datagramsDroppedSend++; }
-
-    public long datagramNativeDropped() { return datagramNativeDropped; }
+    /** The original datagrams dropped on the send side for reason; over all reasons they sum to {@link #datagramsDroppedSend()}. */
+    public long datagramSendDrops(CoreException.DatagramDrop reason) { return datagramSendDrops.getOrDefault(reason, 0L); }
 
     void datagramStale() { version++; datagramStaleDropped++; }
 
@@ -224,19 +226,24 @@ public final class SessionStats {
                            long appBytesWritten, long appBytesRead, long datagramBytesSent, long datagramBytesReceived,
                            long streamsOpenedLocal, long streamsOpenedRemote, long streamCreditWaits,
                            long datagramsSent, long datagramsReceived, long datagramsSentChannel, long datagramsReceivedChannel,
-                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, long datagramDeadlineDropped, long datagramCopiesSent, long datagramCopyBytes,
+                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, java.util.Map<CoreException.DatagramDrop, Long> datagramSendDrops, long datagramCopiesSent, long datagramCopyBytes,
                            long budgetTokens, long bytesReinjected, long bytesOpportunistic, long penalties, long reinjections,
                            long bytesRedundant, long bytesDuplicateReceived, long pipesAdded, long pipeFailures,
                            long joinAuthFailures, long joinReplays, long joinPending, long joinRefusals, long suspensions,
                            long suspendedTotal, long suspendedSince, long schedulerAnswers, long schedulerFallbacks, long joinFailures, long joinBatchDropped,
                            long capsulesSent, long capsuleBytesSent, long capsulesDroppedOverflow, long capsulesDroppedDeadline,
-                           long capsulesDroppedClosed, long heldArrivals, long qualityEntriesAboveDeliveryBound, Gauges gauges) {}
+                           long capsulesDroppedClosed, long heldArrivals, long qualityEntriesAboveDeliveryBound, Gauges gauges) {
+        public Snapshot { datagramSendDrops = java.util.Map.copyOf(datagramSendDrops); }
+
+        /** The original datagrams dropped on the send side for reason. */
+        public long datagramSendDrops(CoreException.DatagramDrop reason) { return datagramSendDrops.getOrDefault(reason, 0L); }
+    }
 
     public Snapshot snapshot(long budgetTokens, Gauges g) {
         return new Snapshot(bytesSent, bytesReceived, recordsSent, recordsReceived, appBytesWritten, appBytesRead,
                 datagramBytesSent, datagramBytesReceived, streamsOpenedLocal, streamsOpenedRemote, streamCreditWaits,
                 datagramsSent, datagramsReceived, datagramsSentChannel, datagramsReceivedChannel, datagramsDroppedSend,
-                datagramsDroppedRecv, datagramsDroppedLimit, datagramDuplicatesDropped, datagramStaleDropped, datagramDeadlineDropped, datagramCopiesSent, datagramCopyBytes, budgetTokens, bytesReinjected, bytesOpportunistic, penalties,
+                datagramsDroppedRecv, datagramsDroppedLimit, datagramDuplicatesDropped, datagramStaleDropped, datagramSendDrops, datagramCopiesSent, datagramCopyBytes, budgetTokens, bytesReinjected, bytesOpportunistic, penalties,
                 reinjections, bytesRedundant, bytesDuplicateReceived, pipesAdded, pipeFailures, joinAuthFailures, joinReplays,
                 joinPending, joinRefusals, suspensions, suspendedTotal, suspendedSince, schedulerAnswers, schedulerFallbacks, joinFailures, joinBatchDropped,
                 capsulesSent, capsuleBytesSent, capsulesDroppedOverflow, capsulesDroppedDeadline, capsulesDroppedClosed, heldArrivals,

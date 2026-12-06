@@ -164,7 +164,7 @@ class WriteReadyTest {
         try {
             var options = core.resolveDatagram(null, io.zmux.DatagramSendOptions.INHERIT, 0);
             assertEquals(Session.DatagramAdmission.QUEUED, core.admitDatagram(null, 0, payload, payload.length,
-                    options, 0, Session.DatagramMode.DATAGRAM_ONLY, false, false, charge));
+                    options, Session.DatagramMode.DATAGRAM_ONLY, false, false, charge));
         } finally {
             charge.release();
         }

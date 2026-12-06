@@ -62,7 +62,7 @@ class QuotaAffinitySessionTest {
                 assertEquals(AffinityCause.FAILOVER, failover.cause());
                 assertEquals(Optional.of("x"), failover.from());
                 assertEquals(Optional.of("y"), failover.to());
-                assertEquals(Optional.of(AffinityBlocker.ORDINARY_COOLING), failover.blocker());
+                assertEquals(Optional.of(AffinityBlocker.COOLING), failover.blocker());
                 assertEquals(1L, controller.affinitySwitches().get(AffinityCause.FAILOVER));
                 assertNull(controller.affinitySwitches().get(AffinityCause.INITIAL));
                 awaitCapacity(fixture.client, capacity -> on(capacity, "y") >= 1);
@@ -72,7 +72,7 @@ class QuotaAffinitySessionTest {
         }
     }
 
-    @Test void growthWaitsBehindTheAnchorsAttemptAndChargesEachHeldStartOnce() throws Exception {
+    @Test void growthWaitsBehindTheAnchorsAttemptAndChargesEachHeldStartOncePerAttempt() throws Exception {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 4))) {
             var release = new java.util.concurrent.CountDownLatch(1);
             var xCalls = new java.util.concurrent.atomic.AtomicInteger();
@@ -108,12 +108,14 @@ class QuotaAffinitySessionTest {
                 assertEquals(0, yCalls.get(), "a wait on the anchor never starts another candidate");
                 // Two starts are held behind the one attempt in flight: one suppression each.
                 assertEquals(2L, controller.cache.retryMetrics("x", CarrierKind.QUIC, "").suppressions()
-                        .get(CarrierCache.Suppression.ALREADY_IN_FLIGHT));
+                        .get(SessionControl.Blocking.IN_FLIGHT));
                 release.countDown();
                 awaitCapacity(fixture.client, capacity -> on(capacity, "x") == 3);
                 assertEquals(0, yCalls.get());
-                assertEquals(2L, controller.cache.retryMetrics("x", CarrierKind.QUIC, "").suppressions()
-                        .get(CarrierCache.Suppression.ALREADY_IN_FLIGHT), "held starts are charged once");
+                // The next attempt is a new opportunity: the one start still behind it counts again (once per
+                        // (key, demand owner, opportunity); zmux-go TestAffinityWaitingStartsCountOncePerOpportunity).
+                assertEquals(3L, controller.cache.retryMetrics("x", CarrierKind.QUIC, "").suppressions()
+                        .get(SessionControl.Blocking.IN_FLIGHT), "held starts are charged once per attempt");
                 control.release();
                 control.done().get(30, TimeUnit.SECONDS);
             }

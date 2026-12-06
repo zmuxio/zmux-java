@@ -51,8 +51,15 @@ class StreamLimitsTest {
 
     @Test void theStreamDatagramBoundsAreValidated() {
         var b = ZmuxConfig.builder();
-        assertThrows(IllegalArgumentException.class, () -> b.datagramStreamBytes(0));
-        assertEquals(java.util.OptionalLong.of(512 << 10), b.build().datagramStreamBytes());
+        assertThrows(IllegalArgumentException.class, () -> b.datagramStreamBytes(-1));
+        assertEquals(java.util.OptionalLong.of(512 << 10), b.datagramStreamBytes(0).build().datagramStreamBytes(), "0: the default");
+        assertThrows(IllegalArgumentException.class, () -> b.datagramStreamQueue(-1));
+        assertEquals(java.util.OptionalInt.of(32), b.datagramStreamQueue(0).build().datagramStreamQueue(), "0: the default");
+        assertEquals(java.util.OptionalInt.of(5), b.datagramStreamQueue(5).build().datagramStreamQueue());
+        var unbounded = b.noDatagramStreamQueue().build();
+        assertEquals(java.util.OptionalInt.empty(), unbounded.datagramStreamQueue());
+        assertEquals(Integer.MAX_VALUE, unbounded.toCore(io.zmux.internal.core.CoreConfig.Role.INITIATOR,
+                io.zmux.internal.core.CoreConfig.Role.INITIATOR).datagramStreamQueue(), "no per-stream entry bound");
         assertEquals(java.util.OptionalLong.empty(), b.noDatagramStreamBytes().build().datagramStreamBytes());
         assertEquals(java.util.OptionalLong.of(4096), b.datagramStreamBytes(4096).build().datagramStreamBytes());
         assertEquals(512 << 10, ZmuxConfig.DEFAULT_DATAGRAM_STREAM_BYTES);

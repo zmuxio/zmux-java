@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** The carrier hooks and session settings of the 1102 contract, over the public API. */
+/** The carrier hooks and session settings, over the public API. */
 @Timeout(30)
 class CarrierHooksTest {
     private static final byte[] PSK = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);

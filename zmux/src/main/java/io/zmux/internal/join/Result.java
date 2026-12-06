@@ -24,6 +24,13 @@ public record Result(Mode mode, Suite suite, Sealer sealer, Opener opener, byte[
         return Kdf.export(suite, exporterSecret, label, context, n);
     }
 
+    /** Overwrites the secrets this result holds, for a result that is discarded unused. */
+    public void destroy() {
+        java.util.Arrays.fill(exporterSecret, (byte) 0);
+        if (sealer != null) sealer.destroy();
+        if (opener != null) opener.destroy();
+    }
+
     /** Names the Mode and Suite only: the result holds keys. */
     @Override public String toString() {
         return "Result[mode=" + mode + ", suite=" + suite + "]";

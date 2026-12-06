@@ -99,10 +99,13 @@ public final class Permit implements AutoCloseable {
      */
     public static boolean police(Limiter limiter, long n) {
         if (n <= 0) return true;
-        //noinspection resource: a granted unit stays taken; an empty permit holds nothing
-        Permit p = tryAcquire(limiter, n, n);
-        if (p.isEmpty()) return false;
-        p.left = 0;
+        return keep(tryAcquire(limiter, n, n));
+    }
+
+    /** Keeps a granted unit taken for good; an empty permit holds nothing. Whether the unit was granted. */
+    private static boolean keep(Permit unit) {
+        if (unit.isEmpty()) return false;
+        unit.left = 0;
         return true;
     }
 

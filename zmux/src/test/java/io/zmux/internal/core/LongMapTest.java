@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 class LongMapTest {
     @Test void matchesHashMapUnderRandomInsertsAndBackwardShiftRemovals() {
         var random = new SplittableRandom(7);
-        var map = new LongMap<Long>(); var reference = new HashMap<Long, Long>();
+        var map = new LongMap<Long>(Long[]::new); var reference = new HashMap<Long, Long>();
         for (int i = 0; i < 200_000; i++) {
             long key = random.nextInt(4096) * 4L; // Stream-ID-like keys that differ only above bit 1.
             switch (random.nextInt(3)) {
@@ -24,7 +24,7 @@ class LongMapTest {
     }
 
     @Test void dropsExpandedArraysAsStreamIdsRetire() {
-        var streams = new LongMap<Long>();
+        var streams = new LongMap<Long>(Long[]::new);
         int initialSlots = ((long[]) Poke.get(streams, "keys")).length;
         for (long id = 0; id < 512; id++) streams.put(id, id);
         for (long id = 0; id < 511; id++) assertEquals(id, streams.remove(id));

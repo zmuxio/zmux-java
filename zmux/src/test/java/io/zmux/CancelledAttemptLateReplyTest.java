@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The Reply of a cancelled attempt (redial.md, Recovery outcome attribution): a managed send recovery hands its carrier to the
+ * The Reply of a cancelled attempt: a managed send recovery hands its carrier to the
  * Join owner, the binding is revoked, and only then the carrier's Reply is read. A valid Reply reports its handshake to the
  * cache once and commits nothing to the session; the attempt keeps its outcome. One that does not verify, or never comes,
  * credits nothing.

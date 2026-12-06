@@ -176,7 +176,7 @@ class ControllerLifecycleTest {
         }
         var metrics = cache.retryMetrics(KEY, KIND, "");
         assertEquals(2, metrics.attemptedStarts());
-        assertFalse(metrics.suppressions().containsKey(CarrierCache.Suppression.DIAL_AFTER));
+        assertFalse(metrics.suppressions().containsKey(SessionControl.Blocking.DIAL_AFTER));
     }
 
     @Test void closingUnsubscribesFromTheSharedCacheWhileAnOpenerStillHoldsItsSlot() {
@@ -191,7 +191,7 @@ class ControllerLifecycleTest {
             assertTrue(lease.start());
             controller.close();
             assertFalse(controller.done().isDone());
-            var signal = controller.available();
+            var signal = controller.changes().after(controller.changes().version());
             cache.report(KEY, KIND, "", CarrierCache.Outcome.FAILED);
             assertFalse(signal.isDone());
         } finally {

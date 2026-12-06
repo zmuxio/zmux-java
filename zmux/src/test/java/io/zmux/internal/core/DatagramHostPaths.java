@@ -163,7 +163,7 @@ final class DatagramHostPaths {
         var stats = session.statsSnapshot();
         baselineSent = session.stats().datagramsSent();
         baselineCopies = stats.datagramCopiesSent();
-        baselineDeadline = stats.datagramDeadlineDropped();
+        baselineDeadline = stats.datagramSendDrops(CoreException.DatagramDrop.DEADLINE);
         baselinePathDrops = session.stats().datagramCopyPathDropped();
         dispatchPaths.clear();
     }
@@ -378,7 +378,7 @@ final class DatagramHostPaths {
                 long copies = stats.datagramCopiesSent() - baselineCopies;
                 var values = new LinkedHashMap<String, Object>();
                 values.put("queued", (long) send.queued());
-                values.put("deadline_dropped", stats.datagramDeadlineDropped() - baselineDeadline);
+                values.put("deadline_dropped", stats.datagramSendDrops(CoreException.DatagramDrop.DEADLINE) - baselineDeadline);
                 values.put("originals_dispatched", session.stats().datagramsSent() - baselineSent - copies);
                 values.put("extra_dispatched", copies);
                 values.put("next_sequence", Long.toUnsignedString(send.nextSequence()));

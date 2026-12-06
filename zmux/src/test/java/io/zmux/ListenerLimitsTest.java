@@ -20,7 +20,7 @@ class ListenerLimitsTest {
             var cfg = ListenerResourcesTest.config(loops);
             var lc = ListenerConfig.builder().session(cfg).noMaxPending().build();
             try (var listener = Zmux.listen(NetworkTest.any(), lc)) {
-                assertEquals(lc.limits(), listener.limits());
+                assertEquals(lc.limits().toBuilder().sourcePrefixV4(32).sourcePrefixV6(64).build(), listener.limits(), "unset prefixes read back as their defaults");
                 assertTrue(listener.limits().maxPending().isEmpty());
                 var changed = listener.limits().toBuilder().maxPending(5).firstRecordTimeout(Duration.ofSeconds(1)).build();
                 listener.setLimits(changed);

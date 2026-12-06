@@ -30,6 +30,9 @@ public final class ReceiveLoans {
     private final Budget budget;
     private volatile Runnable returned;
     private int slots;
+    // Test instrumentation: refused borrow checks, the peak of pinned lease bytes, and the cumulative root capacity
+    // of each lease moved to a splice (a plain sum: no lookup on the transfer path).
+    private long borrowLimitFailures, peakBorrowed, transferredRoots;
 
     public ReceiveLoans(long limit, int slotLimit) {
         this(limit, slotLimit, null, null);
@@ -61,7 +64,11 @@ public final class ReceiveLoans {
     }
 
     private ReadBuf acquire(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
-        if (slots >= slotLimit || !roots.pin(source, limit)) return null;
+        if (slots >= slotLimit || !roots.pin(source, limit)) {
+            borrowLimitFailures++;
+            return null;
+        }
+        peakBorrowed = Math.max(peakBorrowed, roots.bytes());
         long before = funded.bytes();
         funded.pin(source, Long.MAX_VALUE);
         long replacement = source.claimsReceiveCredit() ? funded.bytes() - before : 0;
@@ -76,7 +83,10 @@ public final class ReceiveLoans {
             Consumer<ReadBuf> returnedTo = fits == null ? release : transferred;
             ReadBuf lease = move && source.moveIntoLoan(returnedTo) ? source : source.alias(returnedTo, move);
             if (fits == null) slots++;
-            else roots.unpin(source);
+            else {
+                roots.unpin(source);
+                transferredRoots += source.root().capacity();
+            }
             success = true;
             return lease;
         } finally {
@@ -107,6 +117,18 @@ public final class ReceiveLoans {
         funded.unpin(lease);
         if (budget != null) budget.releaseLoan(lease.claimsReceiveCredit() ? before - funded.bytes() : 0, DESCRIPTOR);
     }
+
+    /** Borrow checks refused for the lease capacity or slot bound (test instrumentation). */
+    public synchronized long borrowLimitFailures() { return borrowLimitFailures; }
+
+    /** The most bytes application leases and in-progress transfers pinned at once (test instrumentation). */
+    public synchronized long peakBorrowedBytes() { return peakBorrowed; }
+
+    /**
+     * Cumulative root capacity of the leases whose receive charge moved to a splice, once per lease and never
+     * decreased by release (test instrumentation).
+     */
+    public synchronized long transferredBytes() { return transferredRoots; }
 
     /** Bytes reserved by active application leases. */
     public synchronized long bytes() { return roots.bytes(); }

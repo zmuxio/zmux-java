@@ -75,12 +75,16 @@ public final class HostClock implements ClockDomain.Source {
         session.run(op -> { session.core.handleTimeout(nanoTime()); return null; });
     }
 
-    /** Moves to the earliest pending deadline when it is within the horizon of the current time. */
+    /**
+     * Moves to the earliest pending deadline when it is within the horizon of the current time. A deadline may lie
+     * before now: {@link #schedule} adds the delay to the scheduling thread's last reading, which a loop thread can
+     * take before an advance and use after it. Such a deadline is due now; the clock stays where it is and runs it.
+     */
     public boolean advanceWithin(long horizon) {
         long next;
         synchronized (this) {
             if (timers.isEmpty() || timers.peek().at() - now > horizon) return false;
-            next = timers.peek().at();
+            next = Math.max(timers.peek().at(), now);
         }
         advance(next);
         return true;

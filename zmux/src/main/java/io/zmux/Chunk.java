@@ -25,13 +25,12 @@ public final class Chunk implements AutoCloseable {
         io.zmux.internal.loop.ChunkAccess.install(Chunk::take, Chunk::new);
     }
 
-    // VALUE clears this field atomically when ownership is transferred or released.
-    @SuppressWarnings("FieldMayBeFinal")
+    // Written only through VALUE: set once here, cleared atomically when ownership is transferred or released.
     private volatile StreamRecv.Chunk value;
 
     Chunk(StreamRecv.Chunk chunk) {
         Objects.requireNonNull(chunk.buf());
-        value = chunk;
+        VALUE.setVolatile(this, chunk);
     }
 
     /** Transfers ownership of the buffer's remaining bytes, without copying. Do not mutate them afterwards. */

@@ -3,7 +3,7 @@ package io.zmux;
 /** A capacity change could not be admitted against the current session state. */
 public final class CapacityChangeException extends ZmuxException {
     /** The condition that blocked admission. */
-    public enum Reason { STALE_POLICY, BLOCKED_CAPACITY, UNKNOWN_MEMBER, MEMBER_BUSY, EXPIRED }
+    public enum Reason { STALE_POLICY, BLOCKED_CAPACITY, UNKNOWN_MEMBER, EXPIRED }
     private final Reason reason;
 
     CapacityChangeException(Reason reason) {

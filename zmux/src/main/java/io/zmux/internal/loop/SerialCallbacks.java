@@ -13,10 +13,12 @@ public final class SerialCallbacks {
     private boolean running;
     private boolean closed;
 
-    public synchronized void execute(Runnable task) {
-        if (closed) return;
+    /** Queues task; false, and task never runs, once the context is closed. */
+    public synchronized boolean execute(Runnable task) {
+        if (closed) return false;
         queue.add(task);
         if (!running) { running = true; Callbacks.EXECUTOR.execute(this::drain); }
+        return true;
     }
 
     /** Accepts no more work; drains already submitted tasks. */

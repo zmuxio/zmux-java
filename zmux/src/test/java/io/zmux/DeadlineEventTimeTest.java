@@ -60,6 +60,42 @@ class DeadlineEventTimeTest {
         }
     }
 
+    /**
+     * Open reads no clock after the opener returned: resources handed over before the deadline's own verdict stand,
+     * even when the controller thread finds the clock at the deadline.
+     */
+    @Test void openJudgesNoReturnedResourcesByAClockReading() throws Exception {
+        var clock = new SpliceHooksTest.ManualClock();
+        var domain = clock.domain();
+        Duration attempt = Duration.ofSeconds(5);
+        try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
+             var listener = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder().eventLoops(serverLoops).build()))) {
+            var candidate = new SessionController.Candidate("only", "only", CarrierKind.STREAMING, "", 0, false, true,
+                    List.of(DUPLEX), (setup, request) -> {
+                        var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                        listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                        // The clock reaches the deadline as the opener returns; its timer has not fired.
+                        try {
+                            var now = SpliceHooksTest.ManualClock.class.getDeclaredField("now");
+                            now.setAccessible(true);
+                            synchronized (clock) { now.setLong(clock, clock.now() + attempt.toNanos()); }
+                        } catch (ReflectiveOperationException e) {
+                            throw new LinkageError(e.getMessage(), e);
+                        }
+                        return new CarrierOpener.Opened(List.of(pair[0]));
+                    });
+            var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withClockDomain(domain)
+                    .withLimits(SessionController.Limits.DEFAULT.withAttemptTimeout(attempt));
+            var config = ZmuxConfig.builder().eventLoops(clientLoops).clockDomain(domain).noMaxIdleTimeout()
+                    .handshakeTimeout(Duration.ofMinutes(1))
+                    .liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build();
+            try (var controller = new SessionController(options);
+                 var session = controller.open(config, SessionTarget.empty()).session()) {
+                assertFalse(session.isClosed());
+            }
+        }
+    }
+
     @Test void aCallerWhoseLoopNeverRunsStillReturnsAtTheBound() throws Exception {
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
              var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.builder()

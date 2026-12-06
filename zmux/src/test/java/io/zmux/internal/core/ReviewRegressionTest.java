@@ -1,8 +1,9 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.join.Mode;
+
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.internal.join.Mode;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.shaping.*;
 import java.nio.ByteBuffer;

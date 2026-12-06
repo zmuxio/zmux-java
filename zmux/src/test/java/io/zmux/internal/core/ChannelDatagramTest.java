@@ -248,6 +248,36 @@ class ChannelDatagramTest {
         assertEquals(1, p.a.stats().datagramsDroppedSend());
     }
 
+    /** A dispatched copy the carrier does not take counts once as a path degradation, not as a send drop. */
+    @Test void aCopyTheCarrierDoesNotTakeIsOnePathDegradation() throws Exception {
+        Pair p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200));
+        p.pump();
+        var pipe = p.a.pipes().get(0);
+        long drops = p.a.stats().datagramsDroppedSend();
+        for (var outcome : List.of(Outcome.REJECTED, Outcome.EXPIRED, Outcome.UNKNOWN)) {
+            // A copy's ticket: no flow (originals carry theirs).
+            var copy = new Datagrams.ChannelSent(null, 100, pipe.id, -1, null, Time.NEVER, 100, null, null, null, 0,
+                    pipe.wireObservation().submit(100));
+            p.a.channelDone(copy, outcome, p.now);
+            p.a.channelDone(copy, outcome, p.now); // settled once
+        }
+        assertEquals(3, p.a.stats().datagramCopyPathDropped());
+        assertEquals(drops, p.a.stats().datagramsDroppedSend());
+    }
+
+    /** A native submission not settled yet is held send bytes ({@code send_bytes}). */
+    @Test void unsettledNativeSubmissionsCountInSendBytes() throws Exception {
+        Pair p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200));
+        p.pump();
+        p.a.sendDatagram(null, 0, bytes(100, 1));
+        var tickets = new ArrayList<Datagrams.ChannelSent>();
+        p.a.pollChannel(0, new ArrayList<>(), tickets, p.now);
+        assertEquals(1, tickets.size());
+        assertEquals(100, p.a.datagrams().sendBytes(), "in flight on the channel");
+        p.a.channelDone(tickets.getFirst(), Outcome.ACCEPTED, p.now);
+        assertEquals(0, p.a.datagrams().sendBytes(), "settled");
+    }
+
     @Test void datagramsGoInRecordsWithoutTheChannel() throws Exception {
         record Case(String name, FakeChannel a, FakeChannel b, int size) {}
         for (Case c : List.of(
@@ -340,7 +370,7 @@ class ChannelDatagramTest {
         channel.limit = channel.max;
         channel.max = 0;
         assertEquals(-1, p.a.datagrams().nativePayload(2));
-        assertEquals(Session.DatagramAdmission.QUEUED, p.a.admitDatagram(st, 0, new byte[0], 0, options, 0,
+        assertEquals(Session.DatagramAdmission.QUEUED, p.a.admitDatagram(st, 0, new byte[0], 0, options,
                 Session.DatagramMode.DATAGRAM_OR_CAPSULE, false, false, null));
         assertTrue(st.idSet());
         p.pump();
@@ -359,7 +389,7 @@ class ChannelDatagramTest {
         p.a.setNow(10);
         var zero = new io.zmux.DatagramSendOptions(new io.zmux.DatagramSendOptions.Deadline.At(10), null, null, null, null);
         var deadline = assertThrows(CoreException.class, () -> p.a.admitDatagram(st, 0, new byte[0], 0,
-                p.a.resolveDatagram(st, zero, 10), 10, Session.DatagramMode.DATAGRAM_OR_CAPSULE, false, false, null));
+                p.a.resolveDatagram(st, zero, 10), Session.DatagramMode.DATAGRAM_OR_CAPSULE, false, false, null));
         assertEquals(CoreException.DatagramDrop.DEADLINE, deadline.datagramDrop());
         assertFalse(st.idSet());
 
@@ -553,7 +583,7 @@ class ChannelDatagramTest {
             @Override public Datagrams.ChannelUse of(Pipe x) { return Datagrams.ChannelUse.NONE; }
             @Override public boolean carries(Stream s, Pipe x) { Pipe o = s == null ? null : s.snd.mps().openingPipe(); return o == null || o == x; }
         });
-        dg.enqueueSingle(st, 1, new byte[] {9}, 0, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
+        dg.enqueueSingle(st, 1, new byte[] {9}, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
         assertFalse(dg.sendable(other, 65535), "another pipe could let it overtake the opening frame");
         assertTrue(dg.sendable(opening, 65535));
         RecordWriter w = new RecordWriter();
@@ -572,7 +602,7 @@ class ChannelDatagramTest {
         assertNull(m.openingPipe());
         m.openedOn(opening);
         assertNull(m.openingPipe(), "a late copy does not pin it again");
-        dg.enqueueSingle(st, 1, new byte[] {9}, 0, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
+        dg.enqueueSingle(st, 1, new byte[] {9}, Time.NEVER, io.zmux.DatagramSendOptions.INHERIT, null);
         assertTrue(dg.sendable(other, 65535));
     }
 }

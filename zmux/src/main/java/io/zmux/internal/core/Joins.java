@@ -154,12 +154,10 @@ public final class Joins {
         ep = new EpochSet(peer.locator);
         initNonce = initiator ? l.sessionNonce : peer.sessionNonce;
         respNonce = initiator ? peer.sessionNonce : l.sessionNonce;
-        var own = l.sessionCrypto;
-        var other = peer.sessionCrypto;
         // Without the parameter on both ends no join key exists: inputs() refuses to derive one.
-        // Both sessions' crypto parameters are set by the decoder and the local configuration, in other classes; the analyzer sees neither.
-        //noinspection ConstantValue
-        if (own != null && other != null) {
+        if (l.has(TransportParams.SESSION_CRYPTO) && peer.has(TransportParams.SESSION_CRYPTO)) {
+            var own = l.sessionCrypto;
+            var other = peer.sessionCrypto;
             sessionCrypto = io.zmux.internal.join.SessionCrypto.session(initiator ? own : other, initiator ? other : own);
             usable = io.zmux.internal.join.SessionCrypto.intersect(own.suites(), other.suites());
             usableGroups = io.zmux.internal.join.SessionCrypto.intersect(own.groups(), other.groups());
@@ -321,7 +319,8 @@ public final class Joins {
 
             public Builder fateGroup(long v) { fateGroup = v; return this; }
 
-            // Internal packages are exported only to this project's modules (qualified export), so these signatures name types that stay unexported.
+            /** The record mode; null leaves it to the join policy. */
+            // core names no io.zmux type (CoreStructureTest), so the join type it is; the qualified exports of core and join match.
             //noinspection ClassEscapesItsScope
             public Builder mode(Mode v) { mode = v; return this; }
 
@@ -777,9 +776,9 @@ public final class Joins {
     }
 
     private static boolean startsWithParameters(byte[] b, int off, int len) {
-        byte[] prefix = io.zmux.internal.wire.Records.TRANSPORT_PARAMETERS_PREFIX;
-        if (len < prefix.length) return false;
-        for (int i = 0; i < prefix.length; i++) if (b[off + i] != prefix[i]) return false;
+        int n = io.zmux.internal.wire.Records.TRANSPORT_PARAMETERS_PREFIX_LENGTH;
+        if (len < n) return false;
+        for (int i = 0; i < n; i++) if (b[off + i] != io.zmux.internal.wire.Records.transportParametersPrefix(i)) return false;
         return true;
     }
 
@@ -1082,7 +1081,7 @@ public final class Joins {
         p.wireObservation(pj.output);
         p.setPeerHold(peerHold);
         // Held for BeforeActive from its first moment: a hold is reported only when activation is released.
-        p.activeHeld(activationHeld);
+        p.holdState(activationHeld ? HoldState.ACTIVATING : HoldState.NONE);
         p.label(info.label());
         p.variant(info.variant());
         pipes.add(p);

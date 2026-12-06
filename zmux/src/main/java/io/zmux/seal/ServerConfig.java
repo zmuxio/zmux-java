@@ -52,6 +52,8 @@ public final class ServerConfig {
             throw new IllegalArgumentException(e.getMessage(), e);
         }
         gate = b.gate;
+        String unusable = b.key == null ? null : b.key.unusable();
+        if (unusable != null) throw new IllegalArgumentException(unusable);
         key = b.key;
         allowRecordMode = b.allowRecordMode;
         shaper = b.shaper;

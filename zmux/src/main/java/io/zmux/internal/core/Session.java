@@ -48,6 +48,8 @@ public final class Session {
     private TransportParams peer = new TransportParams();
     TransportParams peer() { return peer; }
     private boolean peerSeen;
+    /** Pipe 0's record with the local parameters was written, or the carrier's handshake carried them. */
+    private boolean paramsWritten;
     private Long establishedAt;
     private Features feat = Features.NONE;
     private Gates gates;
@@ -305,6 +307,9 @@ public final class Session {
 
     public void releaseDrain(SessionCapacity.DrainClaim claim) { capacity.releaseDrain(claim); }
 
+    /** Reports a capacity change the controller committed, such as a role flip, to the capacity watchers. */
+    public void notifyCapacity() { capacity.changed(); }
+
     public void setMemberPolicy(io.zmux.MemberId member, Tiers.PipeSettings preferences,
                                 long sendLimit, long receiveLimit) throws CoreException {
         capacity.setMemberPolicy(requireMultipath(), member, preferences, sendLimit, receiveLimit);
@@ -454,6 +459,25 @@ public final class Session {
     }
     public boolean established() { return peerSeen; }
 
+    /** Pipe 0's local parameters are out: written, carried by the handshake, or with no outbound half to write them on. */
+    private boolean paramsOut() {
+        if (paramsWritten) return true;
+        Pipe p = pipes.get(0);
+        return p == null || p.out() == null;
+    }
+
+    /**
+     * Established in the sense of SPEC.md Section 6.1 step 3, which ends the handshake timeout: the local parameters
+     * were written and the peer's processed. Until both hold the handshake timeout runs, also while a held bootstrap
+     * pipe cannot write its parameters.
+     */
+    private boolean handshakeDone() { return peerSeen && paramsOut(); }
+
+    private void paramsWritten() {
+        paramsWritten = true;
+        if (peerSeen) life.established();
+    }
+
     /** The session time the establishing input was applied at; empty before. */
     public java.util.OptionalLong establishedAt() {
         return establishedAt == null ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(establishedAt);
@@ -528,7 +552,10 @@ public final class Session {
         }
         pipes.attachBootstrap(in, out, output);
         Pipe p0 = pipes.get(0);
-        if (p0 != null) tx.bootstrapAttached(p0);
+        if (p0 != null) {
+            tx.bootstrapAttached(p0);
+            if (pipes.paramsSent(0)) paramsWritten(); // the handshake carried them
+        }
         stats.pipeAdded();
     }
 
@@ -671,7 +698,7 @@ public final class Session {
             keysArrived();
         }
         if (state == SessionState.ESTABLISHING) state = SessionState.ACTIVE;
-        life.established();
+        if (paramsOut()) life.established();
         ka.start(idleTimeout(), now);
         emit(Event.established(feat, role == Role.INITIATOR));
         noteDatagramPath();
@@ -757,7 +784,7 @@ public final class Session {
     private boolean declared;
 
     /** The weakest record mode of the session, null when pipe 0 is Unmanaged. */
-    // Internal packages are exported only to this project's modules (qualified export), so these signatures name types that stay unexported.
+    // core names no io.zmux type (CoreStructureTest), so the join type it is; the qualified exports of core and join match.
     //noinspection ClassEscapesItsScope
     public io.zmux.internal.join.Mode weakestMode() {
         if (!cfg.secureFirstPipe()) return null;
@@ -824,8 +851,7 @@ public final class Session {
     }
 
     /** The Hello of a prepared join. */
-    //noinspection ClassEscapesItsScope
-    public byte[] joinHello(long id, io.zmux.internal.join.Framing f, io.zmux.carrier.HandshakeShaper.UnitPlan plan, int overhead, long t)
+    byte[] joinHello(long id, io.zmux.internal.join.Framing f, io.zmux.carrier.HandshakeShaper.UnitPlan plan, int overhead, long t)
             throws io.zmux.seal.SecureCarrierException, CoreException {
         return joinHello(id, f, plan, overhead, t, null);
     }
@@ -910,7 +936,7 @@ public final class Session {
 
     /**
      * {@link #confirmJoin(Joins.PeerJoin)} for an attachment that starts held for activation
-     * ({@code BeforeActive}): its hold event waits for {@link #holdActive(long, boolean) release}.
+     * ({@code BeforeActive}): its hold event waits for {@link #holdActive(long, HoldState) release}.
      */
     public Joins.Confirmed confirmJoin(Joins.PeerJoin pj, boolean activationHeld) {
         deadlines.changed(ProtocolTimeline.PATH);
@@ -923,11 +949,39 @@ public final class Session {
      * Holds or releases a pipe before its first active record. A release reports a hold the attachment
      * already carries, so a hold is observed only for an activated pipe.
      */
-    public void holdActive(long pipeId, boolean held) {
+    public void holdActive(long pipeId, HoldState state) {
         Pipe p = pipes.get(pipeId);
         boolean wasHeld = p != null && p.activeHeld();
-        pipes.holdActive(pipeId, held);
-        if (wasHeld && !held && p.held()) emit(Event.pipeHold(p));
+        if (p != null && p.holdState() == HoldState.FAILED) return; // terminal
+        pipes.holdActive(pipeId, state);
+        if (wasHeld && state == HoldState.NONE && p.held()) emit(Event.pipeHold(p));
+        if (state == HoldState.FAILED) deadlines.changed(ProtocolTimeline.ALL);
+    }
+
+    /**
+     * Presenting to Activating, the one core transition that calls the hook: it fails, leaving the pipe Presenting
+     * (its CONNECTION_CLOSE follows the parameters), when a close is already pending or the session is Closing or
+     * Closed.
+     */
+    public boolean enterActivating(long pipeId) {
+        if (life.closePending() || isClosing() || pipes.holdState(pipeId) != HoldState.PRESENTING) return false;
+        holdActive(pipeId, HoldState.ACTIVATING);
+        return true;
+    }
+
+    /**
+     * The bootstrap pipe's activation hook failed: the pipe enters FAILED and the session ends locally with the
+     * host's error, writing nothing (CONNECTION_CLOSE included); the carriers are closed without a record.
+     */
+    public void bootstrapActivationFailed(Throwable cause) {
+        holdActive(0, HoldState.FAILED);
+        // A close that became pending while the hook ran is never written: the session ends now.
+        if (isClosing()) {
+            finishClose();
+            return;
+        }
+        closeSilently(new SessionError(SessionError.Kind.TRANSPORT, io.zmux.internal.wire.TransportError.INTERNAL_ERROR, 0,
+                "activation refused", "", cause, false), false);
     }
 
     /** Frames of a verified Hello or Reply: STREAM without FIN only; one in error is dropped and counted, since a batch can be a replay. */
@@ -1847,6 +1901,7 @@ public final class Session {
             memberBytes(p, true, b.tally(confirmed).bytes());
         }
         tx.written(b, confirmed, cause == null, now);
+        if (cause == null && b.pipe() == 0 && b.lane() == 0 && !paramsWritten && pipes.paramsSent(0)) paramsWritten();
         if (cause != null && current != b.owner()) return;
         if (cause != null) pipeWriteFailed(b.pipe(), b.lane(), cause);
         if (state == SessionState.CLOSING) wakeHandOff();
@@ -2282,7 +2337,7 @@ public final class Session {
             return;
         }
         if (life.handshakeDue(t)) {
-            if (!peerSeen) {
+            if (!handshakeDone() && !isClosing()) {
                 closeWith(SessionError.of(SessionError.Kind.HANDSHAKE_TIMEOUT, false), null);
                 return;
             }
@@ -2349,7 +2404,7 @@ public final class Session {
 
     /**
      * Test seam: records a scripted ACK interval of an outbound pipe, as the acknowledgement path records a measured one
-     * (the contract's scripted ack intervals). No-op for a pipe without an outbound direction or an empty interval.
+     * (scripted ack intervals of a deterministic test). No-op for a pipe without an outbound direction or an empty interval.
      */
     public void recordDelivery(long pipeId, long start, long end, long bytes) {
         Pipe pipe = pipes.get(pipeId);
@@ -2525,6 +2580,17 @@ public final class Session {
      */
     public void closeUnstarted() {
         closeTransport(SessionError.transport(TransportError.NO_ERROR, 0, "", "", false));
+    }
+
+    /**
+     * Ends a session that never started because the carrier's gate refused it after its parameters went out
+     * (Gate.Commit): CONNECTION_REFUSED, or the application close of the refusal error.
+     */
+    public void closeRefused(boolean application, long code, String reason) {
+        byte[] rs = io.zmux.internal.wire.Utf8.truncate(reason == null ? "" : reason, io.zmux.internal.wire.Utf8.MAX_REASON);
+        SessionError e = application ? SessionError.application(code, new String(rs, java.nio.charset.StandardCharsets.UTF_8), false)
+                : SessionError.transport(code, 0, "connection refused", "", false);
+        closeWith(e, CloseFrame.of(application, code, 0, application ? rs : new byte[0]));
     }
 
     /** Releases an unstarted session after its gate has handled the carrier's close. */
@@ -2703,11 +2769,11 @@ public final class Session {
 
     public void sendDatagram(Stream st, long context, byte[] payload, DatagramSendOptions options, long at)
             throws CoreException {
-        admitDatagram(st, context, payload, payload.length, resolveDatagram(st, options, at), at,
+        admitDatagram(st, context, payload, payload.length, resolveDatagram(st, options, at),
                 DatagramMode.DATAGRAM_ONLY, false, false, null);
     }
 
-    public DatagramAdmission admitDatagram(Stream st, long context, byte[] payload, int length, DatagramOptions options, long at,
+    public DatagramAdmission admitDatagram(Stream st, long context, byte[] payload, int length, DatagramOptions options,
                                           DatagramMode mode, boolean limited, boolean wait, CarrierCharge charge)
             throws CoreException {
         DatagramAdmission admission = planDatagram(st, context, length, 1, options, mode);
@@ -2715,7 +2781,7 @@ public final class Session {
         if (wait && dg.sendQueueFull()) return DatagramAdmission.WAITING;
         requireDatagramRoom(st, length, 1, limited, false);
         if (st != null) streams.pinId(st);
-        dg.enqueueSingle(st, context, payload, at, options.deadline(), options.options(), charge);
+        dg.enqueueSingle(st, context, payload, options.deadline(), options.options(), charge);
         queuedDatagrams();
         return DatagramAdmission.QUEUED;
     }
@@ -2728,7 +2794,7 @@ public final class Session {
      * capsule, whose entry then tells committed from queued. A withdrawn entry is not admitted.
      */
     public DatagramAdmission admitPacket(Stream st, PacketSend.Entry entry, int maxPacket, DatagramOptions options,
-                                         long at, DatagramMode mode, boolean limited) throws CoreException {
+                                         DatagramMode mode, boolean limited) throws CoreException {
         PacketSend.Flow flow = packets.flow(st, maxPacket);
         DatagramAdmission admission;
         try {
@@ -2745,7 +2811,7 @@ public final class Session {
         }
         if (!entry.takeAsDatagram()) return DatagramAdmission.QUEUED; // withdrawn: its caller is gone
         streams.pinId(st);
-        dg.enqueueSingle(st, entry.context, entry.array(), entry.offset(), entry.length(), at, options.deadline(),
+        dg.enqueueSingle(st, entry.context, entry.array(), entry.offset(), entry.length(), options.deadline(),
                 options.options(), null);
         flow.count(PacketSend.SENT_DATAGRAMS);
         queuedDatagrams();
@@ -2764,13 +2830,13 @@ public final class Session {
 
     /** Validates and publishes a relay group in one session-owner turn. */
     public DatagramAdmission admitDatagramGroup(Stream st, long context, StreamRecv.Chunk[] payloads, int largest,
-                                               long bytes, DatagramOptions options, long at, DatagramMode mode,
+                                               long bytes, DatagramOptions options, DatagramMode mode,
                                                boolean limited, CarrierCharge[] charges) throws CoreException {
         DatagramAdmission admission = planDatagram(st, context, largest, payloads.length, options, mode);
         if (admission == DatagramAdmission.CAPSULE) return admission;
         requireDatagramRoom(st, bytes, payloads.length, limited, true);
         if (st != null) streams.pinId(st);
-        dg.enqueueGroup(st, context, payloads, at, options.deadline(), options.options(), charges);
+        dg.enqueueGroup(st, context, payloads, options.deadline(), options.options(), charges);
         queuedDatagrams();
         return DatagramAdmission.QUEUED;
     }
@@ -3237,6 +3303,15 @@ public final class Session {
 
     /** The join deadline in nanoseconds. */
     public long joinDeadline() { return cfg.joinDeadline(); }
+
+    /**
+     * The session's handshake timeout starts at t (Gate.Commit): a session made while a secure handshake ran
+     * (its parameters carried in message 2) is not charged for that handshake or the gate's commit.
+     */
+    public void handshakeStartsAt(long t) {
+        deadlines.changed(ProtocolTimeline.ALL);
+        life.restartHandshake(Time.add(t, cfg.handshakeTimeout()));
+    }
 
     public long handshakeTimeout() {
         return cfg.handshakeTimeout();

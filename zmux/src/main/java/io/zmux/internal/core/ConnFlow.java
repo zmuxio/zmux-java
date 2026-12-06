@@ -280,8 +280,9 @@ final class ConnFlow {
         // Credit includes offsets inside gaps as well as offsets above the highest received.
         long granted = budget.commit(Math.max(win, adv - settled), proposed - settled);
         // Previously advertised credit remains valid even if the current proposal is smaller.
-        //noinspection MathClampMigration
-        return Math.max(adv, Math.min(proposed, settled + granted));
+        // Not Math.clamp: adv may exceed the proposal, and then adv stands.
+        long offer = Math.min(proposed, settled + granted);
+        return Math.max(offer, adv);
     }
 
     private long proposedMaxData() {

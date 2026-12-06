@@ -92,11 +92,11 @@ public final class StreamTable {
     private long uniTarget;
     private final Port port;
 
-    private final LongMap<Stream> streams = new LongMap<>();
+    private final LongMap<Stream> streams = new LongMap<>(Stream[]::new);
     private final LocalCount[] loc = {new LocalCount(), new LocalCount()};
     private final RemoteCount[] rem = {new RemoteCount(), new RemoteCount()};
-    @SuppressWarnings("unchecked") // Java has no generic array creation; both elements are ArrayDeque<Stream>
-    private final ArrayDeque<Stream>[] acceptQ = (ArrayDeque<Stream>[]) new ArrayDeque<?>[] {new ArrayDeque<Stream>(0), new ArrayDeque<Stream>(0)};
+    /** The accept queues by {@link Stream#typeIndex}; see {@link #acceptQ}. */
+    private final ArrayDeque<Stream> acceptQ0 = new ArrayDeque<>(0), acceptQ1 = new ArrayDeque<>(0);
     private final WaitList[] acceptW = {new WaitList(), new WaitList()};
     private final WaitList[] openW = {new WaitList(), new WaitList()};
     private final java.util.LinkedHashSet<Stream> provisional = new java.util.LinkedHashSet<>();
@@ -252,7 +252,8 @@ public final class StreamTable {
      * buffers, so that accept fails with the session's error and nothing waits for them.
      */
     void dropUnaccepted() {
-        for (ArrayDeque<Stream> q : acceptQ) {
+        for (int t = 0; t < 2; t++) {
+            ArrayDeque<Stream> q = acceptQ(t);
             for (Stream st; (st = q.poll()) != null; ) {
                 if (st.hasRecv) {
                     long d = st.rcv.buf().clear() + (st.rcv.pushOff() - st.rcv.readOff());
@@ -485,21 +486,17 @@ public final class StreamTable {
     static final int FLOOR_PREAMBLE = 1024;
     /** The session's GREASE TLV, chosen once before its first use; it goes in the first preamble sent. */
     private Preamble.Tlv grease;
+    /** Whether {@link #grease} is chosen; a chosen null means none. */
+    private boolean greaseChosen;
 
-    @SuppressWarnings("ReferenceEquality") // NO_GREASE is a sentinel
     private Preamble.Tlv grease() {
-        if (grease == null) {
-            if (cfg.test().enabled()) {
-                grease = cfg.test().greaseTlv();
-                if (grease == null) grease = NO_GREASE;
-            } else {
-                grease = new Preamble.Tlv(0x21 + 0x1fL * cfg.random().nextLong(1000L), new byte[0]);
-            }
+        if (!greaseChosen) {
+            grease = cfg.test().enabled() ? cfg.test().greaseTlv()
+                    : new Preamble.Tlv(0x21 + 0x1fL * cfg.random().nextLong(1000L), new byte[0]);
+            greaseChosen = true;
         }
-        return grease == NO_GREASE ? null : grease;
+        return grease;
     }
-
-    private static final Preamble.Tlv NO_GREASE = new Preamble.Tlv(0x21, new byte[0]);
 
     /**
      * The largest preamble a stream may send now: the peer's Maximum Preamble Size once its
@@ -772,7 +769,7 @@ public final class StreamTable {
         int t = Stream.typeIndex(st.bidi);
         long idx = (st.tab.id >>> 2) + 1;
         life.offered(t, idx);
-        acceptQ[t].add(st);
+        acceptQ(t).add(st);
         acceptW[t].wakeFirst(outbox);
     }
 
@@ -798,10 +795,10 @@ public final class StreamTable {
     public Stream acceptStream(boolean bidi) {
         int t = Stream.typeIndex(bidi);
         if (!bidi) unstageUni();
-        Stream st = acceptQ[t].poll();
+        Stream st = acceptQ(t).poll();
         if (st == null) return null;
         st.tab.accepted = true;
-        if (!acceptW[t].isEmpty() && !acceptQ[t].isEmpty()) acceptW[t].wakeFirst(outbox);
+        if (!acceptW[t].isEmpty() && !acceptQ(t).isEmpty()) acceptW[t].wakeFirst(outbox);
         return st;
     }
 
@@ -809,7 +806,7 @@ public final class StreamTable {
     public void unaccept(Stream st) {
         int t = Stream.typeIndex(st.bidi);
         st.tab.accepted = false;
-        acceptQ[t].addFirst(st);
+        acceptQ(t).addFirst(st);
         acceptW[t].wakeFirst(outbox);
     }
 
@@ -822,7 +819,7 @@ public final class StreamTable {
     public void cancelAcceptWait(boolean bidi, Waiter sig) {
         int t = Stream.typeIndex(bidi);
         acceptW[t].remove(sig);
-        if (!acceptW[t].isEmpty() && !acceptQ[t].isEmpty()) acceptW[t].wakeFirst(outbox);
+        if (!acceptW[t].isEmpty() && !acceptQ(t).isEmpty()) acceptW[t].wakeFirst(outbox);
     }
 
     /**
@@ -1142,4 +1139,6 @@ public final class StreamTable {
             return prioApplied;
         }
     }
+
+    private ArrayDeque<Stream> acceptQ(int t) { return t == 0 ? acceptQ0 : acceptQ1; }
 }

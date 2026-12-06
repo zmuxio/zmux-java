@@ -573,7 +573,7 @@ public final class PipePoolHostContractTest {
                                         if (holdDrain) {
                                             var admission = blocker.acquire(null, false, duplex.size(), true, () -> 0L, io.zmux.internal.core.Time.NEVER);
                                             try (var lease = admission.lease()) {
-                                                require(lease == null && admission.blocked() == SessionControl.Blocking.CLEANUP,
+                                                require(lease == null && admission.blocked() == SessionControl.Blocking.BLOCKED_CLEANUP,
                                                         "the controller's cleanup budget is held for the drain: " + admission.blocked());
                                             }
                                         }
@@ -610,7 +610,7 @@ public final class PipePoolHostContractTest {
                                     awaitCapacity(session, view -> view.members().stream().anyMatch(m -> newName.equals(m.candidate())
                                             && m.complete() && m.stable() == m.expected()), pump);
                                     if (holdDrain && !released) {
-                                        observe(control, snapshot -> snapshot.blocked() == SessionControl.Blocking.CLEANUP, pump);
+                                        observe(control, snapshot -> snapshot.blocked() == SessionControl.Blocking.BLOCKED_CLEANUP, pump);
                                     } else {
                                         observe(control, snapshot -> snapshot.capacity().members().stream()
                                                 .noneMatch(m -> m.id().equals(old) && !m.draining()), pump);

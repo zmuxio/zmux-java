@@ -14,9 +14,15 @@ final class SpliceRoots {
     }
 
     private final IdentityHashMap<Object, Charge> charges = new IdentityHashMap<>();
-    private long bytes;
+    private long bytes, peak;
 
     long bytes() { return bytes; }
+
+    /** The most bytes held at once (test instrumentation). */
+    long peak() { return peak; }
+
+    /** Distinct roots held (test instrumentation). */
+    int count() { return charges.size(); }
 
     long extra(Object root, long capacity) { return charges.containsKey(root) ? 0 : capacity; }
 
@@ -26,6 +32,7 @@ final class SpliceRoots {
             charge = new Charge(capacity);
             charges.put(root, charge);
             bytes += capacity;
+            peak = Math.max(peak, bytes);
         }
         charge.holders++;
     }

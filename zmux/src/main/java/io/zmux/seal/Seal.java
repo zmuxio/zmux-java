@@ -11,9 +11,7 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.join.RecordProtection;
-import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.TransportError;
-import io.zmux.internal.wire.Utf8;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.core.CarrierAdmission;
 import io.zmux.internal.core.HandshakePlans;
@@ -197,6 +195,16 @@ public final class Seal {
     /** What a framed unit of n Noise bytes takes on the carrier. */
     private static int unit(PipeIo p, int n) { return io.zmux.internal.join.Frames.unitLength(framing(p), n); }
 
+    /** The client's static key, borrowed: the config or the process owns it. */
+    private static StaticKey clientKey(ClientConfig c) throws SecureCarrierException {
+        return orProcessKey(c.staticKey());
+    }
+
+    /** The given borrowed key, or the process key when there is none. */
+    private static StaticKey orProcessKey(StaticKey key) throws SecureCarrierException {
+        return key != null ? key : processKey();
+    }
+
     private static PipeIo client(PipeIo p, ClientConfig c, java.util.concurrent.atomic.AtomicBoolean replied) throws IOException {
         if (p.reader() == null || p.writer() == null) throw new SecureCarrierException(INVALID_CONFIG, "an Establish needs both halves");
         if (c.anchor() == null && !c.isAllowPskOnly()) throw new SecureCarrierException(INVALID_CONFIG, "no Anchor");
@@ -204,14 +212,12 @@ public final class Seal {
         PinAnchor.checkPqAuth(c.anchor(), c.isRequirePqAuth());
         Profile profile = Profiles.client(c);
         if (c.isAllowPskOnly() && !profile.isPskBased()) throw new SecureCarrierException(INVALID_CONFIG, "allowPskOnly without a pre-shared key");
-        //noinspection resource: borrowed: the config or the process owns the key
-        StaticKey key = c.staticKey() != null ? c.staticKey() : processKey();
         Mode mode = Mode.of(c.mode());
         byte[] binding = null;
         if (mode == Mode.BOUND && (binding = binding(p)) == null) {
             throw new SecureCarrierException(INVALID_CONFIG, "Bound on a carrier without a Secure declaration or an exporter");
         }
-        var hs = EstablishClient.create(profile, mode, framing(p), c.handle(), c.psk(), binding, key).maxAppData(ClientConfig.appDataLimit(c.maxAppDataBound()));
+        var hs = EstablishClient.create(profile, mode, framing(p), c.handle(), c.psk(), binding, clientKey(c)).maxAppData(ClientConfig.appDataLimit(c.maxAppDataBound()));
         // Message 1 carries application data only under a pre-shared key.
         EstablishPayload first = new EstablishPayload(null, profile.isPskBased() ? appData(c.appData(), 1, new AppDataSource.Known(profile, null, null)) : null, null, 0);
         if (profile.isPskBased()) first = first.offerFirstBytes();
@@ -368,6 +374,7 @@ public final class Seal {
         int wireProfile = 0;
         RecordMode mode = null;
         boolean authenticated = false;
+        byte[] psk = null; // the server's own copy of the Resolution's key, zeroed when the handshake ends
         try {
             var f = framing(p);
             // What the first bytes begin.
@@ -412,17 +419,21 @@ public final class Seal {
             boolean withPsk = h.profile().isPskBased();
             if (!c.acceptedProfiles().contains(h.profile())) throw refuse.of("profile_disabled", null);
             if (mode != RecordMode.SEALED && c.allowRecordMode() == null) throw refuse.of("record_mode", null);
-            byte[] psk = null;
             StaticKey key = c.staticKey();
             if (withPsk) {
                 Resolution resolved;
                 try {
                     resolved = c.gate().resolve(h.handle(), src);
+                } catch (InterruptedException | InterruptedIOException cut) {
+                    throw cutShort(refuse, cut);
                 } catch (Exception failed) {
                     throw refuse.of("gate_error", failed);
                 }
                 if (resolved == null) throw refuse.of("unknown_handle", null);
                 psk = resolved.psk();
+                // The one check of a Resolution, before message 2; the KeyId is always derived from the chosen key.
+                String invalid = invalid(resolved, psk);
+                if (invalid != null) throw refuse.of("gate_error", new SecureCarrierException(SecureCarrierException.Kind.INVALID_CONFIG, invalid));
                 key = Objects.requireNonNullElse(resolved.staticKey(), key);
             }
             // Only a Handle can lack a key: the configuration requires the default for the Profiles without one.
@@ -455,6 +466,8 @@ public final class Seal {
                 Credential cred;
                 try {
                     cred = c.gate().credential(h.handle(), h.profile(), keyId, src);
+                } catch (InterruptedException | InterruptedIOException cut) {
+                    throw cutShort(refuse, cut);
                 } catch (Exception failed) {
                     throw refuse.of("gate_error", failed);
                 }
@@ -526,24 +539,10 @@ public final class Seal {
                 boolean exporter = p.capabilities().exporter() != null;
                 if (!c.allowRecordMode().allow(new RecordPolicyInput(exporter, p.isCarrierSecure(), java.util.Optional.ofNullable(p.label()), true), mode, early)) throw refuse.of("record_mode", null);
             }
+            // Commit is the last step that can fail: the deadline, the handshake completion and the deadline again
+            // (with the entry into commit) are judged first. No session keys are derived for a carrier already late.
             if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()) {
                 throw refuse.of("timeout", null);
-            }
-            Object value;
-            try {
-                value = c.gate().commit(new CommitRequest(h.handle(), early), src);
-            } catch (Exception failed) {
-                var rejection = refuse.of("commit", failed);
-                if (carriedFirstBytes && !cancelled.getAsBoolean() && !context.deadline().cancelled()
-                        && !context.deadline().expired()) {
-                    try {
-                        writeRefusal(io, hs.finish(), failed);
-                    } catch (IOException | RuntimeException writeFailed) {
-                        // The admission failure remains the primary cause even if the carrier fails.
-                        rejection.addSuppressed(writeFailed);
-                    }
-                }
-                throw rejection;
             }
             Established done;
             try {
@@ -551,6 +550,28 @@ public final class Seal {
             } catch (SecureCarrierException e) {
                 throw refuse.of(reason(e), e);
             }
+            if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()
+                    || !context.presenter().committing()) {
+                done.destroy();
+                throw refuse.of("timeout", null);
+            }
+            Object value;
+            try {
+                value = c.gate().commit(new CommitRequest(h.handle(), early), src);
+            } catch (Exception failed) {
+                var rejection = refuse.of("commit", failed);
+                if (carriedFirstBytes) {
+                    try {
+                        writeRefusal(io, done, context.presenter(), failed);
+                    } catch (IOException | RuntimeException writeFailed) {
+                        // The admission failure remains the primary cause even if the carrier fails.
+                        rejection.addSuppressed(writeFailed);
+                    }
+                }
+                done.destroy();
+                throw rejection;
+            }
+            // Accepted: no timeout, cancellation or later check refuses the carrier from here.
             return cost.attach(wrap(io, done, early.withValue(value)));
         } catch (Throwable e) {
             io.fail(); // what the handshake held of the carrier goes with it
@@ -558,32 +579,49 @@ public final class Seal {
                 throw new CarrierRejectedException(wireProfile, mode, "local_error", failed);
             }
             throw e;
+        } finally {
+            if (psk != null) java.util.Arrays.fill(psk, (byte) 0);
         }
     }
 
-    private static void writeRefusal(HandshakeIo carrier, Established done, Exception cause) throws IOException {
+    /**
+     * Ends the unstarted session whose parameters message 2 carried: its CONNECTION_CLOSE (CONNECTION_REFUSED, or the
+     * application close of a {@link RefusalException}) is encoded by the session core with the carrier's shaping plan;
+     * this layer only protects and writes the record. Nothing is written when the session gives no record.
+     */
+    private static void writeRefusal(HandshakeIo carrier, Established done, InboundTransform.Presenter presenter,
+                                     Exception cause) throws IOException {
         var refusal = cause instanceof RefusalException r ? r : null;
         boolean application = refusal != null;
         long code = application ? refusal.code() : TransportError.CONNECTION_REFUSED;
-        byte[] reason = application
-                ? Utf8.truncate(refusal.reason(), Utf8.MAX_REASON)
-                : new byte[0];
-        var plain = ByteBuffer.allocate(FrameEncoder.closeLength(application, code, 0, reason.length));
-        FrameEncoder.close(plain, application, code, 0, reason);
-        byte[] record = plain.array();
+        String reason = application ? refusal.reason() : "";
+        byte[] record = presenter.refusal(application, code, reason).orElse(null);
+        if (record == null) return;
         if (done.sealer() != null) {
             record = Frames.frame(carrier.messages() ? io.zmux.internal.join.Framing.MESSAGE : io.zmux.internal.join.Framing.STREAM,
                     done.sealer().seal(record, 0, record.length));
-        } else if (!carrier.messages()) {
-            var framed = ByteBuffer.allocate(VarInt.length(record.length) + record.length);
-            VarInt.put(framed, record.length);
-            record = framed.put(record).array();
         }
         carrier.write(record);
     }
 
     private interface Refuser {
         CarrierRejectedException of(String why, Throwable cause);
+    }
+
+    /**
+     * Why a Resolution cannot serve the handshake, or null: a named static key that is closed. A Gate failure, never
+     * the local configuration. The pre-shared key's length is the Resolution's own invariant.
+     */
+    private static String invalid(Resolution resolved, byte[] psk) {
+        assert psk.length == Handshake.PSK_LEN : psk.length;
+        String unusable = resolved.unusableKey();
+        return unusable == null ? null : "Resolve's " + unusable;
+    }
+
+    /** A Gate call cut short by cancellation: the interrupt stays set and the handshake reports its timeout. */
+    private static CarrierRejectedException cutShort(Refuser refuse, Exception cut) {
+        if (cut instanceof InterruptedException) Thread.currentThread().interrupt();
+        return refuse.of("timeout", cut);
     }
 
     private static int firstByte(HandshakeIo io) { return io.buf.length == 0 ? 0 : io.buf[0] & 0xff; }

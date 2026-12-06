@@ -8,6 +8,9 @@ import java.nio.ByteBuffer;
 /** Verifies the records of one direction. Any failure is permanent. It has one owner at a time. */
 public final class Opener {
     private final CipherState cs;
+
+    /** Overwrites the key bytes; the opener is not used afterwards. */
+    public void destroy() { cs.destroy(); }
     private SecureCarrierException failed;
 
     private Opener(CipherState cs) {

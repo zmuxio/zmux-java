@@ -23,7 +23,7 @@ class SpliceStructureTest {
             "inputSequence", "sequence", "fifoOrder", "inputOrder", "resetCode", "protectedBytes", "targetBytes", "streamedDatagram",
             "asCapsules", "timerAt", "stopTimer", "fin", "rawHeader", "streaming", "writingAtTarget",
             "dgClosed", "dgInputClosed", "sourcePosition", "datagramLength", "end", "callbackFailure",
-            "writeLength", "outputGrant", "compactedPayload", "discardingCapsule", "dgRoute", "dgRouting", "capacity", "packetPending");
+            "writeLength", "outputGrant", "compactedPayload", "discardingCapsule", "dgRoute", "dgRouting", "capacity", "packetPending", "hooksRunning");
 
     @Test void everyPlainFieldOfADirectionIsSerialContextState() throws Exception {
         Set<String> plain = new TreeSet<>();

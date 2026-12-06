@@ -39,7 +39,7 @@ public sealed interface SessionError {
         }
     }
 
-    /** No peer parameters within the handshake timeout. */
+    /** The handshake did not complete within its timeout: the peer's parameters were not processed or the local ones not written. */
     record HandshakeTimeout() implements SessionError {
         @Override public boolean remote() { return false; }
         @Override public String message() { return HANDSHAKE_TIMEOUT_MESSAGE; }

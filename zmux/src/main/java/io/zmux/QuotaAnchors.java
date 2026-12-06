@@ -32,11 +32,20 @@ final class QuotaAnchors {
     interface Ports {
         long now();
         SessionController.Candidate candidate(String id);
-        /** Ordinary ranking: standby, tier, score under D160, then registration order. */
-        List<SessionController.Candidate> ranked(List<String> ids);
+        /**
+         * Ordinary ranking of the quota's candidates: standby, tier, a degraded needed direction last, score under
+         * D160, then registration order.
+         */
+        List<SessionController.Candidate> ranked(SessionTarget.Quota quota, Map<String, Long> degraded);
+        /**
+         * The end of each of the quota's candidates' degradation in its directions at now, for the candidates degraded
+         * then: computed once per decision, so that its ranking and its availability checks read one view.
+         */
+        Map<String, Long> degraded(SessionTarget.Quota quota, long now);
         int registration(String id);
         /** The carrier blocker that makes the candidate unavailable for the quota, or null. */
-        CarrierCache.Suppression unavailable(SessionController.Candidate candidate, SessionTarget.Quota quota);
+        CarrierCache.Suppression unavailable(SessionController.Candidate candidate, SessionTarget.Quota quota,
+                                             Map<String, Long> degraded);
         long retryDelay(SessionController.Candidate candidate);
         /** The host's later earliest start for the candidate, or null. */
         Long dialAfter(SessionController.Candidate candidate, long now);
@@ -45,27 +54,47 @@ final class QuotaAnchors {
         boolean upgradeGate(SessionController.Candidate candidate, SessionController.Candidate current, long now);
     }
 
+    /** The end of a candidate's degradation in a direction of need at now, or 0 when it is not degraded. */
+    @FunctionalInterface
+    interface DegradedUntil {
+        long at(SessionController.Candidate candidate, Directions need, long now);
+    }
+
     /** The controller-backed ports of one binding. */
     static Ports ports(SessionController controller, java.util.function.Supplier<CapacitySnapshot> capacity,
-                       java.util.function.ToLongFunction<SessionController.Candidate> dialAfter) {
+                       java.util.function.ToLongFunction<SessionController.Candidate> dialAfter,
+                       DegradedUntil degradedUntil) {
         return new Ports() {
             @Override public long now() { return controller.clock().now(); }
             @Override public SessionController.Candidate candidate(String id) { return controller.candidate(id); }
-            @Override public List<SessionController.Candidate> ranked(List<String> ids) { return controller.ranked(ids); }
+            @Override public Map<String, Long> degraded(SessionTarget.Quota quota, long now) {
+                Map<String, Long> degraded = null;
+                for (var id : quota.candidates()) {
+                    var c = controller.candidate(id);
+                    long until = c == null ? 0 : degradedUntil.at(c, quota.directions(), now);
+                    if (until == 0) continue;
+                    if (degraded == null) degraded = new HashMap<>();
+                    degraded.put(id, until);
+                }
+                return degraded == null ? Map.of() : degraded;
+            }
+            @Override public List<SessionController.Candidate> ranked(SessionTarget.Quota quota, Map<String, Long> degraded) {
+                return controller.ranked(quota.candidates(), false, controller.clock().now(), java.util.Set.of(), degraded.keySet());
+            }
             @Override public int registration(String id) { return controller.registration(id); }
-            @Override public CarrierCache.Suppression unavailable(SessionController.Candidate c, SessionTarget.Quota quota) {
+            @Override public CarrierCache.Suppression unavailable(SessionController.Candidate c, SessionTarget.Quota quota,
+                                                                   Map<String, Long> degraded) {
                 if (!quota.candidates().contains(c.id())) return CarrierCache.Suppression.STALE;
                 if (!SessionController.includes(c.member().directions(), quota.directions())) return CarrierCache.Suppression.COVERAGE;
-                long retry = controller.retryDelay(c);
-                if (retry != 0) {
-                    var reason = controller.admission(c, false, Time.NEVER);
-                    // An authenticated peer retry or a protocol refusal backoff, otherwise ordinary cooldown.
-                    return reason == CarrierCache.Suppression.RETRY_AFTER || controller.cache.refusalBackoff(SessionController.key(c))
-                            ? CarrierCache.Suppression.RETRY_AFTER : CarrierCache.Suppression.COOLING;
-                }
+                // The gate order: authorization and topology before the timed gates.
                 var allowed = capacity.get().topology().getOrDefault(c.id(), Directions.BOTH);
                 // Topology exclusion and withdrawn authorization (no direction allowed) alike.
-                return SessionController.includes(allowed, c.member().directions()) ? null : CarrierCache.Suppression.UNAUTHORIZED;
+                if (!SessionController.includes(allowed, c.member().directions())) return CarrierCache.Suppression.UNAUTHORIZED;
+                var reason = controller.planGate(c, false, Time.NEVER, 0, degraded.getOrDefault(c.id(), 0L)).reason();
+                if (reason == null) return null;
+                // An authenticated peer retry or a protocol refusal backoff, otherwise ordinary cooldown.
+                return reason == CarrierCache.Suppression.PEER_RETRY || reason == CarrierCache.Suppression.REFUSAL_BACKOFF
+                        ? reason : CarrierCache.Suppression.COOLING;
             }
             @Override public long retryDelay(SessionController.Candidate c) { return controller.retryDelay(c); }
             @Override public Long dialAfter(SessionController.Candidate c, long now) {
@@ -205,7 +234,7 @@ final class QuotaAnchors {
             var state = states.get(new Key(group.id(), quota.id()));
             if (state == null || state.anchor == null || state.anchor.equals(candidate.id())
                     || !quota.candidates().contains(candidate.id())) continue;
-            var blocker = ports.unavailable(ports.candidate(state.anchor), quota);
+            var blocker = ports.unavailable(ports.candidate(state.anchor), quota, ports.degraded(quota, ports.now()));
             if (blocker != null) state.plan(candidate.id(), AffinityCause.FAILOVER, blocker);
         }
     }
@@ -217,11 +246,12 @@ final class QuotaAnchors {
     Growth growth(Key key, SessionTarget.Quota quota, Map<String, Long> avoid, List<SessionController.BlockedStart> suppressed) {
         var state = states.get(key);
         long now = ports.now();
+        var degraded = ports.degraded(quota, now);
         CarrierCache.Suppression blocker = null;
         boolean anchorAvoided = state.anchor != null && now < avoid.getOrDefault(state.anchor, Long.MIN_VALUE);
         if (state.anchor != null) {
             var anchor = ports.candidate(state.anchor);
-            blocker = anchor == null ? CarrierCache.Suppression.STALE : ports.unavailable(anchor, quota);
+            blocker = anchor == null ? CarrierCache.Suppression.STALE : ports.unavailable(anchor, quota, degraded);
             if (blocker == null && !anchorAvoided) {
                 state.clearPending();
                 return start(anchor, now, suppressed);
@@ -229,7 +259,7 @@ final class QuotaAnchors {
         }
         Long retry = null;
         boolean avoided = false;
-        for (var candidate : ports.ranked(quota.candidates())) {
+        for (var candidate : ports.ranked(quota, degraded)) {
             long until = avoid.getOrDefault(candidate.id(), Long.MIN_VALUE);
             if (now < until) {
                 Long wake = until == Time.NEVER ? null : until;
@@ -238,7 +268,7 @@ final class QuotaAnchors {
                 avoided = true;
                 continue;
             }
-            var reason = candidate.id().equals(state.anchor) ? blocker : ports.unavailable(candidate, quota);
+            var reason = candidate.id().equals(state.anchor) ? blocker : ports.unavailable(candidate, quota, degraded);
             if (reason != null) {
                 long delay = ports.retryDelay(candidate);
                 Long next = delay > 0 ? Time.add(now, delay) : null;
@@ -269,16 +299,18 @@ final class QuotaAnchors {
      * The return target ranked before the anchor: available, past its hold and, at the same tier and standby
      * status, through the upgrade gate. Without an eligible one, the first candidate to become eligible.
      */
-    private Return returnTarget(SessionTarget.Quota quota, SessionController.Candidate anchor, long now) {
+    private Return returnTarget(SessionTarget.Quota quota, SessionController.Candidate anchor, long now,
+                                Map<String, Long> degraded) {
         var hold = quota.affinity().orElseThrow().returnHold();
         if (hold.isEmpty()) return null;
         long holdNanos = Time.nanos(hold.get());
         Return next = null;
-        for (var candidate : ports.ranked(quota.candidates())) {
+        for (var candidate : ports.ranked(quota, degraded)) {
             if (candidate.id().equals(anchor.id())) break;
-            var blocker = ports.unavailable(candidate, quota);
+            var blocker = ports.unavailable(candidate, quota, degraded);
             // A cooling candidate becomes eligible at the end of its hold, which follows its retry time.
-            if (blocker != null && blocker != CarrierCache.Suppression.COOLING && blocker != CarrierCache.Suppression.RETRY_AFTER) continue;
+            if (blocker != null && blocker != CarrierCache.Suppression.COOLING && blocker != CarrierCache.Suppression.PEER_RETRY
+                    && blocker != CarrierCache.Suppression.REFUSAL_BACKOFF) continue;
             if (candidate.standby() == anchor.standby() && candidate.tier() == anchor.tier()
                     && !ports.upgradeGate(candidate, anchor, now)) continue;
             Long since = ports.returnSince(candidate);
@@ -299,13 +331,14 @@ final class QuotaAnchors {
         var state = states.get(key);
         if (state.anchor == null) return null;
         var anchor = ports.candidate(state.anchor);
-        if (anchor == null || ports.unavailable(anchor, quota) != null) return null;
+        long now = ports.now();
+        var degraded = ports.degraded(quota, now);
+        if (anchor == null || ports.unavailable(anchor, quota, degraded) != null) return null;
         var live = members.stream().filter(member -> !member.draining())
                 .sorted(Comparator.comparingLong(CapacitySnapshot.Member::joinedAt)).toList();
         if (live.stream().noneMatch(member -> member.candidate().equals(anchor.id()) && settled(member))) return null;
-        long now = ports.now();
         Long retry = null;
-        var target = returnTarget(quota, anchor, now);
+        var target = returnTarget(quota, anchor, now, degraded);
         if (target != null && now >= target.eligibleAt()) {
             var drain = live.stream().filter(member -> member.candidate().equals(anchor.id())).findFirst().orElseThrow();
             Long after = ports.dialAfter(target.candidate(), now);
@@ -335,7 +368,7 @@ final class QuotaAnchors {
             var state = states.get(new Key(group.id(), quota.id()));
             if (state == null) continue;
             var anchor = state.anchor == null ? null : ports.candidate(state.anchor);
-            var target0 = anchor == null ? null : returnTarget(quota, anchor, now);
+            var target0 = anchor == null ? null : returnTarget(quota, anchor, now, ports.degraded(quota, now));
             result.add(new SessionControl.AnchorView(group.id(), quota.id(), Optional.ofNullable(state.anchor),
                     Optional.ofNullable(target0).map(r -> r.candidate().id()),
                     Optional.ofNullable(target0).filter(r -> r.eligibleAt() != Long.MIN_VALUE && r.eligibleAt() != Time.NEVER)

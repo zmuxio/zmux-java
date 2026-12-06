@@ -28,7 +28,7 @@ class NextBatchFTest {
         session.handleTimeout(deadline);
         assertFalse(session.datagrams().queued());
         assertEquals(Time.NEVER, session.datagrams().sendDeadline());
-        assertEquals(1, session.statsSnapshot().datagramDeadlineDropped());
+        assertEquals(1, session.statsSnapshot().datagramSendDrops(CoreException.DatagramDrop.DEADLINE));
     }
 
     @Test void aRejectedBufferLeavesTheRekeyRecordInSequence() throws Exception {

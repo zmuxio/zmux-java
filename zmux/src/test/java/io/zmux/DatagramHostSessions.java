@@ -109,7 +109,7 @@ public final class DatagramHostSessions {
                     var send = (SendSnapshot) session.run(op -> session.core.datagrams().sendSnapshot());
                     compare(object(step.get("values")), Map.of(
                             "queued", (long) send.queued(),
-                            "deadline_dropped", stats.datagramDeadlineDropped() - initial.datagramDeadlineDropped(),
+                            "deadline_dropped", stats.datagramSendDrops().deadline() - initial.datagramSendDrops().deadline(),
                             "originals_dispatched", stats.datagramsSent() - initial.datagramsSent(),
                             "next_sequence", Long.toUnsignedString(send.nextSequence())));
                 }
@@ -164,7 +164,7 @@ public final class DatagramHostSessions {
                         var stats = pair.client().stats();
                         Map<String, Object> values;
                         if ("session".equals(step.get("target"))) {
-                            long nativeDrops = (Long) pair.client().run(op -> pair.client().core.stats().datagramNativeDropped());
+                            long nativeDrops = (Long) pair.client().run(op -> pair.client().core.stats().datagramSendDrops(io.zmux.internal.core.CoreException.DatagramDrop.NO_NATIVE_PATH));
                             values = Map.of("no_native_path_dropped", nativeDrops, "originals_dispatched", stats.datagramsSent());
                         } else {
                             require(path.get("id").equals(step.get("target")), "unknown observation target");

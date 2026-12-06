@@ -36,7 +36,13 @@ public final class CoreException extends Exception {
         QUEUE_OVERFLOW("queue_overflow"),
         SEQUENCE_EXHAUSTED("sequence_exhausted"),
         /** A queued packet's stream or session ended before the packet was sent. */
-        FLOW_CLOSED("flow_closed");
+        FLOW_CLOSED("flow_closed"),
+        /** CoDel dropped a queued datagram whose delay stayed above its target. Counted only, never raised. */
+        CODEL("codel"),
+        /** No representation of a queued datagram fits the negotiated bounds any more. Counted only, never raised. */
+        SIZE("size"),
+        /** The carrier refused a native handoff. Counted only, never raised. */
+        CARRIER_REJECTED("carrier_rejected");
 
         private final String code;
 

@@ -43,8 +43,6 @@ public final class Lanes {
     private Runnable deadlineChanged;
 
     void onDeadlineChanged(Runnable changed) { deadlineChanged = changed; }
-    /** What the last {@link #laneFor} found: the binding holds; a new lane is wanted. */
-    private boolean keep, needNew;
 
     Lanes(CoreConfig cfg, PipeTable pipes, Outbox outbox, Port port) {
         this.cfg = cfg;
@@ -59,67 +57,143 @@ public final class Lanes {
     }
 
     // ---- binding ----
+    //
+    // A direction binds to a lane of a pipe only once a batch carrying its STREAM frames
+    // went on that lane (bindBatch), and stays there until the lane's acknowledgement reaches
+    // the end of the last such batch (acked). laneFor only reads: every lane's writer asks the
+    // same question and gets the same answer, so no two writers can move a direction between
+    // them. A bound direction never moves to another lane of the pipe.
 
-    /** The lane a stream direction's next chunk would go on, without changing anything. */
+    /** Whether lane x of p may take the data of a direction that is not bound. */
+    private static boolean dataLane(Pipe p, Pipe.OutLane x) {
+        return x.lane != 0 && x.st.confirmed && !x.st.refused && !x.st.shut && x != copyLaneOf(p);
+    }
+
+    /**
+     * The lane st is bound to, or the lane of the batch being assembled that already carries it; null when
+     * neither.
+     */
+    private static Pipe.OutLane placedLane(Pipe.OutDir d, Stream st) {
+        Pipe.OutLane bound = d.boundLane(st);
+        if (bound != null) return bound;
+        return d.assemblingLaneOf(st);
+    }
+
+    /** The directions bound to x, with those the batch being assembled for x carries and that are not bound yet. */
+    private static int boundCount(Pipe.OutDir d, Pipe.OutLane x) {
+        return x.bound.size() + d.assembledUnbound(x);
+    }
+
+    /**
+     * The lane a stream direction's next chunk goes on: its bound lane, or the lane of the batch being assembled
+     * that carries it; lane 0 for the directions that go there; else the data lane with the fewest bound
+     * directions (the batch being assembled counting its own), then the fewest unacknowledged bytes, then the
+     * lowest number. A pure function of the pipe's state: it changes nothing.
+     */
     Pipe.OutLane laneFor(Pipe p, Stream st) {
-        keep = false;
-        needNew = false;
-        StreamSend.SendPart sp = st.snd;
         Pipe.OutDir d = p.out();
-        if (sp.bind().laneBound && sp.bind().lanePipe == p.id) {
-            Pipe.OutLane l = d.lane(sp.bind().lane);
-            if (l != null && !l.st.refused && l.ack.acked() < sp.bind().laneEnd) {
-                keep = true;
-                return l;
-            }
-        }
+        Pipe.OutLane bound = placedLane(d, st);
+        if (bound != null) return bound;
         Pipe.OutLane lane0 = d.lanes.getFirst();
         if (!d.lo.offered || port.urgentLane(st) || limit() <= 1) return lane0;
         Pipe.OutLane best = null;
-        int bestBound = Integer.MAX_VALUE;
-        boolean free = false;
+        int bestN = 0;
         for (int i = 1; i < d.lanes.size(); i++) {
             Pipe.OutLane x = d.lanes.get(i);
-            if (!x.st.confirmed || x.st.refused || x == copyLaneOf(p)) continue;
-            int bound = x.boundSt.size();
-            if (sp.bind().laneBound && sp.bind().lanePipe == p.id && sp.bind().lane == x.lane) bound--;
-            if (bound == 0) free = true;
-            if (best == null || bound < bestBound
-                    || (bound == bestBound && x.tx.pos() - x.ack.acked() < best.tx.pos() - best.ack.acked())) {
+            if (!dataLane(p, x)) continue;
+            // By (bound directions, unacknowledged bytes, lane number): lanes are scanned in order.
+            int n = boundCount(d, x);
+            if (best == null || n < bestN || (n == bestN && x.unacked() < best.unacked())) {
                 best = x;
-                bestBound = bound;
+                bestN = n;
             }
         }
-        if (best == null) best = lane0;
-        needNew = !free;
-        return best;
+        return best == null ? lane0 : best;
     }
 
-    /** Binds the direction and wakes a different lane when it acquires the work. */
-    Pipe.OutLane bind(Pipe p, Stream st, Pipe.OutLane consumer) {
-        Pipe.OutLane l = laneFor(p, st);
-        if (keep) return l;
-        if (needNew) want(p);
-        Bind bind = st.snd.bind();
-        if (bind.laneBound && bind.lanePipe == p.id && bind.lane == l.lane) return l;
-        unbind(st);
-        bind.lanePipe = p.id;
-        bind.lane = l.lane;
-        bind.laneBound = true;
-        l.boundSt.add(st);
-        if (l != consumer) l.requestWrite();
-        return l;
+    /**
+     * Whether a direction that is not bound needs a data lane p does not have free: every data
+     * lane has a bound direction, or there is none. The writer then asks for one ({@link #want}).
+     */
+    boolean wantsDataLane(Pipe p, Stream st) {
+        Pipe.OutDir d = p.out();
+        if (!d.lo.offered || port.urgentLane(st) || placedLane(d, st) != null) return false;
+        for (int i = 1; i < d.lanes.size(); i++) {
+            Pipe.OutLane x = d.lanes.get(i);
+            if (dataLane(p, x) && boundCount(d, x) == 0) return false;
+        }
+        return true;
     }
 
-    /** Drops a stream direction's lane binding. */
+    /** Whether p can still get a data lane: one is requested or opening, or the peer accepts more. */
+    boolean laneComing(Pipe p) {
+        Lanes.Out lo = p.out().lo;
+        if (lo.refused || !lo.offered || port.closing() || !FrameClass.CONTROL.maySend(p)) return false;
+        return lo.requested || lo.pending != null || p.out().lanes.size() < limit();
+    }
+
+    /**
+     * A direction that need not go on lane 0 but is bound there (it wrote before the pipe had a data lane) while
+     * a confirmed, usable data lane exists: lane 0's writer gives it no more room, so its binding ends once lane 0
+     * acknowledges what it carried and placement then puts it on a data lane.
+     */
+    boolean lane0Held(Pipe p, Stream st) {
+        Pipe.OutDir d = p.out();
+        Pipe.OutLane lane0 = d.lanes.getFirst();
+        if (d.boundLane(st) != lane0 || port.urgentLane(st)) return false;
+        for (int i = 1; i < d.lanes.size(); i++) if (dataLane(p, d.lanes.get(i))) return true;
+        return false;
+    }
+
+    /**
+     * Whether lane ol's writer would write st now: st is placed on ol, lane 0 does not hold it back, and, on a data
+     * lane, it is not an unbound direction waiting for a lane that is still coming. The one predicate of the
+     * writer, its pending check and routing.
+     */
+    boolean writesOn(Pipe p, Stream st, Pipe.OutLane ol) {
+        if (laneFor(p, st) != ol) return false;
+        if (ol.lane == 0) return !lane0Held(p, st);
+        return !(wantsDataLane(p, st) && laneComing(p));
+    }
+
+    /**
+     * A batch carrying STREAM frames of the directions in carried went on lane ol of p, up to
+     * lane position end: each stays bound to ol until that is acknowledged.
+     */
+    static void bindBatch(Pipe p, Pipe.OutLane ol, Iterable<Stream> carried, long end) {
+        for (Stream st : carried) bind(p.out(), st, ol, end);
+    }
+
+    private static void bind(Pipe.OutDir d, Stream st, Pipe.OutLane ol, long end) {
+        Pipe.OutLane on = d.bind(st, ol);
+        if (on != ol) throw new IllegalStateException("a bound direction moved from lane " + on.lane + " to " + ol.lane);
+        Bound b = ol.bound.get(st);
+        if (b != null) b.end = Math.max(b.end, end);
+        else ol.bound.put(st, new Bound(st, end));
+    }
+
+    /** Drops a stream direction's lane bindings on every pipe (the stream is gone). */
     void unbind(Stream st) {
-        StreamSend.SendPart sp = st.snd;
-        if (!sp.bind().laneBound) return;
-        sp.bind().laneBound = false;
-        Pipe p = pipes.get(sp.bind().lanePipe);
-        if (p == null || p.out() == null) return;
-        Pipe.OutLane l = p.out().lane(sp.bind().lane);
-        if (l != null) l.boundSt.remove(st);
+        for (Pipe p : pipes.all()) {
+            if (p.out() == null) continue;
+            Pipe.OutLane l = p.out().unbind(st);
+            if (l != null) l.bound.remove(st);
+        }
+    }
+
+    /** A direction bound to a lane until the lane's acknowledgement reaches end. */
+    static final class Bound {
+        final Stream st;
+        private long end;
+
+        Bound(Stream st, long end) {
+            this.st = st;
+            this.end = end;
+        }
+
+        long end() {
+            return end;
+        }
     }
 
     // ---- outbound lanes ----
@@ -186,6 +260,9 @@ public final class Lanes {
     void refused(Pipe p, Pipe.OutLane ol) {
         ol.st.refused = true;
         ol.retire();
+        // The pipe lives on: what was bound to the dead lane is placed again on the lanes that remain.
+        for (Bound b : ol.bound.values()) p.out().unbind(b.st);
+        ol.bound.clear();
         p.out().lo.refused = true;
         p.out().laneRefused();
         p.out().lo.cancel(ol);
@@ -195,14 +272,12 @@ public final class Lanes {
     /** Runs after an acknowledgement advance on a lane. */
     void acked(Pipe p, Pipe.OutLane ol) {
         if (ol.ack.acked() > 0) confirmed(p, ol);
-        for (int i = 0; i < ol.boundSt.size(); ) {
-            Stream st = ol.boundSt.get(i);
-            if (st.snd.bind().laneEnd <= ol.ack.acked()) {
-                unbind(st);
-                continue;
-            }
-            i++;
-        }
+        long acked = ol.ack.acked();
+        ol.bound.values().removeIf(b -> {
+            if (b.end > acked) return false;
+            p.out().unbind(b.st);
+            return true;
+        });
         port.recheckCloseWait();
         pipes.wakeWriters();
     }
@@ -404,43 +479,6 @@ public final class Lanes {
 
         boolean refused() {
             return refused;
-        }
-    }
-
-    /** The data of st written so far ends at end on its bound lane. */
-    static void boundEnd(Stream st, long end) {
-        st.snd.bind().laneEnd = end;
-    }
-
-    /** st's lane binding ended with its pipe. */
-    static void pipeGone(Stream st) {
-        st.snd.bind().laneBound = false;
-    }
-
-    /** The lane a stream's sending part is bound to. */
-    static final class Bind {
-        private long lane;
-        private long lanePipe;
-        private long laneEnd;
-        private boolean laneBound;
-
-        Bind() {
-        }
-
-        long lane() {
-            return lane;
-        }
-
-        long lanePipe() {
-            return lanePipe;
-        }
-
-        long laneEnd() {
-            return laneEnd;
-        }
-
-        boolean laneBound() {
-            return laneBound;
         }
     }
 }

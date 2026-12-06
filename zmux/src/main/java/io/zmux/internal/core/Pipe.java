@@ -122,12 +122,14 @@ final class Pipe {
 
     Object admitted() { return admitted; }
 
-    /** Attached but held before its first active record: not sendable for the scheduler or reinjection. */
-    private boolean activeHeld;
+    /** The activation hold: any state but NONE is not sendable for the scheduler or reinjection. */
+    private HoldState hold = HoldState.NONE;
 
-    boolean activeHeld() { return activeHeld; }
+    boolean activeHeld() { return hold != HoldState.NONE; }
 
-    void activeHeld(boolean held) { activeHeld = held; }
+    HoldState holdState() { return hold; }
+
+    void holdState(HoldState state) { hold = state; }
 
     void admitted(Object v) { admitted = v; }
 
@@ -250,7 +252,7 @@ final class Pipe {
         void add(InLane il) {
             lanes.add(il);
             if (il.lane == 0) return;
-            if (byLane == null) byLane = new LongMap<>(4);
+            if (byLane == null) byLane = new LongMap<>(InLane[]::new, 4);
             byLane.put(il.lane, il);
         }
 
@@ -310,6 +312,8 @@ final class Pipe {
         private long lanesRefused;
         /** Bytes sent and not acknowledged when the pipe failed. */
         private long bytesLost;
+        /** The lane each bound stream direction is bound to (see {@link Lanes}). */
+        private final java.util.HashMap<Stream, OutLane> boundTo = new java.util.HashMap<>(0);
         /** The bytes sent over all lanes. */
         long sent() {
             long n = 0;
@@ -349,6 +353,71 @@ final class Pipe {
             return records;
         }
 
+        /**
+         * The directions the batch being assembled on {@link #assemblingLane} carries so far, each once; empty
+         * outside assembly. Placement counts them as bound to that lane.
+         */
+        private final java.util.Set<Stream> assembling = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>(4));
+        private OutLane assemblingLane;
+        /** The directions of {@link #assembling} not bound yet, kept by every change of either. */
+        private int assemblingUnbound;
+
+        /** A batch on ol starts assembling; {@code touched} is what the batch already carries. */
+        void beginAssembly(java.util.List<Stream> touched, OutLane ol) {
+            assembling.clear();
+            assemblingUnbound = 0;
+            assemblingLane = ol;
+            for (Stream stream : touched) assembled(stream);
+        }
+
+        /** The batch being assembled carries st. */
+        void assembled(Stream st) {
+            if (assemblingLane != null && assembling.add(st) && boundLane(st) == null) assemblingUnbound++;
+        }
+
+        void endAssembly() {
+            assembling.clear();
+            assemblingUnbound = 0;
+            assemblingLane = null;
+        }
+
+        /** The lane of the batch being assembled when it carries st; null otherwise. */
+        OutLane assemblingLaneOf(Stream st) {
+            return assemblingLane != null && assembling.contains(st) ? assemblingLane : null;
+        }
+
+        /** The directions the batch being assembled for x carries that are not bound yet, each once. */
+        int assembledUnbound(OutLane x) {
+            if (assemblingLane != x) return 0;
+            assert assemblingUnbound == recountUnbound() : assemblingUnbound + " != " + recountUnbound();
+            return assemblingUnbound;
+        }
+
+        private int recountUnbound() {
+            int n = 0;
+            for (Stream st : assembling) if (boundLane(st) == null) n++;
+            return n;
+        }
+
+        /** The lane st is bound to, or null. */
+        OutLane boundLane(Stream st) {
+            return boundTo.isEmpty() ? null : boundTo.get(st);
+        }
+
+        /** Binds st to ol unless it is bound already; returns the lane it is bound to. */
+        OutLane bind(Stream st, OutLane ol) {
+            OutLane on = boundTo.putIfAbsent(st, ol);
+            if (on == null && assemblingLane != null && assembling.contains(st)) assemblingUnbound--;
+            return on == null ? ol : on;
+        }
+
+        /** Drops st's binding; returns the lane it was bound to, or null. */
+        OutLane unbind(Stream st) {
+            OutLane on = boundTo.isEmpty() ? null : boundTo.remove(st);
+            if (on != null && assemblingLane != null && assembling.contains(st)) assemblingUnbound++;
+            return on;
+        }
+
         /** Records went out on the pipe. */
         void recordsWritten(long n) {
             records += n;
@@ -361,7 +430,12 @@ final class Pipe {
         /** Writes on the outbound direction failed: nothing more goes out on it. */
         void fail() {
             failed = true;
-            for (var lane : lanes) lane.tx.discardParked();
+            for (var lane : lanes) {
+                lane.tx.discardParked();
+                lane.bound.clear();
+            }
+            if (assemblingLane != null) assemblingUnbound = assembling.size();
+            boundTo.clear();
             cancelDeadlines();
         }
 
@@ -402,7 +476,13 @@ final class Pipe {
         final LongTriples segs = new LongTriples();
         /** End positions of records with activity frames. */
         final LongList activity = new LongList();
-        final ArrayList<Stream> boundSt = new ArrayList<>(0);
+        /** The stream directions bound to this lane (see {@link Lanes}). */
+        final java.util.IdentityHashMap<Stream, Lanes.Bound> bound = new java.util.IdentityHashMap<>(4);
+
+        /** Lane positions sent and not acknowledged. */
+        long unacked() {
+            return tx.pos() - ack.acked();
+        }
         /** Multipath retention log, in sending order. */
         final FrameHistory log = new FrameHistory();
         // The earliest copy of an outstanding epoch answer suffices for cumulative lane ACKs.

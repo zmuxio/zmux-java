@@ -129,13 +129,12 @@ final class EventQueue {
     }
 
     /** The oldest unread event (an Event, an application event or the RetiredPipes summary), or null with waiter registered. */
-    @SuppressWarnings("ReferenceEquality") // SUMMARY is a sentinel key
     Object poll(Waiter waiter) {
         var it = pending.entrySet().iterator();
         if (it.hasNext()) {
             var first = it.next();
             it.remove();
-            if (first.getKey() == SUMMARY) summary = null;
+            if (SUMMARY.equals(first.getKey())) summary = null;
             else if (first.getValue() instanceof Event ev && ev.pipeTerminal()) terminalRead.add(ev.pipe());
             waiters.remove(waiter);
             if (!pending.isEmpty()) wakeFirst();

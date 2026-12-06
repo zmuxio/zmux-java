@@ -281,7 +281,13 @@ final class Splice {
     /** One owner sequences reliable admissions and writes. The datagram path progresses separately. */
     private record Received(Datagrams.OwnedDatagram data, SplicePolicy.QueueCharge charge) {}
 
-    private record HookWork(SpliceGroup group, List<SpliceHook> hooks, Operation<?> resolving) {}
+    private record HookWork(SpliceGroup group, List<SpliceHook> hooks, Operation<?> resolving) {
+        /** The FIFO order of the group this work still owns. */
+        long fifoOrder() { return group.fifoOrder; }
+
+        /** Whether the owned group is a datagram. */
+        boolean datagram() { return group.datagram(); }
+    }
 
     private record DatagramQuote(DatagramOptions options, DatagramAdmission admission) {}
 
@@ -289,6 +295,11 @@ final class Splice {
         // Only the head can run. Its callback owns the group until it posts its return.
         private final ArrayDeque<HookWork> reliableHooks = new ArrayDeque<>();
         private final ArrayDeque<HookWork> datagramHooks = new ArrayDeque<>();
+        /**
+         * Hook threads in flight; each holds one unit scope with live borrowed views. Context thread only: a completion
+         * the closed context rejects leaves it unchanged, and nothing reads it then (a probe is rejected alike).
+         */
+        private int hooksRunning;
 
         private final ZmuxStream source, target;
         private final Limiter limiter;
@@ -370,6 +381,7 @@ final class Splice {
                     this::snapshot);
             settings = policy.configuration();
             progress = new SpliceProgressTap(direction, options.progress, policy.callbacks(), wakeTask);
+            if (options.inspect != null) options.inspect.accept(direction, this::probe);
             receiveStep = o -> {
                 if (cancelled.get()) throw CoreException.of(CoreException.Reason.INVALID);
                 Datagrams queue = source.session.core.datagrams();
@@ -667,6 +679,7 @@ final class Splice {
                         fin = true;
                     }
                 } else if (result instanceof StreamRecv.Chunk chunk) {
+                    if (options.probe != null) options.probe.accept(direction, SpliceOptions.Work.SOURCE_READ);
                     if (discardingCapsule) unref(chunk);
                     else if (packets) {
                         batch = chunk;
@@ -923,18 +936,19 @@ final class Splice {
                 return;
             }
             Runnable ready = () -> context.execute(() -> {
-                // The queued hook owns its group until invocation completes or the direction ends.
-                //noinspection resource
-                var group = work.group();
-                Object result = outcome(work.resolving());
-                if (result instanceof DatagramOptions resolved) {
-                    group.options = resolved;
-                    group.expiry = datagramExpiry(group.expiry, group.admittedAt, group.targetAt, resolved);
-                    if (clock.now() >= group.expiry) group.dropReason = Drop.DROPPED_EXPIRED;
-                } else group.dropReason = result instanceof Throwable failure ? datagramDrop(failure) : Drop.DROPPED_FLOW_CLOSED;
+                resolved(work.group(), outcome(work.resolving()));
                 invokeCallback(queue, work);
             });
             if (!work.resolving().onDone(ready)) ready.run();
+        }
+
+        /** Applies resolved datagram options to a group its queued hook still owns until invocation completes. */
+        private void resolved(SpliceGroup group, Object result) {
+            if (result instanceof DatagramOptions resolved) {
+                group.options = resolved;
+                group.expiry = datagramExpiry(group.expiry, group.admittedAt, group.targetAt, resolved);
+                if (clock.now() >= group.expiry) group.dropReason = Drop.DROPPED_EXPIRED;
+            } else group.dropReason = result instanceof Throwable failure ? datagramDrop(failure) : Drop.DROPPED_FLOW_CLOSED;
         }
 
         private void invokeCallback(ArrayDeque<HookWork> queue, HookWork work) {
@@ -944,12 +958,17 @@ final class Splice {
                 return;
             }
             int max = policy.maxItem(group.metadata.shape(), group.metadata.capsuleType().orElse(-1));
+            hooksRunning++;
             Thread.ofVirtual().name("zmux-splice-hook").start(() -> {
                 SpliceEnd result;
                 try { result = group.transform(work.hooks(), limits, max, wakeTask); }
                 catch (Throwable failure) { result = new SpliceEnd.HookFailed(Optional.of(failure)); }
                 SpliceEnd decision = result;
-                context.execute(() -> finishCallback(queue, group, decision));
+                // A closed context drops the completion: the direction ended and nothing observes the count.
+                context.execute(() -> {
+                    hooksRunning--;
+                    finishCallback(queue, group, decision);
+                });
             });
         }
 
@@ -981,13 +1000,20 @@ final class Splice {
             if (decision != null) {
                 if (decision instanceof SpliceEnd.HookFailed(var cause)) measures.cause = cause.orElse(null);
                 dispose(group, Disposition.DIRECTION_ENDED);
-                //noinspection DeconstructionCanBeUsed record patterns compile to stores SpotBugs reports as dead
-                long code = decision instanceof SpliceEnd.HookReset reset ? reset.code() : TransportError.CANCELLED;
+                long code = switch (decision) {
+                    case SpliceEnd.HookReset reset -> reset.code();
+                    default -> TransportError.CANCELLED;
+                };
                 terminate(decision, code, false);
                 return;
             }
             if (group.output.isEmpty()) {
                 discard(group, Drop.DROPPED_HOOK);
+                return;
+            }
+            // Every child, empty ones included, must fit the direction's item room even when it leaves at once.
+            if (group.datagram() && !policy.itemsFit(group)) {
+                discard(group, Drop.DROPPED_QUEUE_FULL);
                 return;
             }
             if (!group.datagram()) {
@@ -1071,12 +1097,9 @@ final class Splice {
                 long first = reliable.firstKey();
                 boolean earlierCallback = false;
                 for (HookWork waiting : reliableHooks) {
-                    // The hook work still owns this group while its order is inspected.
-                    //noinspection resource
-                    if (waiting.group().fifoOrder < first) { earlierCallback = true; break; }
+                    if (waiting.fifoOrder() < first) { earlierCallback = true; break; }
                 }
                 // Polling transfers the group from the queue to the active write state.
-                //noinspection resource
                 if (!earlierCallback) active = reliable.pollFirstEntry().getValue();
             }
             if (active != null) return writeGroup();
@@ -1343,7 +1366,7 @@ final class Splice {
         }
 
         /**
-         * Counts a reliable write's accepted bytes (splice-hooks.md, Completion progress, Units):
+         * Counts a reliable write's accepted bytes:
          * stream bytes, and in a packet relay only the Value of capsules other than DATAGRAM. No
          * capsule header counts; a DATAGRAM capsule's payload counts once its last byte is accepted.
          */
@@ -1471,7 +1494,6 @@ final class Splice {
             return true;
         }
 
-        @SuppressWarnings("DeconstructionCanBeUsed") // record patterns compile to stores SpotBugs reports as dead
         private boolean admitReceivedDatagram(Object received) {
             SplicePayload input;
             long context, expiry;
@@ -1487,18 +1509,21 @@ final class Splice {
                     if (!input.append(chunk)) throw new SplicePayload.BudgetExceeded();
                 } finally { unref(chunk); }
             } else if (received instanceof Datagrams.StreamDatagram datagram) {
-                long flow = datagram.context();
+                if (sentDirectly(datagram, hooks)) return true;
                 byte[] payload = datagram.payload();
-                if (!controlled && hooks.isEmpty() && mirror == null && !packets) {
-                    sendDatagram(flow, payload);
-                    return true;
-                }
-                context = flow;
+                context = datagram.context();
                 expiry = datagram.expiry();
                 measures.payloadCopyBytes += payload.length;
                 input = SplicePayload.of(new SplicePayload.Budget(limits), payload);
             } else return false;
             receiveDatagram(context, input, hooks, expiry, charge);
+            return true;
+        }
+
+        /** Sends a datagram on at once when nothing controls, hooks, mirrors or packs this direction. */
+        private boolean sentDirectly(Datagrams.StreamDatagram datagram, List<SpliceHook> hooks) {
+            if (controlled || !hooks.isEmpty() || mirror != null || packets) return false;
+            sendDatagram(datagram.context(), datagram.payload());
             return true;
         }
 
@@ -1734,17 +1759,21 @@ final class Splice {
         }
 
         private boolean expireDatagrams(long now) {
-            for (int index = 0; index < datagrams.size(); index++) {
-                // The queue owns this group until it expires, then discard disposes it.
-                //noinspection resource
-                SpliceGroup group = datagrams.get(index);
-                if (now < group.expiry) continue;
-                // Removing the expired entry transfers its group to discard for release.
-                //noinspection resource
-                discard(datagrams.remove(index), Drop.DROPPED_EXPIRED);
-                return true;
+            // The queue owns each group until it expires; removing the expired entry transfers it to discard.
+            int index = expiredDatagram(now);
+            if (index < 0) return false;
+            discard(datagrams.remove(index), Drop.DROPPED_EXPIRED);
+            return true;
+        }
+
+        /** The index of the first queued datagram expired by {@code now}, or -1. */
+        private int expiredDatagram(long now) {
+            int index = 0;
+            for (SpliceGroup group : datagrams) {
+                if (now >= group.expiry) return index;
+                index++;
             }
-            return false;
+            return -1;
         }
 
         private SpliceGroup selectDatagram(long now) {
@@ -1823,14 +1852,13 @@ final class Splice {
         }
 
         /** Disposes all reliable work, incorporating any progress reported by an interrupted write. */
-        @SuppressWarnings("resource") // dispose closes each group
         private void revokeQueuedCallbacks(ArrayDeque<HookWork> queue) {
             // The executing callback still owns its borrowed views. It disposes them on return.
             while (queue.size() > 1) {
                 var work = queue.removeLast();
                 if (work.resolving() != null) work.resolving().cancel();
                 // A datagram still in its hooks at the end is dropped, as one still queued.
-                if (work.group().datagram()) countDrop(Drop.DROPPED_FLOW_CLOSED);
+                if (work.datagram()) countDrop(Drop.DROPPED_FLOW_CLOSED);
                 dispose(work.group(), Disposition.DIRECTION_ENDED);
             }
         }
@@ -1985,8 +2013,24 @@ final class Splice {
 
         private CompletionStage<SpliceDirection> snapshot() {
             var reply = new CompletableFuture<SpliceDirection>();
-            context.execute(() -> policy.complete(reply, result()));
+            if (!context.execute(() -> policy.complete(reply, result()))) reply.completeExceptionally(closedContext());
             return reply.minimalCompletionStage();
+        }
+
+        private CompletionStage<SpliceProbe> probe() {
+            var reply = new CompletableFuture<SpliceProbe>();
+            boolean queued = context.execute(() -> {
+                int fallback = active != null && active.datagram() ? 1 : 0;
+                for (SpliceGroup group : reliable.values()) if (group.datagram()) fallback++;
+                reply.complete(new SpliceProbe(protectedBytes, datagrams.size(), fallback,
+                        grants == null ? 0 : grants.datagramSlotsInUse(), hooksRunning));
+            });
+            if (!queued) reply.completeExceptionally(closedContext());
+            return reply.minimalCompletionStage();
+        }
+
+        private static java.util.concurrent.RejectedExecutionException closedContext() {
+            return new java.util.concurrent.RejectedExecutionException("splice context closed");
         }
 
         SpliceDirection result() {

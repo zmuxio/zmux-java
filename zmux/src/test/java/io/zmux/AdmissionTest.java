@@ -295,6 +295,85 @@ class AdmissionTest {
         }
     }
 
+    /** What is not configured is drawn once when the admission is built, and every listener using it reads the same. */
+    @Test void unsetTimesAreDrawnOnceWhenTheAdmissionIsBuilt() {
+        var adm = Admission.builder(1, Admission.Decider.immediate((info, prefix) -> Admission.Decision.CLOSE)).build();
+        Duration peek = adm.peekTimeout().orElseThrow();
+        assertTrue(peek.compareTo(Duration.ofSeconds(5)) >= 0 && peek.compareTo(Duration.ofSeconds(30)) <= 0, peek.toString());
+        Duration max = adm.stallMax(), min = adm.stallMin();
+        assertTrue(max.compareTo(Duration.ofSeconds(30)) >= 0 && max.compareTo(Duration.ofSeconds(120)) <= 0, max.toString());
+        assertTrue(min.compareTo(max.dividedBy(4)) >= 0 && min.compareTo(max.multipliedBy(3).dividedBy(4)) <= 0, min.toString());
+        assertEquals(peek, adm.peekTimeout().orElseThrow());
+        assertEquals(max, adm.stallMax());
+    }
+
+    /** An explicit "no peek timeout": a prefix that comes an hour late is still decided, with an unbounded deadline. */
+    @Test void noPeekTimeoutWaitsForThePrefix() throws Exception {
+        var remaining = new CompletableFuture<Duration>();
+        try (EventLoops loops = EventLoops.create(1)) {
+            var adm = Admission.builder(1, (info, prefix, deadline) -> {
+                remaining.complete(deadline.remaining());
+                return CompletableFuture.completedFuture(Admission.Decision.CLOSE);
+            }).noPeekTimeout().build();
+            assertTrue(adm.peekTimeout().isEmpty());
+            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
+                var input = Peek.open(l);
+                elapse(loops, Duration.ofHours(1));
+                input.feed("a");
+                input.closedAs(AdmissionVerdict.CLOSE);
+                assertTrue(remaining.get(WATCHDOG_SECONDS, TimeUnit.SECONDS).compareTo(Duration.ofDays(365)) > 0);
+                assertEquals(0, l.stats().admission().peekTimedOut());
+            }
+        }
+    }
+
+    /** No cap on the prefix: a host may read 100 KB to tell its protocols apart. */
+    @Test void aPrefixBeyondSixtyFourKibibytesIsRead() throws Exception {
+        int n = 100_000;
+        var seen = new CompletableFuture<Integer>();
+        try (EventLoops loops = EventLoops.create(1)) {
+            var adm = Admission.builder(n, Admission.Decider.immediate((info, prefix) -> {
+                seen.complete(prefix.remaining());
+                return Admission.Decision.CLOSE;
+            })).maxPeek(2 * n).peekTimeout(DEADLINE).build();
+            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
+                var input = Peek.open(l);
+                input.carrier().feed(new byte[n]);
+                input.closedAs(AdmissionVerdict.CLOSE);
+                assertEquals(n, seen.get(WATCHDOG_SECONDS, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    /** A peek larger than a read block (128 KiB), with no peek timeout: the read buffer grows to hold it. */
+    @Test void aPeekBeyondTheReadBlockIsRead() throws Exception {
+        int n = 300_000;
+        var seen = new java.util.concurrent.LinkedBlockingQueue<Integer>();
+        try (EventLoops loops = EventLoops.create(1)) {
+            var adm = Admission.builder(n, Admission.Decider.immediate((info, prefix) -> {
+                seen.add(prefix.remaining());
+                return Admission.Decision.CLOSE;
+            })).noPeekTimeout().build();
+            var lc = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build()).admission(adm).build();
+            try (var l = Zmux.listener(lc)) {
+                var input = Peek.open(l);
+                input.carrier().feed(new byte[n]);
+                input.closedAs(AdmissionVerdict.CLOSE);
+                assertEquals(n, seen.poll(WATCHDOG_SECONDS, TimeUnit.SECONDS));
+            }
+            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc);
+                 SocketChannel raw = SocketChannel.open(l.localAddress())) {
+                ByteBuffer prefix = ByteBuffer.wrap(new byte[n]);
+                while (prefix.hasRemaining()) raw.write(prefix);
+                raw.socket().setSoTimeout((int) TimeUnit.SECONDS.toMillis(WATCHDOG_SECONDS));
+                assertEquals(-1, raw.socket().getInputStream().read());
+                assertEquals(n, seen.poll(WATCHDOG_SECONDS, TimeUnit.SECONDS));
+            }
+        }
+    }
+
     @Test void aLateMoreRoundTakesTheFallbackToo() throws Exception {
         var sources = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(1)) {

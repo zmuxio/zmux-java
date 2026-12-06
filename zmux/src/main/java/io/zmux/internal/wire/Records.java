@@ -6,8 +6,15 @@ import java.nio.ByteBuffer;
 /** Record framing and the first-record check. */
 public final class Records {
     /** The first 8 bytes after the Size of a bootstrap pipe's first record. */
-    @SuppressWarnings("MutablePublicArray") // a read-only constant; a copy per read would cost on the frame path
-    public static final byte[] TRANSPORT_PARAMETERS_PREFIX = {(byte) 0xff, 0x51, 0x53, 0x30, 0x0d, 0x0a, 0x0d, 0x0a};
+    private static final byte[] TRANSPORT_PARAMETERS_PREFIX = {(byte) 0xff, 0x51, 0x53, 0x30, 0x0d, 0x0a, 0x0d, 0x0a};
+    /** The length of {@link #transportParametersPrefix()}. */
+    public static final int TRANSPORT_PARAMETERS_PREFIX_LENGTH = 8;
+
+    /** Byte i of the first-record prefix; for checks on the frame path, without a copy. */
+    public static byte transportParametersPrefix(int i) { return TRANSPORT_PARAMETERS_PREFIX[i]; }
+
+    /** A copy of the first-record prefix. */
+    public static byte[] transportParametersPrefix() { return TRANSPORT_PARAMETERS_PREFIX.clone(); }
     /** The smallest Size of a first record. */
     public static final int MIN_FIRST_RECORD = 9;
 

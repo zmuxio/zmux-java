@@ -24,7 +24,11 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class ListenerEntryTest {
     static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops)
+        return config(loops, ClockDomain.system());
+    }
+
+    static ZmuxConfig config(EventLoops loops, ClockDomain clock) {
+        return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock)
                 .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
     }
 

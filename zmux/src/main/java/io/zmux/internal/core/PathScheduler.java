@@ -92,7 +92,7 @@ public final class PathScheduler {
         StreamScheduler.Iter it = new StreamScheduler.Iter().reset(sched);
         for (Stream st = it.next(); st != null; st = it.next()) {
             if (!tx.canSendNow(st) || !onPipe(d, st)) continue;
-            if (p.out().lo.offered() && lanes.laneFor(p, st) != ol) continue;
+            if (p.out().lo.offered() && !lanes.writesOn(p, st, ol)) continue;
             return true;
         }
         return false;

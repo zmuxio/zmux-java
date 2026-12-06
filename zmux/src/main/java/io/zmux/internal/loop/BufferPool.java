@@ -50,6 +50,21 @@ public final class BufferPool {
         return take(DIRECT_CLASS, SIZE);
     }
 
+    /** A block that holds at least capacity contiguous bytes: a batch block, or an unpooled heap block above it. */
+    ReadBuf takeContiguous(int capacity) {
+        if (capacity <= SIZE) return take();
+        allocations.incrementAndGet();
+        outstanding.incrementAndGet();
+        ReadBuf buf = new ReadBuf(ByteBuffer.allocate(capacity), this::forget);
+        if (live != null) live.add(buf);
+        return buf;
+    }
+
+    private void forget(ReadBuf buf) {
+        outstanding.decrementAndGet();
+        if (live != null) live.remove(buf);
+    }
+
     ReadBuf takeIdle() {
         return take(DIRECT_IDLE_CLASS, IDLE_SIZE);
     }

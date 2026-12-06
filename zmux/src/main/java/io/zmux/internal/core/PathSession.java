@@ -109,7 +109,7 @@ final class PathSession implements PathLayer {
         Wiring w = new Wiring();
         metrics = new PathMetrics(pipes, ack, feat);
         joins = new Joins(cfg, stats, peer, initiator, feat, pipes, w, exporter, psk, conn);
-        health = new PathHealth(cfg, stats, feat, pipes, streams, ack, ka, outbox, metrics, w);
+        health = new PathHealth(cfg, stats, feat, pipes, ack, ka, outbox, metrics, w);
         probation = new Probation(cfg, pipes, metrics, now, w);
         tiers = new Tiers(cfg, conn, sched, pipes, metrics, w);
         scheduler = new PathScheduler(cfg, stats, conn, sched, tx, lanes, pipes, streams, metrics, w);

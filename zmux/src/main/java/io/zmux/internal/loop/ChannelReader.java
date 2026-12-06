@@ -41,6 +41,20 @@ final class ChannelReader {
         return b;
     }
 
+    /**
+     * Makes the buffer hold at least need unread bytes contiguously, moving them to a larger block when the current
+     * one cannot; no-op without a buffer (the next one is a full block) or with segmented input.
+     */
+    void reserve(int need) {
+        if (buf == null || hasRanges() || capacity() - pos >= need) return;
+        ReadBuf nb = pool.takeContiguous(Math.max(need, lim - pos));
+        nb.data().put(0, buf.data(), pos, lim - pos);
+        lim -= pos;
+        pos = 0;
+        buf.unref();
+        buf = nb;
+    }
+
     int capacity() {
         return buf.data().capacity();
     }
@@ -160,7 +174,7 @@ final class ChannelReader {
                 lim -= pos;
                 pos = 0;
             } else {
-                ReadBuf nb = pool.take();
+                ReadBuf nb = pool.takeContiguous(lim - pos);
                 ByteBuffer d = nb.data();
                 d.clear();
                 d.put(0, src, pos, lim - pos);

@@ -125,7 +125,7 @@ class SealTest {
                     var clientConfig = sessions(loops).pipeAuth(auth).build();
                     PipeIo pipe = establish(tcp(listener.localAddress()), client().build());
                     byte[] first = io.zmux.internal.loop.PipeIoAccess.get().records(pipe).firstBytes();
-                    byte[] prefix = io.zmux.internal.wire.Records.TRANSPORT_PARAMETERS_PREFIX;
+                    byte[] prefix = io.zmux.internal.wire.Records.transportParametersPrefix();
                     assertNotNull(first);
                     assertArrayEquals(prefix, Arrays.copyOf(first, prefix.length));
                     try (var client = Zmux.open(pipe, Role.CLIENT, clientConfig); var server = listener.accept(WAIT)) {
@@ -200,6 +200,117 @@ class SealTest {
                 }
             }
         }
+    }
+
+    /** Commit is the last fallible step: a commit that outlasts the handshake deadline still accepts the carrier. */
+    @Test void aCommittedCarrierIsNeverRefusedAfterwards() throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            Duration bound = Duration.ofMillis(300);
+            var cfg = sessions(loops).handshakeTimeout(bound).build();
+            var committed = new java.util.concurrent.atomic.AtomicInteger();
+            Gate gate = new Gate() {
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return io.zmux.seal.Resolution.of(HP.psk()); }
+                @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
+                @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) throws Exception {
+                    Thread.sleep(bound.toMillis() * 3); // the listener's handshake deadline passes meanwhile
+                    committed.incrementAndGet();
+                    return "committed";
+                }
+            };
+            var rejected = new CompletableFuture<RejectInfo>();
+            var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+            try (var listener = Zmux.listener(lc)) {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                var pipe = establish(pair[0], client().build());
+                try (var client = Zmux.open(pipe, Role.CLIENT, cfg); var server = listener.accept(WAIT)) {
+                    assertNotNull(server, "a committed carrier was refused: " + rejected.getNow(null));
+                    assertEquals(1, committed.get());
+                    echo(client, server);
+                }
+            }
+        }
+    }
+
+    /** An all-zero scalar is no key: refused where it is made, and a Resolution naming such a key is gate_error. */
+    @Test void allZeroStaticKeysAreRefused() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> StaticKey.fromScalar(new byte[32]));
+        byte[] seed = new byte[32];
+        Arrays.fill(seed, (byte) 9);
+        StaticKey closed = StaticKey.fromScalar(seed);
+        closed.close(); // its scalar is zeroed
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate(null), closed).build());
+        try (EventLoops loops = EventLoops.create(2)) {
+            var cfg = sessions(loops).build();
+            Gate gate = new Gate() {
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return new io.zmux.seal.Resolution(HP.psk(), closed); }
+                @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
+                @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) { return "ok"; }
+            };
+            var rejected = new CompletableFuture<RejectInfo>();
+            var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+            try (var listener = Zmux.listener(lc)) {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                assertThrows(Exception.class, () -> establish(pair[0], client().build()));
+                var info = rejected.get(5, TimeUnit.SECONDS);
+                assertEquals("gate_error", info.reason());
+                assertTrue(info.error().getCause().getMessage().contains("closed"), "the cause tells a closed key apart");
+            }
+        }
+    }
+
+    /** The listener's rejection of one server-side handshake, and the thread that ran its Gate's resolution. */
+    private record Refused(RejectInfo info, Thread resolver) {}
+
+    private static Refused refusedResolve(java.util.concurrent.Callable<io.zmux.seal.Resolution> resolve) throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            var cfg = sessions(loops).build();
+            var resolver = new java.util.concurrent.atomic.AtomicReference<Thread>();
+            Gate gate = new Gate() {
+                @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) throws Exception {
+                    resolver.set(Thread.currentThread());
+                    return resolve.call();
+                }
+                @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
+                @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) { return "ok"; }
+            };
+            var rejected = new CompletableFuture<RejectInfo>();
+            var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+            try (var listener = Zmux.listener(lc)) {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                assertThrows(Exception.class, () -> establish(pair[0], client().handshakeTimeout(Duration.ofSeconds(2)).build()));
+                return new Refused(rejected.get(5, TimeUnit.SECONDS), resolver.get());
+            }
+        }
+    }
+
+    /**
+     * A Resolution is checked in one place before message 2: a static key with an all-zero scalar is gate_error with
+     * a cause that says so, and a pre-shared key of the wrong length is refused where the Resolution is made, which
+     * a Gate reports as gate_error.
+     */
+    @Test void aResolutionIsGateErrorWithItsCause() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> io.zmux.seal.Resolution.of(new byte[16]));
+        var shortPsk = refusedResolve(() -> io.zmux.seal.Resolution.of(new byte[16])).info();
+        assertEquals("gate_error", shortPsk.reason());
+        assertTrue(shortPsk.error().getCause().getMessage().contains("pre-shared key"), String.valueOf(shortPsk.error().getCause()));
+    }
+
+    /** A Resolve cut short by an interrupt reports the timeout, not gate_error, and keeps the thread's interrupt. */
+    @Test void anInterruptedResolveIsTheTimeout() throws Exception {
+        var refused = refusedResolve(() -> { throw new InterruptedException("cancelled"); });
+        assertEquals("timeout", refused.info().reason());
+        assertTrue(refused.resolver().isInterrupted(), "the interrupt flag was cleared");
+    }
+
+    /** A null domain derives as the empty one. */
+    @Test void aNullDomainIsTheEmptyOne() throws Exception {
+        assertEquals(HandlePsk.derive(SECRET, new byte[0], null), HandlePsk.derive(SECRET, null, null));
     }
 
     /** The listener's own logger takes its warnings; the session's sees none of them. */

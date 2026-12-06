@@ -57,7 +57,7 @@ final class ExternalTransport extends AbstractTransport {
 
     /** Applies what the adapter already handed over and the loop has not drained yet. */
     @Override
-    public void readPending() {
+    public void readPending(boolean late) {
         if (inbox.owner == this && ready && !closed && !inbox.queue.isEmpty()) inbox.drain(true);
     }
 

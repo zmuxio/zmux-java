@@ -746,7 +746,7 @@ public final class ZmuxSession implements AutoCloseable {
                 if (entry.finishMarker()) core.finishPackets(stream, entry);
                 else {
                     var admission = core.admitPacket(stream, entry, maxPacket, core.resolveDatagram(stream, options, at),
-                            at, mode, refused(permit));
+                            mode, refused(permit));
                     consumeDatagramPermit(permit, admission);
                     if (admission == DatagramAdmission.QUEUED) { admitted = true; return admission; }
                 }
@@ -787,7 +787,7 @@ public final class ZmuxSession implements AutoCloseable {
 
         Object attempt(Operation<?> op) throws CoreException {
             if (resolved == null) resolved = core.resolveDatagram(stream, options, at);
-            var admission = core.admitDatagram(stream, context, bytes, length, resolved, at, mode,
+            var admission = core.admitDatagram(stream, context, bytes, length, resolved, mode,
                     refused(permit), wait, null);
             if (admission == DatagramAdmission.WAITING) {
                 core.datagrams().waitSend(op);
@@ -822,7 +822,7 @@ public final class ZmuxSession implements AutoCloseable {
         long at = driver.now();
         var permit = reserveDatagram(payload.length, false);
         return submitRelayDatagram(permit, op -> core.admitDatagram(stream, context, payload, payload.length,
-                core.resolveDatagram(stream, options, at), at, DatagramMode.DATAGRAM_ONLY, refused(permit), false, charge));
+                core.resolveDatagram(stream, options, at), DatagramMode.DATAGRAM_ONLY, refused(permit), false, charge));
     }
 
     ZmuxFuture<DatagramAdmission> sendDatagramGroupAsync(Stream stream, long context,
@@ -833,7 +833,7 @@ public final class ZmuxSession implements AutoCloseable {
         return submitRelayDatagram(permit, op -> {
             if (!active.getAsBoolean()) throw CoreException.stream(io.zmux.internal.core.StreamError.of(
                     io.zmux.internal.core.StreamError.Kind.CLOSED_LOCALLY, stream.id()));
-            return core.admitDatagramGroup(stream, context, payloads, largest, bytes, options, at, mode,
+            return core.admitDatagramGroup(stream, context, payloads, largest, bytes, options, mode,
                     refused(permit), charges);
         });
     }
@@ -1493,6 +1493,14 @@ public final class ZmuxSession implements AutoCloseable {
 
     /** Test hook: runs on a capacity attempt's worker after its joins confirmed, before the worker reports it. */
     volatile Runnable beforeConfirmedReport = () -> {};
+
+    /** Test hook: runs on a capacity attempt's worker after the owner refused its start. */
+    volatile Runnable afterStartRefused = () -> {};
+    /** Test hook: runs an ended attempt's setup cancellation callbacks, off the owner. */
+    volatile java.util.function.Consumer<Runnable> cancellationNotifier =
+            notify -> Thread.ofVirtual().name("zmux-attempt-cancellation").start(notify);
+    /** Test hook: runs on the worker after an opener's refusal is recorded and before it is handed to the owner. */
+    volatile Runnable afterOpenerReturned = () -> {};
 
     /**
      * Aborts unless the establishing input was applied before deadline (session time), judged on the owner after the

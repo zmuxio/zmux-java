@@ -440,15 +440,15 @@ class ControllerSettlementTest {
             }
             var successor = next.new Owner();
             successor.recoveryDemand(Set.of(candidate));
-            successor.inheritOpportunities(predecessor, Set.of(candidate));
+            successor.inheritOpportunities(predecessor, SessionTarget.empty(), SessionTarget.empty());
             predecessor.recoveryDemand(Set.of());
             assertNull(successor.acquire(candidate, true, 1, false, hostGate::get, Long.MAX_VALUE).lease());
-            assertEquals(1L, cache.retryMetrics(candidate.cacheKey(), KIND, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
+            assertEquals(1L, cache.retryMetrics(candidate.cacheKey(), KIND, "").suppressions().get(SessionControl.Blocking.DIAL_AFTER));
 
             successor.recoveryDemand(Set.of());
             successor.recoveryDemand(Set.of(candidate));
             assertNull(successor.acquire(candidate, true, 1, false, hostGate::get, Long.MAX_VALUE).lease());
-            assertEquals(2L, cache.retryMetrics(candidate.cacheKey(), KIND, "").suppressions().get(CarrierCache.Suppression.DIAL_AFTER));
+            assertEquals(2L, cache.retryMetrics(candidate.cacheKey(), KIND, "").suppressions().get(SessionControl.Blocking.DIAL_AFTER));
             successor.recoveryDemand(Set.of());
         }
     }

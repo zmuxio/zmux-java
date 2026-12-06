@@ -63,9 +63,11 @@ public final class Handback implements Takeover {
     /** Whether the host closed what it took: the socket's channel, or every half of the pipe view. */
     private boolean hostClosed() {
         Socket s = socket;
-        //noinspection resource: a query on the channel the host owns, not a new resource
-        return s != null ? !s.channel().isOpen() : forwarded.halvesClosed();
+        return s != null ? !isOpen(s.channel()) : forwarded.halvesClosed();
     }
+
+    /** A query on a channel the host owns; it neither takes nor releases it. */
+    private static boolean isOpen(java.nio.channels.Channel hostOwned) { return hostOwned.isOpen(); }
 
     /** Whether the host detached the carrier: its adapter leaves what the carrier runs on to the host. */
     public boolean detached() { return setup.detached(); }

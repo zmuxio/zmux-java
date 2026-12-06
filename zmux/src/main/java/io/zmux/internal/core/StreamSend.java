@@ -758,7 +758,6 @@ public final class StreamSend {
         private final SendQueue q = new SendQueue();
         /** Bytes granted to the application's send lane and not yet appended; counted as held. */
         private long leased;
-        private final Lanes.Bind bind = new Lanes.Bind();
         private long sent;
         private long maxData;
         private long blocked, blockedWritten;
@@ -819,9 +818,6 @@ public final class StreamSend {
         }
         long leased() {
             return leased;
-        }
-        Lanes.Bind bind() {
-            return bind;
         }
         long sent() {
             return sent;

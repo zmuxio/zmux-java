@@ -28,7 +28,8 @@ final class BootstrapRace implements AutoCloseable {
     private final LinkedHashSet<Opening> inFlight = new LinkedHashSet<>();
     private final ArrayDeque<Prepared> ready = new ArrayDeque<>();
     private final CompletableFuture<Void> stopped = new CompletableFuture<>();
-    private CompletableFuture<Void> progress = new CompletableFuture<>();
+    /** The race's own changes (a carrier prepared, the stagger released, a stop, the scheduler done). */
+    private final ChangeSignal events = new ChangeSignal();
     private long lastStart, nextAttempt;
     private DialAfterException dialAfter;
     private boolean stagger, exhausted;
@@ -62,9 +63,9 @@ final class BootstrapRace implements AutoCloseable {
 
         void launch() {
             cancelTimer = clock.schedule(deadline, () -> {
+                deadlineEnded = true;
                 publish(this, new CarrierOpener.Opened(List.of(),
                         new java.net.SocketTimeoutException("bootstrap attempt deadline expired")), false);
-                deadlineEnded = true;
                 cancelSetup();
             });
             Thread.ofVirtual().name("zmux-bootstrap-prepare").start(() -> {
@@ -105,20 +106,28 @@ final class BootstrapRace implements AutoCloseable {
     }
 
     private synchronized void startOpener(Opening opening) throws IOException {
-        if (opening.expired()) {
-            opening.lease.suppress(CarrierCache.Suppression.DEADLINE);
-            throw new java.net.SocketTimeoutException("bootstrap attempt deadline expired");
-        }
-        if (stopped.isDone() || opening.published) {
-            opening.lease.suppress(CarrierCache.Suppression.STALE);
-            throw new InterruptedIOException("bootstrap preparation cancelled");
-        }
-        if (!opening.lease.start()) {
-            if (opening.lease.blockedUntil() != 0)
-                throw new DialAfterException(opening.candidate.id(), opening.lease.blockedUntil());
-            throw new InterruptedIOException("bootstrap preparation cancelled");
-        }
+        // A deadline that ended the attempt or the race is its expiry, not a withdrawal.
+        boolean timedOut = opening.deadlineEnded;
+        enter(opening.lease, opening.candidate.id(), !timedOut && (stopped.isDone() || opening.published),
+                timedOut || opening.expired());
         opening.id = ++nextAttempt;
+    }
+
+    /**
+     * Opener entry of a bootstrap attempt: a withdrawn attempt ({@code withdrawn}) refuses at once; otherwise the key's
+     * gates in their fixed order, the deadline ({@code expired}) last.
+     */
+    static void enter(SessionController.Lease lease, String candidate, boolean withdrawn, boolean expired) throws IOException {
+        if (withdrawn) {
+            lease.suppress(CarrierCache.Suppression.STALE);
+            throw new InterruptedIOException("bootstrap preparation cancelled");
+        }
+        var blocked = lease.start(false, expired);
+        if (blocked == null) return;
+        if (blocked == CarrierCache.Suppression.DEADLINE)
+            throw new java.net.SocketTimeoutException("bootstrap attempt deadline expired");
+        if (lease.blockedUntil() != 0) throw new DialAfterException(candidate, lease.blockedUntil());
+        throw new InterruptedIOException("bootstrap preparation cancelled");
     }
 
     private CarrierOpener.Request request(Opening opening) {
@@ -149,13 +158,11 @@ final class BootstrapRace implements AutoCloseable {
     private void schedule() {
         try {
             while (!stopped.isDone()) {
-                var available = controller.available();
-                CompletableFuture<Void> changed;
+                long seen = controller.changes().version(), own = events.version();
                 Opening launch = null;
                 long wait;
                 synchronized (this) {
                     if (remaining.isEmpty()) return;
-                    changed = progress;
                     long at = clock.now();
                     wait = stagger ? Time.add(lastStart, STAGGER_NANOS) : at;
                     if (wait <= at) {
@@ -167,27 +174,19 @@ final class BootstrapRace implements AutoCloseable {
                             var candidate = controller.candidate(listed.id());
                             long after = controller.initialDialAfter().getOrDefault(candidate.id(), 0L);
                             long now = clock.now();
-                            if (now < after) {
-                                owner.suppressDue(new SessionController.BlockedStart(candidate, CarrierCache.Suppression.DIAL_AFTER, after));
-                                if (dialAfter == null || after < dialAfter.retryAt()) dialAfter = new DialAfterException(candidate.id(), after);
-                                wait = Math.min(wait, after);
-                                continue;
-                            }
-                            long retry = controller.retryDelay(candidate);
-                            if (retry != 0) {
-                                var block = controller.admission(candidate, false, Time.NEVER);
-                                if (block != null) owner.suppressDue(new SessionController.BlockedStart(candidate, block, Time.add(now, retry)));
-                                wait = Math.min(wait, Time.add(now, retry));
+                            var gate = controller.planGate(candidate, false, Time.NEVER, after);
+                            if (gate.reason() != null) {
+                                owner.suppressDue(new SessionController.BlockedStart(candidate, gate.reason(), gate.next()));
+                                if (now < after && (dialAfter == null || after < dialAfter.retryAt())) dialAfter = new DialAfterException(candidate.id(), after);
+                                if (gate.next() != null) wait = Math.min(wait, gate.next());
                                 continue;
                             }
                             eligible = true;
                             var admitted = owner.acquire(candidate, false, BOOTSTRAP.size(), true,
                                     () -> controller.initialDialAfter().getOrDefault(candidate.id(), 0L), Time.NEVER);
+                            if (admitted.refused()) continue;
                             // Opening owns the lease until the winner is transferred or an attempt is discarded.
-                            //noinspection resource
-                            var lease = admitted.lease();
-                            if (lease == null) continue;
-                            launch = new Opening(candidate, lease);
+                            launch = new Opening(candidate, admitted.lease());
                             break;
                         }
                         if (!eligible) owner.blocked();
@@ -201,12 +200,13 @@ final class BootstrapRace implements AutoCloseable {
                     }
                 }
                 if (launch != null) launch.launch();
-                else await(available, changed, wait);
+                else await(controller.changes().after(seen), events.after(own), wait);
             }
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         } finally {
-            synchronized (this) { exhausted = true; notifyAll(); }
+            synchronized (this) { exhausted = true; }
+            events.signal();
         }
     }
 
@@ -224,40 +224,44 @@ final class BootstrapRace implements AutoCloseable {
 
     private void publish(Opening opening, CarrierOpener.Opened resources, boolean returned) {
         var prepared = new Prepared(opening, resources, returned);
+        boolean queued = false;
         synchronized (this) {
             if (!stopped.isDone() && !opening.published) {
                 opening.published = true;
                 ready.addLast(prepared);
-                if (resources.failure() != null) releaseStagger();
-                notifyAll();
-                return;
+                if (resources.failure() != null) stagger = false;
+                queued = true;
             }
         }
-        prepared.discard();
+        if (queued) events.signal();
+        else prepared.discard();
     }
 
-    synchronized void releaseStagger() {
-        stagger = false;
-        var waiting = progress;
-        progress = new CompletableFuture<>();
-        waiting.complete(null);
+    void releaseStagger() {
+        synchronized (this) { stagger = false; }
+        events.signal();
     }
 
-    synchronized Prepared take() throws IOException {
+    Prepared take() throws IOException {
         try {
-            while (!stopped.isDone()) {
-                var next = ready.pollFirst();
-                if (next != null) {
-                    next.opening().selected = true;
-                    return next;
+            for (;;) {
+                long seen = events.version();
+                synchronized (this) {
+                    if (stopped.isDone()) return null;
+                    var next = ready.pollFirst();
+                    if (next != null) {
+                        next.opening().selected = true;
+                        return next;
+                    }
+                    if (exhausted && inFlight.isEmpty()) return null;
                 }
-                if (exhausted && inFlight.isEmpty()) return null;
-                wait();
+                events.after(seen).get();
             }
-            return null;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException("bootstrap interrupted");
+        } catch (ExecutionException error) {
+            throw new IllegalStateException("bootstrap race signal failed", error);
         }
     }
 
@@ -269,8 +273,9 @@ final class BootstrapRace implements AutoCloseable {
                 .min(java.util.Comparator.comparingLong(DialAfterException::retryAt)).orElse(null);
     }
 
-    synchronized void finished(Opening opening) {
-        inFlight.remove(opening);
+    void finished(Opening opening) {
+        synchronized (this) { inFlight.remove(opening); }
+        events.signal();
     }
 
     @Override public void close() {
@@ -282,8 +287,8 @@ final class BootstrapRace implements AutoCloseable {
             inFlight.clear();
             discard = List.copyOf(ready);
             ready.clear();
-            notifyAll();
         }
+        events.signal();
         cancelDeadline.run();
         cancel.forEach(opening -> {
             if (opening.selected) opening.cancelSetup();
