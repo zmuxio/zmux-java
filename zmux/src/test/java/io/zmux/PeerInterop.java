@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.ToLongFunction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -16,6 +17,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(120)
 class PeerInterop {
     static final byte[] PSK = "zmux interop pre-shared key 0123".getBytes(StandardCharsets.US_ASCII);
+    private static final int MIN_SPREAD_BYTES = 1 << 20;
     static InetSocketAddress address(String text) {
         int split = text.lastIndexOf(':'); return new InetSocketAddress(text.substring(0, split), Integer.parseInt(text.substring(split + 1)));
     }
@@ -96,12 +98,34 @@ class PeerInterop {
             packets.close();
         }
     }
+    private static void spreadEcho(ZmuxSession session, int size, int seed, ToLongFunction<PipeStats> bytes) throws Exception {
+        var before = new HashMap<PipeId, Long>();
+        for (var pipe : session.pipeStats()) before.put(pipe.pipe(), bytes.applyAsLong(pipe));
+        assertTrue(before.size() >= 2, before::toString);
+        echo(session, size, seed);
+        var after = session.pipeStats();
+        assertEquals(before.size(), after.size(), after::toString);
+        for (var pipe : after) {
+            Long prior = before.get(pipe.pipe());
+            assertNotNull(prior, pipe::toString);
+            long delta = bytes.applyAsLong(pipe) - prior;
+            assertTrue(delta >= MIN_SPREAD_BYTES, () -> "pipe carried only " + delta + " bytes during " + size + "-byte echo: " + pipe);
+        }
+    }
+
     private static void run(boolean initiating, boolean multipath) throws Exception {
         String binary = InteropProcess.required("ZMUX_INTEROP_PEER");
         try (var loops = EventLoops.create(2); var jobs = Executors.newVirtualThreadPerTaskExecutor()) {
             var builder = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16);
-            // The peer joins in Trusted mode, which an end admits only when told to.
-            if (multipath) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true);
+            if (multipath) {
+                // The peer joins in Trusted mode, which an end admits only when told to.
+                builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
+                        .pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true);
+                // Round-robin skips pipes held by the pacer (SCHEDULER §6). Check one full turn
+                // per pipe so the initial pacing allowance (§9.1) suffices even at the initial rate.
+                // A redundant first chunk must not count as the other pipe's turn.
+                builder.spreadChunk(MIN_SPREAD_BYTES).redundancy(false);
+            }
             var config = builder.build();
             try (var endpoint = initiating ? Zmux.listener(ListenerConfig.of(config)) : Zmux.listen(address("127.0.0.1:0"), ListenerConfig.of(config));
                  var child = initiating ? new InteropProcess(binary, multipath ? "mp-server" : "server", "127.0.0.1:0")
@@ -112,21 +136,14 @@ class PeerInterop {
                     assertEquals(multipath, session.info().multipath());
                     if (multipath) {
                         if (initiating) session.addPipe(target, PipeOptions.defaults());
-                        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                        while ((session.pipeStats().size() < 2 || session.pipeStats().stream().anyMatch(p -> !p.eligible())) && System.nanoTime() < end) Thread.sleep(2);
-                        assertTrue(session.pipeStats().size() >= 2 && session.pipeStats().stream().allMatch(p -> p.eligible()), session.pipeStats().toString());
+                        SessionTestSupport.await(session, session::pipeStats, () -> {
+                            var pipes = session.pipeStats();
+                            return pipes.size() >= 2 && pipes.stream().allMatch(p -> p.eligible() && p.writable());
+                        });
                         session.setScheduler(Scheduler.SPREAD_ROUND_ROBIN);
-                        var before = session.pipeStats(); echo(session, 16 << 20, 1);
-                        for (var pipe : session.pipeStats()) {
-                            long prior = before.stream().filter(p -> p.pipe().value() == pipe.pipe().value()).findFirst().orElseThrow().bytesSent();
-                            assertTrue(pipe.bytesSent() - prior >= 1 << 20, "pipe did not carry spread data: " + pipe);
-                        }
+                        spreadEcho(session, 16 << 20, 1, PipeStats::bytesSent);
                         assertEquals("scheduled", command(session, "schedule:round-robin", new byte[0]));
-                        var inbound = session.pipeStats(); echo(session, 8 << 20, 2);
-                        for (var pipe : session.pipeStats()) {
-                            long prior = inbound.stream().filter(p -> p.pipe().value() == pipe.pipe().value()).findFirst().orElseThrow().bytesReceived();
-                            assertTrue(pipe.bytesReceived() - prior >= 1 << 20, "reverse pipe did not carry spread data: " + pipe);
-                        }
+                        spreadEcho(session, 8 << 20, 2, PipeStats::bytesReceived);
                         assertEquals("dropped", command(session, "drop-bootstrap", new byte[0]));
                         echo(session, 4 << 20, 3);
                         assertFalse(session.closed().toCompletableFuture().isDone());
