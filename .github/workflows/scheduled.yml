@@ -24,7 +24,7 @@ jobs:
       - name: Newest JDK feature release
         id: jdk
         run: |
-          version="$(curl -fsS https://api.adoptium.net/v3/info/available_releases | python3 -c 'import json,sys; print(json.load(sys.stdin)["most_recent_feature_release"])')"
+          version="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 10 https://api.adoptium.net/v3/info/available_releases | python3 -c 'import json,sys; print(json.load(sys.stdin)["most_recent_feature_release"])')"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
 
       - name: Checkout
