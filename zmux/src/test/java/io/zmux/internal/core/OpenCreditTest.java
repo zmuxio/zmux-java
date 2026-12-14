@@ -28,9 +28,9 @@ class OpenCreditTest {
         for (Stream st : open) {
             Poke.set(st.snd, "state", Stream.SEND_DATA_RECVD);
             Poke.set(st.rcv, "state", Stream.RECV_DATA_READ);
-            Poke.set(st.tab, "releasedSend", true); Poke.set(st.tab, "releasedRecv", true);
+            Poke.set(st, "releasedSend", true); Poke.set(st, "releasedRecv", true);
             s.streams.maybeDiscard(st);
-            assertTrue((boolean) Poke.get(st.tab, "discarded"));
+            assertTrue((boolean) Poke.get(st, "discarded"));
         }
         assertEquals(CoreException.Reason.STREAM_LIMIT, assertThrows(CoreException.class, () -> s.streams.openStream(true)).reason());
         limit(s, 3);

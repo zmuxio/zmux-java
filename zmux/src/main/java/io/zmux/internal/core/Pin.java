@@ -8,6 +8,14 @@ record Pin(ReadBuf buf) {
 
     boolean none() { return buf == null; }
 
-    void ref() { if (buf != null) buf.ref(); }
-    void unref() { if (buf != null) buf.unref(); }
+    void ref() {
+        if (buf == null) return;
+        buf.ref();
+        buf.external(true);
+    }
+    void unref() {
+        if (buf == null) return;
+        buf.external(false);
+        buf.unref();
+    }
 }

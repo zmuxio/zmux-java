@@ -94,7 +94,7 @@ final class WebTransportFirstPipe implements CarrierChannel {
         var ch = channel();
         return ch == null ? -1 : ch.channelDatagramLimit(room);
     }
-    @Override public void send(byte[] data, long expiry, Consumer<Outcome> completed) {
+    @Override public void send(byte[] data, Expiry expiry, Consumer<Outcome> completed) {
         var ch = channel();
         if (ch == null) completed.accept(Outcome.REJECTED);
         else ch.send(data, expiry, completed);

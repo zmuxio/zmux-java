@@ -3,15 +3,16 @@ package io.zmux.internal.loop;
 import io.zmux.helper.Limiter;
 import io.zmux.internal.core.Event;
 import io.zmux.SessionId;
+import io.zmux.internal.platform.Logs;
 import java.util.function.LongPredicate;
 
 /** Immutable driver callbacks; the core receives only the corresponding feature flags. */
 public record DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth,
                           Limiter datagramSend, Limiter datagramReceive, PickerBridge.Picker picker, Object scheduler, JoinPolicy joinPolicy,
-                          io.zmux.carrier.HandshakeShaper handshakeShaper, System.Logger logger, io.zmux.ClockDomain clockDomain, io.zmux.AccountingPolicy accounting) {
+                          io.zmux.carrier.HandshakeShaper handshakeShaper, io.zmux.LogSink logger, io.zmux.ClockDomain clockDomain, io.zmux.AccountingPolicy accounting) {
     public DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth, Limiter datagramSend, Limiter datagramReceive,
                        PickerBridge.Picker picker, Object scheduler, JoinPolicy joinPolicy,
-                       io.zmux.carrier.HandshakeShaper handshakeShaper, System.Logger logger) {
+                       io.zmux.carrier.HandshakeShaper handshakeShaper, io.zmux.LogSink logger) {
         this(tracer, allowWindowGrowth, datagramSend, datagramReceive, picker, scheduler, joinPolicy, handshakeShaper,
                 logger, io.zmux.ClockDomain.system(), io.zmux.AccountingPolicy.OFF);
     }
@@ -64,23 +65,17 @@ public record DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth,
 
     /** Logs a warning through the configured logger, if any; a failing logger is ignored. */
     public void warn(String message) {
-        log(System.Logger.Level.WARNING, message, null);
+        log(io.zmux.LogSink.Level.WARNING, message, null);
     }
 
     /** Logs through the configured logger, if any; a failing logger is ignored. */
-    public void log(System.Logger.Level level, String message, Throwable error) {
+    public void log(io.zmux.LogSink.Level level, String message, Throwable error) {
         log(logger, level, message, error);
     }
 
     /** Logs through {@code logger}, if any; a failing logger is ignored. */
-    public static void log(System.Logger logger, System.Logger.Level level, String message, Throwable error) {
-        if (logger == null) return;
-        try {
-            if (error == null) logger.log(level, message);
-            else logger.log(level, message, error);
-        } catch (RuntimeException ignored) {
-            // A logger is no event source: its failure changes nothing.
-        }
+    public static void log(io.zmux.LogSink logger, io.zmux.LogSink.Level level, String message, Throwable error) {
+        Logs.log(logger, level, message, error);
     }
 
     public static final DriverHooks NONE = new DriverHooks(null, null, null, null, null, null, JoinPolicy.DEFAULT, null, null);

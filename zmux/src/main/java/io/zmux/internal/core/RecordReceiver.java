@@ -25,7 +25,8 @@ final class RecordReceiver {
         SessionState state();
 
         boolean established();
-        boolean familyConfirmed();
+        /** The peer's validated parameter block identifies a zmux peer. */
+        boolean peerIsZmux();
 
         Gates gates();
 
@@ -93,7 +94,7 @@ final class RecordReceiver {
      * Processes the complete records in data[pos, limit) of an inbound lane and returns how
      * many bytes it consumed; the caller keeps the rest (a partial record).
      */
-    int receive(Pipe p, long lane, ReadBuf buf, ByteBuffer data, ReceiveSpans spans, int pos, int limit, long now, boolean carrierEarly) {
+    int receive(Pipe p, long lane, ReadBuf buf, ByteBuffer data, ReceiveSpans spans, int pos, int limit, long now, CarrierEarly carrierEarly) {
         int all = limit - pos;
         if (p == null || p.in() == null) return all;
         Pipe.InLane il = p.in().lane(lane);
@@ -163,7 +164,7 @@ final class RecordReceiver {
                 return;
             }
         }
-        record(p, il, buf, data, null, pos, limit, VarInt.length(len) + len, now, false);
+        record(p, il, buf, data, null, pos, limit, VarInt.length(len) + len, now, CarrierEarly.NONE);
     }
 
     /** Whether a lane of a lingering session is still read for the peer's CONNECTION_CLOSE (lane 0 carries it, once). */
@@ -233,7 +234,15 @@ final class RecordReceiver {
     }
 
     /** Applies every frame of one complete record, then counts it into the lane's position. */
-    private void record(Pipe p, Pipe.InLane il, ReadBuf buf, ByteBuffer data, ReceiveSpans spans, int pos, int end, long posBytes, long now, boolean carrierEarly) {
+    private void record(Pipe p, Pipe.InLane il, ReadBuf buf, ByteBuffer data, ReceiveSpans spans, int pos, int end, long posBytes, long now, CarrierEarly carrierEarly) {
+        try {
+            dispatchRecord(p, il, buf, data, spans, pos, end, posBytes, now, carrierEarly);
+        } finally {
+            decoder.releaseInput(frame);
+        }
+    }
+
+    private void dispatchRecord(Pipe p, Pipe.InLane il, ReadBuf buf, ByteBuffer data, ReceiveSpans spans, int pos, int end, long posBytes, long now, CarrierEarly carrierEarly) {
         rxPipe = p;
         boolean first = il.rx.expectTp;
         boolean elicit = false, otherElicit = false, activity = false, pipePing = false, traffic = false, quality = false;
@@ -292,10 +301,12 @@ final class RecordReceiver {
                 port.failLocal(WireException.protocol("frame before transport parameters"));
                 return;
             }
-            if (carrierEarly && port.familyConfirmed() && switch (f.kind) {
-                case STREAM, RESET_STREAM, RESET_STREAM_AT, STOP_SENDING, DATAGRAM -> true;
-                default -> false;
-            }) {
+            // One rule for every frame of carrier early data (SPEC.md 6.1.2): an application frame needs the
+            // carrier's plain QMux evidence, a plain QMux parameter block and the STREAM type.
+            if (carrierEarly.early() && switch (f.kind) {
+                case TRANSPORT_PARAMETERS, PADDING, PING, CONNECTION_CLOSE -> false;
+                default -> true;
+            } && (carrierEarly != CarrierEarly.PLAIN_QMUX || port.peerIsZmux() || f.kind != FrameKind.STREAM)) {
                 port.failLocal(WireException.protocol("application frame in carrier early data"));
                 return;
             }
@@ -336,7 +347,7 @@ final class RecordReceiver {
                 if (f.kind == FrameKind.PIPE_QUALITY) {
                     // A sender never puts one second in a record, first on an attachment or lane, or in 0-RTT: the
                     // receiver ignores it and counts it as discarded.
-                    if (quality || first || carrierEarly || il.rx.recs() == 0) stats.qualityDeliveryExceeded();
+                    if (quality || first || il.rx.recs() == 0) stats.qualityDeliveryExceeded();
                     else port.quality(p, il, f);
                     quality = true;
                 } else {

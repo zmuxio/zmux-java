@@ -212,7 +212,7 @@ class EventQueueTest {
         var got = drain(q).stream().map(e -> (Event) e).toList();
         assertEquals(List.of(Event.Kind.TIER_SATURATION, Event.Kind.TIER_SATURATION, Event.Kind.CAPACITY_RESTORED, Event.Kind.CAPACITY_BELOW),
                 got.stream().map(Event::kind).toList());
-        assertEquals(List.of(1L, 0L), List.of(got.get(0).code(), got.get(1).code()), "priority 1 stands where it occurred, priority 0 at its latest state");
+        assertEquals(List.of(1L, 0L), List.of(got.getFirst().code(), got.get(1).code()), "priority 1 stands where it occurred, priority 0 at its latest state");
         assertFalse(got.get(1).flag());
     }
 
@@ -270,7 +270,7 @@ class EventQueueTest {
         assertEquals(bound + 2, size(q), "one more key for the second reason and one for the summary, however many failures");
         var got = drain(q);
         assertEquals(6, got.size());
-        assertEquals(Event.Kind.SUSPENDED, ((Event) got.get(0)).kind());
+        assertEquals(Event.Kind.SUSPENDED, ((Event) got.getFirst()).kind());
         assertEquals(1L, ((Event) got.get(1)).pipe());
         assertEquals(Event.Kind.GOAWAY_RECEIVED, ((Event) got.get(2)).kind());
         long total = got.stream().filter(e -> e instanceof Event ev && ev.kind() == Event.Kind.JOIN_AUTH_FAILED).mapToLong(e -> ((Event) e).count()).sum();

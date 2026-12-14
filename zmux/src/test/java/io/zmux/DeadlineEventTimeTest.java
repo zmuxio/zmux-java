@@ -22,7 +22,7 @@ class DeadlineEventTimeTest {
     private static final AttachmentSpec DUPLEX = new AttachmentSpec(Directions.BOTH, PipeOptions.defaults());
 
     @Test void aHandshakeCompletedInTimeStandsWhenTheControllerResumesLate() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var domain = clock.domain();
         Duration attempt = Duration.ofSeconds(5);
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
@@ -53,7 +53,7 @@ class DeadlineEventTimeTest {
                 clock.advance(attempt.plusSeconds(1));
                 resume.countDown();
                 try (var session = opening.get(20, TimeUnit.SECONDS).session()) {
-                    CloseLingerTest.afterRound(session);
+                    SessionTestSupport.afterRound(session);
                     assertFalse(session.isClosed(), "the deadline ended a session established before it");
                 }
             }
@@ -65,7 +65,7 @@ class DeadlineEventTimeTest {
      * even when the controller thread finds the clock at the deadline.
      */
     @Test void openJudgesNoReturnedResourcesByAClockReading() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var domain = clock.domain();
         Duration attempt = Duration.ofSeconds(5);
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
@@ -75,13 +75,7 @@ class DeadlineEventTimeTest {
                         var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                         listener.adapter().handle(pair[1], JoinHint.inBand(null));
                         // The clock reaches the deadline as the opener returns; its timer has not fired.
-                        try {
-                            var now = SpliceHooksTest.ManualClock.class.getDeclaredField("now");
-                            now.setAccessible(true);
-                            synchronized (clock) { now.setLong(clock, clock.now() + attempt.toNanos()); }
-                        } catch (ReflectiveOperationException e) {
-                            throw new LinkageError(e.getMessage(), e);
-                        }
+                        clock.jump(attempt);
                         return new CarrierOpener.Opened(List.of(pair[0]));
                     });
             var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate)).withClockDomain(domain)

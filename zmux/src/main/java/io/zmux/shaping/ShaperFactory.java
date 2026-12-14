@@ -19,5 +19,12 @@ public interface ShaperFactory {
      */
     default java.util.function.Supplier<ShapingBudget> budget(io.zmux.Role role) { return null; }
 
+    /**
+     * Called once per installation, before any instance is created, with the names of the budget the factory is
+     * installed under. An exception, such as for a charge or an account the budget does not define, fails the
+     * installation whether or not any pipe exists.
+     */
+    default void install(ShapingNames names) {}
+
     Shaper create(ShapedPipe pipe);
 }

@@ -2,6 +2,9 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.carrier.*;
+import io.zmux.internal.core.CoreProbe;
+import io.zmux.testutil.Watchdog;
+import io.zmux.internal.spi.AdapterPorts;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.concurrent.*;
@@ -18,7 +21,7 @@ class CloseHandOffTest {
     static final PipeOptions NO_WAIT = PipeOptions.builder().returnOnReply(true).build();
 
     /** A writer whose writes stop completing once held: the carrier takes nothing more. */
-    static final class Stalling implements PipeWriter, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {
+    static final class Stalling implements PipeWriter, AdapterPorts.ReleasingHalf {
         final PipeWriter delegate;
         final AtomicBoolean held = new AtomicBoolean();
         final CompletableFuture<Completion> pending = new CompletableFuture<>();
@@ -37,7 +40,7 @@ class CloseHandOffTest {
             pending.thenAccept(done -> done.failed(error));
         }
         @Override public CompletionStage<Void> released() {
-            return io.zmux.internal.spi.AdapterPorts.releasedHalf(delegate);
+            return AdapterPorts.releasedHalf(delegate);
         }
     }
 
@@ -87,7 +90,7 @@ class CloseHandOffTest {
     }
 
     @Test void aCarrierThatTakesNothingEndsTheCloseAtTheBound() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var loops = EventLoops.create(2)) {
             var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
             var writers = new Stalling[2];
@@ -103,9 +106,9 @@ class CloseHandOffTest {
             // hand-off bound, or an earlier timer such as an ACK the stalled writer cannot carry,
             // which re-arms the bound from the clock's reading when it fires). Advance only after
             // that round, so no arming reads the clock mid-advance.
-            CloseLingerTest.afterRound(client);
+            SessionTestSupport.afterRound(client);
             clock.advance(Duration.ofNanos(bound - 1));
-            CloseLingerTest.afterRound(client);
+            SessionTestSupport.afterRound(client);
             assertFalse(settled.isDone(), "the close writer is still within its hand-off bound");
             clock.advance(Duration.ofNanos(1));
             assertEquals(new SessionError.ApplicationClosed(0x2a, "stalled", false), settled.get(20, TimeUnit.SECONDS));
@@ -217,6 +220,16 @@ class CloseHandOffTest {
             io = pair[0].withHalves(pair[0].reader(), new SessionTestSupport.LateConfirm(pair[0].writer(), confirm::complete));
         }
 
+        Future<ZmuxPipe> addUntilWaitingForPeer(ZmuxSession client, ExecutorService workers) throws Exception {
+            var options = PipeOptions.defaults();
+            var attempt = client.driver.addPipe(io, options.join());
+            // The Confirm write can precede the caller's attachment wait: wait until the owner holds it.
+            var add = workers.submit(() -> client.joinCarrier(attempt, options, Watchdog.deadline()));
+            confirm.get(20, TimeUnit.SECONDS);
+            SessionTestSupport.await(client, () -> (boolean) client.run(op -> CoreProbe.peerAttachedWaiting(client.core)));
+            return add;
+        }
+
         @Override public void close() {
             if (released.compareAndSet(false, true)) confirm.thenAccept(Runnable::run);
         }
@@ -244,17 +257,18 @@ class CloseHandOffTest {
 
     @Test void anUnattachedPipeAtTheDeadlineIsAbortedAndLeavesNothing() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var timeout = Duration.ofMinutes(1);
-            var clock = new SpliceHooksTest.ManualClock();
+            var timeout = Duration.ofMillis(250);
+            var clock = new ManualClock();
             var cfg = SessionTestSupport.configBuilder(loops, 3).clockDomain(clock.domain())
                     .noMaxIdleTimeout().joinTimeout(timeout).build();
             try (var f = new SessionTestSupport.Fixture(cfg); var held = new HeldJoin(f)) {
-                var attempt = f.client.driver.addPipe(held.io, NO_WAIT.join());
-                var pipe = f.client.joinCarrier(attempt, NO_WAIT, ZmuxSession.deadline(timeout), null);
+                var pipe = f.client.addPipe(held.io, NO_WAIT);
                 held.confirm.get(20, TimeUnit.SECONDS);
                 var attached = pipe.attached();
                 assertFalse(attached.isDone());
                 f.client.driver.loop().advanceTimersForTests(timeout.toNanos()).get(20, TimeUnit.SECONDS);
+                assertFalse(attached.isDone(), "returnOnReply must leave confirmation on session time");
+                clock.advance(timeout);
                 var failure = assertThrows(ExecutionException.class, () -> attached.get(20, TimeUnit.SECONDS));
                 assertInstanceOf(SocketTimeoutException.class, failure.getCause());
                 assertFalse(f.client.isClosed());
@@ -264,23 +278,29 @@ class CloseHandOffTest {
     }
 
     @Test void aPipeRemovedBeforeItsAttachmentFailsTheAddWithPipeGone() throws Exception {
-        try (var loops = EventLoops.create(2); var f = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3));
-             var workers = Executors.newVirtualThreadPerTaskExecutor(); var held = new HeldJoin(f); var next = new HeldJoin(f)) {
-            var add = workers.submit(() -> f.client.addPipe(held.io, PipeOptions.defaults()));
-            held.confirm.get(20, TimeUnit.SECONDS);
+        var clock = new ManualClock();
+        try (var loops = EventLoops.create(2);
+             var f = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).clockDomain(clock.domain()).build());
+             var workers = Executors.newVirtualThreadPerTaskExecutor(); var held = new HeldJoin(f)) {
+            var add = held.addUntilWaitingForPeer(f.client, workers);
             var removed = activeJoin(f.client);
             removed.abort();
             var e = assertThrows(ExecutionException.class, () -> add.get(20, TimeUnit.SECONDS));
             assertInstanceOf(PipeGoneException.class, e.getCause());
             assertTrue(removed.stats().isPresent(), "the add returned before the pipe retired");
 
-            var ended = workers.submit(() -> f.client.addPipe(next.io, PipeOptions.defaults()));
-            next.confirm.get(20, TimeUnit.SECONDS);
-            assertNotEquals(removed.id(), activeJoin(f.client).id());
-            f.client.close();
-            var c = assertThrows(ExecutionException.class, () -> ended.get(20, TimeUnit.SECONDS));
-            assertInstanceOf(java.io.IOException.class, c.getCause());
-            assertFalse(c.getCause() instanceof SocketTimeoutException || c.getCause() instanceof PipeGoneException, c.getCause().toString());
+            // Only admit the second carrier when it can send its first record.
+            try (var next = new HeldJoin(f)) {
+                var ended = next.addUntilWaitingForPeer(f.client, workers);
+                assertNotEquals(removed.id(), activeJoin(f.client).id());
+                CloseLingerTest.closeOnOwner(f.client, 0, "");
+                var c = assertThrows(ExecutionException.class, () -> ended.get(20, TimeUnit.SECONDS));
+                assertInstanceOf(java.io.IOException.class, c.getCause());
+                assertFalse(c.getCause() instanceof SocketTimeoutException || c.getCause() instanceof PipeGoneException, c.getCause().toString());
+            } finally {
+                // A held write can keep the close exchange pending after the add has failed.
+                clock.advance(Duration.ofNanos(io.zmux.internal.core.Session.closeCeiling()));
+            }
         }
     }
 
@@ -299,8 +319,7 @@ class CloseHandOffTest {
     @SuppressWarnings("try") // Close is the action under test.
     @Test void aCloseUnderThePeersBulkWritesDrainsBeforeItReturns() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var cfg = NonBlockingCallsTest.smallBuilder(loops).sendBuffer(NonBlockingCallsTest.WINDOW)
-                    .sendBufferMax(NonBlockingCallsTest.WINDOW).build();
+            var cfg = NonBlockingCallsTest.smallBuilder(loops).sendBuffer(NonBlockingCallsTest.WINDOW).build();
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
                  var closer = Zmux.connect(l.localAddress(), cfg); var peer = l.accept();
                  var outgoing = peer.openStream()) {
@@ -334,7 +353,7 @@ class CloseHandOffTest {
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 assertFalse(f.client.cancelJoinedPipe(99), "the stuck loop did not run the abort");
-                assertFalse(Splice.boundedCleanup(stream, () -> { }).join(), "the stuck loop did not run the cleanup");
+                assertFalse(Splice.boundedCleanup(stream).join(), "the stuck loop did not run the cleanup");
             } finally {
                 proceed.countDown();
             }
@@ -346,14 +365,14 @@ class CloseHandOffTest {
 
     /** The hand-off ends only when the carrier's write side actually shuts. */
     @Test void closeReturnsAfterTheWriteSideIsShut() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
             var io = MemoryPipe.pair(Framing.BYTE_STREAM);
             var requested = new CompletableFuture<Void>();
             var allow = new CompletableFuture<Void>();
             PipeWriter wire = io[0].writer();
-            PipeWriter gated = new PipeWriter() {
+            class Gated implements PipeWriter, AdapterPorts.ReleasingHalf {
                 @Override public void write(OutboundBatch batch, Completion done) { wire.write(batch, done); }
                 @Override public void close() {
                     requested.complete(null);
@@ -361,8 +380,11 @@ class CloseHandOffTest {
                     wire.close();
                 }
                 @Override public void abort(Throwable error) { wire.abort(error); }
-            };
-            io[0] = io[0].withHalves(io[0].reader(), gated);
+                @Override public CompletionStage<Void> released() {
+                    return AdapterPorts.releasedHalf(wire);
+                }
+            }
+            io[0] = io[0].withHalves(io[0].reader(), new Gated());
             try (var pair = Pair.open(io, cfg, cfg)) {
                 var returned = workers.submit(() -> { pair.client().close(); return null; });
                 try {

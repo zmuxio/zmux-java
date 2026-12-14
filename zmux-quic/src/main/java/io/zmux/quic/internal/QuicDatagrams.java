@@ -109,12 +109,12 @@ public final class QuicDatagrams extends ChannelInboundHandlerAdapter {
     public static int prefixLength(long id) { return VarInt.length(id); }
 
     /** Submits a datagram to Netty, with an optional outer stream ID. Successful submission is not delivery. */
-    public void send(byte[] bytes, long prefix, long expiry, java.util.function.Consumer<CarrierChannel.Outcome> completed) {
+    public void send(byte[] bytes, long prefix, CarrierChannel.Expiry expiry, java.util.function.Consumer<CarrierChannel.Outcome> completed) {
         var loop = connection.eventLoop();
         Loops.dispatch(loop, loop.inEventLoop(), () -> {
             int overhead = prefix < 0 ? 0 : prefixLength(prefix);
             int available = capacity() - overhead;
-            if (CarrierChannel.expired(expiry)) {
+            if (expiry.expired()) {
                 completed.accept(CarrierChannel.Outcome.EXPIRED);
                 return;
             }

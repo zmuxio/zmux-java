@@ -7,6 +7,8 @@ import io.zmux.PrefixStore.Schedule;
 import io.zmux.PrefixStore.Window;
 import io.zmux.carrier.Framing;
 import io.zmux.internal.random.OsRandom;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Seq;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
@@ -254,7 +256,7 @@ public final class PrefixAuth implements CarrierCredential, AutoCloseable {
         private byte[] decode(Admission.CarrierInfo info, ByteBuffer prefix, boolean head) {
             if (head) {
                 var fields = info.header(options.headerField());
-                return fields.size() == 1 ? decodeHeader(fields.getFirst()) : null;
+                return fields.size() == 1 ? decodeHeader(Seq.first(fields)) : null;
             }
             if (prefix.remaining() < TOKEN_LENGTH || (info.framing() == Framing.MESSAGES && prefix.remaining() != TOKEN_LENGTH)) {
                 return null;
@@ -300,16 +302,18 @@ public final class PrefixAuth implements CarrierCredential, AutoCloseable {
             try {
                 pending = store.claim(claim, attempt);
             } catch (RuntimeException uncertain) {
-                return resolve(claim);
+                return resolve(claim, attempt.deadline().clockDomain());
             }
-            return pending.exceptionallyCompose(uncertain -> resolve(claim));
+            return Futures.exceptionallyCompose(pending, uncertain -> resolve(claim, attempt.deadline().clockDomain()));
         }
 
-        private CompletionStage<Boolean> resolve(Claim claim) {
+        private CompletionStage<Boolean> resolve(Claim claim, ClockDomain clock) {
             // Resolve under a separate bound even when the original admission has ended.
-            var timeout = java.util.concurrent.TimeUnit.SECONDS;
-            var deadline = new Admission.Deadline(System.nanoTime() + timeout.toNanos(1));
-            var result = new CompletableFuture<Boolean>().completeOnTimeout(false, 1, timeout);
+            long due = io.zmux.internal.core.Time.add(clock.now(), io.zmux.internal.core.Time.SECOND);
+            var deadline = new Admission.Deadline(clock, due, () -> false);
+            var result = new CompletableFuture<Boolean>();
+            var cancel = clock.schedule(due, () -> result.complete(false));
+            result.whenComplete((ok, failure) -> cancel.run());
             store.resolveClaim(claim, deadline).whenComplete((ok, failure) ->
                     result.complete(failure == null && !deadline.expired() && Boolean.TRUE.equals(ok)));
             return result;

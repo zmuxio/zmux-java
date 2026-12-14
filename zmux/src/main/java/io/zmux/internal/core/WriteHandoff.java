@@ -8,9 +8,18 @@ final class WriteHandoff {
     private int records, pingRequests;
     private boolean activity, traffic, nonPing, constrained, ping, suspicion, revalidation;
     final LongList deliveryEnds = new LongList();
-    final ArrayList<Pipe> abandons = new ArrayList<>(0);
-    final ArrayList<FrameDesc> descs = new ArrayList<>(0);
-    final ArrayList<Integer> descRecs = new ArrayList<>(0);
+    private static final java.util.List<Pipe> NO_ABANDONS = java.util.Collections.emptyList();
+    private static final java.util.List<FrameDesc> NO_FRAMES = java.util.Collections.emptyList();
+    java.util.List<Pipe> abandons = NO_ABANDONS;
+    java.util.List<FrameDesc> descs = NO_FRAMES;
+    private int[] recordsByFrame;
+
+    void abandon(Pipe pipe) {
+        if (abandons == NO_ABANDONS) abandons = new ArrayList<>(1);
+        abandons.add(pipe);
+    }
+
+    int recordOf(int frame) { return recordsByFrame[frame]; }
 
     long position() { return position; }
     long elicitEnd() { return elicitEnd; }
@@ -43,16 +52,27 @@ final class WriteHandoff {
 
     void wroteRevalidation() { revalidation = true; }
 
+    private boolean streamData;
+    boolean streamData() { return streamData; }
+
     void addFrame(FrameDesc desc) {
+        if (desc.kind() == FrameDesc.Kind.STREAM && desc.n() > 0) streamData = true;
+        int n = descs.size();
+        if (recordsByFrame == null) {
+            recordsByFrame = new int[4];
+            descs = new ArrayList<>(4);
+        } else if (n == recordsByFrame.length) {
+            recordsByFrame = java.util.Arrays.copyOf(recordsByFrame, n * 2);
+        }
+        recordsByFrame[n] = records;
         descs.add(desc);
-        descRecs.add(records);
     }
 
     void addRecord(int size, boolean elicits, boolean trackDelivery) {
         records++;
         position += Batch.positionBytes(size);
         if (elicits) {
-            if (trackDelivery) deliveryEnds.addBounded(position, FrameHistory.SLOTS);
+            if (trackDelivery) deliveryEnds.addBounded(position, Batch.MAX_CODEC_ENTRIES);
             elicitEnd = position;
         }
     }
@@ -64,13 +84,27 @@ final class WriteHandoff {
         deliveryEnds.shortenFrom(recordEnd, removed);
     }
 
+    private ArrayList<java.util.function.LongConsumer> observations;
+
+    void observe(java.util.function.LongConsumer event) {
+        if (observations == null) observations = new ArrayList<>();
+        observations.add(event);
+    }
+
+    void dispatched(long now) {
+        if (observations == null) return;
+        for (var event : observations) event.accept(now);
+        observations.clear();
+    }
+
     void clear() {
+        if (observations != null) observations.clear();
+        streamData = false;
         position = elicitEnd = epochAnswer = 0;
         records = pingRequests = 0;
         activity = traffic = nonPing = constrained = ping = suspicion = revalidation = false;
         deliveryEnds.clear();
-        abandons.clear();
-        descs.clear();
-        descRecs.clear();
+        if (abandons != NO_ABANDONS) abandons.clear();
+        if (descs != NO_FRAMES) descs.clear();
     }
 }

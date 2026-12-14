@@ -85,8 +85,8 @@ public final class CapacityChangeTest {
     }
 
     public static void execute(Map<String, Object> scenario) throws Exception {
-        var hold = HostClock.micros(HostContract.object(scenario.get("setup")).get("settle_us"));
-        var clock = HostClock.eager();
+        var hold = ManualClock.micros(HostContract.object(scenario.get("setup")).get("settle_us"));
+        var clock = ManualClock.eagerHost();
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 6)
                      .clockDomain(clock.domain())
@@ -166,7 +166,7 @@ public final class CapacityChangeTest {
                                 HostContract.compare(HostContract.object(step.get("values")), Map.of(
                                         "blocked_reason", blocked == SessionControl.Blocking.STABILITY ? "settle_pending"
                                                 : blocked.name().toLowerCase(java.util.Locale.ROOT),
-                                        "clock_advanced_after_retirement_us", (clock.nanoTime() - retiredAt) / 1_000,
+                                        "clock_advanced_after_retirement_us", (clock.now() - retiredAt) / 1_000,
                                         "stale_retirement", replacement.state() == SessionControl.ReplacementOutcome.ABANDONED
                                                 && reason == SessionControl.ReplacementReason.GONE,
                                         "old_drains", drained ? 1 : 0));
@@ -182,17 +182,17 @@ public final class CapacityChangeTest {
         }
     }
 
-    private static long awaitRetirement(ZmuxSession session, MemberId old, HostClock clock) throws Exception {
+    private static long awaitRetirement(ZmuxSession session, MemberId old, ManualClock clock) throws Exception {
         java.util.function.Predicate<CapacitySnapshot> retired = capacity -> capacity.members().stream()
                 .noneMatch(member -> member.id().equals(old));
-        long ackDeadline = clock.nanoTime() + 2 * HostClock.ACK_DELAY_NANOS;
+        long ackDeadline = clock.now() + 2 * ManualClock.ACK_DELAY_NANOS;
         // Deliver the transport's delayed ACKs for retirement. Check on the owner before moving the clock
         // so a late ACK cannot move time after the old member is already gone.
         SessionTestSupport.awaitCapacity(session, retired, () -> assertDoesNotThrow(() -> session.run(op -> {
-            if (!retired.test(session.capacityOnOwner())) clock.advanceWithin(ackDeadline - clock.nanoTime());
+            if (!retired.test(session.capacityOnOwner())) clock.advanceWithin(ackDeadline - clock.now());
             return null;
         })));
-        return clock.nanoTime();
+        return clock.now();
     }
 
     @Test @Timeout(60) void aSplitMemberConsumesTwoAttachmentsButSharesOnePhysicalConnection() throws Exception {
@@ -244,7 +244,10 @@ public final class CapacityChangeTest {
 
     /** A held member is complete (its hold is looked through), so its change commits; it serves and carries nothing. */
     @Test @Timeout(60) void aChangeAddingAHeldMemberCommitsWithoutServing() throws Exception {
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3))) {
+        var clock = new ManualClock();
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+                SessionTestSupport.configBuilder(loops, 3).clockDomain(clock.domain()).build())) {
+            SessionTestSupport.quiesce(fixture, clock);
             var initial = fixture.client.capacity();
             var spec = new MemberSpec("held", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.builder().hold(true).build())));
             var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofSeconds(45), List.of(spec), Set.of(), 0);
@@ -267,6 +270,8 @@ public final class CapacityChangeTest {
                 assertEquals(initial.stable(), capacity.stable());
                 var held = fixture.client.pipes().stream().filter(p -> p.id().equals(result.pipes().getFirst())).findFirst().orElseThrow();
                 assertTrue(held.held());
+                // Drain the join exchange before measuring the held pipe.
+                SessionTestSupport.quiesce(fixture, clock);
                 long before = held.stats().orElseThrow().bytesSent();
                 var incoming = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                     try { return SessionTest.readAll(fixture.server.acceptStream()); } catch (Exception e) { throw new RuntimeException(e); }
@@ -275,8 +280,11 @@ public final class CapacityChangeTest {
                 var stream = fixture.client.openStream();
                 stream.write(data);
                 stream.finish();
+                SessionTestSupport.quiesce(fixture, clock);
+                // Service pacing and delayed ACKs in order, allowing one held-pipe probe interval.
+                clock.advanceInSteps(Liveness.DEFAULT_STANDBY_PROBE, () -> SessionTestSupport.quiesce(fixture, clock));
                 assertEquals(data.length, incoming.get(30, TimeUnit.SECONDS).length);
-                // Probes and keepalives only: far below the stream's bytes.
+                SessionTestSupport.quiesce(fixture, clock);
                 assertTrue(held.stats().orElseThrow().bytesSent() - before < 4096);
                 assertTrue(held.held());
                 assertEquals(initial.covered(), fixture.client.capacity().covered());

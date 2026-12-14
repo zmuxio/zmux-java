@@ -1,8 +1,9 @@
 package io.zmux.internal.spi;
 
+import io.zmux.internal.util.Futures;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 /** A single-use share of an attachment. Only a live share can register another owner. */
 public final class AttachmentRelease implements AutoCloseable {
@@ -13,20 +14,46 @@ public final class AttachmentRelease implements AutoCloseable {
     }
 
     private static final class Lifetime {
-        final AtomicInteger owners = new AtomicInteger(1);
-        final CompletableFuture<Void> done = new CompletableFuture<>();
-        final java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+        private static final AtomicIntegerFieldUpdater<Lifetime> OWNERS =
+                AtomicIntegerFieldUpdater.newUpdater(Lifetime.class, "owners");
+        private volatile int owners = 1;
+        private Throwable failure;
+        private CompletableFuture<Void> done;
+        private boolean retired;
         Runnable retire;
 
         Lifetime(Runnable retire) { this.retire = retire; }
 
+        synchronized void failed(Throwable cause) {
+            if (!retired && failure == null) failure = cause;
+        }
+
+        synchronized CompletableFuture<Void> completion() {
+            if (done == null) {
+                done = new CompletableFuture<>();
+                if (retired) publish(done);
+            }
+            return done;
+        }
+
+        private void publish(CompletableFuture<Void> target) {
+            Throwable cause = failure;
+            if (cause == null) target.complete(null);
+            else target.completeExceptionally(cause);
+        }
+
         void release() {
-            if (owners.decrementAndGet() != 0) return;
+            if (OWNERS.decrementAndGet(this) != 0) return;
             try { if (retire != null) retire.run(); }
             finally {
                 retire = null;
-                Throwable cause = failure.get();
-                if (cause == null) done.complete(null); else done.completeExceptionally(cause);
+                CompletableFuture<Void> target;
+                synchronized (this) {
+                    retired = true;
+                    target = done;
+                }
+                // Subscribers can synchronously enter arbitrary completion code.
+                if (target != null) publish(target);
             }
         }
     }
@@ -47,12 +74,12 @@ public final class AttachmentRelease implements AutoCloseable {
         synchronized (this) {
             if (this == INACTIVE) return INACTIVE;
             if (!held) throw new IllegalStateException("attachment guard already returned");
-            lifetime.owners.incrementAndGet();
+            Lifetime.OWNERS.incrementAndGet(lifetime);
             return new AttachmentRelease(lifetime);
         }
     }
 
-    public CompletableFuture<Void> completion() { return lifetime.done.copy(); }
+    public CompletableFuture<Void> completion() { return Futures.copy(lifetime.completion()); }
     public void track(CompletionStage<?> work) { handOver(fork(), work); }
     public void track(Resource carrier) { handOver(fork(), carrier); }
 
@@ -64,23 +91,25 @@ public final class AttachmentRelease implements AutoCloseable {
 
     public void untilClosed(Resource carrier) {
         if (!active()) return;
+        CompletionStage<Void> closed;
         try {
-            until(carrier.whenClosed().handle((v, error) -> {
-                if (error != null) failed(error);
-                return carrier.writesReleased();
-            }).thenCompose(work -> work));
+            closed = carrier.whenClosed();
         } catch (RuntimeException failure) {
             failed(failure);
             close();
             throw failure;
         }
+        transfer(closed, carrier);
     }
 
-    public void failed(Throwable cause) { if (active()) lifetime.failure.compareAndSet(null, cause); }
+    public void failed(Throwable cause) { if (active()) lifetime.failed(cause); }
 
     /** Transfer this share to the work. Closing the old handle cannot release it early. */
     public void until(CompletionStage<?> work) {
-        if (!active()) return;
+        if (active()) transfer(work, null);
+    }
+
+    private void transfer(CompletionStage<?> work, Resource carrier) {
         synchronized (this) {
             if (!held) throw new IllegalStateException("attachment guard already returned");
             held = false;
@@ -88,10 +117,20 @@ public final class AttachmentRelease implements AutoCloseable {
         var moved = new AttachmentRelease(lifetime);
         try {
             work.whenComplete((v, error) -> {
-                if (error != null) failed(error);
-                moved.close();
+                if (error != null) moved.failed(error);
+                if (carrier == null) {
+                    moved.close();
+                    return;
+                }
+                // Observe write completion only once physical close has settled.
+                try {
+                    moved.until(carrier.writesReleased());
+                } catch (RuntimeException | Error failure) {
+                    moved.failed(failure);
+                    moved.close();
+                }
             });
-        } catch (RuntimeException failure) {
+        } catch (RuntimeException | Error failure) {
             failed(failure);
             moved.close();
             throw failure;

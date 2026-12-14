@@ -99,7 +99,7 @@ class ConcurrencyTest {
             try (var peer = pair.server().acceptStream()) {
                 var cleanable = ZmuxStream.class.getDeclaredField("cleanable");
                 cleanable.setAccessible(true);
-                ((java.lang.ref.Cleaner.Cleanable) cleanable.get(stream)).clean();
+                ((io.zmux.internal.platform.Cleanup.Cleanable) cleanable.get(stream)).clean();
                 var reset = assertThrows(StreamResetException.class, () -> {
                     while (peer.read(ByteBuffer.allocate(16)) > 0) { /* Drain the reliable prefix. */ }
                 });

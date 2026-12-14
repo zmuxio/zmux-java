@@ -22,11 +22,9 @@ class NextBatchE1Test {
         byte[] proper = local.toBytes();
         assertTrue(TransportParams.decode(ByteBuffer.wrap(proper), 0, proper.length).isZmux());
         local.present &= ~TransportParams.FAMILY;
-        // An earlier endpoint with datagrams disabled: the same family, without datagrams.
+        // Other zmux parameters without zmux_family: a plain QMux peer.
         byte[] familyless = local.toBytes();
-        var legacy = TransportParams.decode(ByteBuffer.wrap(familyless), 0, familyless.length);
-        assertTrue(legacy.isZmux());
-        assertTrue(legacy.legacyDatagrams);
+        assertFalse(TransportParams.decode(ByteBuffer.wrap(familyless), 0, familyless.length).isZmux());
         assertFalse(TransportParams.decode(ByteBuffer.allocate(0), 0, 0).isZmux());
     }
 

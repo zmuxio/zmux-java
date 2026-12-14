@@ -17,6 +17,19 @@ import org.junit.jupiter.api.Test;
 class BacklogBoundTest {
     private static final long MS = Time.MILLISECOND;
 
+    @Test void aMeasuredZeroRttSetsTheLimiterCap() {
+        var config = CoreConfig.builder().latencyBudget(10 * MS).spreadChunk(4096).build();
+        var pacer = new Pacer(config, 64 << 10, 25 * MS, null, true);
+        var info = new CarrierInfo(Framing.BYTES, false, false, false, false);
+        var pipe = new Pipe(0, null, new Pipe.OutDir(info), null, null);
+        var send = pipe.out().snd;
+        Poke.set(send, "elicitEnd", 256L << 10);
+        long now = Time.SECOND;
+        assertTrue(pacer.room(pipe, now) > 0, "the initial 333 ms estimate allows more in flight");
+        send.rtt().update(0, 0, 0, now, false);
+        assertEquals(0, pacer.room(pipe, now), "the zero RTT sample limits bytes in flight");
+    }
+
     @Test void aBacklogBoundCarrierIsHeldAtTheMark() {
         List<Long> woken = new ArrayList<>();
         var pacer = new Pacer(CoreConfig.defaults(), 64 << 10, 25 * MS, new Pacer.Port() {

@@ -65,7 +65,7 @@ class DatagramSendQueueTest {
         s.setNow(t);
         for (int i = 0; i < 4; i++) dg.enqueueSingle(null, 0, new byte[1], Time.NEVER, SINGLE, null); // submitted at 0
         @SuppressWarnings("unchecked")
-        var sending = (java.util.Map<Stream, Datagrams.SendFlow>) Poke.get(dg, "sending");
+        var sending = (java.util.Map<Stream, Datagrams.SendFlow>) Poke.get(Poke.get(dg, "queues"), "sending");
         for (var flow : sending.values()) for (var out : flow.queue) Poke.set(out.delay, "spent", Time.SECOND);
         for (long at : new long[] {1, 150, 300}) {
             s.setNow(t + at * Time.MILLISECOND);
@@ -194,8 +194,8 @@ class DatagramSendQueueTest {
             var dg = s.datagrams();
             var primary = new DatagramFeedback.Path(first.id, false);
             var alternate = new DatagramFeedback.Path(second.id, false);
-            assertEquals(Session.DatagramLossReport.ACCEPTED, dg.feedback.reportLoss(primary, 0, 1, 100, 5, 0));
-            assertEquals(Session.DatagramLossReport.ACCEPTED, dg.feedback.reportLoss(alternate, 0, 1, 100, 0, 0));
+            assertEquals(Session.DatagramLossReport.ACCEPTED, dg.feedback().reportLoss(primary, 0, 1, 100, 5, 0));
+            assertEquals(Session.DatagramLossReport.ACCEPTED, dg.feedback().reportLoss(alternate, 0, 1, 100, 0, 0));
             var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, urgent, false);
             dg.enqueueSingle(null, 0, new byte[1], Time.NEVER, opts, null);
             assertTrue(dg.write(writer(), first, 7));

@@ -30,6 +30,8 @@ import java.util.List;
  * @param datagramsReceivedChannel of datagramsReceived, those that arrived on a carrier datagram channel
  * @param datagramsDroppedSend datagrams dropped from the send queue (full, or not allowed by the peer); packet-stream
  *     capsules dropped before they were sent count in capsulesDroppedSend instead
+ * @param datagramsDroppedResource receive drops for lack of physical funding
+ * @param packetResourceRefusals send attempts refused for lack of physical funding
  * @param datagramsDroppedRecv received datagrams dropped: a full queue, an unknown or closed stream, the byte limit
  * @param datagramsDroppedLimit datagrams dropped by a datagram limiter, sent or received
  * @param datagramDuplicatesDropped received copies already occupying a sequence position
@@ -43,7 +45,7 @@ import java.util.List;
  * @param qualityEntriesAboveDeliveryBound PIPE_QUALITY entries discarded at the cumulative delivery bound, plus frames the sender must not have sent
  * @param joinBatchDropped frames of a Hello's or a Reply's first batch dropped
  * @param logLinesDropped log lines not delivered because a logger queue or hand-off was full; always 0 here: the
- *     {@link System.Logger} of {@link ZmuxConfig.Builder#logger} is called directly, never through a queue
+ *     {@link LogSink} of {@link ZmuxConfig.Builder#logger} is called directly, never through a queue
  * @param smoothedRtt pipe 0's estimate outside multipath, the primary pipe's in a multipath session
  * @param minRtt the minimum RTT
  * @param latestRtt the latest sample
@@ -54,6 +56,7 @@ import java.util.List;
  * @param reinjections reinjection episodes: a pipe's data reinjected
  * @param bytesRedundant stream bytes sent as redundant copies
  * @param bytesDuplicateReceived stream bytes received that had been received already (multipath)
+ * @param memory session ledger at this reading
  * @param sendBuffered gauge: written stream bytes not yet sent
  * @param recvBuffered gauge: received stream bytes not yet read
  * @param retained gauge: sent stream bytes not yet acknowledged (multipath)
@@ -78,7 +81,7 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                            long bytesWritten, long bytesRead, long datagramBytesSent, long datagramBytesReceived,
                            long streamsOpenedLocal, long streamsOpenedRemote, long streamsActive, long streamCreditWaits,
                            long datagramsSent, long datagramsReceived, long datagramsSentChannel, long datagramsReceivedChannel,
-                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, DatagramDrops datagramSendDrops, long datagramCopiesSent, long datagramCopyBytes,
+                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedResource, long packetResourceRefusals, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, DatagramDrops datagramSendDrops, long datagramCopiesSent, long datagramCopyBytes,
                            long noEffectBudget, Duration smoothedRtt, Duration minRtt, Duration latestRtt,
                            Duration meanDeviation, long bytesReinjected, long bytesOpportunistic, long penalties,
                            long reinjections, long bytesRedundant, long bytesDuplicateReceived, long sendBuffered,
@@ -86,7 +89,7 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                            long joinAuthFailures, long joinReplays, long joinPending, long joinRefusals, long suspensions,
                            Duration suspendedTime, long schedulerAnswers, long schedulerFallbacks, long joinFailures, long joinBatchDropped,
                            long logLinesDropped, long capsulesSent, long capsuleBytesSent, CapsuleDrops capsulesDroppedSend,
-                           long heldArrivals, long qualityEntriesAboveDeliveryBound) {
+                           long heldArrivals, long qualityEntriesAboveDeliveryBound, SessionMemory memory) {
     /**
      * Packet-stream capsules dropped before they were committed to their stream.
      *
@@ -148,7 +151,7 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                 s.appBytesWritten(), s.appBytesRead(), s.datagramBytesSent(), s.datagramBytesReceived(),
                 s.streamsOpenedLocal(), s.streamsOpenedRemote(), g.streamsActive(), s.streamCreditWaits(),
                 s.datagramsSent(), s.datagramsReceived(), s.datagramsSentChannel(), s.datagramsReceivedChannel(),
-                s.datagramsDroppedSend(), s.datagramsDroppedRecv(), s.datagramsDroppedLimit(), s.datagramDuplicatesDropped(), s.datagramStaleDropped(), DatagramDrops.of(s), s.datagramCopiesSent(), s.datagramCopyBytes(), s.budgetTokens(),
+                s.datagramsDroppedSend(), s.datagramsDroppedRecv(), s.datagramsDroppedResource(), s.packetResourceRefusals(), s.datagramsDroppedLimit(), s.datagramDuplicatesDropped(), s.datagramStaleDropped(), DatagramDrops.of(s), s.datagramCopiesSent(), s.datagramCopyBytes(), s.budgetTokens(),
                 rtt(g.smoothedRtt()), rtt(g.minRtt()), rtt(g.latestRtt()), rtt(g.meanDeviation()),
                 s.bytesReinjected(), s.bytesOpportunistic(), s.penalties(), s.reinjections(), s.bytesRedundant(),
                 s.bytesDuplicateReceived(), g.sendBuffered(), g.recvBuffered(), g.retained(), g.pipesActive(),
@@ -156,7 +159,7 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
                 Duration.ofNanos(suspended), s.schedulerAnswers(), s.schedulerFallbacks(), s.joinFailures(), s.joinBatchDropped(), 0,
                 s.capsulesSent(), s.capsuleBytesSent(),
                 new CapsuleDrops(s.capsulesDroppedOverflow(), s.capsulesDroppedDeadline(), s.capsulesDroppedClosed()), s.heldArrivals(),
-                s.qualityEntriesAboveDeliveryBound());
+                s.qualityEntriesAboveDeliveryBound(), g.memory());
     }
 
     private static Duration rtt(long nanos) {

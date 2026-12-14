@@ -1,5 +1,6 @@
 package io.zmux.seal;
 
+import io.zmux.internal.util.Lists;
 import java.util.List;
 
 /**
@@ -44,7 +45,7 @@ public record AppData(int message, byte[] data, boolean forwardSecret, boolean a
 
     /** The entries once the peer's verification has passed: those of messages 2 and 3 are authenticated. */
     static List<AppData> verified(List<AppData> in) {
-        return in.stream().map(a -> new AppData(a.message, a.data, a.forwardSecret, a.message > 1)).toList();
+        return in.stream().map(a -> new AppData(a.message, a.data, a.forwardSecret, a.message > 1)).collect(Lists.toList());
     }
 
     /** a followed by b. */

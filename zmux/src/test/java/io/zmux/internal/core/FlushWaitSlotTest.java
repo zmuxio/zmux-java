@@ -16,7 +16,7 @@ class FlushWaitSlotTest {
         Session s = PipeTargetTest.session();
         Stream st = new Stream(true, true);
         Waiter writer = new Named(), flush = new Named();
-        s.send.waitWrite(st, writer);
+        s.send.waitWrite(st, writer, 1);
         assertFalse(s.send.flushDone(st, 1, flush), "nothing was sent: the flush waits");
         s.send.cancelFlushWait(st, flush); // the flush timed out
         List<Waiter> woken = new ArrayList<>();

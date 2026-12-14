@@ -3,9 +3,7 @@ package io.zmux.internal.wire;
 
 import io.zmux.internal.buffer.ReceiveSpans;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.List;
 
 /**
  * A transport parameter set. Presence is a bit per known
@@ -26,18 +24,14 @@ public final class TransportParams implements Cloneable {
     public static final long ID_GOAWAY = 0x04528a5fL;
     public static final long ID_PREAMBLE = 0x0439e07aL;
     public static final long ID_PRIORITY = 0x31e7139dL;
-    public static final long ID_RETIRED_DATAGRAM_FLOWS = 0x0af391edL;
-    public static final long ID_DATAGRAM_FAMILY = 0x27e7a042L;
+    public static final long ID_FAMILY = 0x27e7a042L;
     public static final long ID_MULTIPATH = 0x30dc2978L;
     public static final long ID_ACK_THRESHOLD = 0x2762c7e5L;
     public static final long ID_SESSION_CRYPTO = 0x026f24b5L;
-    public static final long ID_PIPE_HOLD = 0x023f6bbdL;
     public static final long ID_PIPE_ACK = 0x34b47621L;
     public static final long ID_MAX_ACK_DELAY = 0x17fa1ed6L;
     public static final long ID_MAX_LANES = 0x27856ef0L;
     public static final long ID_RESUME = 0x0d5778ceL;
-    /** The qmux crate's application_protocols hook. */
-    public static final long ID_APP_PROTOCOLS = 0x3d4f9c2a8b1e6075L;
     /** zmux_carrier_datagrams. */
     public static final long ID_CARRIER_DATAGRAM_PADDING = 0x2071d4eeL;
     public static final long ID_CARRIER_DATAGRAMS = 0x3d274c5fL;
@@ -51,8 +45,8 @@ public final class TransportParams implements Cloneable {
     /** The DATAGRAM frame cap advertised by default when datagrams are enabled. */
     public static final int DEFAULT_DATAGRAM_FRAME_CAP = 65535;
 
-    /** The record size limit when max_record_size is absent. */
-    public static final int DEFAULT_MAX_RECORD_SIZE = io.zmux.shaping.RecordPlan.MAX_RECORD_LENGTH;
+    /** The record size limit when max_record_size is absent, and the smallest value it may carry (SPEC.md 5.3). */
+    public static final int DEFAULT_MAX_RECORD_SIZE = 16382;
 
     /** Secret flags of zmux_multipath. */
     public static final int SECRET_EXPORTER = 0x01;
@@ -67,19 +61,19 @@ public final class TransportParams implements Cloneable {
             STREAMS_BIDI = 1 << 5, STREAMS_UNI = 1 << 6, RESET_AT = 1 << 7, DATAGRAM = 1 << 8, RECORD_SIZE = 1 << 9,
             ROLE = 1 << 10, GOAWAY = 1 << 11, PREAMBLE = 1 << 12, PRIORITY = 1 << 13, FAMILY = 1 << 14,
             MULTIPATH = 1 << 15, ACK_THRESHOLD = 1 << 16, PIPE_ACK = 1 << 17, ACK_DELAY = 1 << 18, LANES = 1 << 19,
-            RESUME = 1 << 20, APP_PROTOCOLS = 1 << 21, CARRIER_DATAGRAMS = 1 << 22, SESSION_CRYPTO = 1 << 23, CARRIER_DATAGRAM_PADDING = 1 << 24,
-            PIPE_HOLD = 1 << 25, ACK_TIME = 1 << 26, PEER_QUALITY = 1 << 27;
+            RESUME = 1 << 20, CARRIER_DATAGRAMS = 1 << 21, SESSION_CRYPTO = 1 << 22, CARRIER_DATAGRAM_PADDING = 1 << 23,
+            ACK_TIME = 1 << 24, PEER_QUALITY = 1 << 25;
 
-    /** The zmux parameters whose presence identifies a zmux peer. */
+    /** The parameters zmux defines. A plain QMux endpoint sends none; only {@link #FAMILY} identifies the family. */
     public static final int ANY_ZMUX = ROLE | GOAWAY | PREAMBLE | PRIORITY | FAMILY | MULTIPATH | ACK_THRESHOLD
-            | PIPE_ACK | ACK_DELAY | LANES | RESUME | CARRIER_DATAGRAMS | SESSION_CRYPTO | CARRIER_DATAGRAM_PADDING | PIPE_HOLD
+            | PIPE_ACK | ACK_DELAY | LANES | RESUME | CARRIER_DATAGRAMS | SESSION_CRYPTO | CARRIER_DATAGRAM_PADDING
             | ACK_TIME | PEER_QUALITY;
 
     private static final long[] IDS = {ID_MAX_IDLE_TIMEOUT, ID_INITIAL_MAX_DATA, ID_MAX_STREAM_DATA_BIDI_LOCAL,
             ID_MAX_STREAM_DATA_BIDI_REMOTE, ID_MAX_STREAM_DATA_UNI, ID_MAX_STREAMS_BIDI, ID_MAX_STREAMS_UNI,
             ID_RESET_STREAM_AT, ID_MAX_DATAGRAM_FRAME_SIZE, ID_MAX_RECORD_SIZE, ID_ROLE, ID_GOAWAY, ID_PREAMBLE,
-            ID_PRIORITY, ID_DATAGRAM_FAMILY, ID_MULTIPATH, ID_ACK_THRESHOLD, ID_PIPE_ACK, ID_MAX_ACK_DELAY,
-            ID_MAX_LANES, ID_RESUME, ID_APP_PROTOCOLS, ID_CARRIER_DATAGRAMS, ID_SESSION_CRYPTO, ID_CARRIER_DATAGRAM_PADDING, ID_PIPE_HOLD,
+            ID_PRIORITY, ID_FAMILY, ID_MULTIPATH, ID_ACK_THRESHOLD, ID_PIPE_ACK, ID_MAX_ACK_DELAY,
+            ID_MAX_LANES, ID_RESUME, ID_CARRIER_DATAGRAMS, ID_SESSION_CRYPTO, ID_CARRIER_DATAGRAM_PADDING,
             ID_ACK_TIME, ID_PEER_QUALITY};
 
 
@@ -94,12 +88,6 @@ public final class TransportParams implements Cloneable {
     public long maxStreamsBidi;
     public long maxStreamsUni;
     public long maxDatagramFrameSize;
-    /**
-     * An earlier zmux endpoint that sent zmux evidence but no {@code zmux_datagram_family}, with or without the
-     * retired {@code zmux_datagram_flows} (decoding only). It is the same family, but its datagrams cannot be
-     * interpreted, so neither end uses them.
-     */
-    public boolean legacyDatagrams;
     public long maxRecordSize = DEFAULT_MAX_RECORD_SIZE;
     public int role;
     public long roleNonce;
@@ -114,7 +102,6 @@ public final class TransportParams implements Cloneable {
     public long maxLanes;
     public final byte[] laneKey = new byte[16];
     public long resumeGraceMillis;
-    public List<byte[]> appProtocols = List.of();
     /** GREASE parameter to send (encoding only); 0 = none. */
     public long greaseId;
     public byte[] greaseValue = new byte[0];
@@ -142,7 +129,12 @@ public final class TransportParams implements Cloneable {
         return (present & bit) != 0;
     }
 
-    /** Whether the parameters identify a zmux endpoint. */
+    /** The peer's DATAGRAM frame limit: 0 when absent. */
+    public long datagramLimit() {
+        return has(DATAGRAM) ? maxDatagramFrameSize : 0;
+    }
+
+    /** Whether the parameters identify a zmux endpoint: {@code zmux_family} is present; otherwise the peer is plain QMux. */
     public boolean isZmux() {
         return has(FAMILY);
     }
@@ -185,17 +177,10 @@ public final class TransportParams implements Cloneable {
         var values = new TlvCursor(b, spans, pos, pos + len);
         long[] unknown = null;
         int unknownCount = 0;
-        boolean retiredFlows = false;
         while (values.hasNext()) {
             if (!values.advance()) throw WireException.param("truncated parameter block");
             long id = values.type();
             if (prohibited(id)) throw WireException.param("prohibited QUIC parameter");
-            if (id == ID_RETIRED_DATAGRAM_FLOWS) {
-                if (retiredFlows) throw WireException.param("duplicate parameter");
-                if (values.length() != 0) throw WireException.param("non-empty flag parameter");
-                retiredFlows = true;
-                continue;
-            }
             int bit = bitOf(id);
             if (bit == 0) {
                 if (unknown == null) unknown = new long[8];
@@ -214,15 +199,7 @@ public final class TransportParams implements Cloneable {
                 if (unknown[k] == unknown[k - 1]) throw WireException.param("duplicate parameter");
             }
         }
-        if (retiredFlows || ((p.present & ANY_ZMUX) != 0 && !p.has(FAMILY))) {
-            // An earlier endpoint of the same family with a different datagram encoding: no datagram is sent to it.
-            p.legacyDatagrams = true;
-            p.present = (p.present | FAMILY) & ~DATAGRAM;
-            p.maxDatagramFrameSize = 0;
-        }
-        if (p.appProtocols.isEmpty()) p.present &= ~APP_PROTOCOLS;
         p.validate();
-        if (!p.has(MULTIPATH)) p.present &= ~PIPE_HOLD;
         return p;
     }
 
@@ -233,8 +210,8 @@ public final class TransportParams implements Cloneable {
     }
 
     private void decodeOne(long id, TlvCursor b, int vp, int vl) throws WireException {
-        if (id == ID_RESET_STREAM_AT || id == ID_GOAWAY || id == ID_PRIORITY || id == ID_DATAGRAM_FAMILY || id == ID_PIPE_ACK
-                || id == ID_CARRIER_DATAGRAMS || id == ID_CARRIER_DATAGRAM_PADDING || id == ID_PIPE_HOLD || id == ID_ACK_TIME || id == ID_PEER_QUALITY) {
+        if (id == ID_RESET_STREAM_AT || id == ID_GOAWAY || id == ID_PRIORITY || id == ID_FAMILY || id == ID_PIPE_ACK
+                || id == ID_CARRIER_DATAGRAMS || id == ID_CARRIER_DATAGRAM_PADDING || id == ID_ACK_TIME || id == ID_PEER_QUALITY) {
             if (vl != 0) throw WireException.param("non-empty flag parameter");
         } else if (id == ID_MAX_IDLE_TIMEOUT) {
             maxIdleTimeoutMillis = varintValue(b, vp, vl);
@@ -303,20 +280,6 @@ public final class TransportParams implements Cloneable {
         } else if (id == ID_RESUME) {
             resumeGraceMillis = varintValue(b, vp, vl);
             if (resumeGraceMillis == 0) throw WireException.param("zmux_resume grace 0");
-        } else if (id == ID_APP_PROTOCOLS) {
-            List<byte[]> list = new ArrayList<>();
-            int i = vp, end = vp + vl;
-            while (i < end) {
-                long length = b.varint(i, end);
-                i += VarInt.lengthOf(b.get(i));
-                // This optional QMux hook is ignored when its value cannot be decoded.
-                if (length < 0 || length > end - i) return;
-                byte[] name = new byte[(int) length];
-                b.copy(i, name);
-                list.add(name);
-                i += name.length;
-            }
-            appProtocols = List.copyOf(list);
         }
     }
 
@@ -339,16 +302,10 @@ public final class TransportParams implements Cloneable {
         }
     }
 
-    private int appProtocolsLength() {
-        int length = 0;
-        for (byte[] name : appProtocols) length += VarInt.length(name.length) + name.length;
-        return length;
-    }
-
     /** The encoded parameter block. */
     public byte[] toBytes() {
         if (has(MULTIPATH) && locator.length > 255) throw new IllegalArgumentException("zmux_multipath locator over 255 bytes");
-        int bound = 512 + greaseValue.length + locator.length + appProtocolsLength();
+        int bound = 512 + greaseValue.length + locator.length;
         ByteBuffer b = ByteBuffer.allocate(bound);
         encode(b);
         return Arrays.copyOf(b.array(), b.position());
@@ -389,7 +346,7 @@ public final class TransportParams implements Cloneable {
         if (has(GOAWAY)) param(b, ID_GOAWAY, EMPTY);
         if (has(PREAMBLE)) varintParam(b, ID_PREAMBLE, maxPreambleSize);
         if (has(PRIORITY)) param(b, ID_PRIORITY, EMPTY);
-        if (has(FAMILY)) param(b, ID_DATAGRAM_FAMILY, EMPTY);
+        if (has(FAMILY)) param(b, ID_FAMILY, EMPTY);
         if (has(CARRIER_DATAGRAMS)) param(b, ID_CARRIER_DATAGRAMS, EMPTY);
         if (has(CARRIER_DATAGRAM_PADDING)) param(b, ID_CARRIER_DATAGRAM_PADDING, EMPTY);
         if (has(MULTIPATH)) {
@@ -399,7 +356,6 @@ public final class TransportParams implements Cloneable {
             v[17] = (byte) locator.length;
             System.arraycopy(locator, 0, v, 18, locator.length);
             param(b, ID_MULTIPATH, v);
-            if (has(PIPE_HOLD)) param(b, ID_PIPE_HOLD, EMPTY);
         }
         if (has(SESSION_CRYPTO)) param(b, ID_SESSION_CRYPTO, sessionCrypto.encode());
         if (has(ACK_THRESHOLD)) varintParam(b, ID_ACK_THRESHOLD, ackThreshold);
@@ -414,14 +370,6 @@ public final class TransportParams implements Cloneable {
             param(b, ID_MAX_LANES, v);
         }
         if (has(RESUME)) varintParam(b, ID_RESUME, resumeGraceMillis);
-        if (has(APP_PROTOCOLS)) {
-            VarInt.put(b, ID_APP_PROTOCOLS);
-            VarInt.put(b, appProtocolsLength());
-            for (byte[] name : appProtocols) {
-                VarInt.put(b, name.length);
-                b.put(name);
-            }
-        }
         if (greaseId != 0) param(b, greaseId, greaseValue);
     }
 }

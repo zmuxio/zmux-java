@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class BatchMemberPermitTest {
     @Test void laterMemberRefusedACleanupPermitReportsAndWaitsForIt() throws Exception {
-        var domain = SessionControllerTest.domain(new SpliceHooksTest.ManualClock());
+        var domain = new ManualClock().domain();
         var limits = CapacityLimits.defaults().withSteadyAttachments(6).withJoinHeadroom(2);
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 6).clockDomain(domain)

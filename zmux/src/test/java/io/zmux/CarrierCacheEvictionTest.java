@@ -8,8 +8,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -20,11 +18,8 @@ class CarrierCacheEvictionTest {
     private static final CarrierKind KIND = CarrierKind.QUIC;
     private static final Instant ORIGIN = Instant.parse("2026-11-26T00:00:00Z");
 
-    private Duration elapsed = Duration.ZERO;
+    private final ManualClock clock = ManualClock.cacheOnly(ORIGIN);
     private final List<CarrierCache> opened = new ArrayList<>();
-
-    private Instant wall() { return ORIGIN.plus(elapsed); }
-    private void advance(Duration d) { elapsed = elapsed.plus(d); }
 
     private static CarrierCache.Config base() {
         var d = CarrierCache.Config.DEFAULT;
@@ -32,7 +27,7 @@ class CarrierCacheEvictionTest {
     }
 
     private CarrierCache open(CarrierCache.Config config) {
-        var cache = new CarrierCache(config, this::wall, () -> elapsed.toNanos(), new java.util.Random(1));
+        var cache = new CarrierCache(config, clock::wallTime, clock::now, new java.util.Random(1)::nextDouble);
         opened.add(cache);
         return cache;
     }
@@ -56,14 +51,7 @@ class CarrierCacheEvictionTest {
     /** Events in order; a later known event proves that no earlier one was published. */
     private static LinkedBlockingQueue<CarrierCache.CooldownEvent> events(CarrierCache cache) throws Exception {
         var events = new LinkedBlockingQueue<CarrierCache.CooldownEvent>();
-        var subscribed = new CompletableFuture<Void>();
-        cache.cooldownEvents().subscribe(new Flow.Subscriber<>() {
-            @Override public void onSubscribe(Flow.Subscription s) { s.request(Long.MAX_VALUE); subscribed.complete(null); }
-            @Override public void onNext(CarrierCache.CooldownEvent event) { events.add(event); }
-            @Override public void onError(Throwable failure) {}
-            @Override public void onComplete() {}
-        });
-        subscribed.get(20, TimeUnit.SECONDS);
+        cache.onCooldownEvent(events::add);
         return events;
     }
 
@@ -106,8 +94,8 @@ class CarrierCacheEvictionTest {
     @Test void internalScoringIsAUse() {
         var cache = open(3);
         for (var k : List.of("a", "b", "c")) report(cache, k);
-        cache.scoreAt(new CarrierCache.Key("a", KIND, ""), elapsed.toNanos());
-        cache.scoreAt(new CarrierCache.Key("absent", KIND, ""), elapsed.toNanos());
+        cache.scoreAt(new CarrierCache.Key("a", KIND, ""), clock.now());
+        cache.scoreAt(new CarrierCache.Key("absent", KIND, ""), clock.now());
         assertEquals(3, cache.stats().entries());
         report(cache, "d");
         assertTrue(resident(cache, "a"));
@@ -122,7 +110,7 @@ class CarrierCacheEvictionTest {
         var started = assertInstanceOf(CarrierCache.CooldownStarted.class, next(events));
         for (var k : List.of("b", "c", "d")) report(cache, k);
         var evicted = assertInstanceOf(CarrierCache.CarrierEvicted.class, next(events));
-        assertEquals(new CarrierCache.CarrierEvicted(started.key(), elapsed.toNanos(), 1, started.retryAt()), evicted);
+        assertEquals(new CarrierCache.CarrierEvicted(started.key(), clock.now(), 1, started.retryAt()), evicted);
         var fresh = cache.score("a", KIND, "");
         assertEquals(.125, fresh.score(), 1e-12);
         assertEquals(0, fresh.attempts());
@@ -186,7 +174,7 @@ class CarrierCacheEvictionTest {
         Object member = new Object();
         cache.memberHealth(new CarrierCache.Key("absent", KIND, ""), member, null);
         assertEquals(0, cache.stats().entries());
-        cache.memberHealth(key, member, elapsed.toNanos());
+        cache.memberHealth(key, member, clock.now());
         report(cache, "b");
         report(cache, "c");
         assertEquals(new CarrierCache.Stats(2, 1, 1, 0), cache.stats());
@@ -196,7 +184,7 @@ class CarrierCacheEvictionTest {
     }
 
     private void failDuringOutage(CarrierCache cache, CarrierCache.Outage outage) {
-        cache.reportFault("a", KIND, "", FAILED, wall(), null, outage.forAttempt());
+        cache.reportFault("a", KIND, "", FAILED, clock.wallTime(), null, outage.forAttempt());
         assertEquals(0, cache.score("a", KIND, "").cooldownLevel(), "the round was not deferred");
     }
 
@@ -230,7 +218,7 @@ class CarrierCacheEvictionTest {
     private byte[] snapshot(String... keys) {
         var source = open(base().withUnlimitedEntries());
         for (var k : keys) {
-            if (k.isEmpty()) advance(Duration.ofSeconds(1));
+            if (k.isEmpty()) clock.advance(Duration.ofSeconds(1));
             else report(source, k);
         }
         return source.export();
@@ -264,7 +252,7 @@ class CarrierCacheEvictionTest {
         assertTrue(resident(cache, "i2"));
         assertEquals(1, cache.stats().importTruncated());
 
-        advance(Duration.ofSeconds(1));
+        clock.advance(Duration.ofSeconds(1));
         byte[] newer = snapshot("a");
         var merged = open(2);
         report(merged, "a");

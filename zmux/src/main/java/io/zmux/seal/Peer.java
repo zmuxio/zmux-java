@@ -1,6 +1,7 @@
 package io.zmux.seal;
 
 import io.zmux.RecordMode;
+import io.zmux.internal.util.Hex;
 import java.util.List;
 
 /**
@@ -50,10 +51,10 @@ public record Peer(byte[] staticKey, Credential credential, VerifyVerdict verdic
 
     @Override
     public String toString() {
-        return "Peer[staticKey=" + (staticKey == null ? "none" : java.util.HexFormat.of().formatHex(staticKey)) + ", credential=" + credential
+        return "Peer[staticKey=" + (staticKey == null ? "none" : Hex.format(staticKey)) + ", credential=" + credential
                 + ", verdict=" + verdict + ", value=" + value + ", profile=" + profile + ", mode=" + mode + ", appData=" + appData
                 + ", pqConfidential=" + pqConfidential + ", pqAuthenticated=" + pqAuthenticated
-                + ", staticKeyId=" + (staticKeyId == null ? "none" : java.util.HexFormat.of().formatHex(staticKeyId)) + "]";
+                + ", staticKeyId=" + (staticKeyId == null ? "none" : Hex.format(staticKeyId)) + "]";
     }
 
     /** This peer with the commit's value. */

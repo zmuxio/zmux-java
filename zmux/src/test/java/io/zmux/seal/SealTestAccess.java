@@ -26,16 +26,11 @@ public final class SealTestAccess {
 
     /** Runs messages 1 and 2 over ch: the pipe input for what follows them. */
     public static synchronized PipeIo handshakeUpToFinish(SocketChannel ch) throws Exception {
-        return handshakeUpToFinish(ch, true);
-    }
-
-    public static synchronized PipeIo handshakeUpToFinish(SocketChannel ch, boolean acceptsFirstBytes) throws Exception {
         done = null;
         byte[] secret = new byte[32];
         HandlePsk hp = HandlePsk.derive(secret, "test".getBytes(java.nio.charset.StandardCharsets.UTF_8), null);
         client = EstablishClient.create(Profile.XXHFS_PSK0_AES, Mode.TRUSTED, io.zmux.internal.join.Framing.STREAM, hp.handle(), hp.psk(), null, StaticKey.generate());
         var hello = EstablishPayload.padding(0, false);
-        if (acceptsFirstBytes) hello = hello.offerFirstBytes();
         ByteBuffer wire = ByteBuffer.wrap(client.writeHello(hello));
         while (wire.hasRemaining()) ch.write(wire);
         ByteBuffer b = ByteBuffer.allocate(4096);

@@ -12,30 +12,59 @@ public final class SessionStats {
     private long recordsReceived;
     private long streamsOpenedLocal;
     private long streamsOpenedRemote;
-    private long datagramsSent;
-    private long datagramsReceived;
-    private long datagramsDroppedSend;
-    private long datagramsDroppedRecv;
-    private long datagramsDroppedLimit;
-    private long datagramDuplicatesDropped;
-    private long datagramStaleDropped;
-    private final java.util.EnumMap<CoreException.DatagramDrop, Long> datagramSendDrops = new java.util.EnumMap<>(CoreException.DatagramDrop.class);
-    private long datagramCopiesSent, datagramCopyBytes;
-    private long datagramCopyBudgetDropped;
-    private long datagramCopyPathDropped;
-    private long datagramCopyIndependenceDropped;
-    /** Of datagramsSent and datagramsReceived: those on carrier datagram channels. */
-    private long datagramsSentChannel;
-    private long datagramsReceivedChannel;
-    /** Packet-stream capsules committed to their streams, their payload bytes, and those dropped before, by cause. */
-    private long capsulesSent, capsuleBytesSent;
-    private long capsulesDroppedOverflow, capsulesDroppedDeadline, capsulesDroppedClosed;
+    /** No datagram counters or drop table until this session uses datagrams. */
+    private static final class DatagramCounts {
+        private static final DatagramCounts ZERO = new DatagramCounts();
+        private long datagramsSent;
+        private long datagramsReceived;
+        private long datagramsDroppedSend;
+        private long datagramsDroppedRecv, datagramsDroppedResource, packetResourceRefusals;
+        private long datagramsDroppedLimit;
+        private long datagramDuplicatesDropped;
+        private long datagramStaleDropped;
+        private long[] drops;
+
+        private static final CoreException.DatagramDrop[] REASONS = CoreException.DatagramDrop.values();
+
+        void drop(CoreException.DatagramDrop reason) {
+            if (drops == null) drops = new long[REASONS.length];
+            drops[reason.index]++;
+        }
+
+        java.util.Map<CoreException.DatagramDrop, Long> snapshotDrops() {
+            if (drops == null) return java.util.Map.of();
+            var result = new java.util.EnumMap<CoreException.DatagramDrop, Long>(CoreException.DatagramDrop.class);
+            for (var reason : REASONS) {
+                long n = drops[reason.index];
+                if (n != 0) result.put(reason, n);
+            }
+            return result;
+        }
+        private long datagramCopiesSent, datagramCopyBytes;
+        private long datagramCopyBudgetDropped;
+        private long datagramCopyPathDropped;
+        private long datagramCopyIndependenceDropped;
+        /** Of datagramsSent and datagramsReceived: those on carrier datagram channels. */
+        private long datagramsSentChannel;
+        private long datagramsReceivedChannel;
+        /** Packet-stream capsules committed to their streams, their payload bytes, and those dropped before, by cause. */
+        private long capsulesSent, capsuleBytesSent;
+        private long capsulesDroppedOverflow, capsulesDroppedDeadline, capsulesDroppedClosed;
+        private long datagramBytesSent;
+        private long datagramBytesReceived;
+    }
+
+    private DatagramCounts datagramCounts;
+    private DatagramCounts counts() { return datagramCounts == null ? DatagramCounts.ZERO : datagramCounts; }
+    private DatagramCounts countDatagram() {
+        if (datagramCounts == null) datagramCounts = new DatagramCounts();
+        return datagramCounts;
+    }
+
     private long appBytesWritten;
     private long appBytesRead;
     private long bytesRedundant;
     private long bytesOpportunistic;
-    private long datagramBytesSent;
-    private long datagramBytesReceived;
     private long streamCreditWaits;
     private long bytesReinjected;
     private long penalties;
@@ -71,53 +100,59 @@ public final class SessionStats {
 
     void streamOpened(boolean local) { version++; if (local) streamsOpenedLocal++; else streamsOpenedRemote++; }
 
-    void datagramSent() { version++; datagramsSent++; }
+    void datagramSent() { version++; countDatagram().datagramsSent++; }
 
-    void datagramReceived() { version++; datagramsReceived++; }
+    void datagramReceived() { version++; countDatagram().datagramsReceived++; }
 
     /** An original datagram was dropped on the send side for reason; it counts in the total and under its reason. */
     void datagramSendDrop(CoreException.DatagramDrop reason) {
         version++;
-        datagramsDroppedSend++;
-        datagramSendDrops.merge(reason, 1L, Long::sum);
+        var counts = countDatagram();
+        counts.datagramsDroppedSend++;
+        counts.drop(reason);
     }
 
-    void capsuleSent(long payload) { version++; capsulesSent++; capsuleBytesSent += payload; }
+    void capsuleSent(long payload) { version++; countDatagram().capsulesSent++; countDatagram().capsuleBytesSent += payload; }
 
     void capsuleDropped(CoreException.DatagramDrop reason) {
         version++;
         switch (reason) {
-            case DEADLINE -> capsulesDroppedDeadline++;
-            case FLOW_CLOSED -> capsulesDroppedClosed++;
-            default -> capsulesDroppedOverflow++;
+            case DEADLINE -> countDatagram().capsulesDroppedDeadline++;
+            case FLOW_CLOSED -> countDatagram().capsulesDroppedClosed++;
+            default -> countDatagram().capsulesDroppedOverflow++;
         }
     }
 
-    void datagramDroppedRecv() { version++; datagramsDroppedRecv++; }
+    void datagramResourceDrop() { version++; countDatagram().datagramsDroppedResource++; }
+    void packetResourceRefusal() { version++; countDatagram().packetResourceRefusals++; }
+    void datagramDroppedRecv() { version++; countDatagram().datagramsDroppedRecv++; }
 
-    void datagramDroppedLimit() { version++; datagramsDroppedLimit++; }
+    void datagramDroppedLimit() { version++; countDatagram().datagramsDroppedLimit++; }
 
-    void datagramDuplicate() { version++; datagramDuplicatesDropped++; }
+    void datagramDuplicate() { version++; countDatagram().datagramDuplicatesDropped++; }
 
-    void datagramCopy(long bytes) { version++; datagramCopiesSent++; datagramCopyBytes += bytes; }
+    void datagramCopy(long bytes) { version++; countDatagram().datagramCopiesSent++; countDatagram().datagramCopyBytes += bytes; }
 
-    void datagramCopyBudgetDrop(int copies) { datagramCopyBudgetDropped += copies; }
-    public long datagramCopyBudgetDropped() { return datagramCopyBudgetDropped; }
-    void datagramCopyPathDrop(int copies) { version++; datagramCopyPathDropped += copies; }
-    public long datagramCopyPathDropped() { return datagramCopyPathDropped; }
-    void datagramCopyIndependenceDrop(int copies) { datagramCopyIndependenceDropped += copies; }
-    public long datagramCopyIndependenceDropped() { return datagramCopyIndependenceDropped; }
+    void datagramCopyBudgetDrop(int copies) { countDatagram().datagramCopyBudgetDropped += copies; }
+    public long datagramCopyBudgetDropped() { return counts().datagramCopyBudgetDropped; }
+    void datagramCopyPathDrop(int copies) { version++; countDatagram().datagramCopyPathDropped += copies; }
+    public long datagramCopyPathDropped() { return counts().datagramCopyPathDropped; }
+    void datagramCopyIndependenceDrop(int copies) { countDatagram().datagramCopyIndependenceDropped += copies; }
+    public long datagramCopyIndependenceDropped() { return counts().datagramCopyIndependenceDropped; }
 
     /** The original datagrams dropped on the send side for reason; over all reasons they sum to {@link #datagramsDroppedSend()}. */
-    public long datagramSendDrops(CoreException.DatagramDrop reason) { return datagramSendDrops.getOrDefault(reason, 0L); }
+    public long datagramSendDrops(CoreException.DatagramDrop reason) {
+        long[] drops = counts().drops;
+        return drops == null ? 0 : drops[reason.index];
+    }
 
-    void datagramStale() { version++; datagramStaleDropped++; }
+    void datagramStale() { version++; countDatagram().datagramStaleDropped++; }
 
     /** A datagram went on a channel (also counted as sent). */
-    void datagramSentChannel() { version++; datagramsSent++; datagramsSentChannel++; }
+    void datagramSentChannel() { version++; countDatagram().datagramsSent++; countDatagram().datagramsSentChannel++; }
 
     /** n of the datagrams received came on a channel. */
-    void datagramsReceivedChannel(long n) { version++; datagramsReceivedChannel += n; }
+    void datagramsReceivedChannel(long n) { version++; countDatagram().datagramsReceivedChannel += n; }
 
     void appWritten(long n) { version++; appBytesWritten += n; }
 
@@ -129,10 +164,10 @@ public final class SessionStats {
     void opportunistic(long n) { version++; bytesOpportunistic += n; bytesReinjected += n; }
 
     /** A datagram of n payload bytes went to a carrier. */
-    void datagramBytesSent(long n) { version++; datagramBytesSent += n; }
+    void datagramBytesSent(long n) { version++; countDatagram().datagramBytesSent += n; }
 
     /** A datagram of n payload bytes was returned to the application. */
-    void datagramBytesReceived(long n) { version++; datagramBytesReceived += n; }
+    void datagramBytesReceived(long n) { version++; countDatagram().datagramBytesReceived += n; }
 
     /** An open had to wait for stream-count credit. */
     public void streamCreditWait() { version++; streamCreditWaits++; }
@@ -184,19 +219,19 @@ public final class SessionStats {
 
     public long streamsOpenedRemote() { return streamsOpenedRemote; }
 
-    public long datagramsSent() { return datagramsSent; }
+    public long datagramsSent() { return counts().datagramsSent; }
 
-    public long datagramsReceived() { return datagramsReceived; }
+    public long datagramsReceived() { return counts().datagramsReceived; }
 
-    public long datagramsDroppedSend() { return datagramsDroppedSend; }
+    public long datagramsDroppedSend() { return counts().datagramsDroppedSend; }
 
-    public long datagramsDroppedRecv() { return datagramsDroppedRecv; }
+    public long datagramsDroppedRecv() { return counts().datagramsDroppedRecv; }
 
-    public long datagramsDroppedLimit() { return datagramsDroppedLimit; }
+    public long datagramsDroppedLimit() { return counts().datagramsDroppedLimit; }
 
-    public long datagramsSentChannel() { return datagramsSentChannel; }
+    public long datagramsSentChannel() { return counts().datagramsSentChannel; }
 
-    public long datagramsReceivedChannel() { return datagramsReceivedChannel; }
+    public long datagramsReceivedChannel() { return counts().datagramsReceivedChannel; }
 
     public long appBytesWritten() { return appBytesWritten; }
 
@@ -208,15 +243,11 @@ public final class SessionStats {
 
     public long joinAuthFailures() { return joinAuthFailures; }
 
-    public long datagramBytesSent() { return datagramBytesSent; }
+    public long datagramBytesSent() { return counts().datagramBytesSent; }
 
-    public long datagramBytesReceived() { return datagramBytesReceived; }
+    public long datagramBytesReceived() { return counts().datagramBytesReceived; }
 
     public long version() { return version; }
-
-    /** The gauges of a snapshot, read from the session's components when it is taken. */
-    public record Gauges(long streamsActive, long sendBuffered, long recvBuffered, long retained, long pipesActive,
-                         long smoothedRtt, long minRtt, long latestRtt, long meanDeviation) {}
 
     /**
      * An immutable copy of the counts an application reads; RTTs are nanoseconds, -1 when
@@ -226,27 +257,28 @@ public final class SessionStats {
                            long appBytesWritten, long appBytesRead, long datagramBytesSent, long datagramBytesReceived,
                            long streamsOpenedLocal, long streamsOpenedRemote, long streamCreditWaits,
                            long datagramsSent, long datagramsReceived, long datagramsSentChannel, long datagramsReceivedChannel,
-                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, java.util.Map<CoreException.DatagramDrop, Long> datagramSendDrops, long datagramCopiesSent, long datagramCopyBytes,
+                           long datagramsDroppedSend, long datagramsDroppedRecv, long datagramsDroppedResource, long packetResourceRefusals, long datagramsDroppedLimit, long datagramDuplicatesDropped, long datagramStaleDropped, java.util.Map<CoreException.DatagramDrop, Long> datagramSendDrops, long datagramCopiesSent, long datagramCopyBytes,
                            long budgetTokens, long bytesReinjected, long bytesOpportunistic, long penalties, long reinjections,
                            long bytesRedundant, long bytesDuplicateReceived, long pipesAdded, long pipeFailures,
                            long joinAuthFailures, long joinReplays, long joinPending, long joinRefusals, long suspensions,
                            long suspendedTotal, long suspendedSince, long schedulerAnswers, long schedulerFallbacks, long joinFailures, long joinBatchDropped,
                            long capsulesSent, long capsuleBytesSent, long capsulesDroppedOverflow, long capsulesDroppedDeadline,
-                           long capsulesDroppedClosed, long heldArrivals, long qualityEntriesAboveDeliveryBound, Gauges gauges) {
+                           long capsulesDroppedClosed, long heldArrivals, long qualityEntriesAboveDeliveryBound, io.zmux.internal.memory.SharedMemory.Gauges gauges) {
         public Snapshot { datagramSendDrops = java.util.Map.copyOf(datagramSendDrops); }
 
         /** The original datagrams dropped on the send side for reason. */
         public long datagramSendDrops(CoreException.DatagramDrop reason) { return datagramSendDrops.getOrDefault(reason, 0L); }
     }
 
-    public Snapshot snapshot(long budgetTokens, Gauges g) {
+    public Snapshot snapshot(long budgetTokens, io.zmux.internal.memory.SharedMemory.Gauges g) {
+        var dg = counts();
         return new Snapshot(bytesSent, bytesReceived, recordsSent, recordsReceived, appBytesWritten, appBytesRead,
-                datagramBytesSent, datagramBytesReceived, streamsOpenedLocal, streamsOpenedRemote, streamCreditWaits,
-                datagramsSent, datagramsReceived, datagramsSentChannel, datagramsReceivedChannel, datagramsDroppedSend,
-                datagramsDroppedRecv, datagramsDroppedLimit, datagramDuplicatesDropped, datagramStaleDropped, datagramSendDrops, datagramCopiesSent, datagramCopyBytes, budgetTokens, bytesReinjected, bytesOpportunistic, penalties,
+                dg.datagramBytesSent, dg.datagramBytesReceived, streamsOpenedLocal, streamsOpenedRemote, streamCreditWaits,
+                dg.datagramsSent, dg.datagramsReceived, dg.datagramsSentChannel, dg.datagramsReceivedChannel, dg.datagramsDroppedSend,
+                dg.datagramsDroppedRecv, dg.datagramsDroppedResource, dg.packetResourceRefusals, dg.datagramsDroppedLimit, dg.datagramDuplicatesDropped, dg.datagramStaleDropped, dg.snapshotDrops(), dg.datagramCopiesSent, dg.datagramCopyBytes, budgetTokens, bytesReinjected, bytesOpportunistic, penalties,
                 reinjections, bytesRedundant, bytesDuplicateReceived, pipesAdded, pipeFailures, joinAuthFailures, joinReplays,
                 joinPending, joinRefusals, suspensions, suspendedTotal, suspendedSince, schedulerAnswers, schedulerFallbacks, joinFailures, joinBatchDropped,
-                capsulesSent, capsuleBytesSent, capsulesDroppedOverflow, capsulesDroppedDeadline, capsulesDroppedClosed, heldArrivals,
+                dg.capsulesSent, dg.capsuleBytesSent, dg.capsulesDroppedOverflow, dg.capsulesDroppedDeadline, dg.capsulesDroppedClosed, heldArrivals,
                 qualityEntriesAboveDeliveryBound, g);
     }
 }

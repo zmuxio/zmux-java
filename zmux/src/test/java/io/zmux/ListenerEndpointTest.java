@@ -157,10 +157,10 @@ class ListenerEndpointTest {
     }
     @Test void failedExternalStartupRollsBackAllRoutingAndResources() throws Exception {
         var physical = new CompletableFuture<Void>();
-        var memoryReturned = new CompletableFuture<Void>();
+        var memory = MemoryBudget.unlimited();
         try (EventLoops loops = EventLoops.create(2);
              var endpoint = Zmux.listener(ListenerConfig.builder().session(config(loops))
-                     .memoryPressureListener((used, limit) -> { if (used == 0) memoryReturned.complete(null); }).build())) {
+                     .memoryBudget(memory).build())) {
             var closed = new CountDownLatch(2);
             var readerCloses = new java.util.concurrent.atomic.AtomicInteger();
             var writerCloses = new java.util.concurrent.atomic.AtomicInteger();
@@ -179,17 +179,19 @@ class ListenerEndpointTest {
                 closed.await();
                 long held = endpoint.adapter().memoryUsed();
                 assertTrue(held > 0, "the carrier still owns its input reservation after close was called");
-                endpoint.setLimits(endpoint.limits().toBuilder().memoryBudget(held).build());
+                memory.setLimit(held);
                 var drained = new CompletableFuture<Void>();
                 var hub = hub(endpoint);
                 hub.beginShutdown("startup failure test");
                 hub.onDrained(() -> drained.complete(null));
                 physical.complete(null);
-                memoryReturned.get(30, TimeUnit.SECONDS);
                 drained.get(30, TimeUnit.SECONDS);
                 assertEquals(0, registered(endpoint, "registrations"));
                 assertEquals(0, registered(endpoint, "sessions"));
                 assertEquals(0, registered(endpoint, "resources"));
+                // onDrained tracks registrations. CarrierCapacity refunds the reservation separately,
+                // after the encoder and history have both drained.
+                ListenerEntryTest.await(() -> endpoint.adapter().memoryUsed() == 0);
                 assertEquals(0, endpoint.adapter().memoryUsed());
                 assertEquals(1, readerCloses.get());
                 assertEquals(1, writerCloses.get());

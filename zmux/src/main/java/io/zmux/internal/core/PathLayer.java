@@ -3,6 +3,7 @@ package io.zmux.internal.core;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.WireException;
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * The single fork between single-pipe and multipath sessions.
@@ -33,9 +34,6 @@ sealed interface PathLayer permits SinglePath, PathSession {
     boolean urgentLane(Stream st);
 
     // ---- retention ----
-
-    /** The effective session send buffer, given the configured one. */
-    long sendBuffer(long configured);
 
     /** New (never sent) stream bytes the retention budget still admits. */
     long retainRoom();
@@ -83,7 +81,7 @@ sealed interface PathLayer permits SinglePath, PathSession {
     // ---- queries and commands ----
 
     /** The largest smoothed RTT over outbound pipes with a sample. */
-    long srttMax();
+    OptionalLong srttMax();
 
     PipeInfo.States pipeState(Pipe p);
 

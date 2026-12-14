@@ -85,7 +85,9 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
 
     /** Private workspace held for the lifetime of the transport. */
     default long privateWorkspace() {
-        return (directions() & io.zmux.internal.core.Action.DIR_IN) != 0 ? ChannelReader.WORKING_BYTES : 0;
+        if ((directions() & io.zmux.internal.core.Action.DIR_IN) == 0) return 0;
+        return this instanceof SocketTransport ? ChannelReader.WORKING_BYTES
+                : ChannelReader.SEGMENTED_WORKSPACE;
     }
 
     /** Physical staging cost to deduct from the batch budget for each record. */
@@ -173,7 +175,7 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
     @Override default java.util.concurrent.CompletionStage<Void> writesReleased() { return RELEASED; }
 
     /** The release of a transport that releases its carrier as it closes. */
-    java.util.concurrent.CompletionStage<Void> RELEASED = java.util.concurrent.CompletableFuture.completedStage(null);
+    java.util.concurrent.CompletionStage<Void> RELEASED = java.util.concurrent.CompletableFuture.completedFuture(null);
 
     /**
      * The session this transport carries ended with e (its close follows): a carrier shared by

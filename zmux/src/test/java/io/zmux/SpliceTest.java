@@ -2,6 +2,7 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.helper.Limiter;
+import io.zmux.helper.PacketStream.SendPolicy;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -326,7 +327,7 @@ class SpliceTest {
             var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS)); relay.left.client().abort(32, "gone");
             var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
-            assertEquals(new SpliceEnd.UpstreamLost(), result.aToB().end());
+            assertEquals(new SpliceEnd.UpstreamLost(32), result.aToB().end());
             assertEquals(0, result.aToB().bytes()); awaitCancelled(blocked);
         }
     }
@@ -385,7 +386,7 @@ class SpliceTest {
             var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS)); relay.right.client().abort(31, "gone");
             var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
-            assertEquals(new SpliceEnd.DownstreamLost(), result.aToB().end()); awaitCancelled(blocked);
+            assertEquals(new SpliceEnd.DownstreamLost(31), result.aToB().end()); awaitCancelled(blocked);
         }
     }
 
@@ -649,6 +650,17 @@ class SpliceTest {
         }
     }
 
+    @Test void byteSplicesRejectNonDefaultPacketPoliciesBeforeTransferringOwnership() throws Exception {
+        try (EventLoops loops = EventLoops.create(1); var relay = new Relay(config(loops))) {
+            for (var options : List.of(SpliceOptions.builder().aToBPackets(SendPolicy.DATAGRAM_ONLY).build(),
+                    SpliceOptions.builder().bToAPackets(SendPolicy.STREAM_ONLY).build())) {
+                assertThrows(IllegalArgumentException.class, () -> Zmux.splice(relay.a, relay.b, options));
+                assertThrows(IllegalArgumentException.class, () -> Zmux.spliceControlled(relay.a, relay.b, options));
+            }
+            try (var chunk = relay.a.readChunk(1)) { assertNotNull(chunk); }
+        }
+    }
+
     /** Cancelling while the direction waits for data, or for the target's capacity, cancels that wait and releases what it holds. */
     @Test void cancellationEndsTheReadAndTheWriteWait() throws Exception {
         for (boolean write : new boolean[] {false, true}) {
@@ -737,10 +749,27 @@ class SpliceTest {
                 assertEquals(7, peer.inputStream().read());
                 downstream.close();
                 var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
-                assertEquals(new SpliceEnd.DownstreamLost(), result.aToB().end());
-                assertEquals(new SpliceEnd.UpstreamLost(), result.bToA().end());
+                // A carrier loss carries no application code.
+                assertEquals(new SpliceEnd.DownstreamLost(io.zmux.carrier.PipeIo.CARRIER_FAILED), result.aToB().end());
+                assertEquals(new SpliceEnd.UpstreamLost(io.zmux.carrier.PipeIo.CARRIER_FAILED), result.bToA().end());
                 var reset = assertThrows(StreamResetException.class, () -> SessionTest.readAll(relay.endpoint));
                 assertEquals(io.zmux.carrier.PipeIo.CARRIER_FAILED, reset.code());
+            }
+        }
+    }
+
+    /** A session closed with an application code ends the other side's stream with that code (EXTENSIONS.md Section 10.3). */
+    @Test void anApplicationCloseCodeReachesTheFarSide() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var relay = new Relay(config(loops))) {
+            var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+            try (var peer = relay.destination()) {
+                assertEquals(7, peer.inputStream().read());
+                relay.left.client().abort(0x7d, "drain");
+                var reset = assertThrows(StreamResetException.class, () -> SessionTest.readAll(peer));
+                assertEquals(0x7d, reset.code());
+                var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
+                assertEquals(new SpliceEnd.UpstreamLost(0x7d), result.aToB().end());
+                assertEquals(new SpliceEnd.DownstreamLost(0x7d), result.bToA().end());
             }
         }
     }

@@ -80,9 +80,9 @@ final class WebTransportBinding {
             return usable() ? Math.max(0, transport.capacity() - prefix) : 0;
         }
 
-        @Override public void send(byte[] payload, long expiry, Consumer<Outcome> completed) {
+        @Override public void send(byte[] payload, Expiry expiry, Consumer<Outcome> completed) {
             session.dispatch(() -> {
-                if (CarrierChannel.expired(expiry)) completed.accept(Outcome.EXPIRED);
+                if (expiry.expired()) completed.accept(Outcome.EXPIRED);
                 else if (!usable()) completed.accept(Outcome.REJECTED);
                 else transport.send(payload, quarterId, expiry, completed);
             }, () -> completed.accept(Outcome.REJECTED));

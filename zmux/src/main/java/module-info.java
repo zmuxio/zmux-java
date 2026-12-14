@@ -3,6 +3,8 @@
 @SuppressWarnings("module")
 module io.zmux {
     requires java.logging;
+    // Optional: the cryptography of Seal and Join where the JDK lacks it (Android). See ZmuxRuntime.
+    requires static org.bouncycastle.provider;
 
     exports io.zmux;
     exports io.zmux.adapter;
@@ -22,4 +24,5 @@ module io.zmux {
     exports io.zmux.internal.wire to io.zmux.quic;
     exports io.zmux.internal.spi to io.zmux.http, io.zmux.http3, io.zmux.quic;
     exports io.zmux.internal.json to io.zmux.shaping.machine;
+    exports io.zmux.internal.util to io.zmux.shaping.machine;
 }

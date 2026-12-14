@@ -6,6 +6,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.concurrent.CompletionStage;
 import io.zmux.helper.Limiter;
+import io.zmux.helper.PacketStream.SendPolicy;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -24,6 +25,7 @@ public final class SpliceOptions {
     private final Limiter aToB, bToA;
     private final SpliceAbort abort;
     private final DatagramSendOptions packetsAToB, packetsBToA;
+    private final SendPolicy aToBPackets, bToAPackets;
 
     private final SpliceHooks hooksAToB, hooksBToA;
     private final SpliceLimits limits;
@@ -44,6 +46,8 @@ public final class SpliceOptions {
         maxOpaqueValue = b.maxOpaqueValue;
         chunk = b.chunk; aToB = b.aToB; bToA = b.bToA; abort = b.abort;
         packetsAToB = b.packetsAToB; packetsBToA = b.packetsBToA;
+        aToBPackets = b.aToBPackets;
+        bToAPackets = b.bToAPackets;
         hooksAToB = b.hooksAToB;
         hooksBToA = b.hooksBToA;
         limits = b.limits == null ? SpliceLimits.defaults(chunk, maxPacketPayload, maxOpaqueValue) : b.limits;
@@ -78,6 +82,12 @@ public final class SpliceOptions {
     public DatagramSendOptions packetsAToB() { return packetsAToB; }
     public DatagramSendOptions packetsBToA() { return packetsBToA; }
 
+    /** The packet relay's send policy from a to b. */
+    public SendPolicy aToBPackets() { return aToBPackets; }
+
+    /** The packet relay's send policy from b to a. */
+    public SendPolicy bToAPackets() { return bToAPackets; }
+
     public SpliceHooks hooksAToB() { return hooksAToB; }
     public SpliceHooks hooksBToA() { return hooksBToA; }
     public SpliceLimits limits() { return limits; }
@@ -104,6 +114,7 @@ public final class SpliceOptions {
         private SpliceAbort abort;
         private DatagramSendOptions packetsAToB = DatagramSendOptions.INHERIT;
         private DatagramSendOptions packetsBToA = DatagramSendOptions.INHERIT;
+        private SendPolicy aToBPackets = SendPolicy.PREFER_DATAGRAM, bToAPackets = SendPolicy.PREFER_DATAGRAM;
 
         private SpliceHooks hooksAToB = SpliceHooks.NONE, hooksBToA = SpliceHooks.NONE;
         private SpliceLimits limits;
@@ -154,15 +165,27 @@ public final class SpliceOptions {
         /** The handle that may end the splice with an application code; one handle may serve several splices. */
         public Builder abort(SpliceAbort a) { abort = Objects.requireNonNull(a, "a"); return this; }
 
-        /** Sets the local-hop datagram policy for packets flowing from a to b. */
+        /** Sets the local-hop datagram send options for packets flowing from a to b. */
         public Builder packetsAToB(DatagramSendOptions options) {
             packetsAToB = Objects.requireNonNull(options);
             return this;
         }
 
-        /** Sets the local-hop datagram policy for packets flowing from b to a. */
+        /** Sets the local-hop datagram send options for packets flowing from b to a. */
         public Builder packetsBToA(DatagramSendOptions options) {
             packetsBToA = Objects.requireNonNull(options);
+            return this;
+        }
+
+        /** Sets the packet relay's send policy from a to b. Defaults to {@link SendPolicy#PREFER_DATAGRAM}. */
+        public Builder aToBPackets(SendPolicy policy) {
+            aToBPackets = Objects.requireNonNull(policy);
+            return this;
+        }
+
+        /** Sets the packet relay's send policy from b to a. Defaults to {@link SendPolicy#PREFER_DATAGRAM}. */
+        public Builder bToAPackets(SendPolicy policy) {
+            bToAPackets = Objects.requireNonNull(policy);
             return this;
         }
 

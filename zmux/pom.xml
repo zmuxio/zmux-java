@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.github.zmuxio</groupId>
         <artifactId>zmux-parent</artifactId>
-        <version>1.3.4</version>
+        <version>1.3.5</version>
     </parent>
 
     <artifactId>zmux</artifactId>
@@ -14,7 +14,20 @@
     <description>QMux-compatible multiplexing of streams and datagrams over reliable byte pipes.</description>
     <url>https://github.com/zmuxio/zmux-java/tree/main/zmux</url>
 
+    <properties>
+        <!-- Bytecode 21 for D8 (Android); the JVM floor stays JDK 25. See README, Android. -->
+        <maven.compiler.release>21</maven.compiler.release>
+        <bouncycastle.version>1.87</bouncycastle.version>
+    </properties>
+
     <dependencies>
+        <!-- Seal and Join where the JDK lacks ML-KEM, ML-DSA, X25519 or ChaCha20-Poly1305 (Android); the JVM needs none. -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
+            <optional>true</optional>
+        </dependency>
         <dependency>
             <groupId>io.github.zmuxio</groupId>
             <artifactId>zmux-host-test</artifactId>
@@ -24,6 +37,13 @@
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- LauncherSessionListener, for the android-paths profile. -->
+        <dependency>
+            <groupId>org.junit.platform</groupId>
+            <artifactId>junit-platform-launcher</artifactId>
             <version>${junit.version}</version>
             <scope>test</scope>
         </dependency>
@@ -48,4 +68,27 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <!-- The paths zmux takes on Android, run on the JDK: platform threads and BouncyCastle, installed before any
+                 test by io.zmux.testing.AndroidPaths. On the class path, as Android has no modules:
+                 mvn -Pandroid-paths test -->
+            <id>android-paths</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <useModulePath>false</useModulePath>
+                            <systemPropertyVariables combine.children="append">
+                                <zmux.test.runtime>android</zmux.test.runtime>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

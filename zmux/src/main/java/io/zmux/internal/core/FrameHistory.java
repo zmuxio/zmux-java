@@ -1,42 +1,118 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.WriteWorkspace;
-import java.util.ArrayDeque;
+import io.zmux.internal.util.Num;
+import io.zmux.internal.util.Seq;
 import java.util.Collections;
 import java.util.Iterator;
 
-/** Prepaid retransmission descriptors for one outbound lane. Payload lives in the send queue. */
+/** A lane indexes in-flight frames. Payload lives in the send queue. */
 final class FrameHistory implements Iterable<Retained> {
-    static final int SLOTS = Session.DEFAULT_BATCH / 256;
-    /**
-     * Per slot: 192 bytes for a frame entry/descriptor and its indexes.
-     * Another 224 covers bounded ACK tuples, activity marks, samples and array growth.
-     */
-    static final long WORKSPACE = SLOTS * (192L + 224) + 4096;
+    static final int SLOTS = 4;
+    // Retained descriptor, sample, constrained interval and queue slots,
+    // plus fourfold ring slack for a segment triple and three marks.
+    private static final long RECORDS = 192L + 144 + 32;
+    static final long SLOT_BYTES = RECORDS + 32 + 4 * 6 * Long.BYTES;
+    // Three short paged queues (directory and two boundary pages each),
+    // four ring headers, warm capacity through PAGE and the initial handoff.
+    static final long FLOOR = SLOTS * RECORDS
+            + 3L * (24 + 2 * (16 + PagedQueue.PAGE * Integer.BYTES)) + 4 * 24
+            + 6L * Long.BYTES * PagedQueue.PAGE;
+    private boolean active;
 
-    private ArrayDeque<Retained> entries;
+    void activate(ConnFlow conn) {
+        if (active) return;
+        active = true;
+        owner = conn;
+        // Hosted lanes already hold a physical history lease. A core-only
+        // lane draws its minimum from the session's progress workspace.
+        workspace(FLOOR);
+    }
+
+    private void workspace(long delta) {
+        if (backing != null && backing.history(delta > 0 ? FLOOR : 0)) return;
+        var account = owner.receiveAccount();
+        if (account != null) account.workspace(delta);
+    }
+
+    // Additional descriptors belong to the sending account through ACK.
+    private int capacity = SLOTS;
+    private ConnFlow owner;
+
+    int capacity() { return capacity; }
+
+    private int size() { return entries == null ? 0 : entries.size(); }
+
+    private int usage(Pipe.OutLane lane, int samples) {
+        return Math.max(Math.max(samples, size()), lane.historySize());
+    }
+
+    void prepare(ConnFlow conn, int pieces) {
+        int extra = Math.min(Batch.MAX_CODEC_ENTRIES, pieces) - room();
+        if (extra > 0 && capacity <= Integer.MAX_VALUE - extra && conn.growOptional(extra * SLOT_BYTES)) {
+            owner = conn;
+            capacity += extra;
+        }
+    }
+
+    /** Reserve ahead of the next handoff. Denial leaves the normal ACK-only path available. */
+    void extend(ConnFlow conn, Pipe.OutLane lane, int samples) {
+        if (usage(lane, samples) < capacity - 1) return;
+        int step = Math.min(PagedQueue.PAGE, Integer.MAX_VALUE - capacity);
+        if (step > 0 && conn.reserveOptional(step * SLOT_BYTES)) {
+            owner = conn;
+            capacity += step;
+        }
+    }
+
+    void trim(Pipe.OutLane lane, int samples) {
+        if (capacity == SLOTS) return;
+        int used = usage(lane, samples);
+        int next = capacity;
+        if (used == 0) next = SLOTS;
+        else if (owner.underPressure()) next = Num.clamp(used + 2, SLOTS, capacity);
+        else while (next > SLOTS && used <= next / 4) next = Math.max(SLOTS, next / 2);
+        if (next < capacity) shrink(next);
+    }
+
+    private void shrink(int next) {
+        long refund = (capacity - next) * SLOT_BYTES;
+        capacity = next;
+        owner.releaseOptional(refund);
+        if (capacity == SLOTS && !active) owner = null;
+    }
+
+    private PagedQueue<Retained> entries;
     private WriteWorkspace backing;
 
     void attach(WriteWorkspace workspace) {
         if (backing != null) return;
-        if (workspace.tryTake()) backing = workspace;
+        if (workspace.tryTake()) {
+            backing = workspace;
+            if (active && backing.history(FLOOR) && owner.receiveAccount() != null)
+                owner.receiveAccount().workspace(-FLOOR);
+        }
     }
 
-    int room() { return SLOTS - (entries == null ? 0 : entries.size()); }
+    int room() { return capacity - size(); }
 
     void add(Retained entry) {
         if (room() == 0) throw new IllegalStateException("frame history space was not reserved");
-        if (entries == null) entries = new ArrayDeque<>(SLOTS);
-        entries.addLast(entry);
+        if (entries == null) entries = new PagedQueue<>();
+        entries.add(entry);
     }
 
-    Retained first() { return entries == null ? null : entries.peekFirst(); }
+    Retained first() { return entries == null || entries.isEmpty() ? null : Seq.first(entries); }
 
-    void removeFirst() { entries.removeFirst().forgetPrefix(); }
+    void removeFirst() { Seq.first(entries).forgetPrefix(); entries.discard(1); }
 
     void retire() {
         if (entries != null) for (Retained entry : entries) entry.forgetPrefix();
         entries = null;
+        if (capacity != SLOTS) shrink(SLOTS);
+        if (active) workspace(-FLOOR);
+        active = false;
+        owner = null;
         if (backing != null) {
             backing.giveBack(null, false);
             backing = null;

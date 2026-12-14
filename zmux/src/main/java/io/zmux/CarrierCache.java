@@ -2,6 +2,9 @@ package io.zmux;
 
 import io.zmux.internal.core.Time;
 import io.zmux.internal.spi.RetryTiming;
+import io.zmux.internal.util.Lists;
+import io.zmux.internal.util.Num;
+import io.zmux.internal.util.Seq;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -128,17 +131,17 @@ public final class CarrierCache {
     public enum Outcome { USABLE, FAILED, REJECTED, SURVIVED, SHORT_DROP, LATE_DROP, LIFETIME, PERFORMANCE, RECOVERED }
 
     /**
-     * Original observation time, healthy interval, RTT and rate in bytes per second. Zero indicates absent performance
+     * Original observation time, healthy interval, RTT and rate in bytes per second. Null RTT and zero rate indicate absent performance
      * evidence. A positive validFor is how long the RTT and rate stay evidence; zero takes the performance window.
      */
     public record Observation(Instant at, Duration duration, Duration rtt, long rate, Duration validFor, MeasurementSource source) {
-        public static final Observation NOW = new Observation(null, Duration.ZERO, Duration.ZERO, 0, Duration.ZERO, MeasurementSource.HOST_REPORT);
+        public static final Observation NOW = new Observation(null, Duration.ZERO, null, 0, Duration.ZERO, MeasurementSource.HOST_REPORT);
 
         /** This observation at the given original time; null is the time of the report. */
         public Observation withAt(Instant at) { return new Observation(at, duration, rtt, rate, validFor, source); }
         /** This observation with the given healthy interval. */
         public Observation withDuration(Duration duration) { return new Observation(at, duration, rtt, rate, validFor, source); }
-        /** This observation with the given RTT; zero is absent. */
+        /** This observation with the given RTT; null is absent. */
         public Observation withRtt(Duration rtt) { return new Observation(at, duration, rtt, rate, validFor, source); }
         /** This observation with the given rate in bytes per second; zero is absent. */
         public Observation withRate(long rate) { return new Observation(at, duration, rtt, rate, validFor, source); }
@@ -148,7 +151,7 @@ public final class CarrierCache {
         public Observation withSource(MeasurementSource source) { return new Observation(at, duration, rtt, rate, validFor, source); }
 
         public Observation {
-            if (Objects.requireNonNull(validFor).isNegative() || Objects.requireNonNull(duration).isNegative() || Objects.requireNonNull(rtt).isNegative() || rate < 0)
+            if (Objects.requireNonNull(validFor).isNegative() || Objects.requireNonNull(duration).isNegative() || (rtt != null && rtt.isNegative()) || rate < 0)
                 throw new IllegalArgumentException("negative observation");
         }
     }
@@ -531,7 +534,8 @@ public final class CarrierCache {
     private final ClockDomain domain;
     private final Supplier<Instant> wallClock;
     private final LongSupplier clock;
-    private final java.util.random.RandomGenerator random;
+    /** Uniform draws in [0, 1]. */
+    private final java.util.function.DoubleSupplier random;
     private final io.zmux.internal.loop.SerialCallbacks sampler = new io.zmux.internal.loop.SerialCallbacks();
     /** The recovery cadence's nominal sequence: 1, 2, 4 ... 60 s. */
     static final Backoff RECOVERY_BACKOFF = Backoff.defaults().withRange(Duration.ofSeconds(1), Duration.ofSeconds(60));
@@ -543,7 +547,7 @@ public final class CarrierCache {
     private final java.util.LinkedHashSet<Key> evictable = new java.util.LinkedHashSet<>();
     private long evictions, importTruncated;
     private final java.util.concurrent.CopyOnWriteArrayList<Runnable> changeListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
-    private final java.util.concurrent.SubmissionPublisher<CooldownEvent> cooldownEvents = new java.util.concurrent.SubmissionPublisher<>();
+    private final java.util.concurrent.CopyOnWriteArrayList<CooldownListener> cooldownListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.concurrent.atomic.AtomicLong droppedCooldownEvents = new java.util.concurrent.atomic.AtomicLong();
     private Instant wallFloor = UNSET;
     private long lastEpisode;
@@ -554,6 +558,9 @@ public final class CarrierCache {
         private final HostGates host;
         private final long cutoff;
         private boolean started, closed;
+        // The failing owner can replan as soon as the attempt ends, before its asynchronous
+        // cadence draw commits. Other owners still see the previously committed deadline.
+        private Object unsettledOwner;
         private long blockedUntil;
 
         private Attempt(Key candidate, boolean recovery, HostGates host, long cutoff) {
@@ -576,7 +583,8 @@ public final class CarrierCache {
                 use(candidate, entry);
                 long after = host.dialAfter();
                 // The same fixed order as at reservation; the in-flight token is this attempt's own.
-                var reason = gate(candidate, entry, now, recovery, cutoff, after, host.degradedUntil(), refusal, false).reason();
+                var reason = gate(candidate, entry, now, recovery, cutoff, after, host.degradedUntil(),
+                        refusal ? Time.NEVER : host.refusalUntil(), false).reason();
                 if (reason == null && expired) reason = Suppression.DEADLINE;
                 if (reason == Suppression.DIAL_AFTER) blockedUntil = after;
                 if (reason != null) return reason;
@@ -589,6 +597,8 @@ public final class CarrierCache {
         long blockedUntil() {
             synchronized (CarrierCache.this) { return blockedUntil; }
         }
+
+        long recoveryCutoff() { return cutoff; }
 
         boolean started() {
             synchronized (CarrierCache.this) {
@@ -623,6 +633,10 @@ public final class CarrierCache {
         }
 
         CompletableFuture<Void> terminal(boolean confirmed, boolean candidateFailure, long at, Outage outage) {
+            return terminal(confirmed, candidateFailure, at, outage, null);
+        }
+
+        CompletableFuture<Void> terminal(boolean confirmed, boolean candidateFailure, long at, Outage outage, Object owner) {
             Entry drawnFor;
             synchronized (CarrierCache.this) {
                 if (!started || closed) return CompletableFuture.completedFuture(null);
@@ -631,6 +645,7 @@ public final class CarrierCache {
                 if (!recovery || !candidateFailure || confirmed || entry.recoveryOwners.isEmpty()) {
                     return CompletableFuture.completedFuture(null);
                 }
+                unsettledOwner = owner;
                 drawnFor = entry;
             }
             // RecoveryCadence, one commit: the fraction is drawn first, off the lock; the advance (nominal, sampled
@@ -642,6 +657,7 @@ public final class CarrierCache {
                 boolean advanced = false;
                 synchronized (CarrierCache.this) {
                     Entry entry = entries.get(candidate);
+                    unsettledOwner = null;
                     // The recheck: the same key, demand remains, and the failure was not retracted meanwhile.
                     if (entry == drawnFor && !entry.recoveryOwners.isEmpty() && (outage == null || !outage.retracted)) {
                         advanceRecovery(entry, at, u, outage);
@@ -741,7 +757,7 @@ public final class CarrierCache {
      */
     private void evict(Key named) {
         while (entries.size() > config.maxEntries() && !evictable.isEmpty()) {
-            Key oldest = evictable.getFirst();
+            Key oldest = Seq.first(evictable);
             if (oldest.equals(named)) return;
             remove(oldest);
         }
@@ -821,6 +837,8 @@ public final class CarrierCache {
         long dialAfter();
 
         default long degradedUntil() { return 0; }
+
+        default long refusalUntil() { return 0; }
     }
 
     /** {@code cutoff} is the session's latest useful recovery start; it caps the shared cadence wait. */
@@ -830,7 +848,8 @@ public final class CarrierCache {
         var entry = entry(candidate);
         use(candidate, entry);
         long now = clock.getAsLong();
-        var blocked = gate(candidate, entry, now, recovery, cutoff, host.dialAfter(), host.degradedUntil(), false, true).reason();
+        var blocked = gate(candidate, entry, now, recovery, cutoff, host.dialAfter(), host.degradedUntil(),
+                host.refusalUntil(), true).reason();
         if (blocked != null) {
             evict(candidate);
             return new Reservation(null, blocked);
@@ -861,7 +880,7 @@ public final class CarrierCache {
     }
 
     private Gate gate(Key key, Entry entry, long now, boolean recovery, long cutoff, long dialAfter, long degradedUntil,
-                      boolean refusal, boolean token) {
+                      long refusalUntil, boolean token) {
         Suppression reason = null;
         long next = Long.MIN_VALUE;
         if (entry != null) {
@@ -887,14 +906,17 @@ public final class CarrierCache {
                 next = Math.max(next, cooling.until);
             }
         }
-        if (refusal && reason == null) reason = Suppression.REFUSAL_BACKOFF;
+        if (now < refusalUntil) {
+            if (reason == null) reason = Suppression.REFUSAL_BACKOFF;
+            next = Math.max(next, refusalUntil);
+        }
         if (now < dialAfter) {
             if (reason == null) reason = Suppression.DIAL_AFTER;
             next = Math.max(next, dialAfter);
         }
         if (reason == null && token && inFlight.containsKey(key)) return new Gate(Suppression.ALREADY_IN_FLIGHT, null);
         return reason == null ? Gate.OPEN
-                : new Gate(reason, next == Time.NEVER || next == Long.MIN_VALUE ? null : next);
+                : new Gate(reason, next == Time.NEVER ? null : next);
     }
 
     /**
@@ -903,10 +925,15 @@ public final class CarrierCache {
      */
     synchronized Gate gate(String key, CarrierKind kind, String variant, boolean recovery, long cutoff, long dialAfter,
                            long degradedUntil, boolean token) {
+        return gate(key, kind, variant, recovery, cutoff, dialAfter, degradedUntil, 0, token);
+    }
+
+    synchronized Gate gate(String key, CarrierKind kind, String variant, boolean recovery, long cutoff, long dialAfter,
+                           long degradedUntil, long refusalUntil, boolean token) {
         Key id = key(key, kind, variant);
         var entry = entries.get(id);
         if (entry != null) use(id, entry);
-        return gate(id, entry, clock.getAsLong(), recovery, cutoff, dialAfter, degradedUntil, false, token);
+        return gate(id, entry, clock.getAsLong(), recovery, cutoff, dialAfter, degradedUntil, refusalUntil, token);
     }
 
     /** The first failing gate without a host dial-after, the in-flight token included; null when the key may start. */
@@ -946,15 +973,19 @@ public final class CarrierCache {
      * Counts a blocked start once per (key, demand owner, opportunity): the one place of the once-per-opportunity
      * rule; callers report every blocked start and never deduplicate. A recovery start ({@code
      * recovery} names its demand owner) counts only while that demand holds the key and its start is due: the later
-     * of the scheduled retry and {@code stagger}, the race stagger its transaction applies (0 for none). Waiting for
-     * either is a scheduled delay, no suppression.
+     * of the effective recovery time gate at {@code cutoff} and {@code stagger}, the race stagger its transaction
+     * applies (0 for none). Waiting for either is a scheduled delay, no suppression.
      */
     synchronized void suppressStart(Key id, StartOpportunity opportunity, SessionControl.Blocking reason, Object recovery,
-                                    long stagger) {
+                                    long cutoff, long stagger) {
         var entry = entry(id);
         try {
-            if (recovery != null && (!entry.recoveryOwners.contains(recovery)
-                    || clock.getAsLong() < Math.max(entry.recoveryAt, stagger))) return;
+            if (recovery != null) {
+                var holder = inFlight.get(id);
+                if (!entry.recoveryOwners.contains(recovery) || (holder != null && holder.unsettledOwner == recovery)
+                        || reason == SessionControl.Blocking.RECOVERY_WAIT
+                        || clock.getAsLong() < Math.max(entry.recoveryGate(cutoff), stagger)) return;
+            }
             if (entry.firstCount(opportunity)) entry.suppress(reason);
         } finally {
             use(id, entry);
@@ -962,10 +993,18 @@ public final class CarrierCache {
         }
     }
 
-    /** Observes future commits. Event delivery is asynchronous and can drop items for slow subscribers. */
-    public java.util.concurrent.Flow.Publisher<CooldownEvent> cooldownEvents() { return cooldownEvents; }
+    /**
+     * Observes future commits. The listener runs off the committing thread, one event at a time in commit order. A
+     * listener {@value CooldownListener#BUFFER} events behind misses new ones until it catches up; a listener that
+     * throws is removed. Closing the registration stops delivery.
+     */
+    public Cancellation.Registration onCooldownEvent(java.util.function.Consumer<? super CooldownEvent> listener) {
+        var l = new CooldownListener(Objects.requireNonNull(listener, "listener"), cooldownListeners);
+        cooldownListeners.add(l);
+        return l::close;
+    }
 
-    /** Number of event deliveries dropped for subscribers that fell behind their buffers. */
+    /** Number of event deliveries dropped for listeners that fell behind their buffers. */
     public long droppedCooldownEvents() { return droppedCooldownEvents.get(); }
 
     /** Returns current counters and wait for the candidate's shared cache key. */
@@ -984,10 +1023,50 @@ public final class CarrierCache {
     private static long increment(long count) { return count == Long.MAX_VALUE ? count : count + 1; }
 
     private void publish(CooldownEvent event) {
-        cooldownEvents.offer(event, (subscriber, dropped) -> {
-            droppedCooldownEvents.updateAndGet(CarrierCache::increment);
-            return false;
-        });
+        for (var l : cooldownListeners) if (!l.offer(event)) droppedCooldownEvents.updateAndGet(CarrierCache::increment);
+    }
+
+    /** One listener's bounded queue, drained by one short task at a time. */
+    private static final class CooldownListener implements Runnable {
+        static final int BUFFER = 256;
+        private final java.util.function.Consumer<? super CooldownEvent> listener;
+        private final java.util.Collection<CooldownListener> registry;
+        private final java.util.concurrent.ArrayBlockingQueue<CooldownEvent> queue = new java.util.concurrent.ArrayBlockingQueue<>(BUFFER);
+        private final java.util.concurrent.atomic.AtomicBoolean scheduled = new java.util.concurrent.atomic.AtomicBoolean();
+        private volatile boolean closed;
+
+        CooldownListener(java.util.function.Consumer<? super CooldownEvent> listener, java.util.Collection<CooldownListener> registry) {
+            this.listener = listener;
+            this.registry = registry;
+        }
+
+        /** Queues the event; false when the buffer is full. */
+        boolean offer(CooldownEvent event) {
+            if (closed) return true;
+            if (!queue.offer(event)) return false;
+            if (scheduled.compareAndSet(false, true)) io.zmux.internal.platform.ZmuxThreads.execute("zmux-cooldown-events", this);
+            return true;
+        }
+
+        @Override public void run() {
+            do {
+                for (CooldownEvent e; !closed && (e = queue.poll()) != null; ) {
+                    try {
+                        listener.accept(e);
+                    } catch (Throwable failure) {
+                        close();
+                        if (failure instanceof Error error) throw error;
+                    }
+                }
+                scheduled.set(false);
+            } while (!closed && !queue.isEmpty() && scheduled.compareAndSet(false, true));
+        }
+
+        void close() {
+            closed = true;
+            registry.remove(this);
+            queue.clear();
+        }
     }
 
     synchronized long recoveryDelay(String key, CarrierKind kind, String variant, long cutoff) {
@@ -1016,19 +1095,21 @@ public final class CarrierCache {
     public CarrierCache(Config config) { this(config, ClockDomain.system()); }
 
     public CarrierCache(Config config, ClockDomain domain) {
-        this(config, domain, domain::wallTime, domain::now, ThreadLocalRandom.current());
+        this(config, domain, domain::wallTime, domain::now, () -> ThreadLocalRandom.current().nextDouble());
     }
 
-    CarrierCache(Config config, Supplier<Instant> wallClock, LongSupplier clock, java.util.random.RandomGenerator random) {
+    // Standalone cache tests supply sample times directly. Controller caches use their domain for both readings and timers.
+    CarrierCache(Config config, Supplier<Instant> wallClock, LongSupplier clock, java.util.function.DoubleSupplier random) {
         this(config, ClockDomain.system(), wallClock, clock, random);
     }
 
-    public CarrierCache(Config config, ClockDomain domain, java.util.random.RandomGenerator random) {
+    /** A cache whose backoff jitter draws from random: uniform values in [0, 1]. */
+    public CarrierCache(Config config, ClockDomain domain, java.util.function.DoubleSupplier random) {
         this(config, domain, domain::wallTime, domain::now, Objects.requireNonNull(random));
     }
 
     private CarrierCache(Config config, ClockDomain domain, Supplier<Instant> wallClock, LongSupplier clock,
-                         java.util.random.RandomGenerator random) {
+                         java.util.function.DoubleSupplier random) {
         this.config = Objects.requireNonNull(config);
         this.domain = domain;
         this.wallClock = wallClock;
@@ -1067,13 +1148,13 @@ public final class CarrierCache {
 
     /** A sample is evidence while its age is below its validity; at the boundary it is gone. */
     private boolean fresh(Performance sample, long now) {
-        return sample.value != 0 && sample.anchor.age(now) < validity(sample);
+        return !sample.anchor.at.equals(UNSET) && sample.anchor.age(now) < validity(sample);
     }
 
     private double performance(Performance sample, long now, double reference, boolean inverse, boolean rtt) {
         if (!fresh(sample, now)) return 1;
         double value = rtt ? scoreRtt(sample.value) : sample.value;
-        return Math.clamp(inverse ? reference / value : value / reference, .5, 2);
+        return Num.clamp(inverse ? reference / Math.max(1e-9, value) : value / reference, .5, 2);
     }
 
     /** The RTT in seconds the score uses: the measured value mapped by the configured quantizer; a non-positive result keeps it. */
@@ -1081,7 +1162,7 @@ public final class CarrierCache {
         UnaryOperator<Duration> q = config.quantizeRtt();
         if (q == null) return seconds;
         Duration mapped = q.apply(Duration.ofNanos(Math.round(seconds * 1e9)));
-        return mapped != null && mapped.isPositive() ? seconds(mapped) : seconds;
+        return mapped != null && mapped.compareTo(java.time.Duration.ZERO) > 0 ? seconds(mapped) : seconds;
     }
 
     private Optional<Measurement> measurement(Performance sample, long now) {
@@ -1232,7 +1313,7 @@ public final class CarrierCache {
 
     private double fraction() {
         try {
-            double value = random.nextDouble();
+            double value = random.getAsDouble();
             return Double.isFinite(value) && value >= 0 && value <= 1 ? value : 1;
         } catch (RuntimeException | Error callbackFailure) {
             return 1;
@@ -1284,7 +1365,7 @@ public final class CarrierCache {
             }
             case PERFORMANCE -> {
                 Anchor sample = new Anchor(at, nano, observationAge);
-                if (!observation.rtt.isZero() && sample.newerThan(e.rtt.anchor)) e.rtt = new Performance(sample, seconds(observation.rtt), Time.nanos(observation.validFor), observation.source);
+                if (observation.rtt != null && sample.newerThan(e.rtt.anchor)) e.rtt = new Performance(sample, seconds(observation.rtt), Time.nanos(observation.validFor), observation.source);
                 if (observation.rate > 0 && sample.newerThan(e.rate.anchor)) e.rate = new Performance(sample, observation.rate, Time.nanos(observation.validFor), observation.source);
             }
             case RECOVERED -> {
@@ -1418,8 +1499,8 @@ public final class CarrierCache {
         long nominal = Math.max(backoff.min().toNanos(), RetryTiming.advance(c.nominal, max));
         if (outcome == Outcome.SHORT_DROP && config.shortDropResilient()) {
             c.shortDrops.removeIf(at -> at.age(now.nano) >= SHORT_WINDOW.toNanos());
-            if (c.shortDrops.size() == 3) c.shortDrops.removeFirst();
-            c.shortDrops.addLast(now);
+            if (c.shortDrops.size() == 3) Seq.removeFirst(c.shortDrops);
+            c.shortDrops.add(now);
             if (c.shortDrops.size() == 3) nominal = Math.max(nominal, SHORT_WINDOW.toNanos());
         }
         if (outcome == Outcome.REJECTED) nominal = max;
@@ -1476,7 +1557,7 @@ public final class CarrierCache {
             if (!keep(item.getKey(), e, nano)) return false;
             return !e.history.anchor.at.equals(UNSET) || !e.cooling.anchor.at.equals(UNSET)
                     || !e.rtt.anchor.at.equals(UNSET) || !e.rate.anchor.at.equals(UNSET);
-        }).sorted(Map.Entry.comparingByKey(KEY_ORDER)).toList();
+        }).sorted(Map.Entry.comparingByKey(KEY_ORDER)).collect(Lists.toList());
         for (var item : ordered) {
             if (out.charAt(out.length() - 1) != '[') out.append(',');
             Key key = item.getKey();
@@ -1614,7 +1695,7 @@ public final class CarrierCache {
         var fresh = incoming.entrySet().stream().filter(item -> !entries.containsKey(item.getKey()))
                 .sorted(Comparator.comparing((Map.Entry<Key, Entry> item) -> newest(item.getValue()))
                         .thenComparing(Map.Entry.comparingByKey(KEY_ORDER)))
-                .map(Map.Entry::getKey).toList();
+                .map(Map.Entry::getKey).collect(Lists.toList());
         long room = Math.max(0, (long) config.maxEntries() - entries.size());
         int skip = (int) Math.max(0, fresh.size() - room);
         importTruncated = Time.add(importTruncated, skip);

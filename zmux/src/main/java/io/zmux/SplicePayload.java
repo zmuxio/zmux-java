@@ -2,6 +2,8 @@ package io.zmux;
 
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.core.StreamRecv;
+import io.zmux.internal.util.Bufs;
+import io.zmux.internal.util.Seq;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
@@ -119,7 +121,7 @@ final class SplicePayload implements AutoCloseable {
             int n = piece.bytes().remaining();
             if (offset >= n) { offset -= n; continue; }
             int take = Math.min(size, n - offset);
-            destination.put(piece.bytes().slice(offset, take));
+            destination.put(Bufs.slice(piece.bytes(), offset, take));
             size -= take;
             offset = 0;
         }
@@ -134,7 +136,7 @@ final class SplicePayload implements AutoCloseable {
                 int n = piece.bytes().remaining();
                 if (offset >= n) { offset -= n; continue; }
                 int take = Math.min(size, n - offset);
-                result.add(new Piece(piece.bytes().slice(offset, take), piece.owner(), piece.key(), piece.capacity()));
+                result.add(new Piece(Bufs.slice(piece.bytes(), offset, take), piece.owner(), piece.key(), piece.capacity()));
                 size -= take;
                 offset = 0;
             }
@@ -148,7 +150,7 @@ final class SplicePayload implements AutoCloseable {
     /** Returns a view and takes a new reference for the splice's reliable writer. */
     StreamRecv.Chunk chunk(int index, int offset, int max) {
         Piece piece = pieces.get(index);
-        ByteBuffer view = piece.bytes().slice(offset, Math.min(max, piece.bytes().remaining() - offset));
+        ByteBuffer view = Bufs.slice(piece.bytes(), offset, Math.min(max, piece.bytes().remaining() - offset));
         if (piece.owner() != null) piece.owner().ref();
         return new StreamRecv.Chunk(view, piece.owner(), false);
     }
@@ -162,7 +164,7 @@ final class SplicePayload implements AutoCloseable {
             if (!(piece.key() instanceof byte[])) return false;
             int n = Math.min(prefix, piece.bytes().remaining());
             roots.put(piece.key(), new SpliceRoots.Size(piece.capacity()));
-            views.add(piece.bytes().slice(0, n).asReadOnlyBuffer());
+            views.add(Bufs.slice(piece.bytes(), 0, n).asReadOnlyBuffer());
             prefix -= n;
         }
         return true;
@@ -171,13 +173,13 @@ final class SplicePayload implements AutoCloseable {
     void roots(IdentityHashMap<Object, SpliceRoots.Size> into) { budget.roots.snapshot(into); }
 
     int copyForDatagram() {
-        return pieces.size() == 1 && pieces.getFirst().bytes().hasArray() ? 0 : length;
+        return pieces.size() == 1 && Seq.first(pieces).bytes().hasArray() ? 0 : length;
     }
 
     /** The group keeps the borrowed reference through the target's atomic enqueue decision. */
     StreamRecv.Chunk datagram() {
-        if (pieces.size() == 1 && pieces.getFirst().bytes().hasArray()) {
-            Piece piece = pieces.getFirst();
+        if (pieces.size() == 1 && Seq.first(pieces).bytes().hasArray()) {
+            Piece piece = Seq.first(pieces);
             return new StreamRecv.Chunk(piece.bytes().duplicate(), piece.owner(), false);
         }
         byte[] joined = new byte[length];

@@ -30,23 +30,24 @@ public final class CoreException extends Exception {
 
     /** A datagram refused by the sender before queueing. */
     public enum DatagramDrop {
-        DEADLINE("deadline"),
-        NO_NATIVE_PATH("no_native_path"),
-        LIMITER("limiter"),
-        QUEUE_OVERFLOW("queue_overflow"),
-        SEQUENCE_EXHAUSTED("sequence_exhausted"),
+        DEADLINE(0, "deadline"),
+        NO_NATIVE_PATH(1, "no_native_path"),
+        LIMITER(2, "limiter"),
+        QUEUE_OVERFLOW(3, "queue_overflow"),
+        SEQUENCE_EXHAUSTED(4, "sequence_exhausted"),
         /** A queued packet's stream or session ended before the packet was sent. */
-        FLOW_CLOSED("flow_closed"),
+        FLOW_CLOSED(5, "flow_closed"),
         /** CoDel dropped a queued datagram whose delay stayed above its target. Counted only, never raised. */
-        CODEL("codel"),
+        CODEL(6, "codel"),
         /** No representation of a queued datagram fits the negotiated bounds any more. Counted only, never raised. */
-        SIZE("size"),
+        SIZE(7, "size"),
         /** The carrier refused a native handoff. Counted only, never raised. */
-        CARRIER_REJECTED("carrier_rejected");
+        CARRIER_REJECTED(8, "carrier_rejected");
 
+        final int index;
         private final String code;
 
-        DatagramDrop(String code) { this.code = code; }
+        DatagramDrop(int index, String code) { this.index = index; this.code = code; }
 
         public String code() { return code; }
     }

@@ -20,7 +20,7 @@ class CandidateEligibilityTest {
     private static final MemberId MEMBER = new MemberId(1);
     private static final PipeId PIPE = PipeId.of(2);
 
-    private final SpliceHooksTest.ManualClock clock = new SpliceHooksTest.ManualClock();
+    private final ManualClock clock = new ManualClock();
 
     private static SessionController.Candidate candidate(String id, long tier) {
         CarrierOpener unused = (c, r) -> { throw new AssertionError("unexpected opener"); };
@@ -98,7 +98,7 @@ class CandidateEligibilityTest {
     private SessionController controller() {
         var options = SessionController.Options.of(UUID.randomUUID().toString(),
                 List.of(candidate("a", 0), candidate("b", 0), candidate("c", 1)))
-                .withClockDomain(SessionControllerTest.domain(clock));
+                .withClockDomain(clock.domain());
         return new SessionController(options);
     }
 

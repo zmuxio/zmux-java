@@ -32,18 +32,19 @@ final class ProtocolTimeline {
             | Reason.ACK.bit() | Reason.PACING.bit() | Reason.QUALITY.bit() | Reason.SHAPING.bit();
     static final long DRAIN = Reason.LANE.bit() | Reason.ACK.bit() | Reason.PACING.bit() | PATH;
     private final TimerHeap index = new TimerHeap();
-    private final TimerHeap.Entry[] keys = new TimerHeap.Entry[REASONS.length];
+    private static final class Key extends TimerHeap.Entry {
+        private long processedAt;
+    }
+    private final Key[] keys = new Key[REASONS.length];
     private final ToLongFunction<Reason> deadline;
     private long enabled = ALL;
     private long dirty = ALL;
     private long visits;
-    private final long[] processed = new long[REASONS.length];
-    private final long[] stalled = new long[REASONS.length];
+    private long processed;
+    private long[] stalled;
 
     ProtocolTimeline(ToLongFunction<Reason> deadline) {
         this.deadline = deadline;
-        java.util.Arrays.fill(stalled, Time.NEVER);
-        for (Reason reason : REASONS) keys[reason.slot] = new TimerHeap.Entry();
     }
 
     void changed(long mask) { dirty |= mask; }
@@ -60,21 +61,29 @@ final class ProtocolTimeline {
             int i = Long.numberOfTrailingZeros(rest);
             long at = (enabled & (1L << i)) == 0 ? Time.NEVER : deadline.applyAsLong(REASONS[i]);
             visits++;
-            if (at != stalled[i]) stalled[i] = Time.NEVER;
-            index.schedule(keys[i], at == stalled[i] ? Time.NEVER : at);
+            if (stalled != null) {
+                if (at != stalled[i]) stalled[i] = Time.NEVER;
+                else at = Time.NEVER;
+            }
+            if (keys[i] == null) {
+                if (at == Time.NEVER) continue;
+                keys[i] = new Key();
+            }
+            index.schedule(keys[i], at);
         }
     }
 
     long dueReasons(long now) {
         long due = 0;
         for (Reason reason : REASONS) {
+            if (keys[reason.slot] == null) continue;
             long at = keys[reason.slot].deadline();
             if (at != Time.NEVER && at <= now) due |= reason.bit();
         }
         return due;
     }
 
-    void beginDispatch() { java.util.Arrays.fill(processed, Time.NEVER); }
+    void beginDispatch() { processed = 0; }
 
     /** Drops a stalled key until its source supplies a different deadline. Other keys can still chain. */
     long recordDispatch(long due) {
@@ -82,12 +91,17 @@ final class ProtocolTimeline {
         for (long rest = due; rest != 0; rest &= rest - 1) {
             int i = Long.numberOfTrailingZeros(rest);
             long at = keys[i].deadline();
-            if (processed[i] != Time.NEVER && at <= processed[i]) {
+            if ((processed & (1L << i)) != 0 && at <= keys[i].processedAt) {
+                if (stalled == null) {
+                    stalled = new long[REASONS.length];
+                    java.util.Arrays.fill(stalled, Time.NEVER);
+                }
                 stalled[i] = at;
                 index.schedule(keys[i], Time.NEVER);
                 stopped |= 1L << i;
             } else {
-                processed[i] = at;
+                processed |= 1L << i;
+                keys[i].processedAt = at;
             }
         }
         return stopped;

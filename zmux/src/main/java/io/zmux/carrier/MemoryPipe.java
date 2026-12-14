@@ -1,5 +1,6 @@
 package io.zmux.carrier;
 
+import io.zmux.internal.util.Futures;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 
@@ -60,7 +61,7 @@ public final class MemoryPipe {
     /** The sending end: copies each write to the peer, one copy per message (or per write of a byte stream). */
     private static final class Out implements PipeWriter, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {
         private final java.util.concurrent.CompletableFuture<Void> released = new java.util.concurrent.CompletableFuture<>();
-        @Override public java.util.concurrent.CompletionStage<Void> released() { return released.minimalCompletionStage(); }
+        @Override public java.util.concurrent.CompletionStage<Void> released() { return Futures.minimal(released); }
         private final End peer;
         private final Framing framing;
         private boolean done;
@@ -129,7 +130,7 @@ public final class MemoryPipe {
             synchronized (this) {
                 if (done) return;
                 done = true;
-                failing = pending.toArray(Runnable[]::new);
+                failing = pending.toArray(new Runnable[0]);
                 pending.clear();
             }
             try { peer.push(cause == null ? new java.io.IOException("aborted") : cause); }

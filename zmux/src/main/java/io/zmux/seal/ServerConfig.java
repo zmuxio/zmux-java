@@ -2,7 +2,6 @@ package io.zmux.seal;
 
 import io.zmux.AllowRecordMode;
 import io.zmux.carrier.HandshakeShaper;
-import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.ShapingLimits;
 import java.util.List;
@@ -24,7 +23,7 @@ public final class ServerConfig {
     private final AllowRecordMode allowRecordMode;
     private final HandshakeShaper shaper;
     private final ShapingLimits shapingLimits;
-    private final ProfileLimits shapingProfile;
+    private final ShapingBudget shapingBudget;
     private final Anchor anchor;
     private final Object localContext;
     private final boolean requirePqAuth;
@@ -58,7 +57,7 @@ public final class ServerConfig {
         allowRecordMode = b.allowRecordMode;
         shaper = b.shaper;
         shapingLimits = b.shapingLimits;
-        shapingProfile = b.shapingProfile;
+        shapingBudget = b.shapingBudget;
         anchor = b.anchor;
         localContext = b.localContext;
         requirePqAuth = b.requirePqAuth;
@@ -87,7 +86,7 @@ public final class ServerConfig {
         b.allowRecordMode = allowRecordMode;
         b.shaper = shaper;
         b.shapingLimits = shapingLimits;
-        b.shapingProfile = shapingProfile;
+        b.shapingBudget = shapingBudget;
         b.anchor = anchor;
         b.localContext = localContext;
         b.requirePqAuth = requirePqAuth;
@@ -116,12 +115,8 @@ public final class ServerConfig {
     /** The limits on the shaper's plans. */
     public ShapingLimits shapingLimits() { return shapingLimits; }
 
-    /** The selected Establish profile. Defaults to Lightweight. */
-    public ProfileLimits shapingProfile() { return shapingProfile; }
-
-    ShapingLimits.Effective establishLimits() {
-        return shapingLimits.under(new ShapingBudget(null, shapingProfile, false));
-    }
+    /** The direction budget Establish writes under. Defaults to Lightweight. */
+    public ShapingBudget shapingBudget() { return shapingBudget; }
 
     /** Judges the client after message 3; null: clients are not judged. */
     public Anchor anchor() { return anchor; }
@@ -155,7 +150,7 @@ public final class ServerConfig {
         private AllowRecordMode allowRecordMode;
         private HandshakeShaper shaper;
         private ShapingLimits shapingLimits = ShapingLimits.defaults();
-        private ProfileLimits shapingProfile = ProfileLimits.LIGHTWEIGHT;
+        private ShapingBudget shapingBudget = ShapingBudget.LIGHTWEIGHT;
         private Anchor anchor;
         private Object localContext;
         private boolean requirePqAuth;
@@ -192,9 +187,9 @@ public final class ServerConfig {
         /** The limits on the shaper's plans; the defaults unless set. */
         public Builder shapingLimits(ShapingLimits l) { shapingLimits = Objects.requireNonNull(l, "shapingLimits"); return this; }
 
-        /** Supplies the session's selected profile before Establish writes its first message. */
-        public Builder shapingProfile(ProfileLimits profile) {
-            shapingProfile = Objects.requireNonNull(profile, "shapingProfile");
+        /** Supplies the session's direction budget before Establish writes its first message. */
+        public Builder shapingBudget(ShapingBudget budget) {
+            shapingBudget = Objects.requireNonNull(budget, "shapingBudget");
             return this;
         }
 

@@ -20,7 +20,8 @@ The core module is `io.zmux`, exporting `io.zmux`, `io.zmux.carrier`,
 
 ## Installation
 
-The artifacts need Java 25 or newer; the transcript signatures use the JDK's own ML-DSA.
+The artifacts need Java 25 or newer on a JVM, where the JDK provides all the cryptography. The `zmux` and
+`zmux-shaping` jars also run on Android from API 26 (see [Android](#android)).
 
 Maven:
 
@@ -231,7 +232,7 @@ protocol are `SecureCarrierException`, a `ZmuxException` carrying the error
 class.
 
 `StaticKey` is `AutoCloseable`: `close()` zeroes the private scalar it holds
-(the JDK's own key object keeps a copy until garbage collection), after which
+(a JDK key object made for one exchange keeps a copy until garbage collection), after which
 the key can no longer take part in a handshake; close it once no configuration
 or session using it remains. Its `toString()` shows only the public key.
 
@@ -420,7 +421,7 @@ receive auto-tuner's latency budget.
 
 The settings that judge whether a session and its pipes are alive are one
 `Liveness` (`ZmuxConfig.Builder.liveness`; `session.liveness()` reads the settings
-in effect and `session.setLiveness` replaces the whole object while the session
+in effect and `session.setLiveness` sets the whole object anew while the session
 runs): the keep-alive period, the suspicion floor, the dead timeout, the standby
 probe interval and the idle probe interval and jitter. A pipe has its own
 `PipeLiveness` (suspicion floor, dead timeout, probe interval and jitter) in
@@ -458,9 +459,8 @@ period is at least 1 s. The configuration is flat: one builder method per
 setting. A setting that is not a value has a `noX()` method of its own and reads
 back as empty: `noHandshakeTimeout()`, `noMaxIdleTimeout()` (no idle timeout is
 announced; a set `maxIdleTimeout` is at least 1 ms), `noProbation()`,
-`noEpochPeriod()`, `noEpochJoins()` and `noJoinEarlyHello()`. An unlimited budget
-is `ZmuxConfig.Builder.noMemoryBudget()` or `ListenerConfig.Builder.noMemoryBudget()`
-(a budget of 0 lets nothing grow beyond the floors).
+`noEpochPeriod()`, `noEpochJoins()` and `noJoinEarlyHello()`. Use
+`MemoryBudget.unlimited()` for an unlimited ledger. A zero limit refuses new commitments.
 
 ## Application hooks and budgets
 
@@ -537,16 +537,20 @@ A stream's datagram queue is bounded per stream and direction by a count
 (`datagramStreamBytes`, default 512 KiB; `noDatagramStreamBytes()` leaves the
 count alone): a datagram that would exceed either drops the oldest datagrams of
 that queue until both hold, each counted as dropped, and a single datagram
-larger than the byte bound is kept alone. `datagramReceiveBytes` bounds the
-session queue and the datagrams held for streams not opened yet; stream queues
-do not count against it.
+larger than the byte bound is kept alone. `datagramReceiveBytes` covers the
+session queue, unopened streams, every stream and pending limiter decisions.
+An arrival larger than this total is dropped. Otherwise the queue holding the
+most payload bytes loses its oldest entry until the total fits. Ties prefer
+the arrival's queue, then the oldest entry across tied queues.
 
 The send side has one byte bound for the whole session, `datagramSendBytes`
 (default 1 MiB, at least 1; it has no unlimited setting): the payload bytes
-held for sending in the session queue, every stream's send queue, extra copies
+held for sending in the session queue, every stream's send queue including unsent capsules, extra copies
 waiting for dispatch and native submissions not settled yet, originals and
-copies together. An original that does not fit drops the oldest queued
-originals; a copy that does not fit is not made and counts in
+copies together. A session datagram that cannot fit beside protected items
+is refused without evictions. A packet stream evicts eligible items oldest
+first and still admits the packet if protected items leave too little space.
+A copy that does not fit is not made and counts in
 `datagramCopyBudgetDropped()`. A single datagram larger than the bound is kept
 alone. Copy degradation is counted per copy not made, under one of
 `datagramCopyBudgetDropped()`, `datagramCopyPathDropped()` and
@@ -601,12 +605,19 @@ dropped first and counted in `stats()`. A blocking `send` interrupted or timed
 out before its capsule was committed never sends it and leaves the stream usable. A larger received capsule, or a stream ending
 inside one, resets and stops the stream
 with `PacketStream.PACKET_ERROR`. `finishAsync()` sends the FIN after the queued
-capsules and keeps receiving; `close()` releases the stream. `Zmux.splicePackets(a, b)` relays two packet
-streams like `Zmux.splice`, writing a datagram as a capsule when the next hop
-has no datagrams or the datagram exceeds the next hop's negotiated structural
-limit; one above only the path or record limit is dropped as too large. Splice
-results count dropped datagrams in total and by cause (`datagramsTooLarge`,
-`datagramsLimited`) and the datagrams written as capsules
+capsules and keeps receiving; `close()` releases the stream.
+
+`Zmux.splicePackets(a, b)` relays two packet streams. Set the policy for each
+direction with `SpliceOptions.Builder.aToBPackets` and `bToAPackets`, using
+`PacketStream.SendPolicy`. The default, `PREFER_DATAGRAM`, forwards a datagram
+as a datagram when it fits the next hop's current limit, including its path or
+record limit. Otherwise the relay inserts a DATAGRAM capsule at a capsule
+boundary. `DATAGRAM_ONLY` drops oversized datagrams, and `STREAM_ONLY` forwards
+datagrams as capsules. After the source FIN, the relay uses `DATAGRAM_ONLY` for
+that direction. These settings apply to incoming datagrams and leave existing
+capsules on the reliable stream. Byte-stream `Zmux.splice` rejects non-default
+packet policies. Splice results count dropped datagrams in total and by cause
+(`datagramsTooLarge`, `datagramsLimited`) and the datagrams written as capsules
 (`datagramsAsCapsules`). In a packet relay `bytes` counts only the Value of
 capsules other than DATAGRAM and `datagramBytes` the payload of every completed
 datagram, a forwarded or converted DATAGRAM capsule included; no capsule header
@@ -641,11 +652,30 @@ classification, join verification or new session's parameters, and any stall,
 until it enters a session, is closed or goes to a fallback. When the listener's
 slots are all taken, a new carrier closes the oldest stalled carrier, or is
 closed itself without a byte when none is stalled (counted `rejected`);
-stalled carriers hold at most half of `maxPending`. A shared budget stops new growth/admission under pressure; suspended
-sessions holding the most memory are evicted first. `maxSuspended` evicts the
-oldest suspension when exceeded. `memoryPressureListener` reports pressure
-entry/recovery on a serial callback context. Existing advertised credit is
-never withdrawn.
+stalled carriers hold at most half of `maxPending`. A shared budget pauses optional growth under pressure.
+Each admission checks the actual cost. Persistent exhaustion evicts the
+suspended session with the largest positive refundable balance first. `maxSuspended` evicts the
+oldest suspension when exceeded.
+
+Use the same `MemoryBudget.create(bytes)` object in the `memoryBudget` setters
+of standalone session and listener builders to share one ledger. Each owner
+gets a private 1 GiB budget by default. Listener receive-growth limits remain
+local. `used()` includes commitments and pinned storage. `setLimit(bytes)`
+rejects a limit below that value without changing the ledger. `pressure()`
+reports the current state. The replaceable `onPressure(event -> ...)` hook
+receives a `PressureEvent` with sequence, pressure state, used bytes and
+limit. Its delivery slot belongs to the budget object. Installing, replacing
+or clearing the hook leaves `used()` unchanged even at exhaustion.
+`subscribePressure` returns an independently closeable registration.
+Each subscription reserves notification storage and can fail with
+`IllegalStateException` if it cannot fit. The latest transition replaces
+any pending notification to a busy recipient. Read `snapshot()` on the
+budget and `session.stats().memory()` for a detached ledger reading.
+
+Keep the payload of `PacketStream.sendAsync` unchanged until completion
+or successful cancellation. Packet admission takes a funded copy and
+shares the allocation with the selected queue. A try call that cannot
+fund the packet throws `MemoryBudgetException` without evicting an entry.
 
 ## Carrier admission
 
@@ -669,7 +699,8 @@ of a decision whose `AdmissionVerdict` is `ACCEPT` (skipping a prefix),
 `FALLBACK`, `TAKEOVER`, `STALL`, `CLOSE`, `MORE` (a longer prefix of a byte stream, at most
 `maxPeek`) or `DEFER` (on an upgrade's head only: complete the upgrade and
 decide again on the carrier's first message), due within the peek timeout
-(`Admission.Deadline`); a stage still pending then, or when the listener closes,
+(`Admission.Deadline`, on the session's `ClockDomain`: use `remaining()` and
+`expired()`); a stage still pending then, or when the listener closes,
 is cancelled and the carrier closed. `MORE` on a head or a message carrier, and
 `DEFER` anywhere but an upgrade's head, close the carrier. Exceeding the prefix bound counts as `closed`. Exceeding a tighter
 `maxMessage` limit counts as `tooLarge`. The carrier also closes on a first message
@@ -853,7 +884,7 @@ request: `withExporter`, `withProtocol` and `withServerName`.
 paired. The dialer can inspect `ConnectionRefusedException.reason()`, or
 `SessionError.TransportClosed.isConnectionRefused()` and `reason()` if it
 already received its session. Existing joins, lanes and resumptions continue.
-`undrain()` reopens new-session admission. A later `drain` replaces the reason.
+`undrain()` reopens new-session admission. A later `drain` sets the reason anew.
 Changes take effect at bootstrap classification and return immediately.
 
 `listener.shutdown(code, reason)` drains permanently with its reason
@@ -1135,6 +1166,39 @@ datagrams that went on channels (`datagramsSentChannel`,
 `datagramsReceivedChannel`, included in the totals). Only a session on the
 connection's own loop uses the channel.
 
+## Android
+
+The same `zmux` jar (and `zmux-shaping`) runs on Android from API 26 (Android 8.0); the Android Gradle plugin's dex compiler
+and shrinker read its Java 21 class files, and its shrinker rules ship inside the jar. The other modules (`zmux-quic`,
+`zmux-http`, `zmux-http3`) are JVM-only. Android lacks the ML-KEM-768, ML-DSA-44, X25519 and ChaCha20-Poly1305
+that Seal and Join need, so an app that uses them adds BouncyCastle:
+
+```kotlin
+implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+```
+
+Without it, a handshake fails with `SecureCarrierException` (`INVALID_CONFIG`) naming that dependency. On Android
+zmux starts daemon platform threads instead of virtual threads: one for each long-lived blocking task (a pipe's
+reader or writer on a non-selectable channel, a listener's accept loop) and a bounded shared pool for callbacks,
+so their number follows the pipes and listeners, not the streams. Lines zmux logs without a session or listener
+logger go to `java.util.logging`, which Android forwards to logcat; to choose a sink, a level, or the choices
+above, install a `ZmuxRuntime` once before zmux is first used:
+
+```java
+ZmuxRuntime.install(ZmuxRuntime.builder()
+        .log((level, message, error) -> Log.println(switch (level) {
+            case DEBUG -> Log.DEBUG;
+            case INFO -> Log.INFO;
+            case WARNING -> Log.WARN;
+            case ERROR -> Log.ERROR;
+        }, "zmux", error == null ? message : message + "\n" + Log.getStackTraceString(error)))
+        .build());
+```
+
+`ZmuxRuntime` also selects the threads (`VIRTUAL`, `PLATFORM`) and the cryptography (`JDK`, `BOUNCY_CASTLE`) on a
+JVM; zmux reads no system property for them. TLS ALPN needs API 29, and the TLS exporter that binds Seal to a TLS
+carrier API 31.
+
 ## Build
 
 With JDK 25 or newer and Maven:
@@ -1145,7 +1209,10 @@ mvn verify
 
 Tests include wire corpus/fuzzing, conformance traces, TCP/TLS integration,
 concurrent close/cancellation, listener resource policies and multipath
-black-hole recovery with payload-integrity checks. The optional QUIC module
+black-hole recovery with payload-integrity checks. `mvn -Pandroid-paths -pl zmux -am verify` runs the core's tests
+on the paths Android takes (platform threads, BouncyCastle), and `tools/android-check.sh` checks the jars with the Android dex compiler
+and shrinker for API 26 against the Android SDK's API levels; `tools/android-smoke/run.sh` runs TCP, Seal and TLS
+sessions on a running emulator or device through `app_process`. The optional QUIC module
 also tests real native connections, lanes, join/failover, authentication and
 endpoint cancellation.
 
@@ -1398,18 +1465,12 @@ initiate session close locally and verify the independent peer's decoded
 application close. This TCP gate does not imply HTTP/2, HTTP/3 or
 cross-platform transport coverage.
 
-## Session send-buffer growth
+## Session send buffer
 
-`ZmuxConfig.Builder.sendBuffer(n)` sets the initial written-but-unreleased byte budget (default
-4 MiB). With multipath, it grows to the retransmit budget as rate/RTT estimates
-grow. `sendBufferMax(n)` sets a fixed maximum, at least the initial budget (a
-smaller one is rejected, never raised); not calling it (the default) is automatic: at least 64 MiB and above that within the existing
-listener/session memory allowance. Set an explicit maximum when a fixed bound
-is wanted. Sessions without negotiated multipath retain the initial buffer behavior.
-
-All sending directions share the effective budget through the existing fair
-share calculation. The total is bounded except for the small-direction floor;
-a direction's explicit `setSendBuffer(n)` still applies, including limits below
-64 KiB (values below 16 KiB are raised to 16 KiB). Unsent and retained bytes
-already included in the memory account are not charged a second time when
-computing the absolute growth maximum.
+`ZmuxConfig.Builder.sendBuffer(n)` limits unsent data across sending directions
+(default 4 MiB). A direction can also call `setSendBuffer(n)` (minimum 16 KiB).
+Lowering a limit preserves accepted writes. The fair-share floor is subject
+to available backing. Handing bytes to a pipe frees queue space while their
+backing remains charged until released. Multipath retransmission uses its
+own rate and RTT estimates. `sendBuffered()` counts unsent data and
+`retained()` reports data awaiting acknowledgement.

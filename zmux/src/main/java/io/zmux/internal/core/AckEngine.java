@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameKind;
@@ -9,6 +10,7 @@ import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.wire.WireException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * Pipe acknowledgement of a session with acknowledgement:
@@ -62,6 +64,7 @@ final class AckEngine {
     private boolean ackTimeInUse;
     private long origin;
     private PeerQuality quality;
+    private boolean reportQuality;
     /** The ACK Time of the PIPE_ACK being processed, valid when rxHasAckTime. */
     private long rxAckTime;
     private boolean rxHasAckTime;
@@ -78,7 +81,8 @@ final class AckEngine {
     void configure(long sessionOrigin, Features features, PeerQuality reports) {
         origin = sessionOrigin;
         ackTimeInUse = features.ackTime();
-        quality = features.peerQuality() ? reports : null;
+        quality = reports;
+        reportQuality = features.peerQuality() && reports != null;
     }
 
     /** The ACK Time of the PIPE_ACK about to be processed; has: it carried one. */
@@ -325,14 +329,14 @@ final class AckEngine {
 
     /** Stops normal writes before the ACK history is full, leaving one progress record on lane zero. */
     boolean historyHeld(Pipe p) {
-        if (p.out().snd.samples.size() >= FrameHistory.SLOTS - 1) return true;
+        if (p.out().snd.samples.size() >= Seq.first(p.out().lanes).log.capacity() - 1) return true;
         for (Pipe.OutLane lane : p.out().lanes) {
-            if (lane.segs.size() >= FrameHistory.SLOTS - 1 || lane.activity.size() >= FrameHistory.SLOTS - 1) return true;
+            if (lane.segs.size() >= lane.log.capacity() - 1 || lane.activity.size() >= lane.log.capacity() - 1) return true;
         }
         return false;
     }
 
-    boolean canMarkActivity(Pipe.OutLane lane) { return lane.activity.size() < FrameHistory.SLOTS; }
+    boolean canMarkActivity(Pipe.OutLane lane) { return lane.activity.size() < lane.log.capacity(); }
 
     /** Records a produced batch for RTT samples and idle accounting; ahead is queue_p at its hand-over (unsent_ahead over R_p, both then). */
     void onSent(Pipe p, Pipe.OutLane ol, long startPos, WriteHandoff w, long now, long queue) {
@@ -348,13 +352,14 @@ final class AckEngine {
             ol.segs.add(startPos, ol.tx.pos(), so);
         }
         ps.so += n;
+        int capacity = Seq.first(p.out().lanes).log.capacity();
         if (p.mp() != null) {
             for (int i = 0; i < w.deliveryEnds.size(); i++) {
-                ps.deliveryEnds.addBounded(so + w.deliveryEnds.get(i), FrameHistory.SLOTS);
+                ps.deliveryEnds.addBounded(so + w.deliveryEnds.get(i), capacity);
             }
         }
         if (p.mp() != null && (w.constrained() || Pacer.paced(p) || ps.re.bound() > 0
-                || (p.shape() != null && p.shape().active()))) ps.constrain(so, ps.so);
+                || (p.shape() != null && p.shape().active()))) ps.constrain(so, ps.so, capacity);
         if (w.elicitEnd() != 0) {
             long end = so + w.elicitEnd();
             if (ps.samples.isEmpty()) {
@@ -364,12 +369,49 @@ final class AckEngine {
             ps.elicitEnd = Math.max(ps.elicitEnd, end);
             boolean bubble = ps.re.bubbleInFlight(ps.cum);
             var sample = new Pipe.Sample(end, now, ps.delivered, ps.deliveredAt, ps.firstSentAt,
-                    ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspicion());
+                    ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspicion(), end - so, ps.so - end, 0, 0, 0,
+                    w.streamData(), p.mp() == null ? 0 : p.out().queuedBytes());
             // Reserve the oldest unacknowledged samples for stall timing. Emergency
             // control may replace the last estimator sample while data stays held.
-            if (ps.samples.size() == FrameHistory.SLOTS) ps.samples.set(FrameHistory.SLOTS - 1, sample);
+            if (ps.samples.size() >= capacity) ps.samples.set(ps.samples.size() - 1, sample);
             else ps.samples.add(sample);
+        } else if (n != 0 && !ps.samples.isEmpty()) {
+            int newest = ps.samples.size() - 1;
+            ps.samples.set(newest, ps.samples.get(newest).withTail(so, ps.so, now));
         }
+    }
+
+    /**
+     * The send time of the byte before send-order number top, from the samples in flight: the byte whose arrival the
+     * peer's ACK Delay counts from (MULTIPATH.md Section 6.2). Bytes that elicit nothing after an ack-eliciting batch
+     * (an acknowledgement sent after a PIPE_PING) arrive later than it, so the batch's own send time would overstate
+     * the RTT by the gap. Empty when the byte was in an earlier one of several such batches: the advance then gives no
+     * RTT sample.
+     */
+    private static OptionalLong byteSent(List<Pipe.Sample> samples, long top) {
+        for (int k = 0; k < samples.size(); k++) {
+            Pipe.Sample g = samples.get(k);
+            if (top > g.end() + g.rest()) continue;
+            // Byte end - 1 is always the batch's own.
+            if (top + Math.max(g.lead(), 1) > g.end()) return OptionalLong.of(g.sent());
+            return k > 0 ? tailSent(samples.get(k - 1), top) : OptionalLong.empty();
+        }
+        return samples.isEmpty() ? OptionalLong.empty() : tailSent(Seq.last(samples), top);
+    }
+
+    private static OptionalLong tailSent(Pipe.Sample g, long top) {
+        return g.tailStart() < top && top <= g.tailEnd() ? OptionalLong.of(g.tailSent()) : OptionalLong.empty();
+    }
+
+    /**
+     * One past the send-order number of byte pos - 1 of the lane, the byte from whose arrival the peer counts the
+     * entry's ACK Delay (MULTIPATH.md Section 6.2); -1 outside the map.
+     */
+    private static long laneTop(Pipe.OutLane ol, long pos) {
+        for (int i = 0; i < ol.segs.size(); i++) {
+            if (ol.segs.a(i) < pos && pos <= ol.segs.b(i)) return ol.segs.c(i) + (pos - ol.segs.a(i));
+        }
+        return -1;
     }
 
     /** Trims a lane's send-order map to its acknowledged position; returns the pipe's cumulative point. */
@@ -406,6 +448,7 @@ final class AckEngine {
             if (it.position <= ol.ack.acked) continue;
             ol.ack.acked = it.position;
             advanced(p0, ol, it.position, it.delay, now);
+            ol.log.trim(ol, p0.out().snd.historySize());
         }
     }
 
@@ -418,7 +461,11 @@ final class AckEngine {
             port.activity();
         }
         AckEngine.Send ps = p.out().snd;
+        // The entry's ACK Delay counts from its own lane's newest byte, top - 1 in send order: the RTT sample is that
+        // byte's (MULTIPATH.md Section 6.2). Without lanes it is the last byte below the cumulative point.
+        long top = laneTop(ol, position);
         long cum = cumPoint(p.out(), ol);
+        if (p.out().lanes.size() < 2) top = cum;
         if (cum <= ps.cum) {
             port.advanced(p, ol, false);
             return;
@@ -434,17 +481,20 @@ final class AckEngine {
         ps.delivered += newly;
         boolean roundEnd = ps.re.advance(cum, ps.so);
         long sampleRtt = 0, sampleSentAt = 0, sampleFwd = 0;
-        boolean hasFwd = false;
+        boolean hasRtt = false, hasFwd = false;
         double sampleRate = 0;
         Pipe.Sample last = null;
         int i = 0;
         while (i < ps.samples.size() && ps.samples.get(i).end() <= cum) last = ps.samples.get(i++);
         if (last != null) {
-            long rtt = Time.sub(now, last.sent());
+            var byteSent = top >= 0 && top <= cum ? byteSent(ps.samples, top) : OptionalLong.empty();
+            boolean known = byteSent.isPresent();
+            long sent = byteSent.orElse(last.sent());
+            long rtt = Time.sub(now, sent);
             long ad = Time.mul(delayMicros, Time.MICROSECOND);
             RttEstimator r = ps.rtt;
             // Under multipath the attachment's estimator counts: pipe 0 starts it afresh.
-            boolean late = ad > peerDelay && r.sampledAt() != 0 && Time.sub(now, r.sampledAt()) < Time.SECOND;
+            boolean late = ad > peerDelay && r.has() && Time.sub(now, r.sampledAt()) < Time.SECOND;
             // Queue-proven: the range's adjusted RTT exceeded min_rtt by at least 4 x min_rtt, so the
             // path held it back and was busy throughout (a deep carrier or path buffer that never
             // refuses bytes). Its rate sample is a bottleneck sample, also for bytes sent before
@@ -453,19 +503,21 @@ final class AckEngine {
             // one (none, or a few control bytes) does not explain the delay, which a rise of the
             // propagation delay alone gives as well, and its sample of a few bytes over an idle
             // interval would replace R_p with a few hundred bytes a second.
-            long minRtt = r.min();
-            boolean proven = minRtt > 0 && Time.sub(rtt, Math.min(ad, peerDelay)) - minRtt >= Time.mul(minRtt, 4)
-                    && last.backlog() >= ps.re.value() * Time.mul(minRtt, 4) / 1e9;
+            // A zero minimum provides no positive lower bound for the queue proof.
+            ps.re.expire(now);
+            boolean proven = known && r.severe(Time.sub(rtt, Math.min(ad, peerDelay)))
+                    && last.backlog() * 1e9 / ps.re.value() >= 4.0 * r.min();
             boolean sampleOk = p.mp() == null || p.mp().sampleOk(last.sent());
             boolean rateOk = sampleOk || (proven && p.mp().health.out() != Attach.OUT_FAILED);
-            if (!late && (sampleOk || (last.probe() && ps.paced(i, last, now)))) {
+            if (known && rtt >= 0 && !late && (sampleOk || (last.probe() && ps.paced(i, last, now)))) {
                 boolean first = !r.has();
                 sampleRtt = r.update(rtt, Math.min(ad, peerDelay), peerDelay, now, p.mp() != null && port.quiet());
-                sampleSentAt = last.sent();
+                sampleSentAt = sent;
+                hasRtt = true;
                 if (rxHasAckTime) {
                     // The one-way delay of the sampled byte in the peer's clock less ours: an unknown offset plus
                     // the forward delay.
-                    sampleFwd = Time.sub(Time.sub(Time.mul(rxAckTime, Time.MICROSECOND), ad), last.sent());
+                    sampleFwd = Time.sub(Time.sub(Time.mul(rxAckTime, Time.MICROSECOND), ad), sent);
                     hasFwd = true;
                 }
                 if (first && r.has()) p.firstRtt.settle(null);
@@ -483,7 +535,7 @@ final class AckEngine {
                             : last.bubble() && !proven ? io.zmux.PeerReceiveQuality.Load.APPLICATION_LIMITED
                             : io.zmux.PeerReceiveQuality.Load.UNKNOWN;
                     port.deliverySampled(p, ps.deliveryStart, now, constrained);
-                    if (quality != null) {
+                    if (reportQuality) {
                         var loss = port.loss(p.id);
                         var counts = loss != null && loss.start() == ps.deliveryStart && loss.sampledAt() == now
                                 && loss.sent() >= 0 && loss.sent() <= VarInt.MAX && loss.lost() >= 0 && loss.lost() <= loss.sent()
@@ -492,18 +544,22 @@ final class AckEngine {
                         ps.ensurePeerReport().observe(new PeerQuality.Interval(ps.deliveryStart, now, ps.deliveryBytes, ps.deliveryLoad, counts));
                     }
                 }
-                sampleRate = ps.re.sample((ps.delivered - last.delivered()) * 1e9 / iv, last.bubble(), last.epoch(), proven, now);
+                ps.re.bind(quality);
+                double rate = (ps.delivered - last.delivered()) * 1e9 / iv;
+                sampleRate = p.mp() == null ? ps.re.sample(rate, last.bubble(), last.epoch(), proven, now)
+                        : ps.re.acknowledge(rate, last, proven, r, sampleRtt, hasRtt && ad <= peerDelay, now);
             }
             ps.firstSentAt = last.sent();
             ps.prevSent = last.sent();
             ps.prevAckAt = now;
             ps.prevOk = true;
         }
-        ps.samples.subList(0, i).clear();
-        long oldest = ps.samples.isEmpty() ? ps.delivered : ps.samples.getFirst().delivered();
-        while (!ps.constrained.isEmpty() && ps.constrained.getFirst().end() <= oldest) ps.constrained.removeFirst();
+        ps.samples.discard(i);
+        long oldest = ps.samples.isEmpty() ? ps.delivered : Seq.first(ps.samples).delivered();
+        while (ps.constrained != null && !ps.constrained.isEmpty() && ps.constrained.getFirst().end() <= oldest)
+            ps.constrained.discard(1);
         ps.deliveredAt = now;
-        pacer.onAck(p, sampleRtt, sampleSentAt, sampleFwd, hasFwd, sampleRate, roundEnd, now);
+        pacer.onAck(p, sampleRtt, hasRtt, sampleSentAt, sampleFwd, hasFwd, sampleRate, roundEnd, now);
         port.advanced(p, ol, true);
     }
 
@@ -558,25 +614,34 @@ final class AckEngine {
     static final class Send {
         private long so;
         private long cum;
-        private ArrayList<Pipe.Sample> samples = new ArrayList<>(0);
+        private PagedQueue<Pipe.Sample> samples = new PagedQueue<>();
         private long delivered;
         private record Constrained(long start, long end) {}
-        private final java.util.ArrayDeque<Constrained> constrained = new java.util.ArrayDeque<>();
+        private PagedQueue<Constrained> constrained;
         final QualityEvidence qualityEvidence = new QualityEvidence();
         private Session.DeliveryBacklog deliveryBacklog;
 
         Session.DeliveryBacklog deliveryBacklog() { return deliveryBacklog; }
         void deliveryBacklog(Session.DeliveryBacklog next) { deliveryBacklog = next; }
-        private void constrain(long start, long end) {
-            var tail = constrained.peekLast();
-            if (tail != null && tail.end() == start) {
-                constrained.removeLast();
-                start = tail.start();
+        int historySize() {
+            int ranges = constrained == null ? 0 : constrained.size();
+            return Math.max(ranges, Math.max(samples.size(), deliveryEnds.size()));
+        }
+
+        private void constrain(long start, long end, int capacity) {
+            if (constrained == null) constrained = new PagedQueue<>();
+            int last = constrained.size() - 1;
+            // Without room for another observation, conservatively classify
+            // the intervening bytes as limited. ACK progress stays exact.
+            if (last >= 0 && (constrained.get(last).end() == start || constrained.size() >= capacity)) {
+                constrained.set(last, new Constrained(constrained.get(last).start(), end));
+            } else {
+                constrained.add(new Constrained(start, end));
             }
-            constrained.addLast(new Constrained(start, end));
         }
 
         private boolean constrained(long start, long end) {
+            if (constrained == null) return false;
             for (var range : constrained) {
                 if (range.start() >= end) break;
                 if (range.end() > start) return true;
@@ -643,11 +708,13 @@ final class AckEngine {
         }
 
         void clearHistory() {
-            samples = new ArrayList<>(0);
+            re.clearWindow();
+            constrained = null;
+            samples = new PagedQueue<>();
             deliveryEnds.release();
         }
 
-        ArrayList<Pipe.Sample> samples() {
+        List<Pipe.Sample> samples() {
             return samples;
         }
 

@@ -154,41 +154,48 @@ class ExternalTransportTest {
         } finally { loop.close(); }
     }
 
-    @Test void sharedRootIsChargedOnceWhileBothViewsAreQueued() throws Exception {
-        EventLoop loop = new EventLoop("shared-input-root", true, BufferPool.DEFAULT_IDLE_BYTES);
-        var consumed = new CompletableFuture<Void>();
+    @Test void sharedRootIsChargedOnceWhileBothViewsAreQueued() {
+        // Keep the inbox drain queued until both views have been charged on this thread.
+        var tasks = new java.util.ArrayDeque<Runnable>();
+        var loop = new SessionHost(BufferPool.DEFAULT_IDLE_BYTES) {
+            @Override public boolean inLoop() { return true; }
+            @Override public boolean tryExecute(Runnable task) { return tasks.add(task); }
+            @Override protected void requestRoundEnd() {}
+            @Override protected void wakeAt(long deadline) {}
+        };
+        var consumed = new AtomicInteger();
         var released = new AtomicInteger();
         var retained = new AtomicInteger();
         var deliveries = new AtomicInteger();
+        PipeReader reader = new PipeReader() {
+            @Override public void start(Sink sink) {
+                var data = ByteBuffer.allocate(BufferPool.SIZE);
+                var provider = new io.zmux.internal.spi.ProviderBackings();
+                for (int i = 0; i < 2; i++) {
+                    sink.onChunk(provider.chunk(data, data.capacity(), data.slice(i, 1),
+                            retained::incrementAndGet, released::incrementAndGet), consumed::incrementAndGet);
+                }
+            }
+            @Override public void close() {}
+        };
+        var carrier = new ExternalTransport(loop, PipeIo.of(reader, null).withReceiveMemory(InputCharge.ENTRY_BYTES));
         try {
-            run(loop, () -> {
-                PipeReader reader = new PipeReader() {
-                    @Override public void start(Sink sink) {
-                        var data = ByteBuffer.allocate(BufferPool.SIZE);
-                        var provider = new io.zmux.internal.spi.ProviderBackings();
-                        sink.onChunk(provider.chunk(data, data.capacity(), data.slice(0, 1),
-                                retained::incrementAndGet, released::incrementAndGet), () -> {});
-                        sink.onChunk(provider.chunk(data, data.capacity(), data.slice(1, 1),
-                                retained::incrementAndGet, released::incrementAndGet), () -> consumed.complete(null));
-                    }
-                    @Override public void close() {}
-                };
-                var carrier = new ExternalTransport(loop, PipeIo.of(reader, null).withReceiveMemory(InputCharge.ENTRY_BYTES));
-                carrier.start(new Inbound() {
-                    @Override public boolean session() { return true; }
-                    @Override public int bytes(Transport c, io.zmux.internal.buffer.ReadBuf b, ByteBuffer data, int pos, int lim) {
-                        deliveries.incrementAndGet();
-                        return lim - pos;
-                    }
-                    @Override public void ended(Transport c, boolean graceful, boolean partial) { c.reject(null); }
-                });
-                loop.execute(() -> carrier.reject(null));
+            carrier.start(new Inbound() {
+                @Override public boolean session() { return true; }
+                @Override public int bytes(Transport c, io.zmux.internal.buffer.ReadBuf b, ByteBuffer data, int pos, int lim) {
+                    deliveries.incrementAndGet();
+                    return lim - pos;
+                }
+                @Override public void ended(Transport c, boolean graceful, boolean partial) { c.reject(null); }
             });
-            consumed.get(10, TimeUnit.SECONDS);
+            assertEquals(0, consumed.get());
+            assertEquals(0, released.get());
+            while (!tasks.isEmpty()) tasks.remove().run();
+            assertEquals(2, consumed.get());
             assertEquals(2, deliveries.get());
             assertEquals(1, retained.get());
             assertEquals(1, released.get());
-        } finally { loop.close(); }
+        } finally { carrier.reject(null); }
     }
 
     @Test void sparseCarryDropsItsOversizedBackingsAfterOneCompaction() {

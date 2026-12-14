@@ -95,19 +95,35 @@ class LivenessTest {
      * the parameters it presents on an unclassified carrier, which then precede the Reply.
      */
     @Test void aDelayedFirstRecordOfAnAcceptedJoinKeepsItsSnapshotAndPing() throws Exception {
+        var clock = new ManualClock();
+        var domain = clock.domain();
+        var delay = Duration.ofMillis(1);
+        var firstDelay = ShapingTest.firstDelay(delay.toNanos(), false);
         try (EventLoops loops = EventLoops.create(2)) {
-            var ccfg = multipath(ZmuxConfig.builder().eventLoops(loops)).recordPolicy(c -> RecordMode.TRUSTED).build();
-            var scfg = multipath(ZmuxConfig.builder().eventLoops(loops)).allowRecordMode((c, m, p) -> true).shaper(ShapingTest.firstDelay(30_000_000, false)).build();
+            var ccfg = multipath(ZmuxConfig.builder().eventLoops(loops).clockDomain(domain))
+                    .recordPolicy(c -> RecordMode.TRUSTED).build();
+            var scfg = multipath(ZmuxConfig.builder().eventLoops(loops).clockDomain(domain))
+                    .allowRecordMode((c, m, p) -> true)
+                    .shaper(pipe -> pipe.id().equals(PipeId.BOOTSTRAP) ? null : firstDelay.create(pipe)).build();
             try (var l = Zmux.listener(ListenerConfig.of(scfg))) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("peer"))).closed();
-                try (var c = Zmux.open(boot[0], Role.CLIENT, ccfg); var s = l.accept(Duration.ofSeconds(5))) {
-                    ShapingTest.transfer(c, s, 100);
+                try (var c = Zmux.open(boot[0], Role.CLIENT, ccfg); var s = l.accept()) {
+                    try (var sent = c.openStream()) {
+                        sent.write(new byte[]{7});
+                        sent.finish();
+                        try (var received = s.acceptStream()) {
+                            assertArrayEquals(new byte[]{7}, received.readAll(16));
+                        }
+                    }
                     var m = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var rec = new Recorder(m[1].writer());
                     l.adapter().handle(new PipeIo(m[1].reader(), rec, Framing.BYTE_STREAM, "memory", null), JoinHint.inBand(TestAddr.peer("peer"))).closed();
                     c.addPipe(m[0].withHalves(m[0].reader(), after(rec.wrote, m[0].writer())), PipeOptions.defaults());
                     assertTrue(startsWithParameters(rec.writes.peek()), "the listener presents parameters first");
+                    clock.whenDueBy(delay.toNanos()).get();
+                    assertEquals(2, rec.writes.size(), "the first session record is still held");
+                    clock.advance(delay);
                     byte[] first = rec.firstRecord();
                     assertNotNull(first, "first join record is complete");
                     byte[] ack = type(FrameType.PIPE_ACK);

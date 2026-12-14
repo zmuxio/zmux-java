@@ -98,8 +98,8 @@ class ReaderBoundsTest {
         String json = "{\"tables\":{\"a\":" + table + "},\"machines\":[{\"start\":0,\"states\":[{\"enter\":[" + enter + "]}]}]}";
         Definition d = Definition.parse(json);
         var first = d.machines.getFirst().states().getFirst().enter();
-        assertSame(first.get(0).after().segments, first.get(9999).after().segments);
-        assertNotSame(first.get(0).after(), first.get(1).after(), "each reference is a value of its own");
+        assertSame(first.getFirst().after().segments, first.get(9999).after().segments);
+        assertNotSame(first.getFirst().after(), first.get(1).after(), "each reference is a value of its own");
     }
 
     @Test void aTableOutOfTheRangeOfAReferenceIsRefusedAtEachUse() {

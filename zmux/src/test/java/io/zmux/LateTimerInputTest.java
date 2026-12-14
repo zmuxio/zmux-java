@@ -18,7 +18,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class LateTimerInputTest {
     @Test void aLateIdleTimerSeesTheRecordAlreadyInTheSocket() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         Duration idle = Duration.ofSeconds(10);
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
              var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.builder()
@@ -51,8 +51,8 @@ class LateTimerInputTest {
                 // The idle deadline passed while the loop stood still; it fires when the loop resumes.
                 clock.advance(idle.plusSeconds(1));
                 held.countDown();
-                CloseLingerTest.afterRound(client);
-                CloseLingerTest.afterRound(client);
+                SessionTestSupport.afterRound(client);
+                SessionTestSupport.afterRound(client);
                 assertFalse(client.closed().isDone(), () -> "closed by a timer that ran before the arrived record: " + client.closed().join());
                 var rest = ByteBuffer.allocate(size);
                 while (rest.hasRemaining()) assertTrue(inbound.read(rest) > 0);

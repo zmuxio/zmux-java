@@ -224,11 +224,10 @@ public final class Admission {
         }
     }
 
-    /** When a decision is due, on the {@link System#nanoTime()} clock. */
-    public record Deadline(long nanoTime, java.util.function.BooleanSupplier cancellation) {
-        public Deadline(long nanoTime) { this(nanoTime, () -> false); }
-
+    /** When a decision is due, in the listener's monotonic clock domain. */
+    public record Deadline(ClockDomain clockDomain, long due, java.util.function.BooleanSupplier cancellation) {
         public Deadline {
+            Objects.requireNonNull(clockDomain, "clockDomain");
             Objects.requireNonNull(cancellation, "cancellation");
         }
 
@@ -237,12 +236,12 @@ public final class Admission {
 
         /** The time left, zero once passed. */
         public Duration remaining() {
-            long left = nanoTime - System.nanoTime();
+            long left = io.zmux.internal.core.Time.sub(due, clockDomain.now());
             return left > 0 ? Duration.ofNanos(left) : Duration.ZERO;
         }
 
         /** Whether the deadline passed. */
-        public boolean expired() { return nanoTime - System.nanoTime() <= 0; }
+        public boolean expired() { return due != Long.MAX_VALUE && clockDomain.now() >= due; }
     }
 
 

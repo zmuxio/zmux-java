@@ -12,6 +12,20 @@ import org.junit.jupiter.api.Test;
 /** Unset is the default, a set value is taken as it is (zero included), an invalid one is rejected. */
 @org.junit.jupiter.api.Timeout(60)
 class OptionalValuesTest {
+    @Test void configuredBudgetsKeepTheirIdentityAcrossBuilds() {
+        var session = ZmuxConfig.builder();
+        var listener = ListenerConfig.builder();
+        assertNull(session.build().memoryBudget());
+        assertNull(listener.build().memoryBudget());
+        var budget = MemoryBudget.create(4096);
+        var config = session.memoryBudget(budget).build();
+        var options = listener.memoryBudget(budget).build();
+        assertSame(budget, config.memoryBudget());
+        assertSame(budget, options.toBuilder().build().memoryBudget());
+        assertThrows(NullPointerException.class, () -> session.memoryBudget(null));
+        assertThrows(NullPointerException.class, () -> listener.memoryBudget(null));
+    }
+
     @Test void poolDecisionItemsAreUnsetOrSet() {
         var keep = PoolDecision.KEEP;
         assertEquals(OptionalInt.empty(), keep.count());
@@ -60,19 +74,19 @@ class OptionalValuesTest {
         assertThrows(IllegalArgumentException.class, () -> t.maxIdleTimeout(Duration.ofNanos(999_999)));
         assertThrows(IllegalArgumentException.class, () -> lt.keepAlivePeriod(Duration.ofNanos(-1)));
         var cfg = ZmuxConfig.builder().noHandshakeTimeout().noMaxIdleTimeout().liveness(Liveness.builder().noKeepAlivePeriod().build())
-                .noMemoryBudget().build();
-        assertEquals(java.util.OptionalLong.empty(), cfg.memoryBudget());
+                .memoryBudget(MemoryBudget.unlimited()).build();
+        assertEquals(Long.MAX_VALUE, cfg.memoryBudget().limit());
         var core = cfg.toCore(io.zmux.internal.core.CoreConfig.Role.INITIATOR, io.zmux.internal.core.CoreConfig.Role.INITIATOR);
         assertEquals(io.zmux.internal.core.Time.NEVER, core.handshakeTimeout());
         assertEquals(0, core.local().maxIdleTimeoutMillis, "none announced");
         assertEquals(io.zmux.internal.core.CoreConfig.OFF, core.keepAlive());
-        assertEquals(io.zmux.internal.core.CoreConfig.UNLIMITED, core.memoryBudget());
+        assertEquals(io.zmux.internal.core.CoreConfig.UNLIMITED, core.budget().limit());
         var zero = ZmuxConfig.builder()
-                .memoryBudget(0).build()
+                .memoryBudget(MemoryBudget.create(0)).build()
                 .toCore(io.zmux.internal.core.CoreConfig.Role.INITIATOR, io.zmux.internal.core.CoreConfig.Role.INITIATOR);
-        assertEquals(0, zero.memoryBudget());
-        assertEquals(java.util.OptionalLong.empty(), ListenerConfig.builder().noMemoryBudget().build().memoryBudget());
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().memoryBudget(-1));
+        assertEquals(0, zero.budget().limit());
+        assertEquals(Long.MAX_VALUE, ListenerConfig.builder().memoryBudget(MemoryBudget.unlimited()).build().memoryBudget().limit());
+        assertThrows(IllegalArgumentException.class, () -> MemoryBudget.create(-1));
     }
 
     @Test void pipeOptionsRejectZeroLivenessBounds() {
@@ -125,9 +139,9 @@ class OptionalValuesTest {
 
     @Test void oneWaitIsBoundedByDefault() {
         var d = ShapingLimits.defaults();
-        assertNull(d.wire());
-        assertEquals(Duration.ofMillis(2), d.under(io.zmux.shaping.ShapingBudget.NONE).maxAddedDelay());
-        assertNull(d.profile());
+        assertTrue(d.accounts().isEmpty());
+        assertNull(d.maxAddedDelay());
+        assertEquals(Duration.ofMillis(2), d.maxAddedDelay(io.zmux.shaping.ShapingBudget.LIGHTWEIGHT));
     }
 
     @Test void recheckIsPositiveAndItsEffectFlooredByMinRecheck() {

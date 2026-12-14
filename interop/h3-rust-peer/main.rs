@@ -70,7 +70,7 @@ async fn serve_h3(
     key: PrivateKeyDer<'static>,
 ) -> Result<()> {
     let tls = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
@@ -232,7 +232,7 @@ fn client_config(certificates: Vec<CertificateDer<'static>>) -> Result<quinn::Cl
         roots.add(cert)?;
     }
     let tls = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
@@ -356,7 +356,7 @@ async fn serve_wt(
     key: PrivateKeyDer<'static>,
 ) -> Result<()> {
     let tls = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
+        rustls::crypto::aws_lc_rs::default_provider().into(),
     )
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()

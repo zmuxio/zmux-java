@@ -17,6 +17,10 @@ import io.zmux.internal.loop.Bootstrap;
 import io.zmux.internal.loop.Operation;
 import io.zmux.internal.loop.LaneTable;
 import io.zmux.internal.loop.SessionRuntime;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.util.Atomics;
+import io.zmux.internal.util.Lists;
+import io.zmux.internal.util.Num;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.InetSocketAddress;
@@ -150,27 +154,29 @@ public final class ZmuxSession implements AutoCloseable {
     }
 
     /**
-     * Raises the target for how many bidirectional and unidirectional streams the peer may
-     * have open. A bounded session advertises a small batch of available slots and adds to it
-     * as the peer opens streams and backing permits. A value at or below the
-     * current target leaves that type as it is, so 0 raises nothing. While unidirectional credit
-     * is staged, uni raises the target the first accept moves it to. After GOAWAY no credit is sent.
+     * Raises how many bidirectional and unidirectional streams the peer may have open, and sends
+     * the credit as MAX_STREAMS. A value at or below the current limit leaves that type as it
+     * is, so 0 raises nothing. While unidirectional credit is staged, uni raises the target the
+     * first accept moves it to. After GOAWAY no credit is sent.
      *
-     * @throws IllegalArgumentException outside 0 to {@link Zmux#MAX_STREAM_CREDIT}
+     * @throws IllegalArgumentException outside 0 to {@link Zmux#MAX_STREAM_CREDIT}, or a raise
+     *         the memory budget cannot reserve; neither limit changes
      */
     public void raiseIncomingStreams(long bidi, long uni) throws IOException {
         if (bidi < 0 || uni < 0 || bidi > Zmux.MAX_STREAM_CREDIT || uni > Zmux.MAX_STREAM_CREDIT)
             throw new IllegalArgumentException("raiseIncomingStreams outside [0, Zmux.MAX_STREAM_CREDIT]");
-        run(op -> {
-            core.raiseIncomingStreams(true, bidi);
-            core.raiseIncomingStreams(false, uni);
-            return true;
-        });
+        if (!(boolean) run(op -> core.raiseIncomingStreams(bidi, uni)))
+            throw new IllegalArgumentException("raiseIncomingStreams beyond the memory budget");
     }
 
     /** The session's shaping readings. */
     public io.zmux.shaping.ShapingMeters shapingMeters() throws IOException {
         return (io.zmux.shaping.ShapingMeters) run(op -> core.shapingMeters());
+    }
+
+    /** The direction budget in force: the one installed, else Lightweight; null while shaping is disabled ({@link #disableShaping}). */
+    public io.zmux.shaping.ShapingBudget shapingBudget() throws IOException {
+        return (io.zmux.shaping.ShapingBudget) run(op -> core.shapingBudget());
     }
 
     /** The shaping limits the session holds: the last set ({@link #setShapingLimits}), else the configured. Local state: it never fails or waits. */
@@ -554,16 +560,17 @@ public final class ZmuxSession implements AutoCloseable {
         return op -> {
             Stream s;
             try {
-                s = core.streams().openStream(bidi);
+                s = core.streams().openStream(bidi, op);
             } catch (CoreException e) {
                 // A transient memory shortage waits like missing credit: the budget's next release wakes it.
                 if (!wait || (e.reason() != CoreException.Reason.STREAM_LIMIT
-                        && e.reason() != CoreException.Reason.MEMORY_BUDGET)) throw e;
+                        && (e.reason() != CoreException.Reason.MEMORY_BUDGET || core.streams().openImpossible(bidi)))) throw e;
                 if (!waited[0]) {
                     waited[0] = true;
                     core.stats().streamCreditWait();
                 }
-                core.streams().waitOpen(bidi, op);
+                if (e.reason() == CoreException.Reason.MEMORY_BUDGET) core.waitOpenMemory(bidi, op);
+                else core.streams().waitOpen(bidi, op);
                 return Operation.PENDING;
             }
             try {
@@ -675,8 +682,8 @@ public final class ZmuxSession implements AutoCloseable {
     }
 
     /**
-     * Sends one packet of a packet stream through the stream's core queue. The payload is copied at once and
-     * not consumed. The future resolves to
+     * Sends one packet of a packet stream through the stream's core queue. The input is borrowed until admission
+     * or cancellation. The future resolves to
      * {@link DatagramAdmission#QUEUED} for a datagram, or to the capsule's entry: with awaitCommit
      * once the entry was committed (or fails with why it was removed), else at once, committed or
      * queued. Cancelling withdraws a capsule not committed yet: it is then never sent.
@@ -699,6 +706,7 @@ public final class ZmuxSession implements AutoCloseable {
     private ZmuxFuture<Object> queuePacket(Stream stream, PacketSend.Entry entry, PacketStep step, Permit permit) {
         Operation<Object> operation = new Operation<>(driver, step::attempt, op -> {
             entry.waiter(null);
+            step.withdraw(op);
             if (entry.withdrawn()) core.withdrawPacket(stream, entry);
         }, null, Long.MAX_VALUE);
         // Withdrawing decides first: a capsule the owner committed cannot be cancelled any more.
@@ -733,7 +741,13 @@ public final class ZmuxSession implements AutoCloseable {
         final boolean awaitCommit;
         final Permit permit;
         final long at = driver.now();
-        boolean admitted;
+        DatagramAdmission accepted;
+        Runnable cancelTimer;
+
+        void withdraw(Operation<?> op) {
+            if (accepted == null) core.datagrams().cancelSendWait(op);
+            if (cancelTimer != null) { cancelTimer.run(); cancelTimer = null; }
+        }
 
         PacketStep(Stream stream, int maxPacket, PacketSend.Entry entry, DatagramSendOptions options, DatagramMode mode,
                    boolean awaitCommit, Permit permit) {
@@ -742,21 +756,41 @@ public final class ZmuxSession implements AutoCloseable {
         }
 
         Object attempt(Operation<?> op) throws CoreException {
-            if (!admitted) {
-                if (entry.finishMarker()) core.finishPackets(stream, entry);
-                else {
-                    var admission = core.admitPacket(stream, entry, maxPacket, core.resolveDatagram(stream, options, at),
-                            mode, refused(permit));
-                    consumeDatagramPermit(permit, admission);
-                    if (admission == DatagramAdmission.QUEUED) { admitted = true; return admission; }
+            if (accepted == null) {
+                // Drain published stream bytes before PacketStream takes exclusive ownership.
+                if (!stream.hasPacketFlow()) driver.lanes.hostOwnSend(stream);
+                if (entry.finishMarker()) {
+                    core.finishPackets(stream, entry);
+                    accepted = DatagramAdmission.CAPSULE;
+                } else {
+                    var resolved = core.resolveDatagram(stream, options, at);
+                    var admission = core.admitPacket(stream, entry, maxPacket, resolved, mode, refused(permit), op);
+                    if (admission == DatagramAdmission.WAITING) {
+                        core.waitDatagram(op);
+                        if (resolved.deadline() != Time.NEVER)
+                            cancelTimer = driver.capacityDeadline(resolved.deadline(), op::wake);
+                        return Operation.PENDING;
+                    }
+                    accepted = admission;
                 }
-                admitted = true;
             }
-            if (entry.removed()) throw entry.error();
-            if (entry.committed() || !awaitCommit || entry.withdrawn()) return entry;
-            entry.waiter(op);
-            return Operation.PENDING;
+            return packetOutcome(entry, accepted, awaitCommit, op, permit);
         }
+    }
+
+    static Object packetOutcome(PacketSend.Entry entry, DatagramAdmission admission, boolean awaitCommit,
+                                io.zmux.internal.core.Waiter waiter, Permit permit) throws CoreException {
+        // Withdrawal can win while the owner is admitting the packet. Leave the operation
+        // pending for cancel() to unregister it and purge any queued capsule.
+        if (entry.withdrawn()) return Operation.PENDING;
+        if (admission == DatagramAdmission.QUEUED) {
+            consumeDatagramPermit(permit, admission);
+            return admission;
+        }
+        if (entry.removed()) throw entry.error();
+        if (entry.committed() || !awaitCommit) return entry;
+        entry.waiter(waiter);
+        return Operation.PENDING;
     }
 
     private final class PacketSubmission {
@@ -766,8 +800,7 @@ public final class ZmuxSession implements AutoCloseable {
         final DatagramMode mode;
         final boolean wait;
         final long at = driver.now();
-        final int length;
-        final byte[] bytes;
+        final ByteBuffer source;
         final Permit permit;
         DatagramOptions resolved;
         Runnable cancelTimer;
@@ -779,18 +812,16 @@ public final class ZmuxSession implements AutoCloseable {
             this.options = java.util.Objects.requireNonNull(options);
             this.mode = mode;
             this.wait = wait;
-            length = payload.remaining();
-            bytes = mode == DatagramMode.CAPSULE_ONLY ? null : new byte[length];
-            if (bytes != null) payload.get(payload.position(), bytes);
-            permit = mode == DatagramMode.CAPSULE_ONLY ? null : reserveDatagram(length, false);
+            source = payload.duplicate();
+            permit = mode == DatagramMode.CAPSULE_ONLY ? null : reserveDatagram(source.remaining(), false);
         }
 
         Object attempt(Operation<?> op) throws CoreException {
             if (resolved == null) resolved = core.resolveDatagram(stream, options, at);
-            var admission = core.admitDatagram(stream, context, bytes, length, resolved, mode,
-                    refused(permit), wait, null);
+            var admission = core.submitDatagram(stream, context, source, resolved, mode,
+                    refused(permit), wait, op);
             if (admission == DatagramAdmission.WAITING) {
-                core.datagrams().waitSend(op);
+                core.waitDatagram(op);
                 if (resolved.deadline() != Time.NEVER)
                     cancelTimer = driver.capacityDeadline(resolved.deadline(), op::wake);
                 return Operation.PENDING;
@@ -917,7 +948,7 @@ public final class ZmuxSession implements AutoCloseable {
         long deadline = prepareJoin(o);
         SocketChannel ch = Zmux.dial(address, remaining(deadline));
         Zmux.present(ch, credential, address);
-        return joinCarrier(driver.addPipe(ch, o.join()), o, deadline, null);
+        return joinCarrier(driver.addPipe(ch, o.join()), o, deadline);
     }
 
     /**
@@ -927,16 +958,10 @@ public final class ZmuxSession implements AutoCloseable {
      */
     public ZmuxPipe addTlsPipe(InetSocketAddress address, TlsOptions tls, PipeOptions o) throws IOException {
         long deadline = prepareJoin(o);
-        SocketChannel ch = Zmux.dial(address, remaining(deadline));
         String alpn = applicationProtocol.isEmpty() ? ZmuxConfig.DEFAULT_ALPN : applicationProtocol;
-        SSLEngine engine;
-        try {
-            engine = tls.clientEngine(address.getPort(), List.of(alpn));
-        } catch (RuntimeException e) {
-            ch.close();
-            throw e;
-        }
-        return joinCarrier(driver.addPipe(ch, engine, remaining(deadline), tls.secure(), o.join(), Zmux.presenter(credential, address)), o, deadline, null);
+        SSLEngine engine = tls.clientEngine(address.getPort(), List.of(alpn));
+        SocketChannel ch = Zmux.dial(address, remaining(deadline));
+        return joinCarrier(driver.addPipe(ch, engine, remaining(deadline), tls.secure(), o.join(), Zmux.presenter(credential, address)), o, deadline);
     }
 
     /**
@@ -952,72 +977,59 @@ public final class ZmuxSession implements AutoCloseable {
             Bootstrap.discard(io, e);
             throw e;
         }
-        return joinCarrier(driver.addPipe(io, o.join()), o, deadline, null);
+        return joinCarrier(driver.addPipe(io, o.join()), o, deadline);
     }
 
     /** Checks a held Join before opening its carrier or writing its credential. */
     private long prepareJoin(PipeOptions options) throws IOException {
         driver.checkBlocking();
-        long deadline = joinDeadline();
-        if (options.hold()) call(op -> {
+        long deadline = Time.add(driver.now(), core.joinDeadline());
+        if (options.hold()) Errors.check(Operation.protocol(driver, op -> {
             core.requirePipeHold();
             return null;
-        }, null, deadline);
+        }, null, deadline).submit().await(Time.NEVER));
         return deadline;
     }
 
-    ZmuxPipe joinCarrier(SessionRuntime.JoinAttempt attempt, PipeOptions options, long deadline, ZmuxFuture.WorkerStop stop) throws IOException {
-        return joinCarrier(attempt, options, deadline, stop, System::nanoTime);
-    }
-
-    ZmuxPipe joinCarrier(SessionRuntime.JoinAttempt attempt, PipeOptions options, long deadline, ZmuxFuture.WorkerStop stop,
-                         java.util.function.LongSupplier proofTime) throws IOException {
+    ZmuxPipe joinCarrier(SessionRuntime.JoinAttempt attempt, PipeOptions options, long deadline) throws IOException {
         ZmuxPipe pipe;
         try {
-            pipe = joined(attempt, deadline, stop);
+            pipe = joined(attempt, deadline);
             configureJoined(pipe, options);
         } catch (IOException | RuntimeException failed) {
-            Throwable original = stop == null ? failed : stop.reason(failed);
-            Throwable winner = attempt.report(original).join();
-            if (winner == original) throw failed;
+            Throwable winner = attempt.report(failed).join();
+            if (winner == failed) throw failed;
             throw Errors.failure(winner);
         }
         var proof = pipe.attachedStep();
-        var wait = new Operation<>(driver, op -> {
-            if (deadline != Long.MAX_VALUE && proofTime.getAsLong() - deadline >= 0)
+        var wait = Operation.protocol(driver, op -> {
+            if (deadline != Time.NEVER && driver.now() >= deadline)
                 return new SocketTimeoutException("join deadline expired");
             return proof.attempt(op);
-        }, core::cancelPeerAttachedWait, null, deadline).submit();
+        }, core::cancelPeerAttachedWait, deadline).submit();
         if (options.returnOnReply) {
-            Runnable report = () -> settleAttachment(attempt, pipe, wait.outcome(), stop);
+            Runnable report = () -> settleAttachment(attempt, pipe, wait.outcome());
             if (!wait.onDoneIndependent(report)) report.run();
         } else {
-            Throwable failure = settleAttachment(attempt, pipe, wait.await(deadline), stop).join();
+            Throwable failure = settleAttachment(attempt, pipe, wait.await(Time.NEVER)).join();
             if (failure != null) throw Errors.failure(failure);
         }
         return pipe;
     }
 
-    /** The nanoseconds left until deadline (System.nanoTime), at least 1. */
-    private static long remaining(long deadline) {
-        return deadline == Long.MAX_VALUE ? io.zmux.internal.core.Time.NEVER : Math.max(1, deadline - System.nanoTime());
+    /** Only the socket connect takes a relative OS timeout. The Join keeps its original deadline. */
+    private long remaining(long deadline) {
+        return Math.max(1, Time.sub(deadline, driver.now()));
     }
 
-    /** The deadline (System.nanoTime) of a join called now: the join timeout from now. */
-    long joinDeadline() {
-        long t = System.nanoTime(), d = t + core.joinDeadline();
-        return d < t ? Long.MAX_VALUE : d;
-    }
-
-    private CompletableFuture<Throwable> settleAttachment(SessionRuntime.JoinAttempt attempt, ZmuxPipe pipe, Object outcome, ZmuxFuture.WorkerStop stop) {
+    private CompletableFuture<Throwable> settleAttachment(SessionRuntime.JoinAttempt attempt, ZmuxPipe pipe, Object outcome) {
         Throwable error = switch (outcome) {
             case SocketTimeoutException ignored -> new JoinTimeoutException();
             case CoreException e -> Errors.io(e);
             case Throwable e -> e;
             default -> outcome == ZmuxPipe.MISSING ? pipe.gone() : null;
         };
-        Throwable reason = stop == null ? error : stop.reason(error);
-        return attempt.report(reason, reason == null ? null : () -> cancelJoinedPipe(pipe.rawId()));
+        return attempt.report(error, error == null ? null : () -> cancelJoinedPipe(pipe.rawId()));
     }
 
     private void configureJoined(ZmuxPipe p, PipeOptions o) throws IOException {
@@ -1048,44 +1060,37 @@ public final class ZmuxSession implements AutoCloseable {
         if (interrupted) Thread.currentThread().interrupt();
     }
 
-    ZmuxPipe joined(CompletableFuture<Long> f, long deadline) throws IOException { return joined(f, deadline, null); }
-
-    private ZmuxPipe joined(CompletableFuture<Long> f, long deadline, ZmuxFuture.WorkerStop stop) throws IOException {
-        long id;
-        try {
-            id = deadline == Long.MAX_VALUE ? f.get() : f.get(remaining(deadline), TimeUnit.NANOSECONDS);
-        } catch (InterruptedException e) {
-            // The exception cleared the flag, so the cleanup waits below block; it is restored after them.
-            var interrupted = new InterruptedIOException("interrupted");
-            try { abandonJoinSetup(f, stop == null ? interrupted : stop.reason(interrupted)); } finally { Thread.currentThread().interrupt(); }
-            throw interrupted;
-        } catch (TimeoutException e) {
-            var expired = new JoinTimeoutException();
-            abandonJoinSetup(f, expired);
-            throw expired;
-        } catch (ExecutionException e) {
-            throw Errors.failure(e.getCause());
-        }
-        // The core also fails a local join still unconfirmed after its deadline (PathSession
-        // timers), which reports GONE through the pipe-state wake-up; the call's deadline, from
-        // its start, bounds it here as well.
-        Object r = new Operation<>(driver, op -> switch (core.joinProgress(id)) {
-            case CONFIRMED -> { driver.refreshPipes(); yield true; }
-            case GONE -> false;
-            case PENDING -> {
-                if (core.error() != null) throw CoreException.session(core.error());
-                driver.waitPipe(op);
-                yield Operation.PENDING;
+    private ZmuxPipe joined(SessionRuntime.JoinAttempt attempt, long deadline) throws IOException {
+        Object result = Operation.protocol(driver, op -> {
+            if (!attempt.isDone()) {
+                attempt.whenComplete((id, failure) -> driver.post(op::wake));
+                return Operation.PENDING;
             }
-        }, driver::cancelPipeWait, null, deadline).submit().await(deadline);
-        if (r instanceof Throwable) {
-            cancelJoinedPipe(id);
-            if (r instanceof SocketTimeoutException) throw new JoinTimeoutException();
-            Errors.check(r);
+            long id;
+            try {
+                id = attempt.join();
+            } catch (java.util.concurrent.CancellationException cancelled) {
+                return cancelled;
+            } catch (java.util.concurrent.CompletionException failed) {
+                return failed.getCause();
+            }
+            return switch (core.joinProgress(id)) {
+                case CONFIRMED -> { driver.refreshPipes(); yield id; }
+                case GONE -> new PipeGoneException(PipeId.of(id));
+                case PENDING -> {
+                    if (core.error() != null) throw CoreException.session(core.error());
+                    driver.waitPipe(op);
+                    yield Operation.PENDING;
+                }
+            };
+        }, driver::cancelPipeWait, deadline).submit().await(Time.NEVER);
+        if (result instanceof Throwable failure) {
+            if (attempt.isCompletedExceptionally()) throw Errors.failure(failure);
+            Throwable cause = failure instanceof SocketTimeoutException ? new JoinTimeoutException() : failure;
+            abandonJoinSetup(attempt, cause);
+            throw Errors.failure(cause);
         }
-        if (!Boolean.TRUE.equals(r)) throw new PipeGoneException(PipeId.of(id));
-        return f instanceof SessionRuntime.JoinAttempt attempt
-                ? new ZmuxPipe(this, id, attempt.confirmation(), attempt.firstRtt()) : new ZmuxPipe(this, id);
+        return new ZmuxPipe(this, (long) result, attempt.confirmation(), attempt.firstRtt());
     }
 
     /**
@@ -1142,7 +1147,7 @@ public final class ZmuxSession implements AutoCloseable {
 
     /** The attachments as of the loop's last round; no I/O. Works on every session. */
     public List<ZmuxPipe> pipes() {
-        return driver.pipeSnapshot().stream().map(i -> new ZmuxPipe(this, i.pipe().value())).toList();
+        return driver.pipeSnapshot().stream().map(i -> new ZmuxPipe(this, i.pipe().value())).collect(Lists.toList());
     }
 
     /**
@@ -1233,15 +1238,33 @@ public final class ZmuxSession implements AutoCloseable {
 
     // ---- record shaping ----
 
-    /** Installs the factory on outbound pipes. A null factory clears the policy. */
+    /**
+     * Installs the factory on outbound pipes under Lightweight, enabling shaping when it was disabled. A null factory
+     * installs no machine.
+     */
     public void setShaper(io.zmux.shaping.ShaperFactory factory) throws IOException { setShaper(factory, null); }
 
-    /** Installs a factory and its session budget. The budget supplier runs on the caller. */
+    /**
+     * Installs a factory and its session budget, enabling shaping when it was disabled; a null supplier gives
+     * Lightweight. The budget supplier runs on the caller.
+     */
     public void setShaper(io.zmux.shaping.ShaperFactory factory,
                           java.util.function.Supplier<io.zmux.shaping.ShapingBudget> budget) throws IOException {
         var bounds = ZmuxConfig.askBudget(budget);
         run(op -> {
             driver.installShaper(factory, bounds);
+            return true;
+        });
+    }
+
+    /**
+     * Disables shaping on the session's send direction. Every account freezes, the local ones included, and keeps its
+     * balance and readings; records, native datagrams, Join messages and peer quality reports go as they would
+     * unshaped. {@link #setShaper} enables it again, and the accounts continue by name without a second initial.
+     */
+    public void disableShaping() throws IOException {
+        run(op -> {
+            driver.disableShaping();
             return true;
         });
     }
@@ -1309,7 +1332,7 @@ public final class ZmuxSession implements AutoCloseable {
                 Object ev = driver.pollEvent(op);
                 if (ev == null) break;
                 SessionEvent event = ev instanceof SessionRuntime.RetiredPipes(long retired, long failed, long closed, List<Long> last)
-                        ? new SessionEvent.PipesRetired(retired, failed, closed, last.stream().map(PipeId::of).toList())
+                        ? new SessionEvent.PipesRetired(retired, failed, closed, last.stream().map(PipeId::of).collect(Lists.toList()))
                         : ev instanceof SessionEvent application ? application : Events.publicEvent((Event) ev);
                 if (event != null) { driver.cancelEventWait(op); return event; }
             }
@@ -1385,14 +1408,14 @@ public final class ZmuxSession implements AutoCloseable {
 
     private void closeWith(long code, byte[] reason) {
         CompletableFuture<Void> mine = new CompletableFuture<>();
-        CompletableFuture<Void> first = ending.compareAndExchange(null, mine);
+        CompletableFuture<Void> first = Atomics.setIfNull(ending, mine);
         if (first != null) {
             if (driver.mayBlock()) awaitUninterruptibly(first, io.zmux.internal.core.Session.closeLimit + io.zmux.internal.core.Session.closeCeiling());
             return;
         }
         if (!driver.mayBlock()) {
             // Never blocks the loop or the callbacks: the flush and the hand-off wait elsewhere.
-            Thread.ofVirtual().name("zmux-close").start(() -> {
+            ZmuxThreads.start("zmux-close", () -> {
                 try { closeGracefully(code, reason); } finally { mine.complete(null); }
             });
             return;
@@ -1406,6 +1429,7 @@ public final class ZmuxSession implements AutoCloseable {
 
     private void closeGracefully(long code, byte[] reason) {
         long limit = io.zmux.internal.core.Session.closeLimit;
+        // Bound the blocking close call even if the protocol clock or the owner stops progressing.
         long deadline = System.nanoTime() + limit;
         // The flush: until nothing written is unsent, an abort, or the bound less a tenth kept for
         // the hand-off, so that CONNECTION_CLOSE still goes out after data the peer's credit held back.
@@ -1416,7 +1440,7 @@ public final class ZmuxSession implements AutoCloseable {
             var op = new Operation<>(driver, o -> core.flushable(), null).submit();
             if (!op.awaitUninterruptibly(flushEnd) && op.cancel()) break;
             if (!Boolean.TRUE.equals(op.outcome())) break;
-            java.util.concurrent.locks.LockSupport.parkNanos(Math.clamp(flushEnd - System.nanoTime(), 0, pause));
+            java.util.concurrent.locks.LockSupport.parkNanos(Num.clamp(flushEnd - System.nanoTime(), 0, pause));
             pause = Math.min(pause * 2, TimeUnit.MILLISECONDS.toNanos(10));
         }
         // Ends the close at once: on a loop that has not run the hand-off yet it closes as well.
@@ -1498,7 +1522,7 @@ public final class ZmuxSession implements AutoCloseable {
     volatile Runnable afterStartRefused = () -> {};
     /** Test hook: runs an ended attempt's setup cancellation callbacks, off the owner. */
     volatile java.util.function.Consumer<Runnable> cancellationNotifier =
-            notify -> Thread.ofVirtual().name("zmux-attempt-cancellation").start(notify);
+            notify -> ZmuxThreads.execute("zmux-attempt-cancellation", notify);
     /** Test hook: runs on the worker after an opener's refusal is recorded and before it is handed to the owner. */
     volatile Runnable afterOpenerReturned = () -> {};
 
@@ -1578,7 +1602,7 @@ public final class ZmuxSession implements AutoCloseable {
         byte[] r = startShutdown(code, reason);
         return ZmuxFuture.of(driver.closedFuture().thenApply(e -> null),
                 // Not on the thread that completed the future (the JDK's delay thread for orTimeout): close may wait for a flush.
-                () -> Thread.ofVirtual().name("zmux-shutdown").start(() -> closeWith(code, r)));
+                () -> ZmuxThreads.start("zmux-shutdown", () -> closeWith(code, r)));
     }
 
     /**

@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.FrameType;
@@ -9,6 +10,7 @@ import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.wire.WireException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * The path layer of a multipath session: the composition root of its
@@ -30,8 +32,9 @@ final class PathSession implements PathLayer {
         int firstBatchStreamCount();
         void firstBatchAccepted(java.util.List<Long> streams);
 
-        long joinPaddingRoom();
-        boolean profileBounded();
+        long joinPaddingRoom(OutputObservation output, String charge);
+        long reserveJoinPadding(OutputObservation output, String charge, int bytes);
+        boolean shapingEnabled();
 
         /** See {@link Joins.Port#applyBatch}. */
         void applyBatch(Pipe pipe, byte[] frames);
@@ -49,7 +52,6 @@ final class PathSession implements PathLayer {
 
         long lingerTimeout();
 
-        long sendBufferLimit();
 
         /** The usable capacity may have changed (quality floor). */
         void capacityChanged();
@@ -68,7 +70,6 @@ final class PathSession implements PathLayer {
     }
 
     private final Port port;
-    private final CoreConfig cfg;
 
     private final Features feat;
     private final PipeTable pipes;
@@ -97,7 +98,6 @@ final class PathSession implements PathLayer {
               StreamsView streams, StreamScheduler sched, AckEngine ack, ControlQueue ctl, ConnFlow conn, Transmitter tx, KeepAlive ka,
               Lifecycle life, Outbox outbox, long now, Port port, byte[] exporter, byte[] psk) {
         this.port = port;
-        this.cfg = cfg;
 
         projection = new HealthProjection(() -> port.sessionPolicy().stabilityHold(), this::syncHealth);
         this.feat = feat;
@@ -107,8 +107,8 @@ final class PathSession implements PathLayer {
         this.tx = tx;
         this.outbox = outbox;
         Wiring w = new Wiring();
-        metrics = new PathMetrics(pipes, ack, feat);
-        joins = new Joins(cfg, stats, peer, initiator, feat, pipes, w, exporter, psk, conn);
+        metrics = new PathMetrics(pipes, ack, feat, cfg.spreadChunk());
+        joins = new Joins(cfg, stats, peer, initiator, pipes, w, exporter, psk, conn);
         health = new PathHealth(cfg, stats, feat, pipes, ack, ka, outbox, metrics, w);
         probation = new Probation(cfg, pipes, metrics, now, w);
         tiers = new Tiers(cfg, conn, sched, pipes, metrics, w);
@@ -164,6 +164,9 @@ final class PathSession implements PathLayer {
             var send = p.out().snd;
             long previous = send.ackedElicitEnd();
             ack.advanced(p, ol, position, delay, port.now());
+            var primary = Seq.first(p.out().lanes);
+            primary.log.trim(primary, send.historySize());
+            if (ol != primary) ol.log.trim(ol, 0);
             if (send.ackedElicitEnd() > previous) {
                 health.ackDelivered(p, send.ackedElicitEnd(), send.rttSampleEnd(), port.now());
             }
@@ -188,27 +191,27 @@ final class PathSession implements PathLayer {
             a.link.oldestQueue = 0;
         } else {
             a.link.unacked = true;
-            a.link.oldestAt = ps.samples().getFirst().sent();
-            a.link.oldestQueue = ps.samples().getFirst().queue();
+            a.link.oldestAt = Seq.first(ps.samples()).sent();
+            a.link.oldestQueue = Seq.first(ps.samples()).queue();
         }
-        switch (a.health.out()) {
-            case Attach.OUT_SUSPECT -> {
-                if (health.writeStall(p) == PathHealth.NO_STALL) {
-                    boolean probeAnswered = health.recoveryProbeAcknowledged(p);
-                    if (probeAnswered) a.projection.recoveredByProbe();
-                    health.activated(p);
-                    a.link.liveAt = port.now();
-                    probation.startProbation(p, probeAnswered);
-                    emitPipeState(p);
-                    tiers.checkTakeover();
-                    resume.checkResumed();
-                }
-            }
-            default -> { }
-        }
+        health.cumulativeAckAdvanced(p);
+        tryRecover(p);
         probation.revalAcked(p);
         retention.penaltyAcked(p);
         laneAdvanced(p);
+    }
+
+    /** Called on cumulative ACK progress and writer release, in either order. */
+    void tryRecover(Pipe p) {
+        if (!health.readyToRecover(p)) return;
+        boolean probeAnswered = health.recoveryProbeAcknowledged(p);
+        if (probeAnswered) p.mp().projection.recoveredByProbe();
+        health.activated(p);
+        p.mp().link.liveAt = port.now();
+        probation.startProbation(p, probeAnswered);
+        emitPipeState(p);
+        tiers.checkTakeover();
+        resume.checkResumed();
     }
 
     /** Any lane of the pipe was acknowledged further. */
@@ -247,7 +250,7 @@ final class PathSession implements PathLayer {
         joins.epochPipeAdded(a.mode());
         probation.startProbation(p, false);
         if (a.tier.statusQ().size() > 1) {
-            long[] last = a.tier.statusQ().getLast();
+            long[] last = Seq.last(a.tier.statusQ());
             a.tier.statusQ().clear();
             a.tier.statusQ().add(last);
         }
@@ -447,7 +450,7 @@ final class PathSession implements PathLayer {
 
     Pipe primary() {
         List<Pipe> o = controlOrder();
-        return o.isEmpty() ? null : o.getFirst();
+        return o.isEmpty() ? null : Seq.first(o);
     }
 
     Pipe second() {
@@ -656,7 +659,7 @@ final class PathSession implements PathLayer {
             a.link.lastElicit = port.now();
         }
         for (Pipe q : w.abandons) health.abandonHanded(q);
-        w.abandons.clear();
+        if (!w.abandons.isEmpty()) w.abandons.clear();
         if (w.ping()) health.pingRecorded(p, ol.tx.pos());
         if (w.suspicion()) health.recoveryProbeRecorded(p);
         if (w.revalidation()) probation.revalPingWritten(p);
@@ -738,9 +741,8 @@ final class PathSession implements PathLayer {
     @Override public void maxDataSent(boolean peerWaiting) { retention.maxDataSent(peerWaiting); }
     @Override public void maxStreamDataSent(Stream st, boolean peerWaiting) { retention.maxStreamDataSent(st, peerWaiting); }
     @Override public boolean urgentLane(Stream st) { return scheduler.redundant(st); }
-    @Override public long sendBuffer(long configured) { return Math.max(configured, retention.retransmitBudget()); }
     @Override public long retainRoom() { return retention.retainRoom(); }
-    @Override public void batchCarried(Stream st, long off, long n) { retention.lost(FrameDesc.stream(st.tab.id(), off, n, false)); }
+    @Override public void batchCarried(Stream st, long off, long n) { retention.lost(FrameDesc.stream(st.id, off, n, false)); }
     @Override public void retain(long n) { retention.retain(n); }
     @Override public void unretain(long n) { retention.unretain(n); }
     @Override public boolean retainsSent() { return true; }
@@ -759,7 +761,7 @@ final class PathSession implements PathLayer {
     }
 
     @Override public void outboundFailed(long id, Throwable cause) { health.outboundFailed(id, cause); }
-    @Override public long srttMax() { return health.srttMax(); }
+    @Override public OptionalLong srttMax() { return health.srttMax(); }
     @Override public void closeTimers() {
         beginRoute();
         health.closeTimers();
@@ -833,6 +835,7 @@ final class PathSession implements PathLayer {
     }
 
     @Override public void waitPeerAttached(Waiter w) { attachW.add(w); }
+    boolean peerAttachedWaiting() { return !attachW.isEmpty(); }
     @Override public void cancelPeerAttachedWait(Waiter w) { attachW.remove(w); }
     @Override public void wakePeerAttachedWaiters() { if (!attachW.isEmpty()) attachW.wakeEvery(outbox); }
 
@@ -872,8 +875,11 @@ final class PathSession implements PathLayer {
         @Override public int firstBatchStreamCount() { return port.firstBatchStreamCount(); }
         @Override public void firstBatchAccepted(java.util.List<Long> streams) { port.firstBatchAccepted(streams); }
         @Override public void applyBatch(Pipe pipe, byte[] frames) { port.applyBatch(pipe, frames); }
-        @Override public long joinPaddingRoom() { return port.joinPaddingRoom(); }
-        @Override public boolean profileBounded() { return port.profileBounded(); }
+        @Override public long joinPaddingRoom(OutputObservation output, String charge) { return port.joinPaddingRoom(output, charge); }
+        @Override public long reserveJoinPadding(OutputObservation output, String charge, int bytes) {
+            return port.reserveJoinPadding(output, charge, bytes);
+        }
+        @Override public boolean shapingEnabled() { return port.shapingEnabled(); }
         @Override public void proven(Pipe p) { joinProven(p); }
         @Override public void retireDeclined(Pipe p) { declined(p); }
         @Override public void checkTakeover() { tiers.checkTakeover(); }
@@ -926,8 +932,6 @@ final class PathSession implements PathLayer {
             holdSettle.resumed();
         }
         @Override public void retire(Pipe p) { health.retire(p); }
-        @Override public long sendBufferLimit() { return port.sendBufferLimit(); }
-        @Override public long sessionSendBuffer() { return Math.max(cfg.sendBuffer(), retention.retransmitBudget()); }
         @Override public void startProbation(Pipe p) { probation.startProbation(p, false); }
         @Override public void startReinjectHold(Pipe p) { resume.startReinjectHold(p); }
         @Override public SessionState state() { return port.state(); }

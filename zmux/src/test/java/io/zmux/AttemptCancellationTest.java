@@ -19,7 +19,7 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class AttemptCancellationTest {
     @Test void staleTargetCancelsTheHeldOpenerBeforeItReturns() throws Exception {
-        var clock = HostClock.eager();
+        var clock = ManualClock.eagerHost();
         var setup = new CompletableFuture<Cancellation>();
         var notified = new CompletableFuture<Void>();
         var result = new CompletableFuture<CarrierOpener.Opened>();

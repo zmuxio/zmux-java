@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Num;
 import java.util.HashMap;
 import java.util.Iterator;
 
@@ -74,7 +75,7 @@ final class Probation {
         long l = base;
         for (int i = 0; i < a.prob.probK && l < Time.NEVER / 4; i++) l *= 2;
         ProbHistory h = hist(p);
-        if (h.hasUMax()) l = Math.clamp(Time.mul(h.uMax(), 2), base, l); // l >= base: it only doubles
+        if (h.hasUMax()) l = Num.clamp(Time.mul(h.uMax(), 2), base, l); // l >= base: it only doubles
         return Time.add(a.prob.probStart, l);
     }
 

@@ -25,10 +25,14 @@ public interface HandshakeShaper {
      * @param padMultiple round up to a multiple of this; 0: none
      * @param pad bytes added after both; 0: none
      * @param delay the wait before the write; null: none
+     * @param charge the name of the charge the message's optional bytes pay under; null: the default of handshake messages
      */
-    record UnitPlan(int padTo, int padMultiple, int pad, Duration delay) {
+    record UnitPlan(int padTo, int padMultiple, int pad, Duration delay, String charge) {
         /** No padding and no delay. */
         public static final UnitPlan NONE = new UnitPlan(0, 0, 0, null);
+
+        /** A plan that pays under the default charge of handshake messages. */
+        public UnitPlan(int padTo, int padMultiple, int pad, Duration delay) { this(padTo, padMultiple, pad, delay, null); }
     }
 
     /** The plan of a message; null when it has none. */

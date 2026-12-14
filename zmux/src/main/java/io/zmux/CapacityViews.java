@@ -3,6 +3,7 @@ package io.zmux;
 import io.zmux.internal.core.PathEvidence;
 import io.zmux.internal.core.SessionCapacity;
 import io.zmux.internal.loop.SessionRuntime;
+import io.zmux.internal.util.Lists;
 import java.util.List;
 import java.util.Optional;
 
@@ -12,7 +13,7 @@ final class CapacityViews {
 
     static CapacitySnapshot snapshot(SessionCapacity.Snapshot view) {
         return new CapacitySnapshot(view.observed(), view.policyRevision(), view.authGeneration(), view.epoch(),
-                view.required(), view.covered(), view.stable(), view.members().stream().map(CapacityViews::member).toList(),
+                view.required(), view.covered(), view.stable(), view.members().stream().map(CapacityViews::member).collect(Lists.toList()),
                 view.envelope(), view.localAttachments(), view.peerAttachments(), view.reserved(), view.pendingPeerJoins(),
                 view.localCarriers(), view.authorizationExecutions(), view.limits(), view.topology());
     }
@@ -20,13 +21,13 @@ final class CapacityViews {
     private static CapacitySnapshot.Member member(SessionCapacity.MemberView view) {
         return new CapacitySnapshot.Member(view.id(), view.candidate(), view.pipes(), view.expected(), view.covered(),
                 view.stable(), view.complete(), view.draining(), view.joinedAt(), view.rotationDue(),
-                view.paths().stream().map(CapacityViews::path).toList());
+                view.paths().stream().map(CapacityViews::path).collect(Lists.toList()));
     }
 
     private static CapacitySnapshot.Path path(SessionCapacity.Path view) {
         return new CapacitySnapshot.Path(view.pipe(), view.held(), view.health(), Optional.ofNullable(view.outbound()).map(CapacityViews::quality),
                 Optional.ofNullable((SessionRuntime.LossEvidence) view.loss()).map(SessionRuntime.LossEvidence::observed),
-                view.samples().stream().map(CapacityViews::sample).toList(), Optional.ofNullable(view.inbound()));
+                view.samples().stream().map(CapacityViews::sample).collect(Lists.toList()), Optional.ofNullable(view.inbound()));
     }
 
     private static PathQuality quality(PathEvidence evidence) {

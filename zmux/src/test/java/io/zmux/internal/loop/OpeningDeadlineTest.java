@@ -28,12 +28,12 @@ class OpeningDeadlineTest {
 
     private final Host host = new Host();
     private final CarrierSetup setup = new CarrierSetup();
-    private final LinkedBlockingQueue<System.Logger.Level> logs = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<io.zmux.LogSink.Level> logs = new LinkedBlockingQueue<>();
     private final ListenerHub.Owner listener = new ListenerHub.Owner() {
         @Override public CoreConfig config() { return CoreConfig.defaults(); }
         @Override public DriverHooks hooks() { return DriverHooks.NONE; }
         @Override public void started(SessionRuntime d, String proto, io.zmux.CarrierCredential cred, CarrierSetup setup) { }
-        @Override public void log(System.Logger.Level level, String message, Throwable error) { logs.add(level); }
+        @Override public void log(io.zmux.LogSink.Level level, String message, Throwable error) { logs.add(level); }
     };
 
     OpeningDeadlineTest() {
@@ -55,7 +55,7 @@ class OpeningDeadlineTest {
         host.advance(Session.MAX_LINGER - 1);
         assertTrue(logs.isEmpty());
         host.advance(1);
-        assertEquals(System.Logger.Level.DEBUG, logs.poll(2, TimeUnit.SECONDS));
+        assertEquals(io.zmux.LogSink.Level.DEBUG, logs.poll(2, TimeUnit.SECONDS));
         assertEquals(0, host.timerCount());
         host.advance(3 * Session.MAX_LINGER);
         assertFalse(setup.closed().isDone());

@@ -46,15 +46,17 @@ class QualityAndLimiterTest {
 
     @Test void delayedWindowPermissionCannotSpendAnExhaustedBudget() {
         long initial = ReceiveLayout.WORKING + CoreConfig.DEFAULT_CONNECTION_WINDOW * ConnFlow.RECEIVE_COST;
-        var budget = new MemoryBudget(initial + 100, null);
+        long slack = 100 + ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR + 65535 * ConnFlow.RECEIVE_COST + 1;
+        var budget = new MemoryBudget(initial + slack, null);
         var config = CoreConfig.builder().windowPredicate(true).budget(budget);
         config.local().maxStreamsBidi = 0;
+        config.local().maxStreamsUni = 0;
         Session session = new Session(config.build(), 0);
         long original = session.conn.window();
         session.tuner.growConn(original + 50);
         long proposal = session.tuner().proposal();
         assertEquals(original + 50, proposal);
-        assertTrue(budget.tryCharge(100));
+        assertTrue(budget.tryCharge(slack));
         session.tuner().applyProposal(proposal, true);
         assertEquals(original, session.conn.window());
     }

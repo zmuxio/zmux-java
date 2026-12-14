@@ -2,6 +2,8 @@ package io.zmux;
 
 import io.zmux.internal.loop.Bootstrap;
 import io.zmux.internal.core.Time;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.util.Lists;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.time.Duration;
@@ -40,7 +42,7 @@ final class BootstrapRace implements AutoCloseable {
         credential = config.carrierCredential().orElse(null);
         clock = controller.clock();
         deadline = Time.add(clock.now(), Time.nanos(config.handshakeBound()));
-        remaining = new ArrayList<>(ranked.stream().filter(SessionController.Candidate::canStart).toList());
+        remaining = new ArrayList<>(ranked.stream().filter(SessionController.Candidate::canStart).collect(Lists.toList()));
     }
 
     final class Opening {
@@ -68,7 +70,7 @@ final class BootstrapRace implements AutoCloseable {
                         new java.net.SocketTimeoutException("bootstrap attempt deadline expired")), false);
                 cancelSetup();
             });
-            Thread.ofVirtual().name("zmux-bootstrap-prepare").start(() -> {
+            ZmuxThreads.start("zmux-bootstrap-prepare", () -> {
                 CarrierOpener.Opened result;
                 try {
                     startOpener(this);
@@ -88,7 +90,7 @@ final class BootstrapRace implements AutoCloseable {
         boolean expired() { return clock.now() >= deadline; }
 
         private void cancelSetup() {
-            Thread.ofVirtual().name("zmux-bootstrap-cancel").start(setup::cancel);
+            ZmuxThreads.execute("zmux-bootstrap-cancel", setup::cancel);
         }
 
         void cancel() {
@@ -98,7 +100,7 @@ final class BootstrapRace implements AutoCloseable {
 
         void endSetup(boolean endLifetime) {
             cancelTimer.run();
-            Thread.ofVirtual().name("zmux-bootstrap-cancel").start(() -> {
+            ZmuxThreads.execute("zmux-bootstrap-cancel", () -> {
                 try { setup.close(); }
                 finally { if (endLifetime) lifetime.close(); }
             });
@@ -143,7 +145,7 @@ final class BootstrapRace implements AutoCloseable {
                     : resources.failure();
             var released = resources.carriers().stream().map(io -> Bootstrap.discard(io, failure))
                     .toArray(CompletableFuture[]::new);
-            CompletableFuture.allOf(released).whenComplete((_, error) -> opening.lease.cleanup.close());
+            CompletableFuture.allOf(released).whenComplete((ignored, error) -> opening.lease.cleanup.close());
         }
     }
 
@@ -152,7 +154,7 @@ final class BootstrapRace implements AutoCloseable {
             synchronized (this) { inFlight.forEach(opening -> opening.deadlineEnded = true); }
             close();
         });
-        Thread.ofVirtual().name("zmux-bootstrap-race").start(this::schedule);
+        ZmuxThreads.start("zmux-bootstrap-race", this::schedule);
     }
 
     private void schedule() {
@@ -295,7 +297,7 @@ final class BootstrapRace implements AutoCloseable {
             else opening.cancel();
         });
         if (!discard.isEmpty()) {
-            Thread.ofVirtual().name("zmux-bootstrap-discard").start(() -> discard.forEach(Prepared::discard));
+            ZmuxThreads.execute("zmux-bootstrap-discard", () -> discard.forEach(Prepared::discard));
         }
     }
 }

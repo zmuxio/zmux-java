@@ -59,6 +59,13 @@ public final class CarrierCharge {
         if (observer != null) observer.enqueued(count);
     }
 
+    /** Backing still owned by this receipt, never an independent progress source. */
+    public synchronized long heldBytes() {
+        if (!prepaid || account == null) return 0;
+        if (settled) return GRANT_CHARGE;
+        return backingBytes() - (coverage == null ? 0 : coverage.prefix() / SIZE * PAGE_CHARGE);
+    }
+
     public long backingBytes() {
         return GRANT_CHARGE + (bytes == 0 ? 0 : (bytes - 1) / SIZE + 1) * PAGE_CHARGE;
     }
@@ -67,7 +74,9 @@ public final class CarrierCharge {
      * Commits the entire stream grant before taking its first byte. A stalled earlier receipt
      * can then coexist with arbitrarily split later ranges without another admission.
      */
-    public boolean prepare(SharedMemory.Receive target) {
+    public boolean prepare(SharedMemory.Receive target) { return prepare(target, null); }
+
+    public boolean prepare(SharedMemory.Receive target, Object request) {
         synchronized (this) {
             if (settled) return true;
             if (prepaid) {
@@ -76,7 +85,8 @@ public final class CarrierCharge {
             }
         }
         long charge = backingBytes();
-        if (target != null && !target.reserveView(charge)) return false;
+        if (target != null && !(request == null ? target.reserveContinuing(charge, false)
+                : target.claim(request, charge, SharedMemory.Receive.Use.RECEIPT))) return false;
         try {
             synchronized (this) {
                 if (!settled && !prepaid) {
@@ -89,7 +99,7 @@ public final class CarrierCharge {
                 return true;
             }
         } finally {
-            if (target != null) target.releaseView(charge);
+            if (target != null) target.releaseContinuing(charge);
         }
     }
 
@@ -156,7 +166,7 @@ public final class CarrierCharge {
     }
 
     private static void refund(SharedMemory.Receive funding, long charge) {
-        if (funding != null && charge != 0) funding.releaseView(charge);
+        if (funding != null && charge != 0) funding.releaseContinuing(charge);
     }
 
     /** Associates a send-lane range with its offset in the logical grant. */

@@ -97,7 +97,7 @@ class FirstMessageHandshakeTest {
     }
 
     private static InboundTransform.Context context() {
-        return new InboundTransform.Context(JoinHint.inBand(TestAddr.peer("client")), Optional.empty(), new Admission.Deadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(15)), InboundTransform.Presenter.NONE);
+        return new InboundTransform.Context(JoinHint.inBand(TestAddr.peer("client")), Optional.empty(), new Admission.Deadline(ClockDomain.system(), ClockDomain.system().now() + TimeUnit.SECONDS.toNanos(15), () -> false), InboundTransform.Presenter.NONE);
     }
 
     private static void write(PipeIo pipe, byte[] bytes) {

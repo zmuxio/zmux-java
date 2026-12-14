@@ -37,6 +37,18 @@ class DatagramFeedbackTest {
         assertFalse(feedback.impairment(ORIGINAL, ALTERNATIVE, boundary + 1));
     }
 
+    @Test void timingKeepsAZeroRemainder() {
+        var feedback = new DatagramFeedback(2);
+        long now = Time.MILLISECOND;
+        ack(feedback, ORIGINAL, 0, now, -1);
+        ack(feedback, ORIGINAL, 1, now, 0);
+        var snapshot = feedback.snapshot(ORIGINAL.pipe(), false, now);
+        assertNotNull(snapshot);
+        assertEquals(2, snapshot.acknowledged());
+        assertEquals(1, snapshot.rttSamples());
+        assertEquals(0, snapshot.roundTripNanos());
+    }
+
     @Test void timingNeedsDistinctFreshMatchedDispatchesOnBothRepresentations() {
         var feedback = new DatagramFeedback(2);
         long now = Time.MILLISECOND;
@@ -123,7 +135,7 @@ class DatagramFeedbackTest {
 
     @Test void retiringPipesPreservesTheBootstrapSourceGeneration() {
         var session = PipeTargetTest.session(CoreConfig.builder().datagrams(true));
-        var feedback = session.datagrams().feedback;
+        var feedback = session.datagrams().feedback();
         assertTrue(loss(feedback, ORIGINAL, 0, 1, 100, 5));
         session.pipes().setCarrierConn(0, new Object());
         session.pipes().setCarrierConn(0, new Object());

@@ -230,7 +230,11 @@ final class DatagramFeedback {
         Path key = new Path(pipe, channel);
         Inbound in = inbound.get(key);
         if (in == null) {
-            if (inbound.size() >= paths && inbound.pollFirstEntry().getValue().pending) pendingReports--;
+            if (inbound.size() >= paths) {
+                var oldest = inbound.values().iterator();
+                if (oldest.next().pending) pendingReports--;
+                oldest.remove();
+            }
             in = new Inbound();
             inbound.put(key, in);
         }
@@ -303,7 +307,7 @@ final class DatagramFeedback {
         }
         out.acked++;
         long elapsed = age / Time.MICROSECOND;
-        if (age >= EVIDENCE_AGE || delay < 0 || delay >= elapsed || now < out.sampledAt) return;
+        if (age >= EVIDENCE_AGE || delay < 0 || delay > elapsed || now < out.sampledAt) return;
         long sample = elapsed - delay;
         if (!out.timingKnown(now)) out.timingSince = now;
         if (recent(out.sampledAt, now)) {

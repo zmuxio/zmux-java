@@ -8,16 +8,50 @@ public final class Effects {
     private long wakeAt, gateUntil, gateRate, gateBurst, weight;
     private CoverIntent intent;
     private final java.util.ArrayList<WindowReset> resets = new java.util.ArrayList<>();
-    private final java.util.ArrayList<Long> grants = new java.util.ArrayList<>();
+    private final java.util.ArrayList<Transfer> transfers = new java.util.ArrayList<>();
+    private final java.util.List<WindowReset> resetView = java.util.Collections.unmodifiableList(resets);
+    private final java.util.List<Transfer> transferView = java.util.Collections.unmodifiableList(transfers);
 
-    /** Requests bytes of overhead allowance from the direction's grant account, in execution order. */
-    public Effects grant(long bytes) {
-        if (bytes < 0) throw new IllegalArgumentException("negative overhead grant");
-        if (bytes > 0) grants.add(bytes);
+    /**
+     * A supply or a release of one account, applied when the entry that asked for it ends.
+     *
+     * @param kind what moves
+     * @param account the account it acts on: the direction's instance, or the instance of the shaper's own attachment
+     * @param bytes the bytes to release or add, or the level to raise the balance to
+     * @param forMicros how long a released tranche lives, microseconds of the session clock
+     */
+    public record Transfer(Kind kind, AccountRef account, long bytes, long forMicros) {
+        /** What a transfer does. */
+        public enum Kind {
+            /** Moves balance of a gated account into a tranche that expires. */
+            RELEASE,
+            /** Adds to a balance. */
+            CREDIT,
+            /** Raises a balance to a level when it is lower. */
+            CREDIT_TO
+        }
+    }
+
+    private Effects transfer(Transfer.Kind kind, AccountRef account, long bytes, long forMicros) {
+        java.util.Objects.requireNonNull(account, "account");
+        if (bytes < 0 || forMicros < 0) throw new IllegalArgumentException("negative transfer");
+        if (bytes > 0) transfers.add(new Transfer(kind, account, bytes, forMicros));
         return this;
     }
 
-    public java.util.List<Long> grants() { return java.util.List.copyOf(grants); }
+    /** Moves up to bytes of a gated balance into a tranche that pays for forMicros microseconds and then expires. */
+    public Effects release(AccountRef account, long bytes, long forMicros) {
+        return transfer(Transfer.Kind.RELEASE, account, bytes, forMicros);
+    }
+
+    /** Adds bytes to a balance, up to its ceiling. */
+    public Effects credit(AccountRef account, long bytes) { return transfer(Transfer.Kind.CREDIT, account, bytes, 0); }
+
+    /** Raises a balance to level when it is lower, up to its ceiling. */
+    public Effects creditTo(AccountRef account, long level) { return transfer(Transfer.Kind.CREDIT_TO, account, level, 0); }
+
+    /** The releases and credits asked for, in execution order: a read-only view, valid until the effects are cleared. */
+    public java.util.List<Transfer> transfers() { return transferView; }
 
     /** Moves one machine's observation window. */
     public record WindowReset(int owner, long window) {}
@@ -27,7 +61,8 @@ public final class Effects {
         return this;
     }
 
-    public java.util.List<WindowReset> windowResets() { return java.util.List.copyOf(resets); }
+    /** The window moves asked for, in order: a read-only view, valid until the effects are cleared. */
+    public java.util.List<WindowReset> windowResets() { return resetView; }
 
     /** No effects. */
     public Effects() {}
@@ -69,7 +104,7 @@ public final class Effects {
     /** Shaping of the pipe ends. */
     public Effects stop() { set |= STOP; return this; }
 
-    public boolean isEmpty() { return set == 0 && resets.isEmpty() && grants.isEmpty(); }
+    public boolean isEmpty() { return set == 0 && resets.isEmpty() && transfers.isEmpty(); }
     public boolean isInjectSet() { return (set & INJECT) != 0; }
     public boolean isInjectNone() { return injectNone; }
     public long injectId() { return intent.id(); }
@@ -88,5 +123,5 @@ public final class Effects {
     public boolean isStopRequested() { return (set & STOP) != 0; }
 
     /** Resets every item. */
-    public void clear() { set = 0; intent = null; resets.clear(); grants.clear(); }
+    public void clear() { set = 0; intent = null; resets.clear(); transfers.clear(); }
 }

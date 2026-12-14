@@ -168,17 +168,7 @@ final class StreamingRequest {
             else prefix = credential.prefix(info);
         }
         boolean h1 = !Requests.multiplexed(ch);
-        HttpRequest req = get ? new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, HttpCarrierClient.target(u), Unpooled.EMPTY_BUFFER)
-                : new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, HttpCarrierClient.target(u));
-        req.headers().set(HttpHeaderNames.HOST, HttpCarrierClient.authority(u));
-        headers.forEach((k, vs) -> { for (String v : vs) req.headers().add(k, v); });
-        if (field != null) req.headers().add(field.name(), field.value());
-        if (!get) {
-            req.headers().set(HttpHeaderNames.CONTENT_TYPE, Requests.OCTETS);
-            if (h1) HttpUtil.setTransferEncodingChunked(req, true);
-        } else {
-            HttpUtil.setContentLength(req, 0);
-        }
+        HttpRequest req = openingHead(u, headers, field, get, h1);
         ChannelPromise opening = ch.newPromise();
         BodyCarrier c = new BodyCarrier(ch, Framing.BYTE_STREAM, reads, writes, new BodyCarrier.Out() {
             @Override public ChannelFuture head() { return opening; }
@@ -209,6 +199,26 @@ final class StreamingRequest {
             opening.tryFailure(new java.nio.channels.ClosedChannelException());
         });
         return new Opened(c, opening);
+    }
+
+    static HttpRequest openingHead(URI u, Map<String, List<String>> headers, CarrierCredential.HeaderField field,
+                                   boolean get, boolean h1) {
+        HttpRequest req = get ? new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, HttpCarrierClient.target(u), Unpooled.EMPTY_BUFFER)
+                : new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, HttpCarrierClient.target(u));
+        req.headers().set(HttpHeaderNames.HOST, HttpCarrierClient.authority(u));
+        headers.forEach((k, vs) -> { for (String v : vs) req.headers().add(k, v); });
+        if (field != null) req.headers().add(field.name(), field.value());
+        if (!get) {
+            // Framing belongs to this carrier, also on a redirect. A finite POST
+            // would be classified as exchange. H2/H3 stream DATA without TE.
+            req.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+            req.headers().remove(HttpHeaderNames.TRANSFER_ENCODING);
+            req.headers().set(HttpHeaderNames.CONTENT_TYPE, Requests.OCTETS);
+            if (h1) HttpUtil.setTransferEncodingChunked(req, true);
+        } else {
+            HttpUtil.setContentLength(req, 0);
+        }
+        return req;
     }
 
     private static void writeOpening(Channel ch, HttpRequest request, byte[] prefix, List<ByteBuf> replay, ChannelPromise opening) {
@@ -398,7 +408,7 @@ final class StreamingRequest {
             return lower == null ? 0 : lower.channelDatagramLimit(room);
         }
 
-        @Override public void send(byte[] bytes, long expiry, java.util.function.Consumer<Outcome> completion) {
+        @Override public void send(byte[] bytes, Expiry expiry, java.util.function.Consumer<Outcome> completion) {
             var lower = datagramChannel();
             if (lower == null) completion.accept(Outcome.REJECTED);
             else lower.send(bytes, expiry, completion);

@@ -309,13 +309,20 @@ class EarlyParametersTest {
 
     @Test void aMessageCarrierTakesTheParametersOfMessageTwoARecordEach() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).build();
-            var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sealServer())).build();
+            // Hold the listener's first-record timeout while the client returns from Establish.
+            // The sessions need their own running timers for the echo.
+            var clock = new ManualClock();
+            var sessions = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true);
+            var cfg = sessions.build();
+            var lc = ListenerConfig.builder().session(sessions.clockDomain(clock.domain()).build())
+                    .sessionConfigs((info, admitted) -> cfg).inboundTransform(Seal.server(sealServer())).build();
             try (var l = Zmux.listener(lc)) {
                 for (var mode : new RecordMode[] {RecordMode.SEALED, RecordMode.TRUSTED}) {
                     var pair = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.MESSAGES);
                     l.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
-                    try (var c = Zmux.open(SealTest.establish(pair[0], SealTest.client().mode(mode).build()), Role.CLIENT, cfg);
+                    var established = SealTest.establish(pair[0], SealTest.client().mode(mode).build());
+                    clock.whenDueBy(lc.firstRecordTimeout().toNanos()).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    try (var c = Zmux.open(established, Role.CLIENT, cfg);
                          var s = l.accept(Duration.ofSeconds(10))) {
                         SealTest.echo(c, s);
                     }
@@ -338,13 +345,12 @@ class EarlyParametersTest {
     }
 
     /** The wire length of the listener's first record, the parameters, with the session shaped by f under limits. */
-    private static FirstRecordSize shapedFirstRecord(io.zmux.shaping.ShaperFactory f, io.zmux.shaping.ProfileLimits limits) throws Exception {
+    private static FirstRecordSize shapedFirstRecord(io.zmux.shaping.ShaperFactory f, io.zmux.shaping.ShapingBudget budget) throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             // A fixed session clock: the overhead ledger is a function of it alone.
-            var b = ZmuxConfig.builder().eventLoops(loops).clockDomain(new SpliceHooksTest.ManualClock().domain());
+            var b = ZmuxConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain());
             if (f != null) {
-                b.shaper(f).shapingLimits(io.zmux.shaping.ShapingLimits.defaults().withProfile(limits))
-                        .shapingBudget(() -> new io.zmux.shaping.ShapingBudget(null, limits, true));
+                b.shaper(f).shapingBudget(() -> budget);
             }
             try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(b.build()));
                  var sock = new java.net.Socket(l.localAddress().getAddress(), l.localAddress().getPort())) {
@@ -359,10 +365,10 @@ class EarlyParametersTest {
     @Test void aShapedParametersRecordIsMeasuredOnTheWire() throws Exception {
         // A budget that never caps: the record is exactly pad_to on the wire, its Size field
         // included (a plain TCP carrier: no AEAD, no carrier framing).
-        var open = new io.zmux.shaping.ProfileLimits(10, 1_000_000, 1_000_000, Duration.ofMillis(2));
+        var open = TestBudgets.window(10, 1_000_000, 1_000_000, Duration.ofMillis(2));
         assertEquals(300, shapedFirstRecord(ShapingTest.planShaper(p -> p.padTo(300)), open).onWire());
         // A budget that caps: 20 bytes of added overhead, whatever the baseline.
-        var tight = new io.zmux.shaping.ProfileLimits(10, 0, 20, Duration.ofMillis(2));
+        var tight = TestBudgets.window(10, 0, 20, Duration.ofMillis(2));
         var capped = shapedFirstRecord(ShapingTest.planShaper(p -> p.padTo(300)), tight);
         assertEquals(capped.unshaped() + CAPPED_EXTRA, capped.onWire(), "the cap truncates the padding exactly");
     }

@@ -147,7 +147,7 @@ class ShapingTest {
             for (int[] pl : plans) {
                 try (var p = pair(cfg, cfg, false)) {
                     p.shaped().setShaper(planShaper(r -> r.maxLength(pl[0]).padTo(pl[1]).padMultiple(pl[2])),
-                            () -> new ShapingBudget(null, new ProfileLimits(10, 0, 1 << 20, Duration.ZERO), true));
+                            () -> io.zmux.TestBudgets.window(10, 0, 1 << 20, Duration.ZERO));
                     p.rec().startNow();
                     for (int n = 1; n < 700; n += 37) transfer(p.shaped(), p.other(), n);
                     transfer(p.shaped(), p.other(), 30_000);

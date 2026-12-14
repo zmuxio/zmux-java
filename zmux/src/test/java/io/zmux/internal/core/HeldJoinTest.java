@@ -29,15 +29,6 @@ class HeldJoinTest {
                 .recvPriority(6).recvStandby(true).hold(true).build();
     }
 
-    @Test void nonNegotiatedHoldDoesNotAllocateAJoin() throws Exception {
-        Session s = CounterSemanticsTest.established();
-        long next = s.path().nextPipeId();
-        assertEquals(CoreException.Reason.NOT_NEGOTIATED, assertThrows(CoreException.class,
-                () -> s.addPipe(options(2))).reason());
-        assertEquals(next, s.path().nextPipeId());
-        assertNull(s.pipes().get(next));
-    }
-
     @Test void aHeldJoinCarriesNoFirstBatchOrReturnDataAndStaysHeldAfterConfirmation() throws Exception {
         exchange(2);
     }
@@ -48,7 +39,6 @@ class HeldJoinTest {
 
     @Test void aReturnFrameAlreadyInFlightIsDeliveredAndCountedAfterLocalHold() throws Exception {
         Session a = CounterSemanticsTest.established(c -> {
-            c.local().present |= TransportParams.PIPE_HOLD;
             c.local().locator = new byte[] {1};
         });
         long id = a.addPipe(options(2).toBuilder().hold(false).build());
@@ -59,7 +49,7 @@ class HeldJoinTest {
         var peer = a.peerParams();
         byte[] secret = Kdf.sessionSecret(local.sessionNonce, peer.sessionNonce, new byte[0], new byte[32]);
         byte[] psk = Kdf.joinPsk(hello.suite(), secret, true, SessionCrypto.session(local.sessionCrypto, peer.sessionCrypto));
-        Acceptor acceptor = Acceptor.accept(hello, STREAM, psk, null, null, true);
+        Acceptor acceptor = Acceptor.accept(hello, STREAM, psk, null, null);
         // A STREAM for the first responder-initiated bidirectional stream, with an empty preamble.
         byte[] reply = acceptor.writeReply(new ReplyPayload(0, new byte[] {0x0a, 1, 2, 0, 42}, 0));
         a.setPipe(id, Tiers.PipeSettings.builder().hold(true).build());
@@ -75,7 +65,7 @@ class HeldJoinTest {
 
     private static void exchange(int direction) throws Exception {
         Session[] ends = CounterSemanticsTest.establishedPair(c -> {
-            c.local().present |= TransportParams.PIPE_HOLD | TransportParams.RESUME;
+            c.local().present |= TransportParams.RESUME;
             c.local().resumeGraceMillis = 1000;
             c.local().locator = new byte[] {1};
             c.resume(Time.SECOND).joinEarlyHello(8192);

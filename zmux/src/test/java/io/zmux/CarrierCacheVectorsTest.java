@@ -52,17 +52,16 @@ class CarrierCacheVectorsTest {
     }
 
     private static final class Run {
-        final Instant origin;
+        final ManualClock clock;
         final double tolerance;
         final CarrierCache.Config config;
         final Map<String, byte[]> saves = new HashMap<>();
         final Map<String, CarrierCache.Score> named = new HashMap<>();
         Map<String, Object> expected = Map.of();
-        Duration elapsed = Duration.ZERO;
         CarrierCache cache;
 
         Run(Instant origin, double tolerance, Object backoff) {
-            this.origin = origin;
+            clock = ManualClock.cacheOnly(origin);
             this.tolerance = tolerance;
             var config = CarrierCache.Config.DEFAULT;
             if (backoff != null) {
@@ -77,7 +76,7 @@ class CarrierCacheVectorsTest {
         }
 
         void restart() {
-            cache = new CarrierCache(config, () -> origin.plus(elapsed), () -> elapsed.toNanos(), new Random(1));
+            cache = new CarrierCache(config, clock::wallTime, clock::now, new Random(1)::nextDouble);
         }
 
         void steps(List<?> steps) {
@@ -86,7 +85,7 @@ class CarrierCacheVectorsTest {
 
         private void step(Map<String, Object> step) {
             switch ((String) step.get("op")) {
-                case "advance" -> elapsed = elapsed.plusNanos(num(step.get("ns")));
+                case "advance" -> clock.advance(Duration.ofNanos(num(step.get("ns"))));
                 case "restart" -> restart();
                 case "save" -> saves.put((String) step.get("as"), cache.export());
                 case "report" -> {
@@ -158,7 +157,7 @@ class CarrierCacheVectorsTest {
 
         private static String[] key(Map<String, Object> step) {
             var key = step.get("key") == null ? List.<Object>of("key", "streaming", "variant") : list(step.get("key"));
-            return new String[] {(String) key.get(0), (String) key.get(1), (String) key.get(2)};
+            return new String[] {(String) key.getFirst(), (String) key.get(1), (String) key.get(2)};
         }
 
         private static CarrierKind kind(String name) {

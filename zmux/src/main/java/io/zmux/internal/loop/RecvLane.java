@@ -6,13 +6,13 @@ import io.zmux.internal.core.Session;
 import io.zmux.internal.core.Stream;
 import io.zmux.internal.core.StreamError;
 import io.zmux.internal.core.StreamRecv;
-import io.zmux.internal.core.Waiter;
+import io.zmux.internal.util.Bufs;
 import java.io.InterruptedIOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
+import java.io.Serial;
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
  * The receiving direction of one stream between the session's loop and its readers. The
@@ -26,13 +26,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * A reset's Reliable Size is published as {@link #cut}; pushed bytes beyond it are dropped
  * by the reader. A local stop closes the lane and releases what was pushed.
  */
-public final class RecvLane {
+public final class RecvLane extends Turn implements Mailbox.Command {
     private static final int PIECE = 1 << 20;
-    private static final VarHandle WAITER;
-    static {
-        try { WAITER = MethodHandles.lookup().findVarHandle(RecvLane.class, "waiter", SendLane.Resumable.class); }
-        catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
-    }
+    private static final AtomicReferenceFieldUpdater<RecvLane, SendLane.Resumable> WAITER =
+            AtomicReferenceFieldUpdater.newUpdater(RecvLane.class, SendLane.Resumable.class, "waiter");
 
     /** Pushed data [off, off + data.remaining()) or the part's end. */
     private static final class Piece {
@@ -55,24 +52,40 @@ public final class RecvLane {
     private final SessionRuntime driver;
     private final Session core;
     private final Stream st;
-    final Turn turn = new Turn("read (readAsync or readChunkAsync)");
+    @Override String asyncOperations() { return "read (readAsync or readChunkAsync)"; }
     private volatile long cut = Long.MAX_VALUE;
     private volatile boolean finKnown;
-    private final AtomicLong read = new AtomicLong(), dropped = new AtomicLong();
+    private static final AtomicLongFieldUpdater<RecvLane> READ =
+            AtomicLongFieldUpdater.newUpdater(RecvLane.class, "read");
+    private volatile long read;
+    private static final AtomicLongFieldUpdater<RecvLane> DROPPED =
+            AtomicLongFieldUpdater.newUpdater(RecvLane.class, "dropped");
+    private volatile long dropped;
     private volatile long reportBytes;
     private volatile boolean endSeen;
     // The readiness state, readable from any thread without the turn: how far data was pushed (loop), how far the
     // reader consumed (turn holder), and whether the end was pushed (loop).
     private volatile long pushedTo;
     private volatile long applicationOrigin;
-    private final AtomicLong consumedTo = new AtomicLong();
+    private volatile long consumedTo;
     private volatile boolean endPushed;
     /** The waits for something to read, any number at once; each is woken once and checks again. */
-    private final java.util.concurrent.ConcurrentLinkedQueue<Ready> readyWaiters = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final class ReadyWaiters extends java.util.concurrent.ConcurrentLinkedQueue<Ready> {
+        @Serial
+        private static final long serialVersionUID = 1L;
+    }
+    private static final AtomicReferenceFieldUpdater<RecvLane, ReadyWaiters> WAITERS =
+            AtomicReferenceFieldUpdater.newUpdater(RecvLane.class, ReadyWaiters.class, "readyWaiters");
+    private volatile ReadyWaiters readyWaiters;
+
+    private void enqueueReady(Ready ready) {
+        if (readyWaiters == null) WAITERS.compareAndSet(this, null, new ReadyWaiters());
+        readyWaiters.add(ready);
+    }
 
     /** Withdraws a cancelled or expired readiness wait from the waiters. */
     private void withdrawReady(Operation<?> op) {
-        if (op instanceof Ready r) readyWaiters.remove(r);
+        if (readyWaiters != null && op instanceof Ready r) readyWaiters.remove(r);
     }
     private interface Ready { void ready(); }
     /** Set on the loop when the part was stopped or released: nothing more is reported or kept. */
@@ -83,10 +96,16 @@ public final class RecvLane {
     private volatile boolean stopped;
     /** Set plainly by the waiting thread; taken out only through {@link #WAITER}. */
     private volatile SendLane.Resumable waiter;
-    private final AtomicBoolean dirty = new AtomicBoolean();
-    private final Mailbox.Command report = this::reported;
+    private static final AtomicIntegerFieldUpdater<RecvLane> DIRTY =
+            AtomicIntegerFieldUpdater.newUpdater(RecvLane.class, "dirty");
+    private volatile int dirty;
+    @Override public void run() { reported(); }
     // Turn holder only.
+    // The lane itself is the initial SPSC link, before any real node exists.
+    private volatile Piece first;
     private Piece head;
+
+    private Piece nextPiece() { return head == null ? first : head.next; }
     private long unreported;
     // Loop only.
     private Piece tail;
@@ -99,15 +118,12 @@ public final class RecvLane {
     private Runnable hostReader;
     /** Told a failed end (reset, local stop, session end) once it is pushed; loop only. */
     private java.util.function.Consumer<CoreException> endWatcher;
-    private final Waiter hostWaiter = new Waiter() {
-        @Override public void wake() { pump(); }
-    };
+    @Override public void wake() { pump(); }
 
     RecvLane(SessionRuntime driver, Stream st) {
         this.driver = driver;
         this.core = driver.core;
         this.st = st;
-        head = tail = new Piece(null, null, 0, null, false);
     }
 
     // ---- reader side (the turn holder) ----
@@ -115,13 +131,13 @@ public final class RecvLane {
     /** The next piece or end, or null when nothing is pushed yet; drops what lies beyond the cut. */
     private Piece peek() {
         while (true) {
-            Piece p = head.next;
+            Piece p = nextPiece();
             if (p == null || p.end != null) return p;
             long c = cut;
             int rem = p.data.remaining();
             if (rem > 0 && p.off < c) return p;
             if (rem > 0) {
-                dropped.addAndGet(rem);
+                DROPPED.addAndGet(this, rem);
                 unreported += rem;
                 p.data.position(p.data.limit());
             }
@@ -134,6 +150,7 @@ public final class RecvLane {
     }
 
     private void finishPiece(Piece p, boolean moved) {
+        if (head == null) first = null;
         head = p;
         ReadBuf buf = p.buf;
         p.buf = null;
@@ -155,15 +172,17 @@ public final class RecvLane {
     }
 
     private void consumed(int n) {
-        read.addAndGet(n);
-        consumedTo.setRelease(consumedTo.getPlain() + n); // the turn holder is the only writer
+        READ.addAndGet(this, n);
+        // The loop sets the origin before publishing the first piece. Only the turn holder advances it.
+        long next = consumedTo + n;
+        consumedTo = next;
         unreported += n;
         if (unreported >= reportBytes) report();
     }
 
     private void report() {
         unreported = 0;
-        if (!dirty.get() && dirty.compareAndSet(false, true) && !driver.mailbox().offer(report)) dirty.set(false);
+        if (dirty == 0 && DIRTY.compareAndSet(this, 0, 1) && !driver.mailbox().offer(this)) dirty = 0;
     }
 
     /**
@@ -181,7 +200,7 @@ public final class RecvLane {
             if (room <= 0) { p = peek(); continue; }
             long lim = Math.min(p.data.remaining(), room);
             int c = (int) Math.min(lim, dst.remaining());
-            dst.put(dst.position(), p.data, p.data.position(), c);
+            Bufs.put(dst, dst.position(), p.data, p.data.position(), c);
             dst.position(dst.position() + c);
             p.data.position(p.data.position() + c);
             p.off += c;
@@ -206,9 +225,10 @@ public final class RecvLane {
         if (room <= 0) return takeChunk(max, fits); // The next peek drops the piece.
         int c = (int) Math.min(Math.min(p.data.remaining(), room), max);
         boolean whole = c == p.data.remaining();
-        ByteBuffer d = whole ? p.data : p.data.slice(p.data.position(), c);
+        ByteBuffer d = whole ? p.data : Bufs.slice(p.data, p.data.position(), c);
         var loans = core.receiving().loans();
-        ReadBuf buf = fits == null ? loans.acquire(p.buf, whole) : loans.transfer(p.buf, whole, fits);
+        ReadBuf buf = fits != null ? loans.transfer(p.buf, whole, fits)
+                : hostReader != null ? core.receiving().hostLoan(p.buf, whole, hostReader) : loans.acquire(p.buf, whole);
         if (buf == null) return CoreException.of(CoreException.Reason.CHUNK_BUDGET);
         if (whole) {
             finishPiece(p, true);
@@ -232,28 +252,28 @@ public final class RecvLane {
 
     /** Releases the turn; a lane closed meanwhile is emptied by whoever holds the turn last. */
     private void leave() {
-        turn.leave();
-        if (closed && turn.tryEnter()) {
+        releaseTurn();
+        if (closed && tryEnter()) {
             discard();
-            turn.leave();
+            releaseTurn();
         }
     }
 
     private void discard() {
-        for (Piece p; (p = head.next) != null; ) release(p);
+        for (Piece p; (p = nextPiece()) != null; ) release(p);
     }
 
     /** Asks for more data; false when r was resumed already. */
     private boolean awaitData(SendLane.Resumable r) {
         waiter = r;
         if (r instanceof Operation<?> op) op.pause();
-        if (unreported > 0 || read.get() + dropped.get() > 0) report();
+        if (unreported > 0 || read + dropped > 0) report();
         return !(available() && WAITER.compareAndSet(this, r, null));
     }
 
     /** Reads at least one byte into dst, waiting until deadline: the count, -1 at FIN; throws the part's failure. */
     public int read(ByteBuffer dst, long deadline) throws CoreException, InterruptedIOException {
-        if (!turn.tryEnter()) SendLane.waitTurn(driver, turn, deadline, 0);
+        if (!tryEnter()) SendLane.waitTurn(driver, this, deadline, 0);
         try {
             SendLane.Blocked self = null;
             while (true) {
@@ -284,11 +304,11 @@ public final class RecvLane {
      *     asynchronous read, which needs that thread to take the data
      */
     public int tryRead(ByteBuffer dst) throws CoreException {
-        while (!turn.tryEnter()) {
+        while (!tryEnter()) {
             if (readableNow() == 0) return 0;
-            if (driver.onCompletionContext() && turn.asyncPending()) {
+            if (driver.onCompletionContext() && asyncPending()) {
                 throw new io.zmux.CompletionThreadBlockedException("tryRead on the session's completion thread with data readable"
-                        + " behind this stream's pending asynchronous " + turn.asyncOperations + ", which needs that thread to take it");
+                        + " behind this stream's pending asynchronous " + asyncOperations() + ", which needs that thread to take it");
             }
             java.util.concurrent.locks.LockSupport.parkNanos(20_000); // the holder takes the data or leaves in a bounded step
         }
@@ -306,13 +326,13 @@ public final class RecvLane {
      */
     public long readableNow() {
         if (closed || stopped) return -1;
-        long n = Math.min(pushedTo, cut) - consumedTo.getAcquire();
+        long n = Math.min(pushedTo, cut) - consumedTo;
         if (n > 0) return n;
         return endPushed ? -1 : 0;
     }
 
     /** Application read position in the core's stream coordinate system. */
-    public long readOffset() { return consumedTo.getAcquire(); }
+    public long readOffset() { return consumedTo; }
     /** Removes the opening preamble from a position in the stream's wire coordinates. */
     public long applicationOffset(long wireOffset) { return wireOffset - applicationOrigin; }
     /** Reliable Size of the latest reset, or MAX_VALUE while there is no reset. */
@@ -321,6 +341,7 @@ public final class RecvLane {
     public boolean finKnown() { return finKnown; }
 
     private void wakeReady() {
+        if (readyWaiters == null) return;
         for (Ready r; (r = readyWaiters.poll()) != null; ) r.ready();
     }
 
@@ -341,7 +362,7 @@ public final class RecvLane {
             long r = readableNow();
             if (r != 0) return r;
             ReadyThread w = new ReadyThread();
-            readyWaiters.add(w);
+            enqueueReady(w);
             r = readableNow(); // after registering: a push between the two checks wakes w
             if (r != 0) { readyWaiters.remove(w); return r; }
             while (!w.fired) {
@@ -357,7 +378,7 @@ public final class RecvLane {
 
     /** Takes up to max bytes without copying, waiting until deadline; null at FIN. */
     public StreamRecv.Chunk readChunk(int max, long deadline) throws CoreException, InterruptedIOException {
-        if (!turn.tryEnter()) SendLane.waitTurn(driver, turn, deadline, 0);
+        if (!tryEnter()) SendLane.waitTurn(driver, this, deadline, 0);
         try {
             SendLane.Blocked self = null;
             while (true) {
@@ -398,7 +419,7 @@ public final class RecvLane {
 
     /** Waits until operations that hold or wait for the direction have ended. */
     public void quiesce() throws InterruptedIOException {
-        if (!turn.tryEnter()) SendLane.waitTurn(driver, turn, Long.MAX_VALUE, 0);
+        if (!tryEnter()) SendLane.waitTurn(driver, this, Long.MAX_VALUE, 0);
         leave();
     }
 
@@ -421,7 +442,7 @@ public final class RecvLane {
 
         private void withdraw() {
             if (WAITER.compareAndSet(RecvLane.this, this, null)) leave();
-            else turn.remove(this);
+            else RecvLane.this.remove(this);
         }
 
         @Override public boolean take() {
@@ -462,11 +483,11 @@ public final class RecvLane {
     public Operation<Object> readAsync(ByteBuffer dst, int max, long deadline, java.util.function.Predicate<ReadBuf> fits) {
         AsyncRead op = new AsyncRead(dst, max, deadline, fits);
         op.armDeadline();
-        if (turn.tryEnterAsync()) {
+        if (tryEnterAsync()) {
             if (op.grant()) op.step();
             else leave();
         } else {
-            turn.enqueue(op);
+            enqueue(op);
         }
         return op;
     }
@@ -486,7 +507,7 @@ public final class RecvLane {
             if (!begin()) return;
             long r = readableNow();
             if (r != 0) { readable = r; finish(true); return; }
-            readyWaiters.add(this);
+            enqueueReady(this);
             pause();
             r = readableNow(); // after registering: a push between the two checks wakes this
             if (r != 0 && readyWaiters.remove(this)) ready();
@@ -539,7 +560,7 @@ public final class RecvLane {
             if (!based) {
                 based = true;
                 applicationOrigin = off;
-                consumedTo.set(off);
+                consumedTo = off;
             } // offsets need not start at 0; nothing was pushed to consume yet
             append(new Piece(ch.data(), ch.buf(), off, null, paid));
             pushedTo = to;
@@ -552,9 +573,9 @@ public final class RecvLane {
             endPushed = true;
             pushed = true;
             if (end instanceof CoreException failure && endWatcher != null) endWatcher.accept(failure);
-            core.receiving().cancelReadWait(st, hostWaiter);
+            core.receiving().cancelReadWait(st, this);
         } else {
-            core.receiving().waitRead(st, hostWaiter);
+            core.receiving().waitRead(st, this);
         }
         if (pushed) {
             SendLane.Resumable w = waiter;
@@ -565,20 +586,21 @@ public final class RecvLane {
     }
 
     private void append(Piece p) {
-        tail.next = p;
+        if (tail == null) first = p;
+        else tail.next = p;
         tail = p;
     }
 
     /** Applies the reader's consumption report, then pushes what the window now admits. */
     private void reported() {
-        dirty.set(false);
+        dirty = 0;
         if (closed) return;
         applyReport();
         pump();
     }
 
     private void applyReport() {
-        long r = read.getAndSet(0), d = dropped.getAndSet(0);
+        long r = READ.getAndSet(this, 0), d = DROPPED.getAndSet(this, 0);
         core.receiving().laneConsumed(st, r, d);
         if (endSeen && !endReported) {
             endReported = true;
@@ -594,13 +616,13 @@ public final class RecvLane {
         if (closedWith == null) applyReport();
         closed = true;
         if (hostReader != null) core.receiving().cancelLoanWait(hostReader);
-        core.receiving().cancelReadWait(st, hostWaiter);
-        SendLane.Resumable w = (SendLane.Resumable) WAITER.getAndSet(this, null);
+        core.receiving().cancelReadWait(st, this);
+        SendLane.Resumable w = WAITER.getAndSet(this, null);
         if (w != null) w.resume();
         wakeReady();
-        if (turn.tryEnter()) {
+        if (tryEnter()) {
             discard();
-            turn.leave();
+            releaseTurn();
         }
         // An end the reader already took is no failure for the watcher, however the stream is released after it.
         if (endWatcher != null && !appDone) endWatcher.accept(closedOutcome());

@@ -2,14 +2,13 @@ package io.zmux.internal.loop;
 
 import io.zmux.internal.core.TimerHeap;
 import io.zmux.internal.core.Time;
+import io.zmux.internal.platform.Logs;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * The thread a session lives on, with what every host keeps for its sessions: one timer
@@ -19,7 +18,6 @@ import java.util.logging.Logger;
  * thread of its own event loop by implementing the three hooks.
  */
 public abstract class SessionHost implements Executor {
-    private static final Logger LOG = Logger.getLogger(SessionHost.class.getName());
     private static final Set<Thread> THREADS = ConcurrentHashMap.newKeySet();
 
     /** Work that runs once at the end of the round in which it was marked. */
@@ -123,6 +121,43 @@ public abstract class SessionHost implements Executor {
     final void schedule(TimerHeap.Timer t, long deadline) {
         timers.schedule(t, deadline);
         if (!runningTimers) updateWake();
+    }
+
+    /** A replaceable owner-thread deadline. Retiring an arm also suppresses a wake already queued on the host. */
+    abstract static class DomainTimer extends TimerHeap.Timer {
+        private Runnable cancel;
+
+        final void arm(SessionHost host, io.zmux.ClockDomain clock, long deadline) {
+            cancelTimer();
+            cancel = host.schedule(clock, this, deadline);
+        }
+
+        final void cancelTimer() {
+            if (cancel == null) return;
+            cancel.run();
+            cancel = null;
+        }
+    }
+
+    /** Arms a timer in the specified domain, with expiry and cancellation serialized by this host. */
+    public final Runnable schedule(io.zmux.ClockDomain clock, TimerHeap.Timer timer, long deadline) {
+        if (clock == io.zmux.ClockDomain.system()) {
+            schedule(timer, deadline);
+            return () -> schedule(timer, Time.NEVER);
+        }
+        if (deadline == Time.NEVER) return () -> {};
+        class Wake implements Runnable {
+            boolean cancelled;
+            @Override public void run() {
+                if (!cancelled) timer.fire(clock.now());
+            }
+        }
+        var wake = new Wake();
+        Runnable cancel = clock.schedule(deadline, () -> tryExecute(wake));
+        return () -> {
+            wake.cancelled = true;
+            cancel.run();
+        };
     }
 
     private void updateWake() {
@@ -282,7 +317,7 @@ public abstract class SessionHost implements Executor {
             r.run();
         } catch (Throwable t) {
             rethrowFatal(t);
-            LOG.log(Level.WARNING, "zmux task failure", t);
+            Logs.log(io.zmux.LogSink.Level.WARNING, "zmux task failure", t);
         }
     }
 

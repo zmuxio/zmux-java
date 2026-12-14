@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Seq;
 import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Objects;
@@ -80,7 +81,7 @@ public record JoinHint(String pairing, boolean uplink, InetSocketAddress source,
 
     /** The one value of a field, "" without one; several values join into one that does not decode. */
     private static String single(List<String> values) {
-        return values.isEmpty() ? "" : values.size() == 1 ? values.getFirst() : String.join(",", values);
+        return values.isEmpty() ? "" : values.size() == 1 ? Seq.first(values) : String.join(",", values);
     }
 
     /** This hint with the carrier's HTTP request. */

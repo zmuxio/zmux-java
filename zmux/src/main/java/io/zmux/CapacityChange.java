@@ -8,6 +8,10 @@ import io.zmux.internal.core.SessionCapacity;
 import io.zmux.internal.loop.Bootstrap;
 import io.zmux.internal.core.Time;
 import io.zmux.internal.loop.SessionRuntime;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Lists;
+import io.zmux.internal.util.Seq;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -201,7 +205,7 @@ public final class CapacityChange implements AutoCloseable {
                 } else if (attachments > snapshot.limits().localCarriers() - snapshot.localCarriers()) {
                     granted[0] = new SessionController.Admission(null, SessionControl.Blocking.BLOCKED_CAPACITY);
                 } else {
-                    granted[0] = owner.acquire(candidate, recovery, request.add().getFirst().attachments().size(), false, host,
+                    granted[0] = owner.acquire(candidate, recovery, Seq.first(request.add()).attachments().size(), false, host,
                             recovery ? session.core.recoveryCutoff(Time.nanos(request.timeout())) : Time.NEVER);
                 }
                 // The successful grant passes its lease to the capacity change below.
@@ -286,7 +290,7 @@ public final class CapacityChange implements AutoCloseable {
                                  SessionController.Lease lease) throws CoreException {
         var member = session.core.newMember(spec.candidate(), directions(spec.directions()), spec.attachments().size());
         if (lease != null) member.attribute(CapacityViews.identity(lease.key(),
-                spec.attachments().stream().map(AttachmentSpec::directions).toList()));
+                spec.attachments().stream().map(AttachmentSpec::directions).collect(Lists.toList())));
         var need = controlled == null || controlled.need() == null ? spec.directions() : controlled.need();
         var cause = controlled == null ? Attempt.Cause.MANUAL : controlled.cause();
         var attempt = new Attempt(spec.candidate(), need, cause, member.id(), session.driver.clockDomain(),
@@ -294,7 +298,7 @@ public final class CapacityChange implements AutoCloseable {
                 () -> session.driver.post(() -> onCurrent(() -> cancelAttemptOnOwner(index))), session.cancellationNotifier);
         attempt.expectReplies(spec.attachments().size());
         // The worker submits its start back to this owner. Publish the slot only once launch succeeds.
-        Thread.ofVirtual().name("zmux-capacity-attempt").start(() -> execute(attempt, member, spec, opener, controlled, lease));
+        ZmuxThreads.start("zmux-capacity-attempt", () -> execute(attempt, member, spec, opener, controlled, lease));
         controllerLeases[index] = lease;
         members[index] = member;
         attempts[index] = attempt;
@@ -323,7 +327,7 @@ public final class CapacityChange implements AutoCloseable {
         return members[0] != null && members[0].id().equals(member);
     }
 
-    Directions supplies() { return request.add().getFirst().directions(); }
+    Directions supplies() { return Seq.first(request.add()).directions(); }
 
     private Directions need(CapacitySnapshot capacity) {
         return recovery == null ? SessionControl.missing(capacity) : recovery.need(capacity);
@@ -368,14 +372,14 @@ public final class CapacityChange implements AutoCloseable {
                     throw new IllegalArgumentException("carrier layout differs from requested Join layout");
                 }
                 disposition = Attempt.Disposition.CONFIRMATION_FAILED;
-                try (var _ = setup.onCancel(() -> {
+                boolean handedOver = setup.within(() -> {
                     synchronized (joins) {
                         for (var join : joins) session.driver.cancelJoinSetup(join, new JoinTimeoutException());
                     }
-                })) {
+                }, registered -> {
                     var admit = controlled == null ? null : controllerAdmission(controlled, attempt);
                     synchronized (joins) {
-                        if (attempt.result() != null) return;
+                        if (attempt.result() != null) return false;
                         for (int i = 0; i < opened.size(); i++) {
                             var io = opened.set(i, null);
                             var options = spec.attachments().get(i).joinOptions();
@@ -386,9 +390,11 @@ public final class CapacityChange implements AutoCloseable {
                     for (int i = 0; i < joins.size(); i++) {
                         var options = spec.attachments().get(i).joinOptions();
                         // The owner deadline cancels these waits in the session's clock domain.
-                        session.joinCarrier(joins.get(i), options, Time.NEVER, null);
+                        session.joinCarrier(joins.get(i), options, Time.NEVER);
                     }
-                }
+                    return true;
+                });
+                if (!handedOver) return;
                 session.beforeConfirmedReport.run();
                 finish(attempt, member, Attempt.Disposition.CONFIRMED, null);
             } catch (IOException | RuntimeException | Error failure) {
@@ -399,11 +405,11 @@ public final class CapacityChange implements AutoCloseable {
                 finish(attempt, member, disposition, failure);
             } finally {
                 Throwable failure = new java.util.concurrent.CancellationException("carrier was not handed off");
-                var discarded = opened.stream().filter(Objects::nonNull).map(io -> Bootstrap.discard(io, failure)).toList();
-                var released = CompletableFuture.allOf(discarded.toArray(CompletableFuture[]::new));
+                var discarded = opened.stream().filter(Objects::nonNull).map(io -> Bootstrap.discard(io, failure)).collect(Lists.toList());
+                var released = CompletableFuture.allOf(discarded.toArray(new CompletableFuture<?>[0]));
                 attempt.releaseAfter(joins, released, lifetime, session.driver);
                 if (lease != null) {
-                    joins.forEach(join -> join.released().whenComplete((_, error) -> lease.cleanup.releaseOne()));
+                    joins.forEach(join -> join.released().whenComplete((ignored, error) -> lease.cleanup.releaseOne()));
                     int unused = spec.attachments().size() - joins.size();
                     if (discarded.size() > unused) {
                         released.whenComplete((unusedResult, error) -> {
@@ -701,13 +707,13 @@ public final class CapacityChange implements AutoCloseable {
             if (cleanup == null) return;
             if (committed) {
                 retiring.forEach(pipe -> new ZmuxPipe(session, pipe.value()).closed()
-                        .whenComplete((_, error) -> cleanup.releaseOne()));
+                        .whenComplete((ignored, error) -> cleanup.releaseOne()));
             } else cleanup.close();
         }
     }
 
     /** Completes when the change can no longer take new work. */
-    public CompletableFuture<Void> done() { return done.copy(); }
+    public CompletableFuture<Void> done() { return Futures.copy(done); }
 
     SessionControl.Fence controllerFence() { return fence; }
     boolean terminated() { return terminal != null; }

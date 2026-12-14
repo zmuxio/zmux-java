@@ -45,6 +45,31 @@ class HandshakePlanTest {
         }
     }
 
+    @Test void aJoinWorksWithoutCallingHandshakeShapersWhileDisabled() throws Exception {
+        Set<String> asked = ConcurrentHashMap.newKeySet();
+        HandshakeShaper hook = view -> {
+            asked.add(view.message());
+            return new UnitPlan(700, 0, 0, Duration.ZERO);
+        };
+        try (EventLoops loops = EventLoops.create(1)) {
+            ZmuxConfig cfg = SealTest.sessions(loops).handshakeShaper(hook).build();
+            var listener = ListenerConfig.builder().session(cfg).inboundTransform(
+                    Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build())).build();
+            try (var l = Zmux.listen(NetworkTest.any(), listener)) {
+                PipeIo pipe = SealTest.establish(SealTest.tcp(l.localAddress()), SealTest.client().build());
+                try (var client = Zmux.open(pipe, Role.CLIENT, cfg); var server = l.accept(WAIT)) {
+                    assertEquals(io.zmux.shaping.ShapingBudget.LIGHTWEIGHT, client.shapingBudget());
+                    client.disableShaping();
+                    server.disableShaping();
+                    assertNull(client.shapingBudget());
+                    client.addPipe(l.localAddress(), PipeOptions.defaults());
+                    assertTrue(asked.isEmpty(), asked.toString());
+                    SealTest.echo(client, server);
+                }
+            }
+        }
+    }
+
     @Test void aSplitCarrierRunsOneEstablishAcrossItsHalvesInEveryMode() throws Exception {
         for (RecordMode mode : List.of(RecordMode.SEALED, RecordMode.BOUND)) {
             try (EventLoops loops = EventLoops.create(2)) {

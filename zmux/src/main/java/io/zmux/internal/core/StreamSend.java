@@ -3,6 +3,7 @@ package io.zmux.internal.core;
 import io.zmux.internal.buffer.CarrierCharge;
 
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.util.Bufs;
 
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.TransportError;
@@ -54,7 +55,7 @@ public final class StreamSend {
     private final StreamTable table;
     private final Port port;
     /** Streams with send-capacity waiters. */
-    private final ArrayList<Stream> capWaiters = new ArrayList<>(0);
+    private ArrayList<Stream> capWaiters;
 
     StreamSend(SessionStats stats, Outbox outbox, ConnFlow conn, StreamScheduler sched, ControlQueue ctl, StreamTable table,
                Port port) {
@@ -73,9 +74,9 @@ public final class StreamSend {
         if (!st.hasSend || st.snd.cancelled || sp.errState != null || sp.finWritten || sp.reset || sp.stopped || port.error() != null) return 0;
         long unsent = st.unsent();
         long credit = sp.maxData - Math.min(sp.maxData, sp.sent);
-        if (!st.tab.idSet() && !port.established() && !port.earlySending()) {
+        if (!st.idSet && !port.established() && !port.earlySending()) {
             credit = 0;
-        } else if (!st.tab.idSet()) {
+        } else if (!st.idSet) {
             TransportParams peer = port.peer();
             long w = st.bidi ? peer.maxStreamDataBidiRemote : peer.maxStreamDataUni;
             long pre = port.features().preamble() ? st.preSize() : 0;
@@ -97,7 +98,7 @@ public final class StreamSend {
         if (sp.errState != null) return CoreException.stream(sp.errState);
         SessionError err = port.error();
         if (err != null) return CoreException.session(err);
-        if (sp.finWritten) return CoreException.stream(StreamError.of(StreamError.Kind.CLOSED_LOCALLY, st.tab.id()));
+        if (sp.finWritten) return CoreException.stream(StreamError.of(StreamError.Kind.CLOSED_LOCALLY, st.id));
         return null;
     }
 
@@ -115,64 +116,68 @@ public final class StreamSend {
         if (e != null) throw e;
         StreamSend.SendPart sp = st.snd;
         int want = data.remaining();
-        int n = (int) Math.min(want, sendRoom(st));
         long now = port.now();
-        long hc = st.heldClass();
+        int n = want == 0 || (st.packet() != null && st.packet().staging()) ? 0
+                : reservePrefix(st, want, 1, sp.q().tailRoom(), buf);
         if (n > 0) {
             if (st.unsent() == 0) sp.waitAt = now;
-            var part = data.slice(data.position(), n);
-            if (buf != null && sp.q.backing().reserveSlice(buf)) sp.q.writeRef(part, buf, true, null);
-            else {
-                int accepted = sp.q.write(part);
-                if (accepted < n) sp.q.backing().waitForBacking(SendBacking.PAYLOAD_BLOCK, () -> port.memoryCommand(() -> changed(st)));
-                n = accepted;
-            }
-            data.position(data.position() + n);
+            if (sp.backing().sliceGranted()) {
+                sp.q().writeRef(Bufs.slice(data, data.position(), n), buf, true, null);
+                data.position(data.position() + n);
+            } else sp.q().writeGranted(data, n);
             stats.appWritten(n);
             sp.appWritten += n;
+            if (sp.refill != null) sp.refill.accepted(n);
         }
+        if (n > 0) settle(st, n, 0, true);
+        if (n < want && sendRoom(st) == 0) limited(st);
+        else if (n == 0 && want > 0 && sp.backing().impossible(sp.backing().minimum(buf)))
+            throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
         if (fin && n == want) sp.finWritten = true;
         if (n == want) {
             sp.wwait = false;
             sp.writeDone = now;
         }
-        conn.held(hc, st.heldAfter());
+        conn.refresh(st);
         if (n > 0 || sp.finWritten) becomeSend(st);
         return n;
     }
 
     // ---- the send lane: bytes the application appends ahead of the core ----
 
-    /**
-     * Grants up to max of the part's remaining send-buffer share as a lease the application may fill
-     * without asking (leased bytes count as held, so the
-     * water-filling sums stay the single authority). Returns the grant; 0 when the part
-     * cannot take data or has no room.
-     */
-    public long lease(Stream st, long max) {
-        if (writeError(st) != null || st.snd.cancelled || st.tab.discarded()) return 0;
-        long room = Math.min(sendRoom(st), max);
-        if (room <= 0) return 0;
-        long h = st.heldAfter();
-        st.snd.leased += room;
-        conn.held(h, st.heldAfter(), room);
-        return room;
+    public SendBacking backing(Stream st) { return st.snd.backing(); }
+
+    /** The turn binds a grant to this direction and input until settlement.
+     * Only the loop reads the queue. Producers price against its published
+     * class, so unrelated writes cannot both spend the last session room. */
+    public int reservePrefix(Stream st, int max, int min, int tail, ReadBuf input) {
+        return conn.reserve(st.snd, port.sendBuffer(), st.snd.backing(), max, min, tail, input);
     }
 
-    /** Takes back n leased bytes the application did not use. */
-    public void unlease(Stream st, long n) {
-        n = Math.min(n, st.snd.leased);
-        if (n <= 0) return;
-        long h = st.heldAfter();
-        st.snd.leased -= n;
-        conn.held(h, st.heldAfter(), -n);
+    /** Published ring data is accepted payload. Only the loop may make it schedulable. */
+    public void settle(Stream st, int accepted, int refund, boolean direct) {
+        var account = refund == 0 ? null : conn.receiveAccount();
+        if (account != null) account.beginSettlement();
+        try {
+            conn.settle(st.snd, accepted, refund, direct ? st.unsent() : -1);
+            if (refund > 0) st.snd.backing().refundBlocks();
+        } finally {
+            if (account != null) account.endSettlement();
+        }
     }
 
-    public SendBacking backing(Stream st) { return st.snd.q.backing(); }
+    public void endAdmission(Stream st) {
+        conn.refresh(st.snd, st.unsent(), false, 0, true);
+    }
 
-    /** The bytes leased and not yet appended. */
-    public long leased(Stream st) {
-        return st.snd.leased;
+    public long leased(Stream st) { return conn.laneBytes(st.snd); }
+
+    public long writable(Stream st, int tail) {
+        return conn.quote(st.snd, port.sendBuffer(), st.snd.backing(), tail);
+    }
+
+    public long logicalRoom(Stream st) {
+        return conn.quote(st.snd, port.sendBuffer(), null, 0);
     }
 
     /**
@@ -184,49 +189,45 @@ public final class StreamSend {
                             CarrierCharge.Slice charge) throws CoreException {
         StreamSend.SendPart sp = st.snd;
         int n = data.remaining();
-        long h = st.heldAfter();
-        long used = Math.min(n, sp.leased);
-        sp.leased -= used;
+
         CoreException e = writeError(st);
         if (e != null || sp.cancelled) {
-            if (paidView) sp.q.backing().releaseSlice();
-            conn.held(h, st.heldAfter(), -used);
+            if (paidView) sp.backing().releaseSlice();
+            drained(st, n);
             if (e != null) throw e;
             return;
         }
         long now = port.now();
         if (n > 0) {
             if (st.unsent() == 0) sp.waitAt = now;
-            sp.q.writeRef(data, rb, paidView, charge);
+            sp.q().writeRef(data, rb, paidView, charge);
             stats.appWritten(n);
             sp.appWritten += n;
+            if (sp.refill != null) sp.refill.accepted(n);
         }
         sp.writeDone = now;
-        conn.held(h, st.heldAfter(), -used);
+        drained(st, n);
         if (n > 0) becomeSend(st);
     }
 
-    /**
-     * Commits one whole capsule, taking over the entry's reference to root without a copy,
-     * whatever the send buffer's room: the packet queue decides when. Returns the end offset.
-     */
-    long commitCapsule(Stream st, ReadBuf root) {
+    private void drained(Stream st, int n) {
+        conn.refresh(st.snd, st.unsent(), st.snd.wwait, n, false);
+    }
+
+    /** The entry descriptor stays with the root through the final staged view. */
+    void stageCapsule(Stream st, ReadBuf root, int offset, int n) {
         StreamSend.SendPart sp = st.snd;
-        long hc = st.heldClass();
-        java.nio.ByteBuffer data = root.data();
-        int n = data.remaining();
+
         if (st.unsent() == 0) sp.waitAt = port.now();
-        sp.q.writeRef(data, root, true, null);
-        root.unref(); // the send queue's reference replaces the entry's
+        sp.q().writeRef(Bufs.slice(root.data(), offset, n), root, false, null);
         stats.appWritten(n);
         sp.appWritten += n;
-        conn.held(hc, st.heldAfter());
+        conn.refresh(st);
         becomeSend(st);
-        return sp.q.end();
     }
 
     private void becomeSend(Stream st) {
-        if (st.snd.state == Stream.SEND_READY && st.tab.idSet()) st.snd.state = Stream.SEND_SEND;
+        if (st.snd.state == Stream.SEND_READY && st.idSet) st.snd.state = Stream.SEND_SEND;
         sched.ensure(st);
         port.wantWrite();
     }
@@ -236,34 +237,16 @@ public final class StreamSend {
      * hold max(64 KiB, (send_buffer - small bytes) / n); each may always hold 64 KiB.
      */
     public long sendRoom(Stream st) {
-        long cl = st.heldClass();
-        long held = cl >>> 2;
-        boolean big = (cl & 1) != 0, small = (cl & 2) != 0;
-        int n = conn.bigCount();
-        long total = port.sendBuffer();
-        long pool = total - Math.min(total, conn.smallHeld());
-        if (!big) {
-            n++;
-            if (small) pool += Math.min(held, total - pool);
-        }
-        long share = Math.max(Stream.SMALL_HELD, pool / Math.max(n, 1));
-        if (st.snd.bufLimit > 0) share = Math.min(share, st.snd.bufLimit);
-        long room = held >= share ? 0 : share - held;
-        long totalRoom = total - Math.min(total, conn.sendHeld());
-        long floor = st.snd.bufLimit > 0 ? Math.min(Stream.SMALL_HELD, st.snd.bufLimit) : Stream.SMALL_HELD;
-        long floorRoom = floor - Math.min(floor, held);
-        // The floor lets a stream keep its small share even when the session total is spent, but
-        // never past its own share.
-        long allowed = Math.max(totalRoom, floorRoom);
-        return Math.min(room, allowed);
+        if (st.packet() != null && st.packet().staging()) return 0;
+        return logicalRoom(st);
     }
 
     /** The bound a requested send buffer takes: never below 16 KiB. */
     public static long bufferLimit(long n) { return Math.max(n, 16 << 10); }
 
-    /** Bounds the part's written-but-unreleased bytes. */
+    /** Bounds the part's unsent bytes. */
     public void setSendBuffer(Stream st, long n) {
-        st.snd.bufLimit = bufferLimit(n);
+        st.snd.limit(bufferLimit(n));
         changed(st);
     }
 
@@ -272,17 +255,39 @@ public final class StreamSend {
 
     public boolean resetAtInUse() { return port.established() && port.peer().has(TransportParams.RESET_AT); }
 
+    /** A queue-limited try supplies an observation but no pending length. */
+    public void limited(Stream st) {
+        var sp = st.snd;
+        long now = port.now();
+        if (sp.refill == null || (!sp.wwait && Time.sub(now, sp.writeDone) > Time.MILLISECOND))
+            sp.refill = new Refill(now);
+        sp.refill.limited(now);
+    }
+
     /** Registers sig for write progress of st. */
-    public void waitWrite(Stream st, Waiter sig) {
+    public void waitWrite(Stream st, Waiter sig, int remaining) {
+        waitWrite(st, sig, remaining, null);
+    }
+
+    public void waitWrite(Stream st, Waiter sig, int remaining, ReadBuf input) {
         st.snd.wsig = sig;
+        if (remaining > 0 && sendRoom(st) > 0 && !st.snd.backing().blockReady()) {
+            st.snd.backingWait = true;
+            st.snd.refill = null;
+            st.snd.backing().waitForBacking(st.snd.backing().minimum(input),
+                    () -> port.memoryCommand(() -> { if (st.snd.wsig == sig) changed(st); }));
+            remaining = 0;
+        } else if (remaining > 0) limited(st);
+        else st.snd.refill = null;
+        conn.waitingBytes(st.snd, remaining);
         StreamSend.SendPart sp = st.snd;
         if (!sp.wwait) {
             long now = port.now();
             if (!sp.wwaitSet || Time.sub(now, sp.writeDone) > Time.MILLISECOND) sp.wwaitAt = now;
-            long h = st.heldClass();
+
             sp.wwait = true;
             sp.wwaitSet = true;
-            conn.held(h, st.heldAfter());
+            conn.refresh(st);
         }
     }
 
@@ -290,9 +295,15 @@ public final class StreamSend {
     public void cancelWriteWait(Stream st, Waiter sig) {
         if (st.snd.wsig != sig) return;
         st.snd.wsig = null;
-        long before = st.heldClass();
+        if (st.snd.backingWait) {
+            st.snd.backingWait = false;
+            st.snd.backing().cancelWait();
+        }
+        if (st.snd.outstanding() > 0) st.snd.refill = null;
+        conn.waitingBytes(st.snd, 0);
+
         st.snd.wwait = false;
-        conn.held(before, st.heldAfter());
+        conn.refresh(st);
     }
 
     /** Queues FIN after the buffered data. */
@@ -325,8 +336,8 @@ public final class StreamSend {
             table.maybeDiscard(st);
             return;
         }
-        if (sp.errState == null) sp.errState = new StreamError(StreamError.Kind.CLOSED_LOCALLY, st.tab.id(), code, 0, false);
-        if (!st.tab.idSet()) {
+        if (sp.errState == null) sp.errState = new StreamError(StreamError.Kind.CLOSED_LOCALLY, st.id, code, 0, false);
+        if (!st.idSet) {
             if (!sp.hasBound || sp.boundary == 0 || !port.established()) {
                 cancelUnopened(st);
                 return;
@@ -339,7 +350,7 @@ public final class StreamSend {
 
     /** Resets the part with ZMUX_REJECTED. */
     void reject(Stream st) {
-        st.snd.errState = StreamError.of(StreamError.Kind.REJECTED, st.tab.id());
+        st.snd.errState = StreamError.of(StreamError.Kind.REJECTED, st.id);
         startReset(st, TransportError.REJECTED, false);
     }
 
@@ -348,14 +359,19 @@ public final class StreamSend {
         StreamSend.SendPart sp = st.snd;
         if (sp.reset) {
             if (stopReply && sp.resetRel > sp.sent) {
+
+                conn.preamble(-sp.unsentPreamble());
                 sp.resetRel = sp.sent;
+                conn.refresh(st);
                 sp.trimResends();
-                sp.q.keepReceipts(sp.resetRel);
+                if (sp.q != null) sp.q.keepReceipts(sp.resetRel);
                 sp.resetSent = false;
                 ctl.stream(st, ControlQueue.RESET);
             }
             return;
         }
+
+        long preamble = sp.unsentPreamble();
         sp.reset = true;
         sp.resetCode = code;
         if (stopReply) {
@@ -371,11 +387,13 @@ public final class StreamSend {
             sp.resetAt = false;
             sp.resetRel = 0;
         }
-        sp.resetRel = Math.min(sp.resetRel, sp.q.end());
+        sp.resetRel = Math.min(sp.resetRel, sp.queueEnd());
+        conn.preamble(sp.unsentPreamble() - preamble);
+        conn.refresh(st);
         sp.trimResends();
-        sp.q.keepReceipts(sp.resetRel);
+        if (sp.q != null) sp.q.keepReceipts(sp.resetRel);
         if (sp.resetRel == 0) sp.resetAt = false;
-        if (st.tab.idSet()) port.endStreamCover(st.tab.id());
+        if (st.idSet) port.endStreamCover(st.id);
         sp.finWritten = false;
         ctl.stream(st, ControlQueue.RESET);
         sched.ensure(st);
@@ -393,10 +411,11 @@ public final class StreamSend {
         changed(st);
         ctl.remove(st);
         table.unopenedGone(st);
-        long h = st.heldClass();
+
         st.snd.wwait = false;
+        conn.preamble(-st.snd.unsentPreamble());
         st.snd.dropQueue();
-        conn.held(h, st.heldAfter());
+        conn.refresh(st);
         sched.remove(st);
         table.unreserve(st);
     }
@@ -409,7 +428,7 @@ public final class StreamSend {
             sp.stopped = true;
             sp.stopCode = code;
             if (sp.errState == null || (sp.errState.kind() == StreamError.Kind.CLOSED_LOCALLY && !sp.reset)) {
-                sp.errState = new StreamError(StreamError.Kind.STOPPED, st.tab.id(), code, 0, true);
+                sp.errState = new StreamError(StreamError.Kind.STOPPED, st.id, code, 0, true);
             }
         }
         startReset(st, sp.reset ? sp.resetCode : code, true);
@@ -419,7 +438,7 @@ public final class StreamSend {
     /** Applies MAX_STREAM_DATA; returns whether it raised the limit. */
     boolean onSendCredit(Stream st, long v) {
         if (v <= st.snd.maxData) return false;
-        if (st.unsent() > 0 && Math.max(st.snd.sent, st.snd.q.base()) >= st.snd.maxData) st.snd.creditAt = port.now();
+        if (st.unsent() > 0 && Math.max(st.snd.sent, st.snd.queueBase()) >= st.snd.maxData) st.snd.creditAt = port.now();
         st.snd.maxData = v;
         changed(st);
         sched.ensure(st);
@@ -434,8 +453,9 @@ public final class StreamSend {
             if (sp.finSent && !sp.reset) sendTerminal(st, Stream.SEND_DATA_RECVD);
             return;
         }
-        long held = st.heldClass();
+
         st.payloadRewound(sp.sent);
+        conn.sentPreamble(-Math.min(sp.sent, sp.preLen));
         sp.sent = 0;
         sp.maxData = 0;
         if (sp.finSent) {
@@ -444,16 +464,21 @@ public final class StreamSend {
         }
         table.reopenAfterEarlyData(st);
         if (sp.reset) ctl.stream(st, ControlQueue.RESET);
-        conn.held(held, st.heldAfter());
+        conn.refresh(st);
         sched.ensure(st);
     }
 
     /** Releases the queue below upTo once nothing must be kept there, and wakes the writer. */
     void release(Stream st, long upTo) {
         StreamSend.SendPart sp = st.snd;
-        long h = st.heldClass();
-        sp.q.release(upTo);
-        conn.held(h, st.heldAfter());
+
+        if (sp.q != null) {
+            sp.q.release(upTo);
+            // A flushed opening can sit idle indefinitely before the
+            // first application write. The preamble already records its end.
+            if (upTo == sp.preLen && sp.q.end() == upTo) sp.q = null;
+        }
+        conn.refresh(st);
         changed(st);
     }
 
@@ -461,11 +486,18 @@ public final class StreamSend {
     void sendTerminal(Stream st, int sendState) {
         StreamSend.SendPart sp = st.snd;
         sp.state = sendState;
-        if (sp.sent > sp.q.base()) port.unretain(sp.sent - sp.q.base());
-        long h = st.heldClass();
+        if (sp.mps != null) {
+            var history = sp.mps.ret.history;
+            port.unretain(sp.sent - history.acknowledged());
+            conn.acknowledged(Math.min(sp.sent, sp.preLen) - history.acknowledged() + history.applicationAcked());
+        }
+        conn.preamble(-sp.unsentPreamble());
+
         sp.wwait = false;
+        conn.waitingBytes(sp, 0);
+        sp.refill = null;
         sp.dropQueue();
-        conn.held(h, st.heldAfter());
+        conn.refresh(st);
         sched.remove(st);
         changed(st);
         table.maybeDiscard(st);
@@ -481,6 +513,7 @@ public final class StreamSend {
         if (capReady(st, min)) return true;
         var waits = ext(st).capWaits;
         waits.removeIf(w -> w.sig() == sig);
+        if (capWaiters == null) capWaiters = new ArrayList<>();
         if (waits.isEmpty()) capWaiters.add(st);
         waits.add(new Stream.CapacityWait(sig, Math.max(min, 1)));
         return false;
@@ -496,7 +529,7 @@ public final class StreamSend {
     private boolean capReady(Stream st, long min) {
         StreamSend.SendPart sp = st.snd;
         if (!st.hasSend || st.snd.cancelled || sp.errState != null || sp.finWritten || sp.reset || sp.stopped || port.error() != null
-                || st.tab.discarded()) {
+                || st.discarded) {
             return true;
         }
         long c = sendCapacity(st);
@@ -520,7 +553,7 @@ public final class StreamSend {
 
     /** Re-evaluates every capacity waiter (session credit or state changed). */
     void wakeCapacity() {
-        capWaiters.removeIf(this::wakeSatisfied);
+        if (capWaiters != null) capWaiters.removeIf(this::wakeSatisfied);
     }
 
     // ---- writing (the Transmitter frames, this component accounts) ----
@@ -536,8 +569,11 @@ public final class StreamSend {
         StreamSend.SendPart sp = st.snd;
         long grown = 0;
         if (end > sp.sent) {
+
             grown = end - sp.sent;
+            if (sp.sent < sp.preLen) conn.sentPreamble(Math.min(end, sp.preLen) - sp.sent);
             sp.sent = end;
+            conn.refresh(st);
         }
         if (fin) {
             sp.finSent = true;
@@ -558,11 +594,11 @@ public final class StreamSend {
      */
     public boolean flushDone(Stream st, long target, Waiter sig) throws CoreException {
         StreamSend.SendPart sp = st.snd;
-        if (st.tab.opened() && sp.sent >= target) return true;
+        if (st.opened && sp.sent >= target) return true;
         if (sp.errState != null) throw CoreException.stream(sp.errState);
         if (sp.reset) return true;
         if (port.error() != null) throw CoreException.session(port.error());
-        if (st.tab.opened() && sp.sent >= Math.min(target, sp.q().end())) return true;
+        if (st.opened && sp.sent >= Math.min(target, sp.queueEnd())) return true;
         var waits = ext(st).flushWaits;
         if (!waits.contains(sig)) waits.add(sig);
         return false;
@@ -606,7 +642,7 @@ public final class StreamSend {
     boolean writeReset(RecordWriter w, Stream st, boolean retainsSent) {
         StreamSend.SendPart sp = st.snd;
         if (sp.sent < sp.resetRel) return true;
-        long id = st.tab.id();
+        long id = st.id;
         long fin = sp.sent; // at least resetRel here
         long code = sp.resetCode, rel = sp.resetRel;
         boolean at = sp.resetAt;
@@ -628,7 +664,7 @@ public final class StreamSend {
 
     /** Writes PRIORITY_UPDATE for st; false when the batch is full. */
     boolean writePriority(RecordWriter w, Stream st) {
-        long id = st.tab.id();
+        long id = st.id;
         Ext x = ext(st);
         long seq = x.reqSeq;
         int u = x.reqUrgency;
@@ -644,7 +680,7 @@ public final class StreamSend {
     boolean writeBlocked(RecordWriter w, Stream st) {
         StreamSend.SendPart sp = st.snd;
         if (sp.blocked != sp.maxData + 1) return true;
-        long id = st.tab.id(), v = sp.maxData;
+        long id = st.id, v = sp.maxData;
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(v),
                 sp.blockedWritten == v + 1, bb -> io.zmux.internal.wire.FrameEncoder.streamDataBlocked(bb, id, v),
                 FrameDesc.id(FrameDesc.Kind.STREAM_DATA_BLOCKED, id))) return false;
@@ -667,9 +703,8 @@ public final class StreamSend {
     /** Puts the encoded preamble ahead of st's data. */
     static void prependPreamble(Stream st, byte[] b) {
         SendPart sp = st.snd;
+        sp.q().prepend(b);
         sp.preLen = b.length;
-        sp.q.prepend(b);
-        if (sp.hasBound) sp.boundary += sp.preLen;
     }
 
     /**
@@ -686,7 +721,7 @@ public final class StreamSend {
     FirstBatch firstBatch(int limit, java.util.function.Predicate<Stream> sendable, PathLayer path, Batch receipt) {
         var live = table.earlyBatchStreams();
         for (Stream st : live) {
-            if (st.hasSend && !st.tab.idSet() && !st.snd.cancelled && st.snd.q.end() > 0 && sendable.test(st)) {
+            if (st.hasSend && !st.idSet && !st.snd.cancelled && st.snd.queueEnd() > 0 && sendable.test(st)) {
                 try { table.pinId(st); } catch (CoreException full) { /* No credit: the stream stays out of the batch. */ }
             }
         }
@@ -695,10 +730,10 @@ public final class StreamSend {
         int fragments = Batch.MAX_CODEC_ENTRIES;
         for (Stream st : live) {
             if (fragments == 0) break;
-            if (!st.hasSend || st.snd.reset || !st.tab.idSet()) continue;
+            if (!st.hasSend || st.snd.reset || !st.idSet) continue;
             SendPart sp = st.snd;
-            long off = sp.q.base();
-            long end = Math.min(sp.q.end(), sp.maxData);
+            long off = sp.queueBase();
+            long end = Math.min(sp.queueEnd(), sp.maxData);
             if (off < end && out.position() < limit) {
                 // The limit is on the encoded frames; a length that the room leaves shorter has a header no longer.
                 int space = limit - out.position();
@@ -706,14 +741,14 @@ public final class StreamSend {
                 long old = off < sp.sent ? Math.min(sp.sent - off, want) : 0;
                 want = Math.min(want, old + Math.min(conn.room(), path.retainRoom()));
                 long whole = want;
-                while (want > 0 && FrameEncoder.streamHeaderLength(st.tab.id(), off, (int) want, true) + want > space) {
-                    want = Math.min(want - 1, space - FrameEncoder.streamHeaderLength(st.tab.id(), off, (int) want, true));
+                while (want > 0 && FrameEncoder.streamHeaderLength(st.id, off, (int) want, true) + want > space) {
+                    want = Math.min(want - 1, space - FrameEncoder.streamHeaderLength(st.id, off, (int) want, true));
                 }
                 // The cut used the longer header; what is left may take a shorter one.
-                while (want > 0 && want < whole && FrameEncoder.streamHeaderLength(st.tab.id(), off, (int) want + 1, true) + want + 1 <= space) want++;
+                while (want > 0 && want < whole && FrameEncoder.streamHeaderLength(st.id, off, (int) want + 1, true) + want + 1 <= space) want++;
                 int have = 0, available = fragments;
                 while (have < want && available-- > 0) {
-                    SendQueue.Peek c = sp.q.peek(off + have, (int) want - have);
+                    SendQueue.Peek c = sp.q().peek(off + have, (int) want - have);
                     if (c == null || !c.data().hasRemaining()) break;
                     have += c.data().remaining();
                 }
@@ -723,16 +758,16 @@ public final class StreamSend {
                 }
                 // The frame at offset 0 carries the whole preamble.
                 if (have > 0 && (off > 0 || have >= sp.preLen)) {
-                    FrameEncoder.streamHeader(out, st.tab.id(), off, have, false, true);
+                    FrameEncoder.streamHeader(out, st.id, off, have, false, true);
                     for (int n = 0; n < have; ) {
                         // The loop above found these have bytes queued, and nothing runs between: the peek finds them again.
-                        var c = java.util.Objects.requireNonNull(sp.q.peek(off + n, have - n), "the counted bytes are queued");
+                        var c = java.util.Objects.requireNonNull(sp.q().peek(off + n, have - n), "the counted bytes are queued");
                         n += c.data().remaining();
                         out.put(c.data());
                         fragments--;
                         if (receipt != null) c.attachReceipt(receipt);
                     }
-                    if (off == 0) firstStreams.add(st.tab.id());
+                    if (off == 0) firstStreams.add(st.id);
                     writing(st);
                     long grown = dataWritten(st, off + have, false);
                     conn.consumed(grown);
@@ -747,7 +782,12 @@ public final class StreamSend {
 
     record FirstBatch(byte[] frames, java.util.List<Long> firstStreams) {}
 
-    static final class SendPart {
+    static final class SendPart extends io.zmux.internal.memory.MemoryBudget.SendLedger.Direction {
+        // Session loop only, including the final snapshot before publication.
+        private long bytesSent;
+        void countPayload(long delta) { bytesSent += delta; }
+        long payloadSent() { return bytesSent; }
+
         private final Stream stream;
 
         SendPart(Stream stream) { this.stream = stream; }
@@ -755,9 +795,8 @@ public final class StreamSend {
         private boolean cancelled;
         private Waiter wsig;
         private Ext ext;
-        private final SendQueue q = new SendQueue();
-        /** Bytes granted to the application's send lane and not yet appended; counted as held. */
-        private long leased;
+        private SendQueue q;
+        private SendBacking initialBacking;
         private long sent;
         private long maxData;
         private long blocked, blockedWritten;
@@ -767,7 +806,6 @@ public final class StreamSend {
         private long resetRel;
         private long stopCode;
         private StreamError errState;
-        private long bufLimit;
         private long appWritten;
         private long waitAt;
         private long wwaitAt;
@@ -781,13 +819,16 @@ public final class StreamSend {
         private boolean resetAt;
         private boolean resetSent;
         private boolean stopped;
+        private boolean backingWait;
+        Refill refill;
+        int waitingBytes() { return wwait && !reset && !cancelled ? outstanding() : 0; }
         private boolean wwait;
         private boolean wwaitSet;
         /** The path-side state; null outside multipath. */
         private PathStreamState mps;
 
         PathStreamState mp() {
-            if (mps == null) mps = new PathStreamState(q.backing().newHistory(), stream);
+            if (mps == null) mps = new PathStreamState(backing().newHistory(), stream);
             return mps;
         }
 
@@ -801,10 +842,25 @@ public final class StreamSend {
 
         /** The end of the data that may still be sent: the written end, cut at the Reliable Size once reset. */
         long sendEnd() {
-            return reset ? Math.min(q.end(), resetRel) : q.end();
+            return reset ? Math.min(queueEnd(), resetRel) : queueEnd();
         }
 
+        long unsentPreamble() {
+            return Math.max(0, Math.min(preLen, sendEnd()) - Math.max(sent, queueBase()));
+        }
+
+        long queueEnd() { return q == null ? preLen : q.end(); }
+        long queueBase() { return q == null ? preLen : q.base(); }
+
+        void backing(SendBacking owner) { initialBacking = owner; }
+
+        SendBacking backing() {
+            return initialBacking != null ? initialBacking : q().backing();
+        }
+
+        /** The first append takes the direction's grant. Empty reads and stats need no queue. */
         SendQueue q() {
+            if (q == null) q = new SendQueue(initialBacking, preLen);
             return q;
         }
 
@@ -813,11 +869,9 @@ public final class StreamSend {
         }
 
         void dropQueue() {
+            refill = null;
             if (mps != null) mps.ret.history.close();
-            q.drop();
-        }
-        long leased() {
-            return leased;
+            if (q != null) q.drop();
         }
         long sent() {
             return sent;
@@ -845,9 +899,6 @@ public final class StreamSend {
         }
         StreamError errState() {
             return errState;
-        }
-        long bufLimit() {
-            return bufLimit;
         }
         long appWritten() {
             return appWritten;

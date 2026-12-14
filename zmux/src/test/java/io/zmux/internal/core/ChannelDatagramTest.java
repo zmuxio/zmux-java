@@ -256,7 +256,7 @@ class ChannelDatagramTest {
         long drops = p.a.stats().datagramsDroppedSend();
         for (var outcome : List.of(Outcome.REJECTED, Outcome.EXPIRED, Outcome.UNKNOWN)) {
             // A copy's ticket: no flow (originals carry theirs).
-            var copy = new Datagrams.ChannelSent(null, 100, pipe.id, -1, null, Time.NEVER, 100, null, null, null, 0,
+            var copy = new Datagrams.ChannelSent(null, 100, pipe, -1, null, Time.NEVER, 100, null, null, null, Accounts.NONE, 0,
                     pipe.wireObservation().submit(100));
             p.a.channelDone(copy, outcome, p.now);
             p.a.channelDone(copy, outcome, p.now); // settled once
@@ -470,7 +470,7 @@ class ChannelDatagramTest {
         // Counted as received once delivered.
         assertEquals(0, p.b.stats().datagramsReceived());
         assertEquals(0, p.b.stats().datagramsDroppedRecv());
-        assertEquals(2 * (Datagrams.HELD_COST + 2L), p.b.datagrams().receivedBytes());
+        assertEquals(2L, p.b.datagrams().receivedBytes());
         assertNotEquals(Time.NEVER, DeadlineFixture.next(p.b));
         Stream st = openAndWrite(p);
         assertEquals(2, p.b.stats().datagramsReceived());
@@ -489,7 +489,7 @@ class ChannelDatagramTest {
         Pair p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200));
         p.pump();
         p.toB(streamDatagram(0, new byte[] {'a'}), ChannelDatagram.NO_ID);
-        long due = p.now + p.b.srtt();
+        long due = p.now + Math.max(p.b.srtt(), Limiter.GRANULARITY);
         assertTrue(DeadlineFixture.next(p.b) <= due);
         p.b.handleTimeout(due - 1);
         assertEquals(0, p.b.stats().datagramsDroppedRecv());
@@ -503,14 +503,14 @@ class ChannelDatagramTest {
     }
 
     @Test void heldDatagramsGiveWayUnderMemoryPressure() throws Exception {
-        // Each held datagram costs its 2 bytes and the fixed overhead: two fit, a third is refused.
-        Pair p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200), 2 * (Datagrams.HELD_COST + 2));
+        // Only payload counts. A third arrival evicts the first.
+        Pair p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200), 2);
         p.pump();
         for (int i = 0; i < 3; i++) p.toB(streamDatagram(i, new byte[] {'x'}), ChannelDatagram.NO_ID);
         assertEquals(1, p.b.stats().datagramsDroppedRecv());
         Stream st = openAndWrite(p);
-        assertEquals(0, p.b.datagrams().receive(st).context());
         assertEquals(1, p.b.datagrams().receive(st).context());
+        assertEquals(2, p.b.datagrams().receive(st).context());
         assertNull(p.b.datagrams().receive(st));
         assertEquals(2, p.b.stats().datagramsReceived());
     }

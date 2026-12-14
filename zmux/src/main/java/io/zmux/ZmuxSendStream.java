@@ -116,7 +116,7 @@ public sealed interface ZmuxSendStream extends AutoCloseable permits ZmuxStream 
     java.util.Optional<Boolean> redundant();
 
     /**
-     * Bounds this direction's written-but-unreleased bytes (at least 16 KiB); queued like {@link #setPriority}.
+     * Bounds this direction's unsent bytes (at least 16 KiB); queued like {@link #setPriority}.
      *
      * @throws IllegalStateException the stream has no sending part (a unidirectional stream the peer opened)
      */

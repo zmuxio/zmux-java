@@ -1,13 +1,12 @@
 package io.zmux.internal.core;
 
-import io.zmux.internal.buffer.OffsetPageBits;
-
 import io.zmux.internal.memory.SharedMemory;
 
 import io.zmux.internal.buffer.ReceiveLoans;
 
 import io.zmux.internal.buffer.IdentityIndex;
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.util.Bufs;
 
 import java.nio.ByteBuffer;
 import java.util.TreeMap;
@@ -45,12 +44,14 @@ final class RecvBuffer {
 
     long bytes() { return packed == null ? bytes : packed.bytes(); }
 
-    boolean packed() { return packed != null; }
+    boolean packed() { return packed != null && packed.bytes() != 0; }
 
     /** Retains only the portions not already queued. */
     long insert(Storage in, long off, ByteBuffer data, int pos, int len, ReadBuf owner) {
         if (len == 0) return 0;
-        if (packed != null) return packed.insert(off, data, pos, len);
+        // A failed grant applies to this backlog only. Once drained we can
+        // retry a view without moving any live slices or detached roots.
+        if (packed()) return packed.insert(off, data, pos, len);
         storage = in;
         if (last == null || off >= last.end()) {
             if (insertAfter(last, off, data, pos, len, owner)) return len;
@@ -96,6 +97,7 @@ final class RecvBuffer {
             storage.releaseView(ReceiveLayout.VIEW_PIECE);
             return false;
         }
+        packed = null;
         bytes += len;
         Piece p = new Piece(off, data, pos, len);
         p.block = block;
@@ -111,7 +113,7 @@ final class RecvBuffer {
     }
 
     private PackedReceive pack() {
-        packed = new PackedReceive(storage);
+        if (packed == null) packed = new PackedReceive(storage);
         while (first != null) {
             Piece piece = first;
             packed.insert(piece.off, piece.data, piece.pos, piece.length);
@@ -134,7 +136,7 @@ final class RecvBuffer {
         while (first != null && first.off == off + n && n < max) {
             Piece p = first;
             int count = Math.min(max - n, p.length);
-            dst.put(dst.position(), p.data, p.pos, count);
+            Bufs.put(dst, dst.position(), p.data, p.pos, count);
             dst.position(dst.position() + count);
             consume(p, count);
             n += count;
@@ -149,7 +151,7 @@ final class RecvBuffer {
         if (p == null) return null;
         ReadBuf buf = p.block.source;
         int len = Math.min(p.length, max);
-        ByteBuffer view = p.data.slice(p.pos, len);
+        ByteBuffer view = Bufs.slice(p.data, p.pos, len);
         boolean move = moveBacking(p, len);
         if (!move) buf.ref();
         return take(p, view, buf, move);
@@ -160,7 +162,7 @@ final class RecvBuffer {
         Piece p = available(off, max);
         if (p == null) return null;
         int len = Math.min(p.length, max);
-        ByteBuffer view = p.data.slice(p.pos, len);
+        ByteBuffer view = Bufs.slice(p.data, p.pos, len);
         boolean move = moveBacking(p, len);
         ReadBuf loan = loans.acquire(p.block.source, move);
         if (loan == null) throw CoreException.of(CoreException.Reason.CHUNK_BUDGET);
@@ -250,7 +252,8 @@ final class RecvBuffer {
     static final class Storage {
         private IdentityIndex<ReadBuf, Block> others;
         private final RootAccount roots;
-        private final RootAccount pages;
+        private final RootAccount handoffs;
+        private CompactStore compact;
         private final SharedMemory.Receive budget;
         private long descriptors;
         private long copied;
@@ -259,7 +262,7 @@ final class RecvBuffer {
         Storage(SharedMemory.Receive budget) {
             this.budget = budget;
             roots = new RootAccount(budget, false);
-            pages = new RootAccount(budget, true);
+            handoffs = new RootAccount(budget, true);
         }
 
         /** Root release can run after the core and its queue are gone. */
@@ -275,11 +278,16 @@ final class RecvBuffer {
 
             @Override public Object domain() { return budget == null ? null : budget.domain(); }
 
+            @Override public void pinned(long delta) { if (!packed && budget != null) budget.pinned(delta); }
+
             @Override public boolean reserve(long bytes) {
-                if (budget != null && !(packed ? budget.tryRetainReceive(bytes) : budget.reserveView(bytes))) return false;
+                if (budget != null && !(packed ? budget.tryRetainReceive(bytes) : budget.reserveReceiveView(bytes))) return false;
                 capacity.addAndGet(bytes);
                 return true;
             }
+
+            @Override public SharedMemory.Receive source() { return budget; }
+            @Override public void moved(long bytes) { capacity.addAndGet(-bytes); }
 
             @Override public void release(long bytes) {
                 capacity.addAndGet(-bytes);
@@ -296,14 +304,14 @@ final class RecvBuffer {
             Block(ReadBuf source) { this.source = source; }
         }
 
-        long bytes() { return roots.capacity.get() + pages.capacity.get() + descriptors; }
+        long bytes() { return roots.capacity.get() + handoffs.capacity.get() + descriptors; }
 
         long copied() { return copied; }
 
         void packedCopy(long n) { copied += n; }
 
         boolean reserveView(long n) {
-            if (budget != null && !budget.reserveView(n)) return false;
+            if (budget != null && !budget.reserveReceiveView(n)) return false;
             descriptors += n;
             return true;
         }
@@ -348,31 +356,38 @@ final class RecvBuffer {
             if (!move) block.source.unref();
         }
 
-        ReadBuf packedPage() {
-            if (budget != null && !budget.tryRetainReceive(ReceiveLayout.PAGE_CHARGE)) {
-                throw new IllegalStateException("receive page outside its reserved backing");
+        CompactStore compact() {
+            if (compact == null) compact = new CompactStore(this);
+            return compact;
+        }
+
+        void retainCompact(int bytes) {
+            if (budget != null && !budget.tryRetainReceive(bytes)) {
+                throw new IllegalStateException("compact storage outside prepaid credit");
             }
-            descriptors += ReceiveLayout.PACKED_DESCRIPTOR;
+            descriptors += bytes;
+        }
+
+        void releaseCompact(int bytes) {
+            descriptors -= bytes;
+            if (budget != null) budget.releaseRetainedReceive(bytes);
+        }
+
+        // Export an exact, stable prefix. A lane or loan must never pin a
+        // movable slab containing the data of unrelated streams.
+        ReadBuf detach(ByteBuffer data, int at, int n) {
+            if (!handoffs.reserve(n)) throw new IllegalStateException("unfunded compact handoff");
             try {
-                var page = new ReadBuf(ByteBuffer.allocate(OffsetPageBits.SIZE), null);
-                pages.capacity.addAndGet(OffsetPageBits.SIZE);
-                page.prepaid(pages, true);
-                return page;
+                ByteBuffer copy = ByteBuffer.allocate(n);
+                Bufs.put(copy, 0, data, at, n);
+                var root = new ReadBuf(copy, null);
+                root.prepaid(handoffs, true);
+                packedCopy(n);
+                return root;
             } catch (RuntimeException | Error failure) {
-                descriptors -= ReceiveLayout.PACKED_DESCRIPTOR;
-                if (budget != null) budget.releaseRetainedReceive(ReceiveLayout.PAGE_CHARGE);
+                handoffs.release(n);
                 throw failure;
             }
-        }
-
-        void dropPackedPage(ReadBuf page, boolean move) {
-            dropPackedDescriptor();
-            if (!move) page.unref();
-        }
-
-        private void dropPackedDescriptor() {
-            descriptors -= ReceiveLayout.PACKED_DESCRIPTOR;
-            if (budget != null) budget.releaseRetainedReceive(ReceiveLayout.PACKED_DESCRIPTOR);
         }
     }
 }

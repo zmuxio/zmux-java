@@ -28,6 +28,18 @@ class CloseFlushEndTest {
         return frames.stream().anyMatch(f -> f.kind() == k);
     }
 
+    @Test void aWriteCanFinishBeforeItsFirstSchedulingTurn() throws Exception {
+        Session a = HeldControlTest.session(CoreConfig.Role.INITIATOR), b = HeldControlTest.session(CoreConfig.Role.RESPONDER);
+        HeldControlTest.pump(a, b);
+        Stream st = a.streams().openStream(true);
+        assertFalse(a.flushable());
+        assertEquals(1, a.sending().write(st, ByteBuffer.wrap(new byte[] {7}), false));
+        assertFalse(st.idSet);
+        assertTrue(a.flushable());
+        HeldControlTest.pump(a, b);
+        assertFalse(a.flushable());
+    }
+
     @Test void aQueuedResetIsFlushedBeforeTheClose() throws Exception {
         Session a = HeldControlTest.session(CoreConfig.Role.INITIATOR), b = HeldControlTest.session(CoreConfig.Role.RESPONDER);
         Stream in = accepted(a, b);

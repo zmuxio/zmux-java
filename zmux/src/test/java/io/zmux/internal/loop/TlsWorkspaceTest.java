@@ -23,7 +23,7 @@ class TlsWorkspaceTest {
                 assertThrows(SharedMemory.Unavailable.class, () -> TlsTransport.create(loop, channel, engine, budget));
                 assertEquals(0, budget.used());
 
-                long attachment = ChannelReader.WORKING_BYTES + CarrierCapacity.OUTBOUND_WORKSPACE;
+                long attachment = ChannelReader.SEGMENTED_WORKSPACE + CarrierCapacity.OUTBOUND_WORKSPACE;
                 budget.limit(RECORDS + attachment);
                 var carrier = TlsTransport.create(loop, channel, engine, budget);
                 try {

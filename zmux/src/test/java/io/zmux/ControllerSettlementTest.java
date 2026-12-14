@@ -29,8 +29,8 @@ class ControllerSettlementTest {
     @SuppressWarnings("try") // The assertion observes shutdown before automatic resource cleanup.
     @Test void takeoverAndReleaseFinishOldWorkBeforeReturningProtocolReservations() throws Exception {
         for (boolean takeover : new boolean[] {true, false}) {
-            var clock = new SpliceHooksTest.ManualClock();
-            var domain = SessionControllerTest.domain(clock);
+            var clock = new ManualClock();
+            var domain = clock.domain();
             var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
             var holdOpener = new CompletableFuture<Void>();
             var entered = new CompletableFuture<CarrierOpener.Request>();
@@ -84,8 +84,8 @@ class ControllerSettlementTest {
     }
 
     @Test void staggerAndDeadlineBelongToTheRecoveryTransaction() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var a = new CompletableFuture<CarrierOpener.Request>();
         var b = new CompletableFuture<CarrierOpener.Request>();
@@ -225,8 +225,8 @@ class ControllerSettlementTest {
     }
 
     @Test void authenticatedReplyIsReportedBeforeConfirmShapingAndSurvivesTakeover() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var shaping = new CompletableFuture<Long>();
         var unblock = new CompletableFuture<Void>();
@@ -260,8 +260,8 @@ class ControllerSettlementTest {
     }
 
     @Test void aTransportFailureAfterReplyChargesCooldownWithoutAnotherHandshake() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var socketFailure = new SocketException("Confirm write failed");
         try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain)) {
@@ -290,8 +290,8 @@ class ControllerSettlementTest {
     }
 
     @Test void openerErrorIsTerminalAtTheCurrentClockCut() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var sampling = new CompletableFuture<Void>();
         var releaseSample = new CompletableFuture<Void>();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain, sampleWith(() -> {
@@ -333,8 +333,8 @@ class ControllerSettlementTest {
     }
 
     @Test void planningAndReservationApplyTheSameGraceCap() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var opened = new CompletableFuture<Void>();
         var candidate = candidate("held", 0, (setup, request) -> { opened.complete(null); throw new AssertionError("host opener"); });
@@ -392,8 +392,8 @@ class ControllerSettlementTest {
     }
 
     @Test void splitFaultsBeforeFullCoverageHaveDistinctPhysicalEpisodes() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var split = new SessionController.Candidate("split", "split", KIND, "", 0, false, false,
                 List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
@@ -422,8 +422,8 @@ class ControllerSettlementTest {
     }
 
     @Test void aSuppressionSurvivesReservationAndTakeoverUntilTheOpportunityEnds() {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var candidate = candidate("suppressed", 0, (setup, request) -> { throw new AssertionError(); });
         var hostGate = new java.util.concurrent.atomic.AtomicLong(domain.now() + 1);
@@ -454,8 +454,8 @@ class ControllerSettlementTest {
     }
 
     @Test void recoverySamplerCanReadCacheAndUsesTheFailureCommitTime() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var entered = new CompletableFuture<Void>();
         var sample = new CompletableFuture<Void>();
         var reference = new java.util.concurrent.atomic.AtomicReference<CarrierCache>();
@@ -526,11 +526,8 @@ class ControllerSettlementTest {
         return future.get(GUARD.toNanos(), TimeUnit.NANOSECONDS);
     }
 
-    private static java.util.random.RandomGenerator sampleWith(java.util.function.DoubleSupplier sample) {
-        return new java.util.random.RandomGenerator() {
-            @Override public double nextDouble() { return sample.getAsDouble(); }
-            @Override public long nextLong() { throw new AssertionError("expected a double sample"); }
-        };
+    private static java.util.function.DoubleSupplier sampleWith(java.util.function.DoubleSupplier sample) {
+        return sample;
     }
 
     private static <T extends SessionEvent> T event(ZmuxSession session, Class<T> type, Predicate<T> filter) throws IOException {

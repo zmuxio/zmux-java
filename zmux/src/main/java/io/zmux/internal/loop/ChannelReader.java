@@ -2,6 +2,7 @@ package io.zmux.internal.loop;
 
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.buffer.ReceiveSpans;
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 
 /**
@@ -10,18 +11,25 @@ import java.nio.ByteBuffer;
  * An idle half holds no buffer.
  */
 final class ChannelReader {
-    /** Two carried backings, the active read, and a replacement during compaction. */
-    static final long WORKING_BYTES = 4L * BufferPool.SIZE + ReceiveSpans.spanOverhead(4);
+    // One framed record plus the probe that can overlap its first read.
+    static final long SEGMENTED_WORKSPACE = 4L * BufferPool.SIZE + io.zmux.internal.buffer.ReceiveSpans.spanOverhead(4);
+    static final long WORKING_BYTES = io.zmux.internal.buffer.ReceiveSizes.FRAMED_RECORD
+            + BufferPool.IDLE_SIZE + ReceiveSpans.spanOverhead(1);
+    private final boolean socket;
 
     private final BufferPool pool;
+    BufferPool.Domain cache;
     ReadBuf buf;
     int pos;
     int lim;
     private ReceiveSpans ranges;
     private boolean compacted;
 
-    ChannelReader(BufferPool pool) {
+    ChannelReader(BufferPool pool) { this(pool, false); }
+
+    ChannelReader(BufferPool pool, boolean socket) {
         this.pool = pool;
+        this.socket = socket;
     }
 
     /** A buffer positioned for the next read into [lim, capacity). */
@@ -31,9 +39,14 @@ final class ChannelReader {
 
     /** Reserves a tail for a socket read, borrowed input, or one TLS unwrap. */
     ByteBuffer room(boolean segmented, boolean idle, int minimum) {
-        if (segmented && buf != null && capacity() - lim < minimum) stash();
+        if (socket) {
+            // TCP can always append to a contiguous partial record. The
+            // complete prefix was compacted or transferred to a paid root.
+            if (buf != null && capacity() - lim < minimum && capacity() == BufferPool.IDLE_SIZE)
+                reserve(io.zmux.internal.buffer.ReceiveSizes.FRAMED_RECORD);
+        } else if (segmented && buf != null && capacity() - lim < minimum) stash();
         if (buf == null) {
-            buf = idle && !hasRanges() ? pool.takeIdle() : pool.take();
+            buf = idle && !hasRanges() ? pool.takeIdle(cache) : take(1);
             pos = lim = 0;
         }
         ByteBuffer b = buf.data();
@@ -47,12 +60,17 @@ final class ChannelReader {
      */
     void reserve(int need) {
         if (buf == null || hasRanges() || capacity() - pos >= need) return;
-        ReadBuf nb = pool.takeContiguous(Math.max(need, lim - pos));
-        nb.data().put(0, buf.data(), pos, lim - pos);
+        ReadBuf nb = take(Math.max(need, lim - pos));
+        Bufs.put(nb.data(), 0, buf.data(), pos, lim - pos);
         lim -= pos;
         pos = 0;
         buf.unref();
         buf = nb;
+    }
+
+    private ReadBuf take(int need) {
+        return socket && need <= io.zmux.internal.buffer.ReceiveSizes.FRAMED_RECORD
+                ? pool.takeFrame(cache) : pool.takeContiguous(need, cache);
     }
 
     int capacity() {
@@ -111,7 +129,7 @@ final class ChannelReader {
         int bytes = ranges.size();
         // A long batch may be in an admission replay, before framing has examined it.
         if (bytes > BufferPool.SIZE) return 0;
-        ReadBuf packed = pool.take();
+        ReadBuf packed = pool.take(cache);
         try {
             ranges.write(0, packed.data(), bytes);
         } catch (RuntimeException | Error failure) {
@@ -132,7 +150,7 @@ final class ChannelReader {
         byte[] bytes = new byte[unreadBytes()];
         int head = ranges == null ? 0 : ranges.size();
         if (head != 0) ranges.copy(0, bytes, 0, head);
-        if (buf != null) buf.data().get(pos, bytes, head, lim - pos);
+        if (buf != null) Bufs.get(buf.data(), pos, bytes, head, lim - pos);
         return bytes;
     }
 
@@ -164,7 +182,7 @@ final class ChannelReader {
             releaseTail();
             return;
         }
-        if (!segmented && pos > 0 && (lim == capacity() || capacity() - lim < 16 << 10)) {
+        if (pos > 0 && (socket || (!segmented && (lim == capacity() || capacity() - lim < 16 << 10)))) {
             ByteBuffer src = buf.data();
             if (buf.refs() == 1) {
                 src.limit(lim).position(pos);
@@ -174,10 +192,10 @@ final class ChannelReader {
                 lim -= pos;
                 pos = 0;
             } else {
-                ReadBuf nb = pool.takeContiguous(lim - pos);
+                ReadBuf nb = take(lim - pos);
                 ByteBuffer d = nb.data();
                 d.clear();
-                d.put(0, src, pos, lim - pos);
+                Bufs.put(d, 0, src, pos, lim - pos);
                 lim -= pos;
                 pos = 0;
                 buf.unref();

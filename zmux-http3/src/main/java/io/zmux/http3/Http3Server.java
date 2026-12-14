@@ -14,12 +14,14 @@ import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.http3.Http3ConnectionHandler;
 import io.netty.handler.codec.http3.Http3ErrorCode;
 import io.netty.handler.codec.http3.Http3Exception;
+import io.netty.handler.codec.http3.Http3HeadersFrame;
 import io.netty.handler.codec.http3.Http3ServerConnectionHandler;
 import io.netty.handler.codec.http3.Http3SettingsFrame;
 import io.netty.handler.codec.quic.QuicChannel;
 import io.netty.handler.codec.quic.QuicServerCodecBuilder;
 import io.netty.handler.codec.quic.QuicSslContextBuilder;
 import io.netty.handler.codec.quic.QuicStreamChannel;
+import io.netty.handler.codec.quic.QuicStreamResetException;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.netty.util.ReferenceCountUtil;
 import io.zmux.CarrierFailedException;
@@ -197,6 +199,7 @@ public final class Http3Server implements AutoCloseable {
                 var pipeline = stream.pipeline();
                 if (binding != null) pipeline.addLast(binding.requestErrors);
                 stream.config().setAllowHalfClosure(true);
+                pipeline.addLast(BeforeHeaders.INSTANCE);
                 Http3Streams.install(pipeline, true);
                 if (binding == null || !binding.result.isCancelled()) {
                     Route route = HttpTransport.route(endpoint, pipeline);
@@ -211,6 +214,22 @@ public final class Http3Server implements AutoCloseable {
                 pipeline.addLast(host == null ? HttpTransport.notFound() : host.get());
             }
         };
+    }
+
+    /** Until HEADERS arrives there is no HTTP request or CONNECT owner to receive a reset. */
+    @ChannelHandler.Sharable
+    private static final class BeforeHeaders extends ChannelInboundHandlerAdapter {
+        static final BeforeHeaders INSTANCE = new BeforeHeaders();
+
+        @Override public void channelRead(ChannelHandlerContext ctx, Object message) {
+            if (message instanceof Http3HeadersFrame) ctx.pipeline().remove(this);
+            ctx.fireChannelRead(message);
+        }
+
+        @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            if (cause instanceof QuicStreamResetException) ctx.close();
+            else ctx.fireExceptionCaught(cause);
+        }
     }
 
     /** All state except the result belongs to the one connection loop. */

@@ -112,7 +112,7 @@ class JoinReplyCompletionTest {
     @Test
     @Timeout(15)
     void timedOutReplySettlesItsLateCarrierPrefixAgainstTheOriginalDispatch() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var deadline = Duration.ofMillis(5);
         try (var loops = EventLoops.create(2)) {
             var config = SessionTestSupport.configBuilder(loops, 4).clockDomain(clock.domain())
@@ -131,19 +131,23 @@ class JoinReplyCompletionTest {
                     gate.awaitDelivery();
                     joined.get(5, TimeUnit.SECONDS);
 
-                    var dispatched = fixture.server.shapingMeters().overhead();
-                    long padding = dispatched.handshakeReservedBytes();
+                    var dispatched = TestBudgets.account(fixture.server.shapingStats(), "handshake");
+                    long baseline = TestBudgets.account(fixture.server.shapingStats(), "ongoing").baselineBytes().orElseThrow();
+                    long padding = dispatched.reservedBytes();
                     assertTrue(padding > 0);
                     clock.advance(deadline);
                     assertThrows(JoinTimeoutException.class, admission::awaitSetup);
-                    assertEquals(padding, fixture.server.shapingMeters().overhead().handshakeReservedBytes());
+                    assertEquals(padding, TestBudgets.account(fixture.server.shapingStats(), "handshake").reservedBytes());
                     gate.release();
-                    var completed = fixture.server.shapingMeters().overhead();
-                    assertEquals(0, completed.handshakeReservedBytes());
-                    assertEquals(0, completed.handshakeUnresolvedBytes());
-                    assertEquals(dispatched.handshakePaddingBytes() + padding, completed.handshakePaddingBytes());
-                    assertEquals(dispatched.policy().baselineBytes() + gate.replyBytes - padding,
-                            completed.policy().baselineBytes());
+                    // The readings are the loop's: wait for the turn that settles the late prefix.
+                    SessionTestSupport.await(fixture.server,
+                            () -> TestBudgets.account(fixture.server.shapingStats(), "handshake").reservedBytes() == 0);
+                    var completed = TestBudgets.account(fixture.server.shapingStats(), "handshake");
+                    assertEquals(0, completed.reservedBytes());
+                    assertEquals(0, completed.unresolvedBytes());
+                    assertEquals(dispatched.consumedBytes() + padding, completed.consumedBytes());
+                    assertEquals(baseline + gate.replyBytes - padding,
+                            TestBudgets.account(fixture.server.shapingStats(), "ongoing").baselineBytes().orElseThrow());
                 } finally {
                     gate.release();
                     fixture.client.abort(0x10, "test complete");

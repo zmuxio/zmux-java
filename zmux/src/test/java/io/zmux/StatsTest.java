@@ -131,7 +131,7 @@ class StatsTest {
     }
 
     @Test void idlePipeStatsUseTheCurrentClock() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var loops = EventLoops.create(1); var pair = Pair.memory(
                 ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())) {
             var elapsed = Duration.ofMillis(150);
@@ -356,7 +356,7 @@ class StatsTest {
     @Test
     void pingsAreAnsweredByAcknowledgements() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             ZmuxConfig cfg = multipath(loops, new byte[32]).clockDomain(clock.domain())
                     .liveness(Liveness.builder().noKeepAlivePeriod().probeJitter(0).build()).build();
             try (ZmuxListener l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {

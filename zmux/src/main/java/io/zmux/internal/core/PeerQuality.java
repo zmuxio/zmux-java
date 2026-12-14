@@ -4,6 +4,7 @@ import io.zmux.PeerReceiveQuality;
 import io.zmux.PipeId;
 import io.zmux.QualityReference;
 import io.zmux.SessionTarget;
+import io.zmux.internal.memory.SharedMemory;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameType;
@@ -97,15 +98,18 @@ final class PeerQuality {
         }
     }
 
+    private final SharedMemory.Receive budget;
     private final PipeTable table;
     private final SessionStats stats;
     private final List<Pipe> pipes;
     private final Frame.QualityEntries entries = new Frame.QualityEntries();
     private final long window, maxAge;
     private long batchSequence, lastBatch;
+    private long reclaimAt = Time.NEVER;
     private Object lossSource;
 
-    PeerQuality(PipeTable table, SessionStats stats, long window, long maxAge) {
+    PeerQuality(PipeTable table, SessionStats stats, long window, long maxAge, SharedMemory.Receive budget) {
+        this.budget = budget;
         this.table = table;
         this.stats = stats;
         this.pipes = table.all();
@@ -114,6 +118,38 @@ final class PeerQuality {
     }
 
     long window() { return window; }
+
+    boolean reserveRate(long now) {
+        if (budget != null && !budget.reserveReceiveView(RateEstimator.CHARGE)) return false;
+        track(Time.add(now, RateEstimator.WINDOW + 1));
+        return true;
+    }
+
+    void releaseRate() {
+        if (budget != null) budget.releaseView(RateEstimator.CHARGE);
+    }
+
+    long deadline() { return reclaimAt; }
+
+    void track(long expiry) { reclaimAt = Math.min(reclaimAt, expiry); }
+
+    void expire(long now) {
+        if (now < reclaimAt) return;
+        reclaimAt = Time.NEVER;
+        for (var pipe : pipes) {
+            if (pipe.out() != null) {
+                var send = pipe.out().snd;
+                track(send.qualityEvidence.expire(now));
+                send.re().expire(now);
+                track(send.re().nextExpiry());
+            }
+            if (pipe.in() == null) continue;
+            if (pipe.in().quality() != null) track(pipe.in().quality().evidence.expire(now));
+            for (var lane : pipe.in().lanes) {
+                if (lane.timing() != null) track(lane.timing().expire(now, window));
+            }
+        }
+    }
 
     Batch plan(long now, int room) {
         int budget = Math.min(room, FrameEncoder.MAX_QUALITY_SIZE);
@@ -181,11 +217,12 @@ final class PeerQuality {
     }
 
     boolean timedAck(Pipe p, Pipe.InLane lane, long now, long timestamp) {
-        var update = lane.ensureTiming().observe(now, timestamp, srtt(p), window);
+        var update = lane.ensureTiming(budget).observe(now, timestamp, srtt(p), window);
         if (update == ReceiveTiming.Update.RESET && lane.qualityGeneration() != 0) {
             incoming(p).evidence.invalidate(PathEvidence.Field.QUEUE_DELAY, lane.qualityGeneration());
             lane.qualityGeneration(0);
         }
+        if (update != ReceiveTiming.Update.REPEATED) track(Time.add(now, window));
         return update != ReceiveTiming.Update.REPEATED;
     }
 
@@ -239,8 +276,8 @@ final class PeerQuality {
         if (rtt != null && rtt.has() && now < Time.add(rtt.sampledAt(), rttValidity)) {
             long at = rtt.sampledAt();
             long expires = Time.add(at, rttValidity);
-            measured = new PeerReceiveQuality.Timing(Duration.ofNanos(rtt.smoothed()),
-                    reference(pipe, PathEvidence.Field.CURRENT_RTT, rtt.smoothed(), at, expires, 0, now));
+            var ref = reference(pipe, PathEvidence.Field.CURRENT_RTT, rtt.smoothed(), at, expires, 0, now);
+            if (ref != null) measured = new PeerReceiveQuality.Timing(Duration.ofNanos(rtt.smoothed()), ref);
         }
         Pipe.InLane selected = null;
         ReceiveTiming.Estimate best = null;
@@ -254,31 +291,34 @@ final class PeerQuality {
         PeerReceiveQuality.Timing queue = null;
         if (best != null) {
             if (selected.qualityGeneration() == 0) selected.qualityGeneration(receive.nextTimingGeneration());
-            queue = new PeerReceiveQuality.Timing(Duration.ofNanos(best.queue()),
-                    reference(pipe, PathEvidence.Field.QUEUE_DELAY, best, best.at(), best.expires(), selected.qualityGeneration(), now));
+            var ref = reference(pipe, PathEvidence.Field.QUEUE_DELAY, best, best.at(), best.expires(), selected.qualityGeneration(), now);
+            if (ref != null) queue = new PeerReceiveQuality.Timing(Duration.ofNanos(best.queue()), ref);
         }
         var report = receive.report;
         PeerReceiveQuality.Delivery delivery = null;
         PeerReceiveQuality.LoadObservation load = null;
         if (report != null && now < report.expires) {
             var ref = reference(pipe, PathEvidence.Field.DELIVERY, report, report.end, report.expires, 0, now);
-            delivery = new PeerReceiveQuality.Delivery(report.start, report.delivered, report.delivered * 1e6 / report.interval, ref);
-            load = new PeerReceiveQuality.LoadObservation(report.load,
-                    reference(pipe, PathEvidence.Field.LOAD, report, report.end, report.expires, 0, now));
+            if (ref != null) delivery = new PeerReceiveQuality.Delivery(report.start, report.delivered, report.delivered * 1e6 / report.interval, ref);
+            var loadRef = reference(pipe, PathEvidence.Field.LOAD, report, report.end, report.expires, 0, now);
+            if (loadRef != null) load = new PeerReceiveQuality.LoadObservation(report.load, loadRef);
         }
         var loss = receive.loss;
         PeerReceiveQuality.PhysicalLoss physical = null;
         if (loss != null && now < loss.expires) {
-            physical = new PeerReceiveQuality.PhysicalLoss(PipeId.of(loss.scopePipe), loss.sequence, loss.start, loss.end, loss.sent, loss.lost,
-                    reference(pipe, PathEvidence.Field.LOSS, loss, loss.end, loss.expires, 0, now));
+            var ref = reference(pipe, PathEvidence.Field.LOSS, loss, loss.end, loss.expires, 0, now);
+            if (ref != null) physical = new PeerReceiveQuality.PhysicalLoss(PipeId.of(loss.scopePipe), loss.sequence,
+                    loss.start, loss.end, loss.sent, loss.lost, ref);
         }
         return new PeerReceiveQuality(pipe.id, Optional.ofNullable(measured), Optional.ofNullable(queue), Optional.ofNullable(delivery),
                 Optional.ofNullable(load), Optional.ofNullable(physical));
     }
 
-    private static QualityReference reference(Pipe pipe, PathEvidence.Field field, Object value, long at,
-                                              long expires, long subGeneration, long now) {
-        var sample = incoming(pipe).evidence.observeReceive(field, value, at, expires, subGeneration, now);
+    private QualityReference reference(Pipe pipe, PathEvidence.Field field, Object value, long at,
+                                       long expires, long subGeneration, long now) {
+        var sample = incoming(pipe).evidence.observeReceive(field, value, at, expires, subGeneration, now, budget);
+        if (sample == null) return null;
+        track(expires);
         return new QualityReference(SessionTarget.QualityInput.Field.valueOf(field.name()), sample.identity(),
                 PipeId.of(pipe.id), at, expires, subGeneration);
     }

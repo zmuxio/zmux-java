@@ -6,6 +6,8 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import io.zmux.ZmuxFuture;
 import io.zmux.internal.spi.Spi;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Num;
 
 /**
  * Bytes taken from a {@link Limiter}: what is not {@linkplain #consume consumed} goes back when it is closed.
@@ -43,12 +45,12 @@ public final class Permit implements AutoCloseable {
     private static ZmuxFuture<Permit> acquire(Limiter limiter, long min, long max, boolean exact) {
         Objects.requireNonNull(limiter);
         if (max <= 0) return Spi.future(CompletableFuture.completedFuture(new Permit(limiter, 0)), null);
-        long lo = Math.clamp(min, 1, max);
+        long lo = Num.clamp(min, 1, max);
         CompletableFuture<Long> wait;
         try {
             wait = Objects.requireNonNull(limiter.acquire(lo, max), "limiter returned null").toCompletableFuture();
         } catch (RuntimeException | AssertionError e) {
-            return Spi.future(CompletableFuture.failedFuture(new CallbackFailedException("limiter failed", e)), null);
+            return Spi.future(Futures.failed(new CallbackFailedException("limiter failed", e)), null);
         }
         CompletableFuture<Permit> out = new CompletableFuture<>();
         wait.whenComplete((got, error) -> {
@@ -79,7 +81,7 @@ public final class Permit implements AutoCloseable {
         Objects.requireNonNull(limiter);
         if (max <= 0) return new Permit(limiter, 0);
         long got;
-        try { got = limiter.tryAcquire(Math.clamp(min, 1, max), max); }
+        try { got = limiter.tryAcquire(Num.clamp(min, 1, max), max); }
         catch (RuntimeException | AssertionError e) { return new Permit(limiter, 0); }
         if (got > max) { refund(limiter, got); got = 0; }
         return new Permit(limiter, Math.max(got, 0));

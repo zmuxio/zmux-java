@@ -1,6 +1,7 @@
 package io.zmux;
 
 import io.zmux.internal.core.Session.DatagramMode;
+import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.Spi;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletionStage;
@@ -115,46 +116,28 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
      * cancelled or completed from outside is discarded.
      */
     static <T> ZmuxFuture<T> onThread(String name, Blocking<T> body) {
-        return onThread(name, body, new WorkerStop());
-    }
+        class WorkerStop implements BooleanSupplier {
+            final AtomicBoolean stopped = new AtomicBoolean();
+            Thread runner;
 
-    /** A worker receives an interrupt as its wake-up and retains the caller's actual failure. */
-    static final class WorkerStop implements BooleanSupplier {
-        private final java.util.concurrent.atomic.AtomicReference<Throwable> cause = new java.util.concurrent.atomic.AtomicReference<>();
-        private Thread runner;
-
-        Throwable reason(Throwable error) {
-            Throwable original = cause.get();
-            return original != null && error instanceof java.io.InterruptedIOException
-                    && !(error instanceof java.net.SocketTimeoutException) ? original : error;
+            @Override public boolean getAsBoolean() {
+                if (!stopped.compareAndSet(false, true)) return false;
+                runner.interrupt();
+                return true;
+            }
         }
-
-        boolean stop(Throwable why) {
-            if (!cause.compareAndSet(null, why)) return false;
-            runner.interrupt();
-            return true;
-        }
-
-        @Override public boolean getAsBoolean() { return stop(new CancellationException("worker stopped")); }
-    }
-
-    static <T> ZmuxFuture<T> onThread(String name, Blocking<T> body, WorkerStop stop) {
+        var stop = new WorkerStop();
         ZmuxFuture<T> f = new ZmuxFuture<>(stop);
-        stop.runner = Thread.ofVirtual().name(name).unstarted(() -> {
+        stop.runner = ZmuxThreads.unstarted(name, () -> {
             try {
                 T value = body.call();
-                if (stop.cause.get() == null) f.publishOrDiscard(value); else discard(value);
+                if (!stop.stopped.get()) f.publishOrDiscard(value); else discard(value);
             } catch (Throwable error) {
-                if (stop.cause.get() == null) f.publishFailure(error);
+                if (!stop.stopped.get()) f.publishFailure(error);
             }
         });
         stop.runner.start();
         return f;
-    }
-
-    /** Preserve a worker's cause before waking it. Other operations settle their own cancellation. */
-    private boolean stopOperation(Throwable cause) {
-        return (cause != null && operation instanceof WorkerStop worker) ? worker.stop(cause) : operation.getAsBoolean();
     }
 
     /**
@@ -199,33 +182,38 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
     public boolean cancel(boolean mayInterruptIfRunning) {
         if (isDone()) return isCancelled();
         var error = new CancellationException("operation cancelled");
-        if (!stopOperation(error)) return false;
+        if (!withdraw()) return false;
         return super.completeExceptionally(error) || isCancelled();
+    }
+
+    // Cancellation depends on winning withdrawal. External completion only attempts it.
+    private boolean withdraw() {
+        return operation.getAsBoolean();
     }
 
     @Override
     public boolean complete(T value) {
         if (isDone()) return false;
-        stopOperation(null);
+        withdraw();
         return super.complete(value);
     }
 
     @Override
     public boolean completeExceptionally(Throwable error) {
         if (isDone()) return false;
-        stopOperation(error);
+        withdraw();
         return super.completeExceptionally(error);
     }
 
     @Override
     public void obtrudeValue(T value) {
-        stopOperation(null);
+        withdraw();
         super.obtrudeValue(value);
     }
 
     @Override
     public void obtrudeException(Throwable error) {
-        stopOperation(error);
+        withdraw();
         super.obtrudeException(error);
     }
 

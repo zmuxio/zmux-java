@@ -1,15 +1,16 @@
 package io.zmux.internal.loop;
 
+import io.zmux.ClockDomain;
 import io.zmux.internal.core.TimerHeap;
 import io.zmux.internal.core.CoreException;
-import io.zmux.internal.core.Time;
 import io.zmux.internal.core.Waiter;
+import io.zmux.internal.util.Spin;
 import java.io.InterruptedIOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
 import java.net.SocketTimeoutException;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
 
 /**
@@ -43,20 +44,18 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     }
 
     private static final int QUEUED = 0, WAITING = 1, RUNNING = 2, RUNNING_CANCEL = 3, SETTLING = 4, DONE = 5, CANCELLED = 6;
-    private static final VarHandle STATE, LISTENER;
-    static {
-        try {
-            STATE = MethodHandles.lookup().findVarHandle(Operation.class, "state", int.class);
-            LISTENER = MethodHandles.lookup().findVarHandle(Operation.class, "listener", Object.class);
-        }
-        catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
-    }
+    // The class literal is raw; "? super Operation<?>" accepts that updater without naming a raw type.
+    private static final AtomicIntegerFieldUpdater<? super Operation<?>> STATE =
+            AtomicIntegerFieldUpdater.newUpdater(Operation.class, "state");
+    private static final AtomicReferenceFieldUpdater<? super Operation<?>, Object> LISTENER =
+            AtomicReferenceFieldUpdater.newUpdater(Operation.class, Object.class, "listener");
 
     private final SessionRuntime driver;
     private final Step step;
     private final Withdraw withdraw;
     private final java.util.function.Consumer<Object> discard;
     private final long deadline;
+    private final ClockDomain protocolClock;
     /** Run by the loop (commands) or by the holder of a stream direction's turn (lane I/O). */
     private final boolean onLoop;
     /** Read and written plainly where a volatile access suffices; {@link #STATE} for the atomic transitions. */
@@ -69,6 +68,38 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     private static final Object RELEASED = new Object();
     // Loop-only.
     private boolean registered;
+    // API budgets use monotonic time even when the session's protocol clock is paused.
+    // A non-system protocol domain already has its own session heap and wakeup.
+    private void schedule(TimerHeap.Timer entry, long due) {
+        if (protocolClock != null && protocolClock != ClockDomain.system()) {
+            driver.schedule(entry, due);
+            return;
+        }
+        if (driver.operations == null) driver.operations = new Deadlines(driver);
+        driver.operations.schedule(entry, due);
+    }
+
+    static final class Deadlines extends TimerHeap.Timer {
+        private final TimerHeap entries = new TimerHeap();
+        private final SessionRuntime owner;
+
+        Deadlines(SessionRuntime owner) { this.owner = owner; }
+
+        void schedule(TimerHeap.Timer entry, long due) {
+            entries.schedule(entry, due);
+            rearm();
+        }
+
+        private void rearm() {
+            if (deadline() != entries.earliest()) owner.loop.schedule(this, entries.earliest());
+        }
+
+        @Override public void fire(long now) {
+            try { entries.fireDue(now); }
+            finally { rearm(); }
+        }
+    }
+
     private TimerHeap.Timer timer;
     /** A lane operation's deadline timer; set and removed on the loop. */
     private volatile TimerHeap.Timer laneTimer;
@@ -83,6 +114,17 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
      * waiting on the loop (a blocking caller bounds its own {@link #await}).
      */
     public Operation(SessionRuntime driver, Step step, Withdraw withdraw, java.util.function.Consumer<Object> discard, long deadline) {
+        this(driver, step, withdraw, discard, deadline, null);
+    }
+
+    /** A protocol wait can outlive its caller, e.g. peer attachment after returnOnReply. */
+    public static Operation<Object> protocol(SessionRuntime driver, Step step, Withdraw withdraw, long deadline) {
+        return new Operation<>(driver, step, withdraw, null, deadline, driver.clockDomain());
+    }
+
+    private Operation(SessionRuntime driver, Step step, Withdraw withdraw, java.util.function.Consumer<Object> discard,
+                      long deadline, ClockDomain protocolClock) {
+        this.protocolClock = protocolClock;
         this.driver = driver;
         this.step = step;
         this.withdraw = withdraw;
@@ -98,6 +140,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
      */
     Operation(SessionRuntime driver, Withdraw withdraw, long deadline) {
         this.driver = driver;
+        this.protocolClock = null;
         this.step = null;
         this.withdraw = withdraw;
         this.discard = null;
@@ -124,13 +167,14 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
         // Attempted once before the deadline is judged: a zero timeout still sees what holds now.
         attempt();
         if (!timed || isDone()) return;
-        long now = Clock.now();
-        long due = Time.add(now, deadline - System.nanoTime());
-        if (due <= now) { expire(); return; }
+        // API wait budgets follow the caller, even when protocol time is paused.
+        var clock = protocolClock == null ? ClockDomain.system() : protocolClock;
+        long due = protocolClock == null ? Clock.fromNanoTime(deadline) : deadline;
+        if (due <= clock.now()) { expire(); return; }
         timer = new TimerHeap.Timer() {
             @Override public void fire(long at) { timer = null; expire(); }
         };
-        driver.loop.schedule(timer, due);
+        schedule(timer, due);
     }
 
     /**
@@ -142,7 +186,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
             attempt();
             if (isDone()) return;
         }
-        if (settle(new SocketTimeoutException("timed out"))) withdrawNow();
+        settle(new SocketTimeoutException("timed out"));
     }
 
     /** The core woke the operation, at the end of a loop round. */
@@ -164,7 +208,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
             if (state >= DONE) withdrawNow();
             return;
         }
-        if (registered) { registered = false; if (withdraw != null) withdraw.withdraw(this); }
+        if (registered) { retrying = true; registered = false; if (withdraw != null) withdraw.withdraw(this); }
         Step body = Objects.requireNonNull(step, "a lane operation is never attempted on the loop");
         Object r;
         try {
@@ -175,6 +219,8 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
         } catch (RuntimeException | AssertionError | StackOverflowError e) {
             driver.internalError(e);
             r = e;
+        } finally {
+            if (retrying) finishMemoryRetry();
         }
         if (r == PENDING) {
             registered = true;
@@ -185,6 +231,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
             }
             return;
         }
+        if (live) withdrawNow(); // A successful retry also retires its deadline.
         outcome = r;
         driver.publishInfo(); // Happens-before the caller's next info().
         if (STATE.compareAndSet(this, RUNNING, DONE)) {
@@ -209,7 +256,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
                 try { withdraw.withdraw(this); } catch (RuntimeException e) { driver.internalError(e); }
             }
         }
-        if (timer != null) { driver.loop.schedule(timer, Time.NEVER); timer = null; }
+        if (timer != null) { schedule(timer, Long.MAX_VALUE); timer = null; }
         driver.untrack(this);
     }
 
@@ -239,7 +286,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     boolean begin() {
         while (true) {
             int s = state;
-            if (s == RUNNING || s == SETTLING) { Thread.onSpinWait(); continue; } // The previous attempt is about to pause, or a settle to finish.
+            if (s == RUNNING || s == SETTLING) { Spin.onSpinWait(); continue; } // The previous attempt is about to pause, or a settle to finish.
             if (s != QUEUED && s != WAITING) return false;
             if (STATE.compareAndSet(this, s, RUNNING)) return true;
         }
@@ -271,12 +318,12 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
         driver.post(() -> {
             if (isDone()) return;
             long due = Clock.fromNanoTime(deadline);
-            long now = Clock.now();
-            if (due <= now) { expireLane(); return; }
+            var clock = ClockDomain.system();
+            if (due <= clock.now()) { expireLane(); return; }
             TimerHeap.Timer t = new TimerHeap.Timer() {
                 @Override public void fire(long at) { expireLane(); }
             };
-            driver.loop.schedule(t, due);
+            schedule(t, due);
             laneTimer = t;
             if (isDone()) disarm(); // Decided meanwhile: released() may have missed the timer.
         });
@@ -293,7 +340,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
     /** Removes an armed lane deadline; on the loop. */
     private void disarm() {
         TimerHeap.Timer t = laneTimer;
-        if (t != null) { laneTimer = null; driver.loop.schedule(t, Time.NEVER); }
+        if (t != null) { laneTimer = null; schedule(t, Long.MAX_VALUE); }
     }
 
     /** Unparks a blocked caller; the caller resumes its own attempt. */
@@ -327,11 +374,11 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
                     released();
                     return true;
                 }
-                case SETTLING -> Thread.onSpinWait();
+                case SETTLING -> Spin.onSpinWait();
                 case RUNNING -> {
                     // Without a discard hook the attempt's effect cannot be undone: let the
                     // nonblocking attempt end and report its outcome instead.
-                    if (discard == null) Thread.onSpinWait();
+                    if (discard == null) Spin.onSpinWait();
                     else if (STATE.compareAndSet(this, RUNNING, RUNNING_CANCEL)) return true;
                 }
                 case DONE -> { return false; }
@@ -425,7 +472,7 @@ public class Operation<T> extends Waiter implements Mailbox.Command {
                 // this thread cannot see; one that does not carry the deadline is cancelled now. A loop
                 // that lags past the bound the session allows a lagging loop (its close ceiling) no longer
                 // judges: this thread cancels then, as it does for a close.
-                if (this.deadline == deadline) {
+                if (protocolClock == null && this.deadline == deadline) {
                     long backstop = deadline + io.zmux.internal.core.Session.closeCeiling() - System.nanoTime();
                     if (backstop > 0) { LockSupport.parkNanos(this, backstop); continue; }
                 }

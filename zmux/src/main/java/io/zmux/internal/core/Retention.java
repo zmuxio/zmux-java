@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.VarInt;
 import java.util.ArrayList;
@@ -64,9 +65,6 @@ final class Retention {
         /** See {@link PathScheduler}. */
         boolean redundant(Stream st);
 
-        /** The session's send buffer maximum. */
-        long sendBufferLimit();
-
         /** See {@link Tiers}. */
         void statusLost(Pipe p, long seq);
 
@@ -129,7 +127,7 @@ final class Retention {
         }
         for (var it = copyMsd.values().iterator(); it.hasNext(); ) {
             Stream st = it.next();
-            long id = st.tab.id(), v = st.rcv.adv();
+            long id = st.id, v = st.rcv.adv();
             if (w.copiedFrame(1 + VarInt.length(id) + VarInt.length(v), true, bb -> FrameEncoder.maxStreamData(bb, id, v))) it.remove();
         }
     }
@@ -141,12 +139,12 @@ final class Retention {
 
     /** A MAX_STREAM_DATA of st went out; peerWaiting: the window was the bottleneck. */
     void maxStreamDataSent(Stream st, boolean peerWaiting) {
-        if (peerWaiting) copyMsd.putIfAbsent(st.tab.id(), st);
+        if (peerWaiting) copyMsd.putIfAbsent(st.id, st);
     }
 
     /** Moves the logged frames of a batch into the lane's log. */
     void retainBatch(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol, long start) {
-        if (w.descRecs.isEmpty()) return;
+        if (w.descs.isEmpty()) return;
         long[] ends = new long[b.messageCount()];
         long pos = start;
         for (int i = 0; i < b.messageCount(); i++) {
@@ -155,8 +153,8 @@ final class Retention {
         }
         long now = port.now();
         Confirmation confirmation = null;
-        for (int i = 0; i < w.descRecs.size(); i++) {
-            int rec = w.descRecs.get(i);
+        for (int i = 0; i < w.descs.size(); i++) {
+            int rec = w.recordOf(i);
             long end = rec < ends.length ? ends[rec] : pos;
             FrameDesc d = w.descs.get(i);
             boolean originalRange = d.originalStream() && d.n() != 0;
@@ -184,7 +182,6 @@ final class Retention {
                 if (source != null) penalize(source);
             }
         }
-        w.descRecs.clear();
         w.descs.clear();
     }
 
@@ -234,7 +231,18 @@ final class Retention {
                 Stream st = streams.get(d.id());
                 if (st == null || !st.hasSend) return;
                 PathStreamState m = st.snd.mp();
-                if (d.n() > 0) m.ret.history.acknowledge(d.off(), Math.min(st.snd.sent(), d.off() + d.n()), st.snd.preLen());
+                if (d.n() > 0) {
+                    long before = m.ret.history.acknowledged();
+                    long payload = m.ret.history.applicationAcked();
+                    long end = Math.min(st.snd.sent(), d.off() + d.n());
+                    m.ret.history.acknowledge(d.off(), end, st.snd.preLen());
+                    long acked = m.ret.history.acknowledged() - before;
+                    conn.acknowledged(acked - (m.ret.history.applicationAcked() - payload));
+                    if (acked != 0 && d.off() > m.ret.history.prefix()) {
+                        st.snd.q().gaps(conn, d.off(), end);
+                    }
+                    unretain(acked);
+                }
                 if (d.fin()) m.ret.finAcked = true;
                 if (d.off() == 0 && m.openingPipe() != null) {
                     m.openingAcked();
@@ -271,14 +279,12 @@ final class Retention {
         StreamSend.SendPart sp = st.snd;
         PathStreamState m = sp.mps();
         long pre = m.ret.history.prefix();
-        if (pre > sp.q().base()) {
-            long rel = sp.q().base();
-            streams.releaseAcked(st, Math.min(pre, sp.q().end()));
-            retained -= Math.min(retained, Math.min(sp.q().base(), sp.sent()) - Math.min(rel, sp.sent()));
+        if (pre > sp.queueBase()) {
+            streams.releaseAcked(st, Math.min(pre, sp.queueEnd()));
         }
         reclaimCopies(m.ret.copies);
         m.ret.advanceOriginals(pre);
-        long end = sp.reset() ? sp.resetRel() : sp.q().end();
+        long end = sp.reset() ? sp.resetRel() : sp.queueEnd();
         if (!sp.reset() && sp.finSent() && m.ret.finAcked && pre >= end) streams.sendTerminal(st, Stream.SEND_DATA_RECVD);
     }
 
@@ -353,8 +359,8 @@ final class Retention {
 
     /**
      * Bounds the retained unacknowledged stream data: four times the summed delivery rate
-     * times (smoothed RTT + the peer's ack delay) of the live outbound pipes, at least 1 MiB
-     * and at most the send buffer maximum.
+     * times (smoothed RTT + the peer's ack delay) of the live outbound pipes, at least 1 MiB.
+     * This is logical flight. Only a new physical allocation needs a grant.
      */
     long retransmitBudget() {
         double sum = 0;
@@ -365,7 +371,7 @@ final class Retention {
             sum += p.out().snd.re().value() * (a.rtt().smoothed() + pd) / 1e9;
         }
         long b = (long) (4 * sum);
-        return Math.clamp(b, 1 << 20, Math.max(port.sendBufferLimit(), 1 << 20));
+        return Math.max(b, 1L << 20);
     }
 
     boolean pipeIdle(Pipe p) {
@@ -380,7 +386,7 @@ final class Retention {
 
     long copyLeft(CopyRec c) {
         Stream st = c.st;
-        if (st.tab.discarded() || !st.hasSend
+        if (st.discarded || !st.hasSend
                 || st.snd.state() == Stream.SEND_DATA_RECVD || st.snd.state() == Stream.SEND_RESET_RECVD) return 0;
         StreamSend.SendPart sp = st.snd;
         long end = sp.reset() ? Math.min(c.end, sp.resetRel()) : c.end;
@@ -396,7 +402,7 @@ final class Retention {
             Retained entry = link.value();
             link = link.next();
             Stream st = streams.get(entry.d.id());
-            long n = st == null || st.tab.discarded() || st.snd.reset() ? 0
+            long n = st == null || st.discarded || st.snd.reset() ? 0
                     : st.snd.mp().ret.history.unacknowledged(entry.d.off(), entry.d.off() + entry.d.n());
             if (n == 0) entry.forgetPrefix();
             else total += n;
@@ -430,7 +436,7 @@ final class Retention {
     }
 
     void discarded(Stream st) {
-        copyMsd.remove(st.tab.id());
+        copyMsd.remove(st.id);
         if (st.hasSend && st.snd.mps() != null) {
             StreamSlot slot = st.snd.mps().ret;
             slot.clearOriginals();
@@ -510,15 +516,15 @@ final class Retention {
             }
             Stream st = c.st;
             StreamSend.SendPart sp = st.snd;
-            long start = Math.max(c.off, sp.q().base());
+            long start = Math.max(c.off, sp.queueBase());
             if (sp.mps() != null) start = Math.max(start, sp.mps().ret.history.prefix());
             if (start < sp.preLen()) start = 0;
-            long end = Math.min(c.end, sp.q().end());
+            long end = Math.min(c.end, sp.queueEnd());
             if (sp.reset()) end = Math.min(end, sp.resetRel());
-            boolean fin = c.fin && !sp.reset() && (sp.mps() == null || !sp.mps().ret.finAcked) && end == sp.q().end();
+            boolean fin = c.fin && !sp.reset() && (sp.mps() == null || !sp.mps().ret.finAcked) && end == sp.queueEnd();
             if (start > end) start = end;
             long n = end - start;
-            int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.tab.id(), start, (int) n, true));
+            int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.id, start, (int) n, true));
             if (room <= 0) return;
             if (n > room) {
                 n = room;
@@ -541,7 +547,7 @@ final class Retention {
             }
             if (!w.stream(st, start, fragment, fin, false)) return;
             copyBudget.copy(port.now(), n);
-            w.logFrame(FrameDesc.stream(st.tab.id(), start, n, fin));
+            w.logFrame(FrameDesc.stream(st.id, start, n, fin));
             st.payloadSent(start, n);
             w.spendData(n);
 
@@ -595,7 +601,7 @@ final class Retention {
      */
     static boolean streamBlocked(Stream st) {
         StreamSend.SendPart sp = st.snd;
-        if (st.tab.discarded() || !st.hasSend || sp.reset() || !st.tab.idSet() || sp.sendEnd() <= Math.max(sp.sent(), sp.q().base())) return false;
+        if (st.discarded || !st.hasSend || sp.reset() || !st.idSet || sp.sendEnd() <= Math.max(sp.sent(), sp.queueBase())) return false;
         return sp.sent() >= sp.maxData() || (sp.mps() != null && sp.mps().sched.moving());
     }
 
@@ -653,7 +659,7 @@ final class Retention {
             if (n > copyRoom || overlapsCopy(range)) continue;
             Stream st = range.stream;
             var sp = st.snd;
-            int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.tab.id(), range.start, (int) n, true));
+            int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.id, range.start, (int) n, true));
             if (room <= 0 || (range.start < sp.preLen() && range.start + Math.min(room, n) < sp.preLen())) return;
             long limit = Math.min(n, room);
             n = 0;
@@ -665,12 +671,12 @@ final class Retention {
             }
             if (n == 0) return;
             Pipe penalized = streamBlocked(st) || (connBlocked() && sp.sendEnd() > sp.sent()) ? e.source() : null;
-            w.logFrame(FrameDesc.prefixRepair(st.tab.id(), range.start, n, penalized));
+            w.logFrame(FrameDesc.prefixRepair(st.id, range.start, n, penalized));
             st.payloadSent(range.start, n);
             w.spendData(n);
             e.repairedThrough(range.end);
             copyRoom -= n;
-            sp.mp().ret.history.copied(range.start, range.start + n);
+            sp.mp().ret.history.repaired(range.start, range.start + n);
             stats.opportunistic(n);
             dest.mp().ret.oppBytes += n;
             port.prefixResent(dest, n);
@@ -702,7 +708,7 @@ final class Retention {
             Stream st = link.value();
             var slot = st.snd.mp().ret;
             link = link.next();
-            if (st.tab.discarded() || st.snd.cancelled() || st.snd.reset()) {
+            if (st.discarded || st.snd.cancelled() || st.snd.reset()) {
                 slot.clearOriginals();
                 continue;
             }
@@ -718,7 +724,7 @@ final class Retention {
             long prefix = slot.history.prefix();
             if (e.d.off() > prefix) continue;
             long end = e.d.off() + e.d.n();
-            long from = slot.history.nextUncopied(prefix, end);
+            long from = slot.history.nextRepair();
             if (prefix < e.repairEnd()) end = Math.min(end, e.repairEnd());
             else if (from > prefix) continue;
             end = slot.history.repairableEnd(from, Math.min(end, from + cfg.spreadChunk()));
@@ -739,8 +745,8 @@ final class Retention {
         long bestEta = Time.NEVER, bestMargin = 0;
         for (Pipe q : pipes.all()) {
             if (q == source || q.mp() == null || q.out() == null || !port.takes(gate, q) || !metrics.open(q)
-                    || bytes > port.reinjectAllowance(q) || !q.out().lanes.getFirst().st.confirmed()
-                    || q.out().lanes.getFirst().st.shut() || ack.historyHeld(q) || q.out().lanes.getFirst().log.room() == 0
+                    || bytes > port.reinjectAllowance(q) || !Seq.first(q.out().lanes).st.confirmed()
+                    || Seq.first(q.out().lanes).st.shut() || ack.historyHeld(q) || Seq.first(q.out().lanes).log.room() == 0
                     || Shaping.delaying(q, now) || !health.deliveringAfter(q, e.sent, now, liveIn)) continue;
             long eta = port.eta(q, bytes);
             long margin = Math.max(50 * Time.MILLISECOND, Time.add(metrics.srtt(q) / 2, ack.peerDelay()));
@@ -792,11 +798,13 @@ final class Retention {
     /** n new bytes were sent and are retained until acknowledged. */
     void retain(long n) {
         retained += n;
+        conn.flight(retained);
     }
 
     /** n retained bytes were released. */
     void unretain(long n) {
         retained -= Math.min(retained, n);
+        conn.flight(retained);
     }
 
     /** The retained unacknowledged stream bytes. */

@@ -1,5 +1,6 @@
 package io.zmux.internal.loop;
 
+import io.zmux.internal.util.Futures;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,5 +25,5 @@ public final class TakenSignal {
         next.whenTaken().whenComplete((v, e) -> decide(Boolean.TRUE.equals(v)));
     }
 
-    public CompletionStage<Boolean> stage() { return taken.minimalCompletionStage(); }
+    public CompletionStage<Boolean> stage() { return Futures.minimal(taken); }
 }

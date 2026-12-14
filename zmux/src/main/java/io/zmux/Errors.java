@@ -62,6 +62,7 @@ final class Errors {
             case Error error -> throw error;
             // A configuration error is the caller's to see as it is (a host callback's failure is a failed operation).
             case IllegalArgumentException invalid -> throw invalid;
+            case io.zmux.internal.platform.Alpn.Unsupported unsupported -> throw unsupported;
             default -> new CallbackFailedException("operation failed", c);
         };
     }

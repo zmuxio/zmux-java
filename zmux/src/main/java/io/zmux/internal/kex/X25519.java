@@ -4,24 +4,18 @@ import static io.zmux.seal.SecureCarrierException.Kind.INVALID_CONFIG;
 import static io.zmux.seal.SecureCarrierException.Kind.KEX;
 import static io.zmux.seal.SecureCarrierException.Kind.RANDOM_FAILED;
 
-import io.zmux.seal.SecureCarrierException;
+import io.zmux.internal.platform.ZmuxCrypto;
 import io.zmux.internal.random.OsRandom;
-import java.math.BigInteger;
+import io.zmux.seal.SecureCarrierException;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
-import java.security.KeyFactory;
-import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
-import java.security.PrivateKey;
-import java.security.PublicKey;
 import java.security.SecureRandom;
-import java.security.interfaces.XECPrivateKey;
-import java.security.spec.NamedParameterSpec;
-import java.security.spec.XECPrivateKeySpec;
-import java.security.spec.XECPublicKeySpec;
-import javax.crypto.KeyAgreement;
 
-/** X25519 of RFC 7748 on the JDK: the one implementation of Establish's static and ephemeral keys and of the Groups. */
+/**
+ * X25519 of RFC 7748 on the platform's implementation ({@link ZmuxCrypto}): the one implementation of Establish's
+ * static and ephemeral keys and of the Groups. A private key is its raw 32-byte scalar.
+ */
 public final class X25519 {
     /** The length of a key and of a shared secret. */
     public static final int LEN = 32;
@@ -35,40 +29,38 @@ public final class X25519 {
 
     private X25519() {}
 
-    /** A new private scalar; {@code random} null is the operating system's source ({@link OsRandom}). */
+    /** A new private scalar: 32 bytes of {@code random}, null for the operating system's source ({@link OsRandom}). */
     public static byte[] generate(SecureRandom random) throws SecureCarrierException {
+        SecureRandom r = random != null ? random : OsRandom.get();
+        byte[] scalar = new byte[LEN];
         try {
-            KeyPairGenerator g = KeyPairGenerator.getInstance("X25519");
-            g.initialize(NamedParameterSpec.X25519, random != null ? random : OsRandom.get());
-            return ((XECPrivateKey) g.generateKeyPair().getPrivate()).getScalar().orElseThrow();
-        } catch (GeneralSecurityException | RuntimeException e) {
+            r.nextBytes(scalar);
+        } catch (RuntimeException e) {
             throw new SecureCarrierException(RANDOM_FAILED, "key generation", e); // no fallback
         }
+        return scalar;
     }
 
-    /** The JDK key of a 32-byte scalar. */
-    public static PrivateKey privateKey(byte[] scalar) throws SecureCarrierException {
+    /** The public key of a 32-byte scalar. */
+    public static byte[] publicKey(byte[] scalar) throws SecureCarrierException {
         if (scalar == null || scalar.length != LEN) throw new SecureCarrierException(INVALID_CONFIG, "X25519 key");
+        ZmuxCrypto crypto = ZmuxCrypto.get();
         try {
-            return KeyFactory.getInstance("X25519").generatePrivate(new XECPrivateKeySpec(NamedParameterSpec.X25519, scalar));
-        } catch (GeneralSecurityException e) {
-            throw new SecureCarrierException(INVALID_CONFIG, "X25519 key", e);
-        }
-    }
-
-    /** The public key of a private key. */
-    public static byte[] publicKey(PrivateKey priv) throws SecureCarrierException {
-        try {
-            return agree(priv, BASE_POINT);
-        } catch (GeneralSecurityException e) {
+            return crypto.x25519(scalar, BASE_POINT);
+        } catch (GeneralSecurityException | RuntimeException e) {
             throw new SecureCarrierException(INVALID_CONFIG, "X25519 key", e);
         }
     }
 
     /** X25519 with a peer's raw key. An all-zero output, compared in constant time, is KEX. */
-    public static byte[] dh(PrivateKey priv, byte[] peer) throws SecureCarrierException {
+    public static byte[] dh(byte[] scalar, byte[] peer) throws SecureCarrierException {
+        if (peer == null || peer.length != LEN) throw new SecureCarrierException(KEX, "X25519 key length");
+        ZmuxCrypto crypto = ZmuxCrypto.get();
+        // RFC 7748: little-endian, the top bit of the last byte ignored.
+        byte[] u = peer.clone();
+        u[LEN - 1] &= 0x7f;
         try {
-            byte[] out = agree(priv, peer);
+            byte[] out = crypto.x25519(scalar, u);
             if (MessageDigest.isEqual(out, ZERO)) throw new SecureCarrierException(KEX);
             return out;
         } catch (InvalidKeyException e) {
@@ -76,21 +68,5 @@ public final class X25519 {
         } catch (GeneralSecurityException | RuntimeException e) {
             throw new SecureCarrierException(KEX, "key agreement", e);
         }
-    }
-
-    private static byte[] agree(PrivateKey priv, byte[] peer) throws GeneralSecurityException {
-        KeyAgreement ka = KeyAgreement.getInstance("X25519");
-        ka.init(priv);
-        ka.doPhase(publicOf(peer), true);
-        return ka.generateSecret();
-    }
-
-    /** RFC 7748: little-endian, the top bit of the last byte ignored. The JDK reduces u modulo p. */
-    private static PublicKey publicOf(byte[] raw) throws GeneralSecurityException {
-        if (raw == null || raw.length != LEN) throw new InvalidKeyException("X25519 key length");
-        byte[] be = new byte[LEN];
-        for (int i = 0; i < LEN; i++) be[i] = raw[LEN - 1 - i];
-        be[0] &= 0x7f;
-        return KeyFactory.getInstance("X25519").generatePublic(new XECPublicKeySpec(NamedParameterSpec.X25519, new BigInteger(1, be)));
     }
 }

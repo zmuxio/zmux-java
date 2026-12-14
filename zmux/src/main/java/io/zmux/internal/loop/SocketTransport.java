@@ -3,6 +3,7 @@ package io.zmux.internal.loop;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.internal.core.CarrierInfo;
 import io.zmux.internal.core.Framing;
+import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
@@ -20,7 +21,7 @@ final class SocketTransport extends NioTransport {
     private boolean shutAfterWrite;
     private boolean bulkRead;
     private final java.util.concurrent.CompletableFuture<Void> released = new java.util.concurrent.CompletableFuture<>();
-    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return released.minimalCompletionStage(); }
+    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return Futures.minimal(released); }
 
 
     SocketTransport(EventLoop loop, SocketChannel ch) {

@@ -4,9 +4,9 @@ package io.zmux.internal.core;
 final class CopyBudget {
     private static final int WINDOW = 10;
     private static final int BUCKETS = WINDOW + 1;
-    private final long[] seconds = new long[BUCKETS];
-    private final long[] originals = new long[BUCKETS];
-    private final long[] copies = new long[BUCKETS];
+    private long[] seconds;
+    private long[] originals;
+    private long[] copies;
     private final int percent;
     private final long origin;
     private long burst = -1;
@@ -14,7 +14,6 @@ final class CopyBudget {
     CopyBudget(int percent, long origin) {
         this.percent = percent;
         this.origin = origin;
-        java.util.Arrays.fill(seconds, -1);
     }
 
     void negotiateBurst(long bytes) {
@@ -26,6 +25,12 @@ final class CopyBudget {
     private long second(long now) { return Time.sub(now, origin) / Time.SECOND; }
 
     private int bucket(long now) {
+        if (seconds == null) {
+            seconds = new long[BUCKETS];
+            java.util.Arrays.fill(seconds, -1);
+            originals = new long[BUCKETS];
+            copies = new long[BUCKETS];
+        }
         long second = second(now);
         int index = (int) (second % BUCKETS);
         if (seconds[index] != second) {
@@ -47,6 +52,7 @@ final class CopyBudget {
     long originals(long now) { return sum(now, originals, WINDOW); }
 
     private long sum(long now, long[] bins, int ages) {
+        if (bins == null) return 0;
         long second = second(now), total = 0;
         for (int i = 0; i < BUCKETS; i++) {
             if (seconds[i] >= 0 && second - seconds[i] < ages) total = Time.add(total, bins[i]);

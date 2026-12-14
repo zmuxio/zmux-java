@@ -7,11 +7,15 @@ import java.util.List;
 public record HandshakeCost(List<Unit> units) {
     public static final HandshakeCost ZERO = new HandshakeCost(List.of());
 
-    /** Dispatch in the System.nanoTime clock domain, bytes at the adapter boundary and intentional delay. */
-    public record Unit(long dispatchNanoTime, long baselineBytes, int allowanceBytes, int extraBytes, long addedDelayNanos) {
+    /**
+     * One written message: its dispatch in the System.nanoTime clock domain, its ordinary and optional bytes at the
+     * adapter boundary, the charge its optional bytes paid under (null: the default of handshake messages) and its
+     * intentional delay. The session admits the optional bytes again, under its own accounts, when it attaches the
+     * carrier.
+     */
+    public record Unit(long dispatchNanoTime, long baselineBytes, int extraBytes, String charge, long addedDelayNanos) {
         public Unit {
-            if (baselineBytes < 0 || extraBytes < 0 || extraBytes > allowanceBytes || addedDelayNanos < 0)
-                throw new IllegalArgumentException("invalid handshake receipt");
+            if (baselineBytes < 0 || extraBytes < 0 || addedDelayNanos < 0) throw new IllegalArgumentException("invalid handshake receipt");
         }
     }
 
@@ -23,9 +27,5 @@ public record HandshakeCost(List<Unit> units) {
         var combined = new ArrayList<>(units);
         combined.addAll(other.units);
         return new HandshakeCost(combined);
-    }
-
-    public boolean baselineOnly() {
-        return units.stream().allMatch(u -> u.extraBytes == 0 && u.addedDelayNanos == 0);
     }
 }

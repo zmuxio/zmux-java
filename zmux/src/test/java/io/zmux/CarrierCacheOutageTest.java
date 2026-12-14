@@ -3,8 +3,6 @@ package io.zmux;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -13,15 +11,14 @@ import org.junit.jupiter.api.Test;
 class CarrierCacheOutageTest {
     private static final CarrierKind KIND = CarrierKind.QUIC;
 
-    private final SpliceHooksTest.ManualClock clock = new SpliceHooksTest.ManualClock();
+    private final ManualClock clock = new ManualClock();
     private final CarrierCache cache = new CarrierCache(
             CarrierCache.Config.DEFAULT.withBackoff(new Backoff(Duration.ofMinutes(1), Duration.ofHours(6), 0, 0)),
             clock.domain(), new FullDraw());
 
     /** Every jitter and recovery draw takes the full nominal wait. */
-    private static final class FullDraw implements java.util.random.RandomGenerator {
-        @Override public long nextLong() { return 0; }
-        @Override public double nextDouble() { return 1; }
+    private static final class FullDraw implements java.util.function.DoubleSupplier {
+        @Override public double getAsDouble() { return 1; }
     }
 
     CarrierCacheOutageTest() {
@@ -42,14 +39,7 @@ class CarrierCacheOutageTest {
 
     @Test void outageSuccessRetractsProvisionalFailures() throws Exception {
         var events = new LinkedBlockingQueue<CarrierCache.CooldownEvent>();
-        var subscribed = new CompletableFuture<Void>();
-        cache.cooldownEvents().subscribe(new Flow.Subscriber<>() {
-            @Override public void onSubscribe(Flow.Subscription s) { s.request(Long.MAX_VALUE); subscribed.complete(null); }
-            @Override public void onNext(CarrierCache.CooldownEvent event) { events.add(event); }
-            @Override public void onError(Throwable failure) {}
-            @Override public void onComplete() {}
-        });
-        subscribed.get(20, TimeUnit.SECONDS);
+        cache.onCooldownEvent(events::add);
         var outage = new CarrierCache.Outage(cache);
         outage.observe(false);
         fail("a", outage.forAttempt());
@@ -235,11 +225,10 @@ class CarrierCacheOutageTest {
     }
 
     /** A draw that waits for the test: the recovery fraction is drawn off the lock, before its commit. */
-    private static final class GatedDraw implements java.util.random.RandomGenerator {
+    private static final class GatedDraw implements java.util.function.DoubleSupplier {
         final java.util.concurrent.Semaphore permits = new java.util.concurrent.Semaphore(0);
         final java.util.concurrent.Semaphore entered = new java.util.concurrent.Semaphore(0);
-        @Override public long nextLong() { return 0; }
-        @Override public double nextDouble() {
+        @Override public double getAsDouble() {
             entered.release();
             permits.acquireUninterruptibly();
             return 1;

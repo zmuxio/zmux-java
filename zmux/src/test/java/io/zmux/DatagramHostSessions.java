@@ -43,7 +43,7 @@ public final class DatagramHostSessions {
         require(Boolean.FALSE.equals(path.get("active")) && Boolean.FALSE.equals(path.get("writable")),
                 "fixture needs an inactive, unwritable path");
 
-        var clock = new HostClock();
+        var clock = ManualClock.host();
         var liveness = Liveness.builder().noKeepAlivePeriod().noStandbyProbe().noDeadTimeout()
                 .probeInterval(Duration.ofSeconds(1)).probeJitter(0).build();
         try (var loops = EventLoops.create(1)) {
@@ -57,13 +57,17 @@ public final class DatagramHostSessions {
                 var pipe = session.pipes().getFirst();
                 try {
                     long initial = pipe.stats().orElseThrow().bytesSent();
-                    if (initial > 0) carrier.acknowledge(initial, clock.nanoTime() / 1000);
-                    quiesce(session);
+                    if (initial > 0) carrier.acknowledge(initial, clock.now() / 1000);
+                    SessionTestSupport.afterRound(session, WATCHDOG);
                     carrier.arm();
                     clock.advance(PROBE);
                     carrier.awaitBlockedWrite();
+                    // The write returns inside SessionRuntime.drive (writeOut); the same drive arms the stall deadline
+                    // afterwards (refreshDeadlines, schedule). A host clock holds a deadline armed at or before its
+                    // reading until the next advance, so the round must end before the clock passes the deadline.
+                    SessionTestSupport.afterRound(session, WATCHDOG);
                     clock.advance(STALLED);
-                    quiesce(session);
+                    SessionTestSupport.afterRound(session, WATCHDOG);
                     var stalled = pipe.stats().orElseThrow();
                     require(stalled.outbound() == PipeState.Outbound.SUSPECT && !stalled.writable(),
                             "fixture's sole carrier is still active or writable");
@@ -75,9 +79,9 @@ public final class DatagramHostSessions {
         }
     }
 
-    private static void replay(ZmuxSession session, ZmuxPipe pipe, HostClock clock, ScriptedCarrier carrier,
+    private static void replay(ZmuxSession session, ZmuxPipe pipe, ManualClock clock, ScriptedCarrier carrier,
                                Map<String, Object> path, Map<String, Object> vector) throws Exception {
-        long start = clock.nanoTime();
+        long start = clock.now();
         var initial = session.stats();
         for (var value : list(vector.get("steps"))) {
             var step = object(value);
@@ -86,21 +90,21 @@ public final class DatagramHostSessions {
                     require("session".equals(step.get("target")) && "send_datagram_with".equals(step.get("action")),
                             "unknown expiry call");
                     var args = object(step.get("args"));
-                    var ttl = new DatagramSendOptions.Deadline.After(HostClock.micros(args.get("ttl_us")));
+                    var ttl = new DatagramSendOptions.Deadline.After(ManualClock.micros(args.get("ttl_us")));
                     var data = ByteBuffer.wrap(HexFormat.of().parseHex(string(args.get("hex"))));
                     session.datagrams().send(data, new DatagramSendOptions(ttl, null, null, null, null));
                 }
-                case "advance" -> clock.advance(Math.addExact(start, HostClock.nanosFromMicros(step.get("at_us"))));
+                case "advance" -> clock.advance(Math.addExact(start, ManualClock.nanosFromMicros(step.get("at_us"))));
                 case "barrier" -> {
                     require("quiesce".equals(step.get("action")), "unknown expiry barrier");
-                    quiesce(session);
+                    SessionTestSupport.afterRound(session, WATCHDOG);
                 }
                 case "carrier" -> {
                     require(path.get("id").equals(step.get("target"))
                             && "restore_active_and_writable".equals(step.get("action")), "unknown expiry carrier action");
                     long position = pipe.stats().orElseThrow().bytesSent();
                     carrier.releaseWrite();
-                    carrier.acknowledge(position, clock.nanoTime() / 1000);
+                    carrier.acknowledge(position, clock.now() / 1000);
                     awaitRecovery(session);
                 }
                 case "expect" -> {
@@ -123,14 +127,6 @@ public final class DatagramHostSessions {
             var event = session.nextEvent(WATCHDOG);
             if (event instanceof SessionEvent.PipeRecovered recovered && recovered.pipe().equals(PipeId.BOOTSTRAP)) return;
         }
-    }
-
-    private static void quiesce(ZmuxSession session) throws Exception {
-        var loop = session.driver.loop();
-        var drained = new CompletableFuture<Void>();
-        // The nested task runs after the first task's round end, when stats are published.
-        loop.execute(() -> loop.execute(() -> drained.complete(null)));
-        drained.get(WATCHDOG.toNanos(), TimeUnit.NANOSECONDS);
     }
 
     /** A strict-native packet on a record-only PACKET session is dropped as {@code no_native_path}, never sent as record or capsule. */

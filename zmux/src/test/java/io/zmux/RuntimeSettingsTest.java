@@ -82,9 +82,8 @@ class RuntimeSettingsTest {
             // A lower initial changes only the setting read back; max takes the new cap.
             st.setReceiveWindow(4096, 4L << 20);
             assertEquals(new ReceiveWindow(4096, 4L << 20), st.receiveWindow(), "as set");
-            // An initial below 4 KiB is an invalid argument that changes nothing: 0 and 4095 are refused, 4096 taken.
+            // An initial of 0 is an invalid argument that changes nothing.
             assertThrows(IllegalArgumentException.class, () -> st.setReceiveWindow(0, 0));
-            assertThrows(IllegalArgumentException.class, () -> st.setReceiveWindow(4095, 0));
             assertEquals(new ReceiveWindow(4096, 4L << 20), st.receiveWindow());
             st.setReceiveWindow(3L << 20, 4L << 20);
             assertEquals(new ReceiveWindow(3L << 20, 4L << 20), st.receiveWindow(), "max equal to initial is valid");

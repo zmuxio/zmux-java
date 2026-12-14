@@ -3,7 +3,11 @@ package io.zmux;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Time;
+import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Lists;
+import io.zmux.internal.util.Seq;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -33,7 +37,7 @@ public final class SessionController implements AutoCloseable {
         }
 
         List<Directions> registeredLayout() {
-            return attachments.isEmpty() ? List.of(Directions.BOTH) : attachments.stream().map(AttachmentSpec::directions).toList();
+            return attachments.isEmpty() ? List.of(Directions.BOTH) : attachments.stream().map(AttachmentSpec::directions).collect(Lists.toList());
         }
 
         MemberSpec member() { return new MemberSpec(id, attachments); }
@@ -65,7 +69,7 @@ public final class SessionController implements AutoCloseable {
                     options.receivePriority(receive.tier()).receiveStandby(receive.standby());
                 }
                 return new AttachmentSpec(spec.directions(), options.build());
-            }).toList());
+            }).collect(Lists.toList()));
         }
     }
 
@@ -221,7 +225,7 @@ public final class SessionController implements AutoCloseable {
             owner.enqueue();
             race = new BootstrapRace(this, owner, config, ranked(candidates.keySet()).stream()
                     .filter(c -> includes(config.sessionPolicy().topology().getOrDefault(c.id(), Directions.BOTH), Directions.BOTH))
-                    .toList());
+                    .collect(Lists.toList()));
             bootstraps.add(race);
         }
         boolean transferred = false;
@@ -257,22 +261,23 @@ public final class SessionController implements AutoCloseable {
                 // whose verdict would have been taken instead. Whether the session counts is decided by when it
                 // established (established_at before the deadline), on the session owner.
                 if (resources.carriers().size() != 1
-                        || resources.carriers().getFirst().reader() == null || resources.carriers().getFirst().writer() == null) {
+                        || Seq.first(resources.carriers()).reader() == null || Seq.first(resources.carriers()).writer() == null) {
                     throw new IllegalArgumentException("bootstrap needs one duplex carrier");
                 }
-                handedOff = resources.carriers().getFirst().withCarrier(candidate.kind()).withVariant(candidate.variant());
+                handedOff = Seq.first(resources.carriers()).withCarrier(candidate.kind()).withVariant(candidate.variant());
                 var started = Zmux.startExternal(handedOff, config, role, role, config.hooks.withClock(clock()));
                 session = Zmux.started(started, config.carrierCredential().orElse(null));
                 var starting = session;
                 // Setup ended by the deadline keeps a session established before it, however late this thread
                 // resumes; one cancelled otherwise is aborted.
-                try (var _ = opening.setup.onCancel(() -> {
+                opening.setup.within(() -> {
                     if (opening.deadlineEnded) starting.abortUnlessEstablishedBefore(opening.deadline);
                     else starting.abort(0, "");
-                })) {
-                    session.awaitEstablished(Long.MAX_VALUE);
+                }, registered -> {
+                    starting.awaitEstablished(Long.MAX_VALUE);
                     afterEstablished.run();
-                }
+                    return null;
+                });
                 session.bindBootstrapAttempt(opening.id);
                 var opened = publish(session, race, opening, tries,
                         bind(session, target, candidate.id(), candidate, true, race.owner, null));
@@ -292,7 +297,7 @@ public final class SessionController implements AutoCloseable {
                 race.finished(opening);
                 opening.lease.finished();
                 opening.endSetup(!published);
-                if (handedOff == null) Thread.ofVirtual().name("zmux-bootstrap-discard").start(prepared::discard);
+                if (handedOff == null) ZmuxThreads.execute("zmux-bootstrap-discard", prepared::discard);
                 else if (!published) {
                     if (session == null) {
                         AdapterPorts.released(handedOff).whenComplete((value, error) -> opening.lease.cleanup.close());
@@ -506,7 +511,7 @@ public final class SessionController implements AutoCloseable {
             if (candidate == current || candidate.standby() || candidate.tier() > current.tier()
                     || !includes(capacity.topology().getOrDefault(candidate.id(), Directions.BOTH), candidate.member().directions())) return false;
             return retryDelay(candidate) == 0 && upgradeGate(candidate, current, now);
-        }).toList();
+        }).collect(Lists.toList());
     }
 
     /**
@@ -625,7 +630,7 @@ public final class SessionController implements AutoCloseable {
                 .thenComparing(rank -> Double.isNaN(rank.scoreBucket()))
                 .thenComparing(Rank::scoreBucket, java.util.Comparator.reverseOrder())
                 .thenComparingInt(rank -> order.get(rank.candidate().id())))
-                .map(Rank::candidate).toList();
+                .map(Rank::candidate).collect(Lists.toList());
     }
 
     long retryDelay(Candidate c) { return cache.retryDelay(c.cacheKey(), c.kind(), c.variant()); }
@@ -649,7 +654,12 @@ public final class SessionController implements AutoCloseable {
 
     /** With the session's direction degradation of the candidate ending at {@code degradedUntil} (0: none). */
     CarrierCache.Gate gate(Candidate c, boolean recovery, long cutoff, long dialAfter, long degradedUntil) {
-        return cache.gate(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff, dialAfter, degradedUntil, true);
+        return gate(c, recovery, cutoff, dialAfter, degradedUntil, 0, true);
+    }
+
+    CarrierCache.Gate gate(Candidate c, boolean recovery, long cutoff, long dialAfter, long degradedUntil, long refusalUntil,
+                          boolean token) {
+        return cache.gate(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff, dialAfter, degradedUntil, refusalUntil, token);
     }
 
     /** The same gates before a start is planned: the key's in-flight token is the reservation's to report. */
@@ -658,7 +668,7 @@ public final class SessionController implements AutoCloseable {
     }
 
     CarrierCache.Gate planGate(Candidate c, boolean recovery, long cutoff, long dialAfter, long degradedUntil) {
-        return cache.gate(c.cacheKey(), c.kind(), c.variant(), recovery, cutoff, dialAfter, degradedUntil, false);
+        return gate(c, recovery, cutoff, dialAfter, degradedUntil, 0, false);
     }
 
     long recoveryDelay(Candidate c, long cutoff) { return cache.recoveryDelay(c.cacheKey(), c.kind(), c.variant(), cutoff); }
@@ -815,11 +825,15 @@ public final class SessionController implements AutoCloseable {
          * (a gate's suppression through {@link SessionControl.Blocking#of}).
          */
         void suppressDue(Candidate candidate, SessionControl.Blocking reason, long slot) {
+            suppressDue(candidate, reason, slot, Time.NEVER);
+        }
+
+        void suppressDue(Candidate candidate, SessionControl.Blocking reason, long slot, long cutoff) {
             synchronized (budget) {
                 var key = key(candidate);
                 var opportunity = new CarrierCache.StartOpportunity(starts, epoch, started.getOrDefault(key, 0L), slot);
                 boolean recovering = recovery.contains(key);
-                cache.suppressStart(key, opportunity, reason, recovering ? this : null, recovering ? stagger : 0);
+                cache.suppressStart(key, opportunity, reason, recovering ? this : null, cutoff, recovering ? stagger : 0);
             }
         }
 
@@ -828,12 +842,9 @@ public final class SessionController implements AutoCloseable {
             return new Admission(null, block);
         }
 
-        private Admission retry(Candidate candidate, boolean recovery, CarrierCache.HostGates host,
-                                long cutoff, CarrierCache.Suppression reason) {
-            // The next possible start is the latest over every timed gate that fails, not the reported one's alone.
-            var gate = gate(candidate, recovery, cutoff, host.dialAfter(), host.degradedUntil());
+        private Admission retry(Candidate candidate, long cutoff, CarrierCache.Suppression reason) {
             blocked();
-            suppressDue(new BlockedStart(candidate, reason, gate.next()));
+            suppressDue(candidate, SessionControl.Blocking.of(reason), 0, cutoff);
             return new Admission(null, SessionControl.Blocking.of(reason));
         }
 
@@ -885,8 +896,8 @@ public final class SessionController implements AutoCloseable {
                 catch (QueueFullException full) { return deny(candidate, SessionControl.Blocking.QUEUE_FULL); }
                 var demand = new Demand(candidate != null, attachments);
                 if (demand.opener()) {
-                    var reason = gate(candidate, recovery, cutoff, host.dialAfter(), host.degradedUntil()).reason();
-                    if (reason != null) return retry(candidate, recovery, host, cutoff, reason);
+                    var reason = gate(candidate, recovery, cutoff, host.dialAfter(), host.degradedUntil(), host.refusalUntil(), true).reason();
+                    if (reason != null) return retry(candidate, cutoff, reason);
                 }
                 var previous = pending.put(this, demand);
                 if (!demand.equals(previous)) changes.signal();
@@ -908,7 +919,7 @@ public final class SessionController implements AutoCloseable {
                 CarrierCache.Attempt token = null;
                 if (demand.opener()) {
                     var reserved = cache.acquire(candidate.cacheKey(), candidate.kind(), candidate.variant(), recovery, host, cutoff);
-                    if (reserved.blocked() != null) return retry(candidate, recovery, host, cutoff, reserved.blocked());
+                    if (reserved.blocked() != null) return retry(candidate, cutoff, reserved.blocked());
                     token = reserved.attempt();
                 }
                 pending.remove(this);
@@ -973,7 +984,7 @@ public final class SessionController implements AutoCloseable {
          */
         CarrierCache.Suppression start(boolean refusal, boolean expired) {
             if (closing.get()) {
-                owner.suppressDue(candidate, SessionControl.Blocking.OWNER_CLOSED, 0);
+                owner.suppressDue(candidate, SessionControl.Blocking.OWNER_CLOSED, 0, token.recoveryCutoff());
                 return CarrierCache.Suppression.STALE;
             }
             var blocked = token.startReason(refusal, expired);
@@ -990,7 +1001,7 @@ public final class SessionController implements AutoCloseable {
         CarrierCache.Key key() { return SessionController.key(candidate); }
 
         void suppress(CarrierCache.Suppression reason) {
-            owner.suppressDue(new BlockedStart(candidate, reason, null));
+            owner.suppressDue(candidate, SessionControl.Blocking.of(reason), 0, token.recoveryCutoff());
         }
 
         boolean started() { return token.started(); }
@@ -1029,8 +1040,8 @@ public final class SessionController implements AutoCloseable {
             }
             if (retry != null && !retryCommitted) retryAfter(candidate, retry);
             // Pacing advances on every failure; attribution decides only the charge.
-            var settled = token.terminal(confirmed, SessionControl.recoveryFailed(result.disposition()), at, outage);
-            settled.whenComplete((_, error) -> finished());
+            var settled = token.terminal(confirmed, SessionControl.recoveryFailed(result.disposition()), at, outage, owner);
+            settled.whenComplete((ignored, error) -> finished());
         }
 
         void hostReturned() {
@@ -1059,7 +1070,7 @@ public final class SessionController implements AutoCloseable {
     ChangeSignal changes() { return changes; }
 
     /** Observes the lifetime of the controller. */
-    public CompletableFuture<Void> done() { return done.copy(); }
+    public CompletableFuture<Void> done() { return Futures.copy(done); }
 
     @Override public void close() {
         synchronized (this) {

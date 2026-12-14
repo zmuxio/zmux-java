@@ -217,7 +217,7 @@ class PacketSendTest {
                 "each eviction in exactly one session scope");
         l.drain();
         var capsules = l.capsules();
-        assertEquals(0L, capsules.get(0));
+        assertEquals(0L, capsules.getFirst());
         assertEquals(1L, capsules.get(1), "the blocking entry is never evicted and keeps its place");
         var survivors = new ArrayList<>(capsules.subList(2, capsules.size()));
         for (var d : l.datagrams) survivors.add(d.context());
@@ -229,14 +229,17 @@ class PacketSendTest {
     }
 
 
-    /** Z3-T4, Z3-T5: a lone packet above the budget is accepted, and the largest capsule commits whole at unsent 0. */
+    /** Z3-T4, Z3-T5: a lone packet above the budget is accepted, and stages within the direction limit. */
     @Test void aPacketAboveTheBudgetOrTheBufferLimitCommitsAlone() throws Exception {
         var l = new Link(true, 4096, 65535, 0);
         l.open();
         l.a.sending().setSendBuffer(l.st, 1);
         l.maxPacket = MAX;
         var e = l.trySend(7, MAX, DatagramMode.CAPSULE_ONLY);
-        assertTrue(e.committed(), "unsent 0: committed whatever its size");
+        assertTrue(e.committed());
+        assertEquals(16 << 10, l.st.unsent());
+        assertEquals(MAX, l.a.datagrams().sendBytes());
+        assertEquals(0, l.a.sending().sendRoom(l.st));
         l.drain();
         assertEquals(List.of(7L), l.capsules());
         assertEquals(1, l.counters().sentCapsules());
@@ -273,6 +276,32 @@ class PacketSendTest {
         assertEquals(1, l.counters().droppedDeadline());
         assertEquals(1, l.a.statsSnapshot().capsulesDroppedDeadline());
         assertEquals(0, l.a.statsSnapshot().datagramSendDrops(CoreException.DatagramDrop.DEADLINE), "a capsule drop is not a datagram drop");
+    }
+
+    @Test void captureWaitsWithoutCopyOrEvictionAndTryReportsResource() throws Exception {
+        var l = new Link(true, -1, 65535, 0);
+        l.open();
+        long spare = l.budget.limit() - l.budget.used();
+        assertTrue(l.budget.tryCharge(spare));
+        var source = ByteBuffer.allocate(1024);
+        var entry = PacketSend.Entry.packet(3, source, false);
+        var options = l.options(DatagramSendOptions.INHERIT);
+        assertEquals(Session.DatagramAdmission.WAITING, l.a.admitPacket(l.st, entry, l.maxPacket,
+                options, DatagramMode.CAPSULE_ONLY, false));
+        assertFalse(entry.holdsBacking());
+        assertEquals(0, source.position());
+        var error = assertThrows(CoreException.class, () -> l.trySend(4, 1024, DatagramMode.CAPSULE_ONLY));
+        assertEquals(CoreException.Reason.MEMORY_BUDGET, error.reason());
+        assertEquals(1, l.a.statsSnapshot().packetResourceRefusals());
+        assertEquals(0, l.a.statsSnapshot().capsulesDroppedOverflow());
+        l.budget.release(spare);
+        assertEquals(Session.DatagramAdmission.CAPSULE, l.a.admitPacket(l.st, entry, l.maxPacket,
+                options, DatagramMode.CAPSULE_ONLY, false));
+        assertTrue(entry.committed());
+        assertEquals(0, source.position());
+        l.a.finishClose();
+        l.b.finishClose();
+        assertEquals(0, l.budget.used());
     }
 
     /** Z3-T8: a reset or the session's end drops every queued try entry as flow_closed and releases its memory. */
@@ -369,15 +398,46 @@ class PacketSendTest {
         assertEquals(CoreException.DatagramDrop.QUEUE_OVERFLOW, thrown.datagramDrop());
     }
 
-    /** Z3-T13 and lock 9: a preferred packet above only the record limit is too large, never a capsule. */
-    @Test void aPreferredPacketAboveOnlyTheRecordLimitIsTooLarge() throws Exception {
+    @Test void sessionLimitIncludesProtectedCapsulesFromOtherStreams() throws Exception {
+        var l = new Link(true, -1, 65535, 0);
+        l.open();
+        l.trySend(0, 3000, DatagramMode.CAPSULE_ONLY);
+        var dg = l.a.datagrams();
+        assertEquals(3000, dg.sendBytes());
+        var other = l.a.streams().openStream(true);
+        assertFalse(dg.sendFits(null, 1, (1 << 20) - 2999, false));
+        assertTrue(dg.sendFits(other, 1, (1 << 20) - 3000, false));
+        l.drain();
+        assertEquals(0, dg.sendBytes());
+    }
+
+    @Test void protectedCapsulesRefuseSessionDatagramsButNeverEvictForARefusal() throws Exception {
+        var l = new Link(true, -1, 65535, 0);
+        var dg = l.a.datagrams();
+        int slots = l.a.cfg.datagramSendQueue();
+        for (int i = 0; i < slots; i++) {
+            if (i % 8 == 0) l.open();
+            l.send(i, 100, DatagramMode.CAPSULE_ONLY, false, DatagramSendOptions.INHERIT);
+        }
+        var refused = assertThrows(CoreException.class, () -> l.a.sendDatagram(null, 0, new byte[1]));
+        assertEquals(CoreException.DatagramDrop.QUEUE_OVERFLOW, refused.datagramDrop());
+        assertEquals(slots * 100L, dg.sendBytes());
+        l.trySend(42, 100, DatagramMode.DATAGRAM_ONLY);
+        assertEquals(slots * 100L + 100, dg.sendBytes());
+        l.trySend(43, 200, DatagramMode.CAPSULE_ONLY);
+        assertEquals(slots * 100L + 200, dg.sendBytes());
+    }
+
+    /** Z3-T13 and lock 9 (Z17): a preferred packet above only the record limit cannot be a datagram, so it is a capsule. */
+    @Test void aPreferredPacketAboveOnlyTheRecordLimitIsACapsule() throws Exception {
         var l = new Link(true, -1, 65535, 1000);
         l.open();
         l.pump();
-        var e = assertThrows(CoreException.class, () -> l.trySend(1, 2000, DatagramMode.DATAGRAM_OR_CAPSULE));
-        assertEquals(CoreException.Reason.DATAGRAM_TOO_LARGE, e.reason());
-        assertEquals(1, l.counters().droppedTooLarge());
-        assertEquals(0, l.counters().sentCapsules());
-        assertEquals(0, l.st.unsent());
+        l.trySend(1, 2000, DatagramMode.DATAGRAM_OR_CAPSULE);
+        l.drain();
+        assertEquals(List.of(1L), l.capsules());
+        assertEquals(0, l.counters().droppedTooLarge());
+        assertEquals(1, l.counters().sentCapsules());
+        assertTrue(l.datagrams.isEmpty());
     }
 }

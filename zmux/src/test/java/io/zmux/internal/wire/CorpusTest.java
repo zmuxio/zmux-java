@@ -21,7 +21,7 @@ public class CorpusTest {
         @SuppressWarnings("unchecked") // parsed JSON: the vector file's schema fixes the type
         List<String> names = (List<String>) e.getOrDefault("gates", List.of());
         long dg = 0;
-        boolean rsa = false, ga = false, pr = false, mp = false, pa = false, lanes = false, hold = false, at = false;
+        boolean rsa = false, ga = false, pr = false, mp = false, pa = false, lanes = false, at = false;
         for (String n : names) {
             switch (n) {
                 case "max_datagram_frame_size" -> dg = VarInt.MAX;
@@ -30,17 +30,16 @@ public class CorpusTest {
                 case "zmux_priority" -> pr = true;
                 case "zmux_multipath" -> mp = true;
                 case "zmux_pipe_ack" -> pa = true;
-                case "zmux_pipe_hold" -> hold = true;
                 case "zmux_max_lanes" -> lanes = true;
                 case "zmux_ack_time" -> at = true;
-                case "zmux_peer_quality", "zmux_datagram_family", "zmux_carrier_datagrams", "zmux_carrier_datagram_padding" -> {}
+                case "zmux_peer_quality", "zmux_family", "zmux_carrier_datagrams", "zmux_carrier_datagram_padding" -> {}
                 default -> fail("unknown gate " + n);
             }
         }
         @SuppressWarnings("unchecked") // parsed JSON: the vector file's schema fixes the type
         Map<String, Object> limits = (Map<String, Object>) e.get("limits");
         if (limits != null && limits.get("max_datagram_frame_size") instanceof Long v) dg = v;
-        return new Gates(dg, rsa, ga, pr, mp, pa, lanes && (mp || pa), names.contains("zmux_datagram_family") && dg > 0, mp && hold,
+        return new Gates(dg, rsa, ga, pr, mp, pa, lanes && (mp || pa), names.contains("zmux_family") && dg > 0,
                 at && (mp || pa), names.contains("zmux_peer_quality") && (mp || pa));
     }
 
@@ -96,9 +95,47 @@ public class CorpusTest {
                 }
             }
             case "channel_datagram" -> kinds.add(processChannelDatagram(e, g).kind);
+            case "first_bytes" -> firstBytes(e, limit);
             default -> fail("unknown kind " + e.get("kind"));
         }
         return kinds;
+    }
+
+    /**
+     * Feeds a first_bytes entry byte by byte to the first-record check: the verdict comes after exactly decided_at
+     * bytes. The seal coarse dispatch, given the same bytes, says record for a session or lane and other otherwise.
+     */
+    private static void firstBytes(Map<String, Object> e, long limit) {
+        String id = (String) e.get("id");
+        byte[] in = SpecFixtures.hex(e.get("hex"));
+        int decidedAt = Math.toIntExact((Long) e.get("decided_at"));
+        var check = new Records.FirstRecordCheck(limit, Boolean.TRUE.equals(e.get("accept_lane")));
+        Records.Verdict verdict = Records.Verdict.NEED_MORE;
+        int fed = 0;
+        while (verdict == Records.Verdict.NEED_MORE && fed < in.length) {
+            verdict = check.feed(ByteBuffer.wrap(in), fed, fed + 1);
+            fed++;
+        }
+        String got = switch (verdict) {
+            case TRANSPORT_PARAMETERS -> "session";
+            case PIPE_LANE -> "lane";
+            case REJECT -> "reject";
+            case NEED_MORE -> "need more";
+        };
+        assertEquals(e.get("expect"), got, id);
+        assertEquals(decidedAt, fed, id + ": decided after");
+        var coarse = io.zmux.internal.join.Dispatch.classify(in, 0, in.length, io.zmux.internal.join.Framing.STREAM, limit).kind();
+        if (!"reject".equals(got)) {
+            assertEquals(io.zmux.internal.join.Dispatch.Kind.RECORD, coarse, id + ": coarse dispatch");
+        } else if (sizeRejected(in, limit)) {
+            assertEquals(io.zmux.internal.join.Dispatch.Kind.OTHER, coarse, id + ": coarse dispatch");
+        }
+    }
+
+    /** Whether the complete Size at the start of in is below the first-record minimum or above limit. */
+    private static boolean sizeRejected(byte[] in, long limit) {
+        long size = VarInt.get(ByteBuffer.wrap(in), 0, in.length);
+        return size >= 0 && (size < Records.MIN_FIRST_RECORD || size > limit);
     }
 
     private static Frame processChannelDatagram(Map<String, Object> e, Gates g) throws WireException {

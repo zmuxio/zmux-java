@@ -2,7 +2,7 @@ package io.zmux.internal.core;
 
 import io.zmux.internal.wire.FrameKind;
 
-/** Attachment hold admission (MULTIPATH §9.1 / S1a), shared by placement and encoding. */
+/** Attachment hold admission (MULTIPATH Section 9.1 / S1a), shared by placement and encoding. */
 enum FrameClass {
     DATA, CONTROL, HELD_ALLOWED;
 

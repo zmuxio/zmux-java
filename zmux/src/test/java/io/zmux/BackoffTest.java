@@ -4,7 +4,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Duration;
-import java.util.random.RandomGenerator;
 import org.junit.jupiter.api.Test;
 
 class BackoffTest {
@@ -39,10 +38,7 @@ class BackoffTest {
         assertThrows(IllegalArgumentException.class, () -> new Backoff(max, max, Double.NaN, 0));
     }
 
-    private static RandomGenerator sample(double value) {
-        return new RandomGenerator() {
-            @Override public double nextDouble() { return value; }
-            @Override public long nextLong() { throw new AssertionError("expected one double sample"); }
-        };
+    private static java.util.function.DoubleSupplier sample(double value) {
+        return () -> value;
     }
 }

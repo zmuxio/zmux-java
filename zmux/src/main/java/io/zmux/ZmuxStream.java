@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.platform.Cleanup;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.core.Datagrams;
 import io.zmux.internal.core.CoreException;
@@ -15,7 +16,6 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.ref.Cleaner;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ReadOnlyBufferException;
@@ -23,7 +23,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 /**
  * A stream handle. Concurrent reads (and concurrent writes) are serialised; reads and writes
@@ -48,39 +49,94 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * operation of the same direction: see {@link ZmuxFuture}, which states the rule.
  */
 public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
-    private static final Cleaner CLEANER = Cleaner.create(Thread.ofVirtual().name("zmux-cleaner").factory());
 
     final ZmuxSession session;
-    private final Session core;
     final Stream st;
     final SendLane out;
     final RecvLane in;
     private final Preamble preamble;
-    private final Cleaner.Cleanable cleanable;
-    private final AtomicBoolean carrierOwned = new AtomicBoolean();
+    private final Cleanup.Cleanable cleanable;
+    private final Release release;
+    private static final AtomicIntegerFieldUpdater<ZmuxStream> CARRIER_OWNED =
+            AtomicIntegerFieldUpdater.newUpdater(ZmuxStream.class, "carrierOwned");
+    private volatile int carrierOwned;
     // The runtime settings as last set (null: not set), read back by their getters.
-    private volatile Duration readTimeout;
-    private volatile Duration writeTimeout;
-    private volatile Priority peerPriority;
-    private volatile Scheduler scheduler;
-    private volatile Boolean redundant;
+    // Overrides are independent of the protocol defaults. Publish the holder
+    // once so concurrent reader and writer changes cannot lose each other.
+    private static final class Overrides {
+        private volatile Duration readTimeout;
+        private volatile Duration writeTimeout;
+        private volatile Priority peerPriority;
+        private volatile Scheduler scheduler;
+        private volatile Boolean redundant;
+    }
+    private static final Overrides DEFAULTS = new Overrides();
+    private volatile Overrides overrides = DEFAULTS;
+
+    private Overrides overridesForWrite() {
+        if (overrides == DEFAULTS) {
+            synchronized (cleanable) {
+                if (overrides == DEFAULTS) overrides = new Overrides();
+            }
+        }
+        return overrides;
+    }
 
     ZmuxStream(ZmuxSession session, LaneTable.StreamLanes lanes, Preamble preamble) {
         this.session = session;
-        this.core = session.core;
         this.st = lanes.stream();
         this.out = lanes.send();
         this.in = lanes.recv();
         this.preamble = preamble;
-        this.cleanable = CLEANER.register(this, new Release(session.driver, st));
+        release = new Release(session.driver, st);
+        cleanable = Cleanup.register(this, release);
     }
 
     /** Releases the stream on its loop; holds no reference to the handle. */
-    private record Release(SessionRuntime driver, Stream st) implements Runnable {
-        @Override
-        public void run() {
-            driver.post(() -> driver.lanes.releaseStream(st));
+    private static final class Release implements Runnable {
+        private final SessionRuntime driver;
+        private final Stream st;
+        private CompletableFuture<Void> completion;
+        private boolean finished;
+
+        Release(SessionRuntime driver, Stream st) {
+            this.driver = driver;
+            this.st = st;
         }
+
+        synchronized CompletableFuture<Void> completion() {
+            if (completion == null) {
+                completion = new CompletableFuture<>();
+                if (finished) completion.complete(null);
+            }
+            return completion;
+        }
+
+        private void finish() {
+            CompletableFuture<Void> notify;
+            synchronized (this) {
+                finished = true;
+                notify = completion;
+            }
+            if (notify != null) notify.complete(null);
+        }
+
+        @Override public void run() {
+            if (!driver.executeCarrier(() -> {
+                try {
+                    driver.lanes.watchRecvEnd(st, null);
+                    driver.lanes.watchSendEnd(st, null);
+                    driver.lanes.releaseStream(st);
+                } finally {
+                    finish();
+                }
+            })) driver.closedFuture().whenComplete((v, error) -> finish());
+        }
+    }
+
+    CompletableFuture<Void> releaseCompletion() {
+        close();
+        return release.completion();
     }
 
     static Preamble preambleOf(Stream st) {
@@ -100,25 +156,25 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     void claimIo() {
         session.driver.checkBlocking();
         if (!st.bidirectional()) throw new IllegalStateException("a transferred stream must be bidirectional");
-        if (!carrierOwned.compareAndSet(false, true)) throw new IllegalStateException("stream I/O already transferred");
+        if (!CARRIER_OWNED.compareAndSet(this, 0, 1)) throw new IllegalStateException("stream I/O already transferred");
         try {
             // Operations already in progress end first; later ones fail at entry.
             in.quiesce(); out.quiesce();
         } catch (InterruptedIOException interrupted) {
-            carrierOwned.set(false);
+            carrierOwned = 0;
             throw new IllegalStateException("interrupted while transferring stream I/O", interrupted);
         } catch (RuntimeException refused) {
             // For one, a wait on the completion thread behind an asynchronous operation: nothing was transferred.
-            carrierOwned.set(false);
+            carrierOwned = 0;
             throw refused;
         }
     }
 
     /** Rolls back a transfer that has not started any work. */
-    void unclaimIo() { carrierOwned.set(false); }
+    void unclaimIo() { carrierOwned = 0; }
 
     private void checkApplicationIo() {
-        if (carrierOwned.get()) throw new IllegalStateException("stream owned by a carrier");
+        if (carrierOwned != 0) throw new IllegalStateException("stream owned by a carrier");
     }
 
     // ---- sending ----
@@ -129,7 +185,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         Objects.requireNonNull(src);
         session.driver.checkBlocking();
         try {
-            out.write(src, null, null, ZmuxSession.until(writeTimeout));
+            out.write(src, null, null, ZmuxSession.until(overrides.writeTimeout));
         } catch (CoreException e) {
             throw Errors.io(e);
         }
@@ -141,7 +197,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         try {
             checkApplicationIo();
             session.driver.checkBlocking();
-            out.write(null, owned.data(), owned.buf(), ZmuxSession.until(writeTimeout));
+            out.write(null, owned.data(), owned.buf(), ZmuxSession.until(overrides.writeTimeout));
         } catch (CoreException e) {
             throw Errors.io(e);
         } finally {
@@ -166,7 +222,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override
     public long awaitWritable() throws IOException {
-        return awaitWritable(ZmuxSession.until(writeTimeout));
+        return awaitWritable(ZmuxSession.until(overrides.writeTimeout));
     }
 
     @Override
@@ -188,7 +244,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     public void finish() throws IOException {
         checkApplicationIo();
         session.driver.checkBlocking();
-        long deadline = ZmuxSession.until(writeTimeout);
+        long deadline = ZmuxSession.until(overrides.writeTimeout);
         try {
             Errors.check(out.finish(deadline).await(deadline));
         } catch (CoreException e) {
@@ -203,7 +259,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override
     public void markReliableBoundary() {
-        session.driver.post(() -> { session.driver.lanes.flushSending(st); core.sending().setReliableBoundary(st); });
+        session.driver.post(() -> { session.driver.lanes.flushSending(st); session.core.sending().setReliableBoundary(st); });
     }
 
     /**
@@ -224,7 +280,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override
     public long sendCapacity() throws IOException {
-        return (Long) session.run(op -> { session.driver.lanes.flushSending(st); return core.sending().sendCapacity(st); });
+        return (Long) session.run(op -> { session.driver.lanes.flushSending(st); return session.core.sending().sendCapacity(st); });
     }
 
     @Override
@@ -242,79 +298,78 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         session.driver.checkBlocking();
         return (Long) session.call(op -> {
             session.driver.lanes.flushSending(st);
-            if (core.sending().waitSendCapacity(st, min, op)) return core.sending().sendCapacity(st);
+            if (session.core.sending().waitSendCapacity(st, min, op)) return session.core.sending().sendCapacity(st);
             return Operation.PENDING;
-        }, op -> core.sending().cancelCapacityWait(st, op), deadline);
+        }, op -> session.core.sending().cancelCapacityWait(st, op), deadline);
     }
 
     @Override
     public void setPriority(Priority priority) {
         Objects.requireNonNull(priority);
-        core.streams().holdPriority(st, priority.urgency(), priority.incremental());
-        session.driver.post(() -> core.streams().applyHeldPriority(st));
+        session.core.streams().holdPriority(st, priority.urgency(), priority.incremental());
+        session.driver.post(() -> session.core.streams().applyHeldPriority(st));
     }
 
     @Override
     public Priority priority() {
-        int held = core.streams().heldPriority(st);
+        int held = session.core.streams().heldPriority(st);
         return new Priority(held >> 1, (held & 1) != 0);
     }
 
     @Override
     public void setScheduler(Scheduler s) {
         Objects.requireNonNull(s, "s");
-        scheduler = s;
+        overridesForWrite().scheduler = s;
         session.driver.post(() -> session.driver.pickers.install(st, Scheduling.policy(s), Scheduling.picker(s)));
     }
 
     @Override
     public void clearScheduler() {
-        scheduler = null;
+        overridesForWrite().scheduler = null;
         session.driver.post(() -> session.driver.pickers.install(st, null, null));
     }
 
     @Override
-    public java.util.Optional<Scheduler> scheduler() { return java.util.Optional.ofNullable(scheduler); }
+    public java.util.Optional<Scheduler> scheduler() { return java.util.Optional.ofNullable(overrides.scheduler); }
 
     @Override
     public void setRedundant(boolean on) {
-        redundant = on;
-        session.driver.post(() -> core.setRedundant(st, on));
+        overridesForWrite().redundant = on;
+        session.driver.post(() -> session.core.setRedundant(st, on));
     }
 
     @Override
     public void clearRedundant() {
-        redundant = null;
-        session.driver.post(() -> core.setRedundant(st, null));
+        overridesForWrite().redundant = null;
+        session.driver.post(() -> session.core.setRedundant(st, null));
     }
 
     @Override
-    public java.util.Optional<Boolean> redundant() { return java.util.Optional.ofNullable(redundant); }
+    public java.util.Optional<Boolean> redundant() { return java.util.Optional.ofNullable(overrides.redundant); }
 
     @Override
     public void setSendBuffer(long bytes) {
         if (bytes < 0) throw new IllegalArgumentException("negative send buffer");
         if (out == null) throw new IllegalStateException("the stream has no sending part");
-        core.streams().holdSendBuffer(st, bytes);
-        // The loop applies what was held last, so concurrent setters leave the setting and the getter in agreement.
-        session.driver.post(() -> core.applyHeldSendBuffer(st));
+        session.core.streams().holdSendBuffer(st, bytes);
+        session.driver.post(() -> session.core.sendBufferChanged(st));
     }
 
     @Override
     public int sendBuffer() {
-        return (int) Math.min(core.streams().heldSendBuffer(st), Integer.MAX_VALUE);
+        return (int) Math.min(session.core.streams().heldSendBuffer(st), Integer.MAX_VALUE);
     }
 
     @Override
     public void setWriteTimeout(Duration timeout) {
-        writeTimeout = positive(timeout);
+        overridesForWrite().writeTimeout = positive(timeout);
     }
 
     @Override
-    public void clearWriteTimeout() { writeTimeout = null; }
+    public void clearWriteTimeout() { overridesForWrite().writeTimeout = null; }
 
     @Override
-    public java.util.Optional<Duration> writeTimeout() { return java.util.Optional.ofNullable(writeTimeout); }
+    public java.util.Optional<Duration> writeTimeout() { return java.util.Optional.ofNullable(overrides.writeTimeout); }
 
     private static Duration positive(Duration timeout) {
         Objects.requireNonNull(timeout, "timeout");
@@ -351,7 +406,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         if (!dst.hasRemaining()) return 0;
         session.driver.checkBlocking();
         try {
-            return in.read(dst, ZmuxSession.until(readTimeout));
+            return in.read(dst, ZmuxSession.until(overrides.readTimeout));
         } catch (CoreException e) {
             throw Errors.io(e);
         }
@@ -359,7 +414,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override
     public void awaitReadable() throws IOException {
-        awaitReadable(ZmuxSession.until(readTimeout));
+        awaitReadable(ZmuxSession.until(overrides.readTimeout));
     }
 
     @Override
@@ -391,7 +446,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         if (max < 1) throw new IllegalArgumentException("max must be positive");
         session.driver.checkBlocking();
         try {
-            StreamRecv.Chunk c = in.readChunk(max, ZmuxSession.until(readTimeout));
+            StreamRecv.Chunk c = in.readChunk(max, ZmuxSession.until(overrides.readTimeout));
             return c == null ? null : new Chunk(c);
         } catch (CoreException e) {
             throw Errors.io(e);
@@ -432,6 +487,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     public void reject() {
         if (in != null) in.stopLocally();
         session.driver.post(() -> session.driver.lanes.rejectStream(st));
+        cleanable.clean();
     }
 
     @Override
@@ -439,27 +495,27 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         int urgency = priority.urgency();
         boolean incremental = priority.incremental();
         session.run(op -> {
-            core.streams().setPeerPriority(st, urgency, incremental);
+            session.core.streams().setPeerPriority(st, urgency, incremental);
             return true;
         });
-        peerPriority = priority;
+        overridesForWrite().peerPriority = priority;
     }
 
     @Override
-    public java.util.Optional<Priority> peerPriority() { return java.util.Optional.ofNullable(peerPriority); }
+    public java.util.Optional<Priority> peerPriority() { return java.util.Optional.ofNullable(overrides.peerPriority); }
 
     @Override
     public void setReceiveWindow(long initial, long max) {
         io.zmux.internal.core.StreamRecv.checkReceiveWindow(initial, max);
         if (in == null) throw new IllegalStateException("the stream has no receiving part");
-        core.streams().holdReceiveWindow(st, initial, max);
+        session.core.streams().holdReceiveWindow(st, initial, max);
         // The loop applies what was held last, the initial and the cap together.
-        session.driver.post(() -> core.applyHeldReceiveWindow(st));
+        session.driver.post(() -> session.core.applyHeldReceiveWindow(st));
     }
 
     @Override
     public ReceiveWindow receiveWindow() {
-        var w = core.streams().heldWindow(st); // one read: the initial and the cap of one setting
+        var w = session.core.streams().heldWindow(st); // one read: the initial and the cap of one setting
         return new ReceiveWindow(w.initial(), w.max());
     }
 
@@ -481,14 +537,14 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override
     public void setReadTimeout(Duration timeout) {
-        readTimeout = positive(timeout);
+        overridesForWrite().readTimeout = positive(timeout);
     }
 
     @Override
-    public void clearReadTimeout() { readTimeout = null; }
+    public void clearReadTimeout() { overridesForWrite().readTimeout = null; }
 
     @Override
-    public java.util.Optional<Duration> readTimeout() { return java.util.Optional.ofNullable(readTimeout); }
+    public java.util.Optional<Duration> readTimeout() { return java.util.Optional.ofNullable(overrides.readTimeout); }
 
     @Override
     public InputStream inputStream() {
@@ -523,13 +579,13 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     public void flush() throws IOException {
         checkApplicationIo();
         session.driver.checkBlocking();
-        long deadline = ZmuxSession.until(writeTimeout);
+        long deadline = ZmuxSession.until(overrides.writeTimeout);
         Errors.check(out.awaitSent(true, deadline).await(deadline));
     }
 
     @Override
     public long id() throws IOException {
-        return (Long) session.run(op -> core.streams().pinId(st));
+        return (Long) session.run(op -> session.core.streams().pinId(st));
     }
 
     /**
@@ -607,12 +663,12 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     private StreamDatagram receiveDatagram(long deadline) throws IOException {
         Object r = session.call(op -> {
-            Datagrams.StreamDatagram d = core.datagrams().receive(st);
+            Datagrams.StreamDatagram d = session.core.datagrams().receive(st);
             if (d != null) return new StreamDatagram(d.context(), d.payload());
-            if (core.error() != null) throw CoreException.session(core.error());
-            core.datagrams().waitReceive(st, op);
+            if (session.core.error() != null) throw CoreException.session(session.core.error());
+            session.core.datagrams().waitReceive(st, op);
             return Operation.PENDING;
-        }, op -> core.datagrams().cancelReceiveWait(st, op), deadline);
+        }, op -> session.core.datagrams().cancelReceiveWait(st, op), deadline);
         return (StreamDatagram) r;
     }
 
@@ -638,7 +694,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     @Override public ZmuxFuture<Integer> readAsync(ByteBuffer dst) {
         checkApplicationIo(); checkReadDestination(dst);
         if (!dst.hasRemaining()) return ZmuxFuture.completed(0);
-        return ZmuxSession.future(in.readAsync(dst, 0, ZmuxSession.until(readTimeout)), r -> {
+        return ZmuxSession.future(in.readAsync(dst, 0, ZmuxSession.until(overrides.readTimeout)), r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, 0);
             return (Integer) r;
         });
@@ -646,7 +702,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override public ZmuxFuture<Chunk> readChunkAsync(int max) {
         checkApplicationIo(); if (max < 1) throw new IllegalArgumentException("max must be positive");
-        return ZmuxSession.future(in.readAsync(null, max, ZmuxSession.until(readTimeout)), r -> {
+        return ZmuxSession.future(in.readAsync(null, max, ZmuxSession.until(overrides.readTimeout)), r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, 0);
             return r == StreamRecv.FIN ? null : new Chunk((StreamRecv.Chunk) r);
         });
@@ -655,7 +711,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     /** Borrows src until completion; a failed or cancelled write can have sent a prefix. */
     @Override public ZmuxFuture<Void> writeAsync(ByteBuffer src) {
         checkApplicationIo(); Objects.requireNonNull(src);
-        var op = out.writeAsync(src, null, null, ZmuxSession.until(writeTimeout));
+        var op = out.writeAsync(src, null, null, ZmuxSession.until(overrides.writeTimeout));
         return ZmuxSession.future(op, r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, SendLane.written(op));
             return null;
@@ -666,7 +722,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         StreamRecv.Chunk owned = Objects.requireNonNull(chunk).take();
         try { checkApplicationIo(); }
         catch (RuntimeException error) { owned.buf().unref(); throw error; }
-        var op = out.writeAsync(null, owned.data(), owned.buf(), ZmuxSession.until(writeTimeout));
+        var op = out.writeAsync(null, owned.data(), owned.buf(), ZmuxSession.until(overrides.writeTimeout));
         return ZmuxSession.future(op, r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, SendLane.written(op));
             return null;
@@ -675,13 +731,13 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override public ZmuxFuture<Void> finishAsync() {
         checkApplicationIo();
-        return ZmuxSession.future(out.finishAsync(ZmuxSession.until(writeTimeout)), r -> {
+        return ZmuxSession.future(out.finishAsync(ZmuxSession.until(overrides.writeTimeout)), r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, 0);
             return null;
         });
     }
 
     @Override public ZmuxFuture<Long> idAsync() {
-        return session.async(op -> core.streams().pinId(st), null, null, Long.MAX_VALUE, raw -> (Long) raw);
+        return session.async(op -> session.core.streams().pinId(st), null, null, Long.MAX_VALUE, raw -> (Long) raw);
     }
 }

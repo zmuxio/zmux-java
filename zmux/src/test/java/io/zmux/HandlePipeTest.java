@@ -8,6 +8,7 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeReader;
+import io.zmux.internal.core.CoreProbe;
 import io.zmux.internal.wire.TransportError;
 import java.io.IOException;
 import java.time.Duration;
@@ -252,9 +253,11 @@ class HandlePipeTest {
     @Test void waitingCancellingAndRetiringPipesLeaveNoTerminalObservers() throws Exception {
         // HS-54.
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ListenerEntryTest.config(loops);
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var client = Zmux.connect(listener.localAddress(), cfg); var server = listener.accept()) {
+            var clock = new ManualClock();
+            var cfg = ListenerEntryTest.config(loops, clock.domain());
+            try (var fixture = new SessionTestSupport.Fixture(cfg)) {
+                var client = fixture.client;
+                var server = fixture.server;
                 int baseline = observers(client);
                 int dependents = client.driver.closedFuture().getNumberOfDependents();
                 var main = client.pipes().getFirst();
@@ -265,12 +268,17 @@ class HandlePipeTest {
                     assertEquals(baseline, observers(client));
                 }
                 var io = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var incoming = workers.submit(() -> { listener.handlePipe(io[1], JoinHint.inBand(null)); return true; });
+                var incoming = workers.submit(() -> { fixture.listener.handlePipe(io[1], JoinHint.inBand(null)); return true; });
                 var pipe = client.addPipe(io[0], PipeOptions.defaults());
                 assertTrue(incoming.get(5, TimeUnit.SECONDS));
                 var retired = pipe.closed();
                 assertEquals(baseline + 1, observers(client));
+                // Finish the join's probes before aborting. PIPE_ABANDON may be acknowledged
+                // immediately or after the peer's ACK delay, depending on when it sees EOF.
+                SessionTestSupport.quiesce(fixture, clock);
                 pipe.abort();
+                SessionTestSupport.quiesce(fixture, clock);
+                clock.advance(Duration.ofNanos((long) server.run(op -> CoreProbe.ackDelay(server.core))));
                 retired.get(5, TimeUnit.SECONDS);
                 assertEquals(baseline, observers(client));
                 assertEquals(dependents, client.driver.closedFuture().getNumberOfDependents());
@@ -392,7 +400,7 @@ class HandlePipeTest {
     @Test void acceptReleasesTheOnlyPendingSlotBeforeBootstrapSetupReturns() throws Exception {
         var reached = new CompletableFuture<Void>();
         var release = new CompletableFuture<Void>();
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var serving = EventLoops.create(1); var dialing = EventLoops.create(1);
              var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var serverCfg = ZmuxConfig.builder().eventLoops(serving).clockDomain(clock.domain()).build();
@@ -443,7 +451,7 @@ class HandlePipeTest {
             // Session time stands still: the reader's acknowledgement delay cannot confirm the lane
             // that is reset below, however long the test thread takes to get there (MULTIPATH.md:
             // a confirmed lane that ends fails its pipe, one not yet confirmed is only refused).
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             var cfg = ListenerEntryTest.config(serving, clock.domain());
             try (var boot = Zmux.listener(ListenerConfig.of(cfg));
                  var lanes = Zmux.listener(ListenerConfig.of(ListenerEntryTest.config(arriving)))) {
@@ -475,12 +483,7 @@ class HandlePipeTest {
                             handled.await();
                             // A slow test thread: the reader's acknowledgement delay has passed before the reset.
                             server.driver.loop().advanceTimersForTests(TimeUnit.SECONDS.toNanos(1)).get(5, TimeUnit.SECONDS);
-                            for (int turn = 0; turn < 3; turn++) {
-                                var turned = new CountDownLatch(2);
-                                server.driver.loop().execute(turned::countDown);
-                                client.driver.loop().execute(turned::countDown);
-                                assertTrue(turned.await(5, TimeUnit.SECONDS));
-                            }
+                            SessionTestSupport.awaitTurns(3, server.driver.loop(), client.driver.loop());
                             io.zmux.internal.loop.CarrierActionsTest.resetInputLane(server.driver, i);
                             handled.closed().get(5, TimeUnit.SECONDS);
                             try (var sender = client.openStream()) {
@@ -501,9 +504,7 @@ class HandlePipeTest {
                             var bytes = java.nio.ByteBuffer.allocate(23).put((byte) 22);
                             io.zmux.internal.wire.FrameEncoder.pipeLane(bytes, key, 0, Math.max(1, i));
                             sink.onLent(bytes.flip(), () -> {});
-                            var transferred = new CountDownLatch(1);
-                            arriving.group().next().execute(transferred::countDown);
-                            assertTrue(transferred.await(5, TimeUnit.SECONDS));
+                            SessionTestSupport.awaitTurns(1, arriving.group().next());
                             if (i == 2) boot.close();
                         } finally { resume.complete(null); }
                         assertThrows(IOException.class, handled::await);
@@ -725,10 +726,7 @@ class HandlePipeTest {
                 var up = listener.adapter().handle(PipeIo.of(pair[1].reader(), null), JoinHint.pair(token, true, null));
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 io.zmux.internal.spi.AdapterPorts.setup(up).interrupt();
-                var barrier = new CountDownLatch(2);
-                loops.group().next().execute(barrier::countDown);
-                loops.group().next().execute(barrier::countDown);
-                assertTrue(barrier.await(5, TimeUnit.SECONDS));
+                SessionTestSupport.awaitTurns(1, loops.group().next(), loops.group().next());
                 assertFalse(handshake.isCancelled());
                 if (stopListener) listener.close(); else io.zmux.internal.spi.AdapterPorts.setup(down).interrupt();
                 assertThrows(IOException.class, down::awaitSetup);
@@ -821,9 +819,7 @@ class HandlePipeTest {
                 assertThrows(IOException.class, handled::awaitSetup);
                 handled.closed().get(5, TimeUnit.SECONDS);
                 assertThrows(java.util.concurrent.ExecutionException.class, () -> adding.get(5, TimeUnit.SECONDS));
-                var advanced = new CountDownLatch(1);
-                server.driver.loop().execute(advanced::countDown);
-                assertTrue(advanced.await(5, TimeUnit.SECONDS));
+                SessionTestSupport.awaitTurns(1, server.driver.loop());
                 assertEquals(1, listener.stats().refused() + listener.stats().rejected());
                 var slot = listener.adapter().reserve(null, null);
                 assertNotNull(slot);
@@ -834,8 +830,9 @@ class HandlePipeTest {
 
     @Test void closingTheAcceptQueueBeforeOrAfterPublicationUsesTheSameCode() throws Exception {
         // HS-35.
-        try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+        try (var loops = EventLoops.create(2)) {
+            var clock = new ManualClock();
+            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
             for (boolean alreadyClosed : new boolean[]{true, false}) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 try (var listener = Zmux.listener(ListenerConfig.of(cfg))) {
@@ -845,15 +842,18 @@ class HandlePipeTest {
                     // Zmux.open would then fail its wait for establishment, as documented; the close code
                     // is what HS-35 fixes, so the client session is taken before it is established.
                     var held = new HeldInput(pair[0].reader());
-                    var opening = workers.submit(() -> Zmux.started(Zmux.startExternal(pair[0].withHalves(held, pair[0].writer()), cfg,
-                            io.zmux.internal.core.CoreConfig.Role.INITIATOR, io.zmux.internal.core.CoreConfig.Role.INITIATOR, cfg.hooks), null));
-                    var handled = listener.adapter().handle(pair[1], JoinHint.inBand(null));
-                    if (alreadyClosed) assertThrows(IOException.class, handled::awaitSetup);
-                    else {
-                        handled.awaitSetup();
-                        listener.closeAccept();
-                    }
-                    try (var peer = opening.get(5, TimeUnit.SECONDS)) {
+                    var role = io.zmux.internal.core.CoreConfig.Role.INITIATOR;
+                    var io = pair[0].withHalves(held, pair[0].writer());
+                    // Start the reader before admission. A first-record timeout would also fail
+                    // awaitSetup, but would never exercise the accept queue.
+                    try (var peer = Zmux.started(Zmux.startExternal(io, cfg, role, role), null)) {
+                        var handled = listener.adapter().handle(pair[1], JoinHint.inBand(null));
+                        if (alreadyClosed) assertThrows(IOException.class, handled::awaitSetup);
+                        else {
+                            handled.awaitSetup();
+                            listener.closeAccept();
+                        }
+                        assertEquals(1, listener.stats().sessions());
                         var closed = assertInstanceOf(SessionError.ApplicationClosed.class, peer.closed().get(5, TimeUnit.SECONDS));
                         assertEquals(0, closed.code());
                         assertEquals("listener closed", closed.reason());

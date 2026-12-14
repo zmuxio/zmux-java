@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Lists;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -20,8 +21,8 @@ public final class SpliceMirror implements AutoCloseable {
 
     /** A bounded view of a unit at the selected boundary. */
     public record Sample(SpliceUnit.Metadata metadata, Phase phase, int index, List<ByteBuffer> payload, int length) {
-        public Sample { payload = payload.stream().map(ByteBuffer::asReadOnlyBuffer).toList(); }
-        @Override public List<ByteBuffer> payload() { return payload.stream().map(ByteBuffer::duplicate).toList(); }
+        public Sample { payload = payload.stream().map(ByteBuffer::asReadOnlyBuffer).collect(Lists.toList()); }
+        @Override public List<ByteBuffer> payload() { return payload.stream().map(ByteBuffer::duplicate).collect(Lists.toList()); }
     }
 
     private record Entry(Sample sample, IdentityHashMap<Object, SpliceRoots.Size> roots) {}

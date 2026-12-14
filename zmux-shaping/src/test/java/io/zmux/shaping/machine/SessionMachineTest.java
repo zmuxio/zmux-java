@@ -33,10 +33,10 @@ class SessionMachineTest {
     @Test void budgetsRejectUnsafeSampleCombinations() {
         var options = MachineOptions.defaults();
         String bundle = """
-                {"session_budget":{"up":{"wire":{
+                {"session_budget":{"up":{"max_added_delay":2000,"accounts":{"cover":{"scope":"direction","kind":"balance",
                   "ceiling":{"t":[[1,5,20]],"scope":"session"},
                   "initial":{"t":[[1,1,10]],"scope":"session"}
-                }}},"kinds":{"default":[{}]}}
+                }},"charges":{"cover":[["cover"]]},"defaults":{"cover":"cover"}}},"kinds":{"default":[{}]}}
                 """;
         assertEquals(DefinitionException.Category.RANGE, assertThrows(DefinitionException.class,
                 () -> Bundle.parse(bundle.getBytes(java.nio.charset.StandardCharsets.UTF_8), options)).category());
@@ -60,6 +60,23 @@ class SessionMachineTest {
                 () -> Bundle.parse(bundle.replace("4080000", "4079999").getBytes(java.nio.charset.StandardCharsets.UTF_8), options)).category());
     }
 
+    /** A machine naming a charge the budget lacks is refused at installation, also while the session has no pipe. */
+    @Test void anUnresolvedNameRefusesTheInstallationWithoutAnyPipe() {
+        var session = new io.zmux.internal.core.Session(io.zmux.internal.core.CoreConfig.builder().build(), 0);
+        var spare = Machines.factory("""
+                {"machines":[{"start":0,"states":[{"enter":[{"op":"inject","after":0,"charge":"spare","len":8}]}]}]}
+                """, MachineOptions.defaults());
+        var policy = io.zmux.shaping.ShapingBudget.LIGHTWEIGHT;
+        assertThrows(IllegalArgumentException.class, () -> session.setShaper(spare, policy));
+        assertEquals(-1, session.shapingSignature());
+        var accounts = new java.util.LinkedHashMap<>(policy.accounts());
+        accounts.put("spare", io.zmux.shaping.Account.open(io.zmux.shaping.Account.Scope.DIRECTION));
+        var charges = new java.util.LinkedHashMap<>(policy.charges());
+        charges.put("spare", java.util.List.of(java.util.List.of("spare")));
+        session.setShaper(spare, new io.zmux.shaping.ShapingBudget(policy.maxAddedDelay(), true, accounts, charges, policy.defaults()));
+        assertEquals(1, session.shapingMeters().generation());
+    }
+
     @Test void rejectingAnInfeasibleRatePreservesTheInstalledGeneration() {
         var cfg = io.zmux.internal.core.CoreConfig.builder();
         cfg.local().present &= ~io.zmux.internal.wire.TransportParams.PREAMBLE;
@@ -67,15 +84,14 @@ class SessionMachineTest {
         var gate = Machines.factory("""
                 {"machines":[{"start":0,"states":[{"enter":[{"op":"rate","rate":32000,"burst":64}]}]}]}
                 """, MachineOptions.defaults());
-        var policy = io.zmux.shaping.ShapingBudget.NONE;
+        var policy = io.zmux.shaping.ShapingBudget.LIGHTWEIGHT;
         session.setShaper(gate, policy);
         long previous = session.shapingMeters().generation();
         for (int micros : new int[]{0, 1999}) {
-            var limits = new io.zmux.shaping.ProfileLimits(10, 50_000, 540, Duration.ofNanos(micros * 1000L));
-            assertThrows(IllegalArgumentException.class, () ->
-                    session.setShaper(gate, new io.zmux.shaping.ShapingBudget(null, limits, false)));
+            var tight = policy.withMaxAddedDelay(Duration.ofNanos(micros * 1000L)).withInjection(false);
+            assertThrows(IllegalArgumentException.class, () -> session.setShaper(gate, tight));
             assertEquals(previous, session.shapingMeters().generation());
-            assertEquals(policy.profile(), session.shapingLimitsInForce().policy());
+            assertEquals(policy, session.shapingBudget());
         }
     }
 
@@ -86,7 +102,7 @@ class SessionMachineTest {
                   {"record":{"pad":{"t":[[1,1001,2000]],"scope":"each"}},"next":[{"on":"record_plan","to":0}]}
                 ]}]}
                 """);
-        var options = MachineOptions.defaults().withNewSource(() -> new java.util.Random(31));
+        var options = MachineOptions.defaults().withNewSource(() -> new java.util.Random(31)::nextLong);
         var compiled = new Machines.Compiled(definition, Sampler.seeded(), options);
         var vm = compiled.newShaper();
         var reference = compiled.newShaper();
@@ -157,8 +173,12 @@ class SessionMachineTest {
                     var shaper = f.create(pipe);
                     on.set(true);
                     return shaper;
-                }, () -> new io.zmux.shaping.ShapingBudget(null, new io.zmux.shaping.ProfileLimits(
-                        10, 0, 8_192, Duration.ZERO), true));
+                }, () -> {
+                    var lightweight = io.zmux.shaping.ShapingBudget.LIGHTWEIGHT;
+                    var accounts = new java.util.LinkedHashMap<>(lightweight.accounts());
+                    accounts.put("ongoing", io.zmux.shaping.Account.window(io.zmux.shaping.Account.Scope.DIRECTION, 10, 0, 8_192));
+                    return new io.zmux.shaping.ShapingBudget(Duration.ZERO, true, accounts, lightweight.charges(), lightweight.defaults());
+                });
                 try (var st = c.openStream()) {
                     st.write(new byte[10]);
                     st.finish();
@@ -179,11 +199,22 @@ class SessionMachineTest {
     }
 
     @Test void aBundleWithoutABudgetTakesTheDirectionOfTheRole() throws Exception {
-        var raw = """
-                {"session_budget":{"up":{"wire":{"ceiling":23,"initial":23}},
-                 "down":{"wire":{"ceiling":29,"initial":29}}},"kinds":{"default":[{}]}}""";
+        java.util.function.IntFunction<String> direction = ceiling -> """
+                {"accounts":{"ongoing":{"scope":"direction","kind":"window","window_seconds":10,"extra_bytes_ppm":50000,"floor_bytes":540},
+                 "cover":{"scope":"direction","kind":"balance","ceiling":CAP,"initial":CAP}},
+                 "charges":{"ongoing":[["ongoing"]],"cover":[["cover"],["ongoing"]]},
+                 "defaults":{"record":"ongoing","cover":"cover"},"max_added_delay":2000}""".replace("CAP", Integer.toString(ceiling));
+        var raw = "{\"session_budget\":{\"up\":" + direction.apply(23) + ",\"down\":" + direction.apply(29)
+                + "},\"kinds\":{\"default\":[{}]}}";
         var bundle = Bundle.parse(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8), MachineOptions.defaults());
-        var own = new io.zmux.shaping.ShapingBudget(new io.zmux.shaping.WireAccount(41, 41, 0, 0), io.zmux.shaping.ProfileLimits.LIGHTWEIGHT, true);
+        var lightweight = io.zmux.shaping.ShapingBudget.LIGHTWEIGHT;
+        var accounts = new java.util.LinkedHashMap<>(lightweight.accounts());
+        accounts.put("cover", io.zmux.shaping.Account.balance(io.zmux.shaping.Account.Scope.DIRECTION, 41, 41, 0, 0));
+        var charges = new java.util.LinkedHashMap<>(lightweight.charges());
+        charges.put("cover", java.util.List.of(java.util.List.of("cover"), java.util.List.of("ongoing")));
+        var defaults = new java.util.EnumMap<>(lightweight.defaults());
+        defaults.put(io.zmux.shaping.UnitClass.COVER, "cover");
+        var own = new io.zmux.shaping.ShapingBudget(lightweight.maxAddedDelay(), true, accounts, charges, defaults);
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var implied = ZmuxConfig.builder().eventLoops(loops).shaper(bundle.shaperFactory()).build();
             var explicit = ZmuxConfig.builder().eventLoops(loops).shaper(bundle.shaperFactory()).shapingBudget(() -> own).build();
@@ -192,8 +223,8 @@ class SessionMachineTest {
                 Future<ZmuxSession> sf = ex.submit(() -> Zmux.open(m[1], Role.SERVER, cfg));
                 try (var c = Zmux.open(m[0], Role.CLIENT, cfg); var s = sf.get(5, TimeUnit.SECONDS)) {
                     boolean mine = cfg == explicit;
-                    assertEquals(mine ? 41 : 23, c.shapingMeters().wireLeft(), "a client sends up");
-                    assertEquals(mine ? 41 : 29, s.shapingMeters().wireLeft(), "a server sends down");
+                    assertEquals(mine ? 41 : 23, c.shapingBudget().accounts().get("cover").ceiling(), "a client sends up");
+                    assertEquals(mine ? 41 : 29, s.shapingBudget().accounts().get("cover").ceiling(), "a server sends down");
                 }
             }
         }

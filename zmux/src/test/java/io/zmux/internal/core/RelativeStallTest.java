@@ -134,6 +134,80 @@ class RelativeStallTest {
         }
     }
 
+    @Test void recoveryWhenAckPrecedesWriteCompletion() throws Exception {
+        var r = recoveryProbe();
+        r.ackProbe();
+        assertEquals(Attach.OUT_SUSPECT, r.source.mp().out());
+        r.replay.session.writeDone(r.batch, null, r.replay.session.now());
+        r.checkRecovery();
+    }
+
+    @Test void recoveryWhenAckPrecedesReadiness() throws Exception {
+        var r = recoveryProbe();
+        r.replay.session.writeDone(r.batch, null, r.replay.session.now());
+        r.writable(false);
+        r.ackProbe();
+        assertEquals(Attach.OUT_SUSPECT, r.source.mp().out());
+        r.writable(true);
+        r.checkRecovery();
+    }
+
+    @Test void recoveryWhenReadinessPrecedesAck() throws Exception {
+        var r = recoveryProbe();
+        r.replay.session.writeDone(r.batch, null, r.replay.session.now());
+        r.writable(false);
+        r.writable(true);
+        assertEquals(Attach.OUT_SUSPECT, r.source.mp().out());
+        r.ackProbe();
+        r.checkRecovery();
+    }
+
+    private record Probe(Replay replay, Pipe source, Batch batch, long end) {
+        void writable(boolean ready) {
+            replay.session.setWritable(source.id, 0, ready, replay.session.now());
+        }
+
+        void ackProbe() throws Exception {
+            replay.path.ackEntry(replay.pipes.get("q"), source.id, 0, end, 0);
+            assertEquals(source.out().snd.so(), source.out().snd.cum());
+            assertTrue(replay.path.health.recoveryProbeAcknowledged(source));
+        }
+
+        void checkRecovery() throws Exception {
+            assertEquals(Attach.OUT_ACTIVE, source.mp().out(), "probe ACK through " + end + " and writer released");
+            // The same timestamp and a duplicate ACK cannot carry progress into another suspicion.
+            replay.path.health.makeSuspect(source);
+            writable(false);
+            replay.path.ackEntry(replay.pipes.get("q"), source.id, 0, end, 0);
+            writable(true);
+            assertEquals(Attach.OUT_SUSPECT, source.mp().out());
+        }
+    }
+
+    private static Probe recoveryProbe() throws Exception {
+        var r = new Replay(true, 30 * Time.SECOND, false);
+        r.add("p", 0, 6_000_000, 118_750, 3_100_000);
+        r.add("q", 1, 80_000, 3750, 55_000);
+        r.prepare();
+        r.record("p", "source");
+        r.record("q", "q1");
+        r.at(80_000);
+        r.ack("q", "q1");
+        r.barrier();
+        r.at(200_000);
+        r.record("q", "q2");
+        r.at(280_000);
+        r.ack("q", "q2");
+        r.barrier();
+        r.at(360_000);
+        r.session.handleTimeout(r.session.now());
+        var p = r.pipes.get("p");
+        assertEquals(Attach.OUT_SUSPECT, p.mp().out());
+        var probe = new Batch();
+        assertTrue(r.session.pollTransmit(p.id, 0, probe, Session.DEFAULT_BATCH, r.session.now()));
+        return new Probe(r, p, probe, p.out().lanes.getFirst().tx.pos());
+    }
+
     @Test void aWriterStallUsesTheBaseDeadlineEvenWithAFastDeliveringPipe() throws Exception {
         Replay r = new Replay(true, 30 * Time.SECOND, false);
         r.add("p", 0, 1_000_000, 118_750, 600_000);
@@ -339,11 +413,12 @@ class RelativeStallTest {
 
         r.at(200_000);
         r.ackPosition(q, r.copies.get("s"));
-        r.session.setWritable(q.id, 0, false, r.session.now());
+        assertEquals(0, q.mp().topologyExcluded());
+        q.mp().topologyExcluded(Action.DIR_OUT);
         Stream s = r.streams.get("s");
         assertEquals(16, r.session.sending().write(s, ByteBuffer.allocate(16), false));
         r.write(p, null);
-        r.session.setWritable(q.id, 0, true, r.session.now());
+        q.mp().topologyExcluded(0);
         assertEquals(32, s.snd.sent());
         assertEquals(16, s.snd.mp().ret.history.prefix());
         assertTrue(p.mp().link.unacked());
@@ -562,7 +637,11 @@ class RelativeStallTest {
 
         void open(String label, String source, long prefix, long queue) throws Exception {
             Pipe p = pipes.get(source);
-            for (Pipe q : pipes.values()) if (p != q) session.setWritable(q.id, 0, false, session.now());
+            // The script selects the original path. A blocked writer still participates in ETA comparisons.
+            for (Pipe q : pipes.values()) if (p != q) {
+                assertEquals(0, q.mp().topologyExcluded());
+                q.mp().topologyExcluded(Action.DIR_OUT);
+            }
             long ahead = Math.round(path.metrics.rateOf(p) * queue / Time.SECOND);
             Stream s = session.streams().openStream(true);
             int app = Math.toIntExact(prefix) - s.preSize();
@@ -574,15 +653,15 @@ class RelativeStallTest {
             assertEquals(prefix, s.snd.sent());
             Retained retained = null;
             for (Retained e : p.out().lanes.getFirst().log) {
-                if (e.d.kind() == FrameDesc.Kind.STREAM && e.d.id() == s.tab.id()) retained = e;
+                if (e.d.kind() == FrameDesc.Kind.STREAM && e.d.id() == s.id) retained = e;
             }
             assertNotNull(retained);
             assertEquals(prefix, retained.d.n());
-            assertEquals(s.tab.id(), retained.d.id());
+            assertEquals(s.id, retained.d.id());
             assertTrue(Math.abs(queue - p.mp().link.oldestQueue()) <= 1000, "reported oldest queue");
             records.put(label, retained.end);
             streams.put(label, s);
-            for (Pipe q : pipes.values()) if (p != q) session.setWritable(q.id, 0, true, session.now());
+            for (Pipe q : pipes.values()) if (p != q) q.mp().topologyExcluded(0);
             session.unsentReported(p.id, 0, -1);
         }
 
@@ -626,7 +705,7 @@ class RelativeStallTest {
             for (Retained entry : lane.log) {
                 if (entry.end <= start || entry.d.kind() != FrameDesc.Kind.STREAM) continue;
                 for (var stream : streams.entrySet()) {
-                    if (entry.d.id() != stream.getValue().tab.id()) continue;
+                    if (entry.d.id() != stream.getValue().id) continue;
                     copies.put(stream.getKey(), entry.end);
                     boolean failed = events.stream().anyMatch(e -> "PipeFailed".equals(e.get("name")));
                     String mode = entry.d.prefixRepair() ? "opportunistic" : failed ? "failure_reinjection" : "suspect_reinjection";

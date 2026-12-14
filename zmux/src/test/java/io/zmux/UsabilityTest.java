@@ -107,7 +107,6 @@ class UsabilityTest {
         assertEquals(12, CapacityLimits.defaults().withSteadyAttachments(4).attachmentLimit());
         assertThrows(IllegalArgumentException.class,
                 () -> Backoff.defaults().withRange(Duration.ofSeconds(2), Duration.ofSeconds(1)).withJitter(0));
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().sendBufferMax(1 << 20).build(), "below the send buffer");
         assertEquals(OptionalLong.empty(), ZmuxConfig.defaults().maxIncomingUniStreams(), "unset: staged credit");
         assertEquals(OptionalLong.of(0), ZmuxConfig.builder().maxIncomingUniStreams(0).build().maxIncomingUniStreams(), "none");
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().maxIncomingUniStreams(-1));

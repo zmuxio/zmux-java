@@ -21,7 +21,7 @@ class LaneSpreadTest {
         Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "state", SessionState.ACTIVE);
         s.peer().maxLanes = limit; s.peer().maxStreamDataBidiRemote = 8L * MB;
         s.streams.peerLimits(16, 0); s.conn.sendLimit(64L * MB);
-        Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false, false));
+        Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false));
         Pipe p = s.pipes.get(0);
         Poke.set(p.out().lo, "offered", true);
         Poke.set(p.out().lane(0).tx, "tpSent", true);

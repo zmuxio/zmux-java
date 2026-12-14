@@ -26,10 +26,10 @@ class ControllerLifecycleTest {
 
     @Test void recoveryRanksAtOneClockReadingUnderEveryChoice() {
         for (var choice : SessionController.Choice.values()) {
-            var clock = new ManualClock();
-            var domain = new ClockDomain(clock);
+            var clock = ManualClock.cacheOnly(Instant.EPOCH);
+            var domain = clock.domain();
             var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain,
-                    new java.util.Random(0) { @Override public double nextDouble() { return 1; } });
+                    () -> 1);
             var layout = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
             CarrierOpener unused = (c, r) -> { throw new AssertionError("unexpected opener"); };
             var candidates = Stream.of("a", "b", "c", "d", "e", "f", "standby-a", "standby-b").map(id ->
@@ -47,7 +47,7 @@ class ControllerLifecycleTest {
                 cache.report("standby-a", KIND, "", CarrierCache.Outcome.FAILED);
                 cache.report("standby-a", KIND, "", CarrierCache.Outcome.PERFORMANCE,
                         CarrierCache.Observation.NOW.withRtt(Duration.ofMillis(1)).withRate(10_000_000L));
-                var ranks = controller.ranked(List.of("standby-b", "standby-a", "f", "e", "d", "c", "b", "a"), true, clock.nanoTime());
+                var ranks = controller.ranked(List.of("standby-b", "standby-a", "f", "e", "d", "c", "b", "a"), true, clock.now());
                 assertEquals(List.of("c", "a", "b", "e", "d", "f", "standby-a", "standby-b"),
                         ranks.stream().map(SessionController.Candidate::id).toList());
             }
@@ -55,9 +55,9 @@ class ControllerLifecycleTest {
     }
 
     @Test void aliasesAndChangingOwnersKeepOneLiveRecoverySequence() {
-        var domain = new ClockDomain(new ManualClock());
+        var domain = ManualClock.cacheOnly(Instant.EPOCH).domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain,
-                new java.util.Random(0) { @Override public double nextDouble() { return 1; } });
+                () -> 1);
         var layout = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
         CarrierOpener unused = (c, r) -> { throw new AssertionError("unexpected opener"); };
         var a = new SessionController.Candidate("a", KEY, KIND, "", 0, false, false, layout, unused);
@@ -84,9 +84,9 @@ class ControllerLifecycleTest {
     }
 
     @Test void recoveryCadenceAdvancesAtEqualityAndDiscardsTheLastDemand() {
-        var clock = new ManualClock();
-        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, new ClockDomain(clock),
-                new java.util.Random(0) { @Override public double nextDouble() { return 1; } });
+        var clock = ManualClock.cacheOnly(Instant.EPOCH);
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain(),
+                () -> 1);
         var key = new CarrierCache.Key(KEY, KIND, "");
         var owner = new Object();
         cache.recoveryDemand(key, owner, true);
@@ -95,7 +95,7 @@ class ControllerLifecycleTest {
         for (int seconds : new int[]{1, 2, 4, 8, 16, 32, 60, 60}) {
             try (var permit = cache.acquire(KEY, KIND, "", true, () -> 0, Long.MAX_VALUE).attempt()) {
                 assertTrue(permit.start());
-                permit.terminal(false, true, clock.nanoTime()).join();
+                permit.terminal(false, true, clock.now()).join();
             }
             clock.advance(Duration.ofSeconds(seconds).minusNanos(1));
             assertEquals(CarrierCache.Suppression.RECOVERY_WAIT, cache.admission(KEY, KIND, "", true));
@@ -107,8 +107,8 @@ class ControllerLifecycleTest {
     }
 
     @Test void obsoleteRecoveryReturnsTheReservationToAnotherControllerWithoutInvokingItsOpener() throws Exception {
-        var clock = new ManualClock();
-        var domain = new ClockDomain(clock);
+        var clock = ManualClock.cacheOnly(Instant.EPOCH);
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var member = new MemberSpec(KEY, List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults())));
         var invoked = new CompletableFuture<Void>();
@@ -149,8 +149,8 @@ class ControllerLifecycleTest {
     }
 
     @Test void dialAfterRechecksReservationsAtOpenerEntry() {
-        var clock = new ManualClock();
-        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, new ClockDomain(clock));
+        var clock = ManualClock.cacheOnly(Instant.EPOCH);
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain());
         cache.report(KEY, KIND, "", CarrierCache.Outcome.FAILED);
         clock.advance(Duration.ofSeconds(5));
         var after = new java.util.concurrent.atomic.AtomicLong();
@@ -333,17 +333,5 @@ class ControllerLifecycleTest {
                 assertEquals(totals, ticket.snapshot());
             }
         }
-    }
-
-    private static final class ManualClock implements ClockDomain.Source {
-        private long now;
-
-        @Override public long nanoTime() { return now; }
-        @Override public Instant wallTime() { return Instant.EPOCH.plusNanos(now); }
-        @Override public Runnable schedule(long delayNanos, Runnable task) {
-            throw new IllegalStateException("cache-only clock");
-        }
-
-        void advance(Duration duration) { now += duration.toNanos(); }
     }
 }

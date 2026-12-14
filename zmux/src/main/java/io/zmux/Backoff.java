@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Num;
 import java.time.Duration;
 import java.util.Objects;
 
@@ -53,7 +54,7 @@ public record Backoff(Duration min, Duration max, double jitter, double upwardJi
         return value;
     }
 
-    long sample(long nominal, java.util.random.RandomGenerator random) {
+    long sample(long nominal, java.util.function.DoubleSupplier random) {
         return io.zmux.internal.spi.RetryTiming.sample(nominal, jitter, upwardJitter, random);
     }
 
@@ -66,7 +67,7 @@ public record Backoff(Duration min, Duration max, double jitter, double upwardJi
         if (previous <= 0) return lower;
         long doubled = previous > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : previous * 2;
         // lower <= upper: the constructor refuses min above max.
-        return Math.clamp(doubled, lower, upper);
+        return Num.clamp(doubled, lower, upper);
     }
 
     /** The full-jitter wait of nominal for a uniform fraction u in [0, 1]: u x nominal, rounded down. */

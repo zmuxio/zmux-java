@@ -50,7 +50,7 @@ final class SpliceGroup implements AutoCloseable {
             encodingCapacity += capsule ? (originalHeader == null ? headerSize : 0) : datagram() ? item.copyForDatagram() : 0;
         }
         if (logicalBytes > limits.maxGroupBytes()) throw new SplicePayload.BudgetExceeded();
-        output.getFirst().budget().requireRoom(encodingCapacity);
+        budget.requireRoom(encodingCapacity);
         if (capsule) {
             headers = new ByteBuffer[output.size()];
             for (int i = 0; i < headers.length; i++) {

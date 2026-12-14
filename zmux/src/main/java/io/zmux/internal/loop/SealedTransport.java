@@ -1,6 +1,7 @@
 package io.zmux.internal.loop;
 
 import io.zmux.carrier.OutboundBatch;
+import io.zmux.internal.core.WriteReadiness;
 import io.zmux.internal.core.Action;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.core.Session;
@@ -13,6 +14,7 @@ import io.zmux.seal.SecureCarrierException;
 import io.zmux.internal.join.Result;
 import io.zmux.internal.join.RecordProtection;
 import io.zmux.internal.join.Suite;
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletionStage;
 
@@ -45,7 +47,6 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     private Batch upperBatch;
     private int lowerConfirmed;
     private final WriteWorkspace output;
-    private byte[] scratch;
     private final CompletionStage<Void> closed;
     /** The record that failed to open, which ended the input; null while none has. */
     private Throwable openFailure;
@@ -53,6 +54,16 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     private boolean inputPaused;
     private ReadBuf pendingRecord;
     private int pendingOffset;
+
+    @Override void attribute(Session session) {
+        super.attribute(session);
+        lower.attribute(session);
+    }
+
+    @Override void cache(BufferPool.Domain domain) {
+        super.cache(domain);
+        lower.cache(domain);
+    }
 
     /** A Join's carrier: its keys and exporter are the handshake's. */
     SealedTransport(Transport lower, Result result) {
@@ -68,11 +79,11 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     /** One record per message of the carrier's records; exporter is what this carrier exports. */
     public SealedTransport(Transport lower, RecordProtection records, io.zmux.carrier.PipeIo.Exporter exporter) {
         this.lower = (PhysicalTransport) lower;
+        cache = this.lower.cache;
         this.records = records;
         output = this.lower.nextSeal();
         closed = output.closeAfter(this.lower.whenClosed());
         output.onWritable(this::outputWritableFromRelease);
-        closed.whenComplete((v, error) -> scratch = null);
         this.exporter = exporter;
         firstBytes = records.firstBytes();
         stream = lower.info().carrier().framing() != Framing.RECORDS;
@@ -196,8 +207,10 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
         ReadBuf backing = null;
         boolean owned = false;
         try {
-            ByteBuffer all = ByteBuffer.allocate(b.bytes() + recs * recordOverhead());
-            backing = new ReadBuf(all, ignored -> outputReturned());
+            int size = b.bytes() + recs * recordOverhead();
+            backing = size <= BufferPool.SIZE ? loop().pool.takeSend(size, cache, this::outputReturned)
+                    : new ReadBuf(ByteBuffer.allocate(size), ignored -> outputReturned());
+            ByteBuffer all = backing.data().limit(size);
             if (stream) {
                 for (int m = 0, from = 0; m < recs; m++) from = sealOne(b, m, from, all);
                 all.flip();
@@ -207,7 +220,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
                 for (int m = 0, from = 0; m < recs; m++) {
                     int start = all.position();
                     from = sealOne(b, m, from, all);
-                    msgs[m] = all.slice(start, all.position() - start);
+                    msgs[m] = Bufs.slice(all, start, all.position() - start);
                 }
                 out.wrap(OutboundBatch.of(msgs));
             }
@@ -239,7 +252,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     }
 
     private void outputWritable() {
-        if (upper != null && !isClosed() && writable()) upper.writable(this, true);
+        if (upper != null && !isClosed() && writable()) upper.writable(this, WriteReadiness.READY);
     }
 
     private int recordOverhead() { return Suite.TAG_LEN + (stream ? LEN : 0); }
@@ -252,18 +265,25 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
         if (plain > info.carrier().maxRecord()) {
             throw new IllegalStateException("sealed plaintext exceeds the record limit");
         }
-        ByteBuffer p;
-        if (to - from == 1) {
-            p = b.segment(from);
-        } else {
-            if (scratch == null) scratch = new byte[MAX_RECORD];
-            p = ByteBuffer.wrap(scratch, 0, plain);
-            for (int i = from; i < to; i++) p.put(b.segment(i));
-            p.flip();
+        // Gathering is synchronous. In particular a standby Join must not pin a
+        // maximum-sized plaintext array for the remaining lifetime of the pipe.
+        ReadBuf scratch = null;
+        try {
+            ByteBuffer p;
+            if (to - from == 1) {
+                p = b.segment(from);
+            } else {
+                scratch = loop().pool.takeRecord(plain, cache);
+                p = scratch.data().limit(plain);
+                for (int i = from; i < to; i++) p.put(b.segment(i));
+                p.flip();
+            }
+            if (stream) out.putShort((short) (plain + Suite.TAG_LEN));
+            ByteBuffer dst = out.slice();
+            out.position(out.position() + records.seal(p, dst));
+        } finally {
+            if (scratch != null) scratch.unref();
         }
-        if (stream) out.putShort((short) (plain + Suite.TAG_LEN));
-        ByteBuffer dst = out.slice();
-        out.position(out.position() + records.seal(p, dst));
         return to;
     }
 
@@ -286,7 +306,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
             int n = ciphertextLength(data, at);
             if (!checkLength(n)) return GONE;
             if (lim - at - LEN < n) break;
-            if (!open(data.slice(at + LEN, n))) return GONE;
+            if (!open(Bufs.slice(data, at + LEN, n))) return GONE;
             at += LEN + n;
             if (lower.isClosed()) return GONE;
         }
@@ -295,7 +315,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
 
     @Override
     public void message(Transport t, ReadBuf buf, ByteBuffer data, int pos, int lim) {
-        if (checkLength(lim - pos)) open(data.slice(pos, lim - pos));
+        if (checkLength(lim - pos)) open(Bufs.slice(data, pos, lim - pos));
     }
 
     private boolean checkLength(int length) {
@@ -309,7 +329,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
     private boolean open(ByteBuffer ct) {
         int length = ct.remaining() - Suite.TAG_LEN;
         int prefix = upper.session() ? 0 : VarInt.length(length);
-        ReadBuf owned = loop().pool.takeRecord(prefix + length);
+        ReadBuf owned = loop().pool.takeRecord(prefix + length, cache);
         ByteBuffer data = owned.data();
         try {
             if (prefix != 0) VarInt.put(data, length);
@@ -404,7 +424,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
         discardPending();
         upper.ended(this, graceful, partial);
     }
-    @Override public void writable(Transport t, boolean on) { upper.writable(this, on && writable()); }
+    @Override public void writable(Transport t, WriteReadiness state) { upper.writable(this, state.whileHeld(!writable())); }
     @Override public void outputShut(Transport t) { upper.outputShut(this); }
 
     @Override public Batch.Tally accountedWrite(Batch batch, int confirmed) {
@@ -430,7 +450,7 @@ public final class SealedTransport extends PhysicalTransport implements Inbound 
             if (stream) up.sealedProgress(confirmed, LEN, Suite.TAG_LEN);
             if (confirmed < 0 || b.progressUnknown()) up.markProgressUnknown();
             lowerConfirmed = Math.max(0, confirmed);
-            if (!output.available() && !isClosed()) upper.writable(this, false);
+            if (!output.available() && !isClosed()) upper.writable(this, WriteReadiness.HELD);
             try { upper.written(this, up, plain, cause); }
             finally { lowerConfirmed = 0; }
         }

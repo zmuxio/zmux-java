@@ -49,7 +49,7 @@ class CoDelTest {
         Session s = new Session(CoreConfig.builder().datagrams(true).datagramStreamQueue(1000).build(), Time.SECOND);
         Stream st = s.streams.openStream(true);
         for (int i = 0; i < 100; i++) {
-            s.datagrams().received(st, new byte[] {1, 'x'});
+            s.datagrams().received(st, new byte[] {'x'});
             s.setNow(s.now() + MS);
         }
         s.setNow(s.now() + 200 * MS);

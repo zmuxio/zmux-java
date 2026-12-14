@@ -36,8 +36,9 @@ final class StreamScheduler {
 
     void ensure(Stream st) {
         Node x = st.sch;
-        if (x.in || !st.sendable()) return;
-        int l = st.tab.urgency();
+        if ((x != null && x.in) || !st.sendable()) return;
+        if (x == null) st.sch = x = new Node(st);
+        int l = st.urgency;
         x.level = l;
         x.in = true;
         x.deficit = 0;
@@ -58,7 +59,7 @@ final class StreamScheduler {
 
     void remove(Stream st) {
         Node x = st.sch;
-        if (!x.in) return;
+        if (x == null || !x.in) return;
         int l = x.level;
         x.in = false;
         if (x.next == x) {
@@ -75,7 +76,7 @@ final class StreamScheduler {
 
     void reprioritize(Stream st) {
         Node x = st.sch;
-        if (x.in && x.level != st.tab.urgency()) {
+        if (x != null && x.in && x.level != st.urgency) {
             remove(st);
             ensure(st);
         }
@@ -83,8 +84,9 @@ final class StreamScheduler {
 
     /** Charges n sent bytes to an incremental stream; a spent quantum ends its turn. */
     void served(Stream st, long n) {
-        if (!st.tab.incremental()) return;
+        if (!st.incremental) return;
         Node x = st.sch;
+        if (x == null) return;
         x.deficit += (int) n + 1;
         if (x.deficit >= QUANTUM && x.in && head[x.level] == x) {
             head[x.level] = x.next;

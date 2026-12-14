@@ -216,14 +216,21 @@ class QuicServeTest {
         // HS-57.
         for (String ending : java.util.List.of("stop", "first record", "handshake")) {
             boolean stop = ending.equals("stop");
+            var clock = new SetupClock();
+            var handshake = Duration.ofSeconds(ending.equals("handshake") ? 1 : 20);
+            var firstRecord = Duration.ofSeconds(ending.equals("first record") ? 1 : 20);
             var lc = ListenerConfig.builder().maxPendingPerSource(2)
-                    .session(io.zmux.ZmuxConfig.builder().handshakeTimeout(Duration.ofSeconds(ending.equals("handshake") ? 1 : 20)).build())
-                    .firstRecordTimeout(Duration.ofSeconds(ending.equals("first record") ? 1 : 20)).build();
+                    .session(ZmuxConfig.builder().clockDomain(clock.domain).handshakeTimeout(handshake).build())
+                    .firstRecordTimeout(firstRecord).build();
             var options = QuicOptions.defaults();
             try (var l = Zmux.listener(lc); var server = new QuicServer(QuicTest.any(), TestTls.server, options, l);
                  var client = new QuicClient(TestTls.client, options, null)) {
                 var first = client.connectCarrier(server.address(), server.address().getHostName(), null, ConnectionCarrier.POOLED)
                         .toCompletableFuture().get(5, TimeUnit.SECONDS);
+                // Before TLS completes only the handshake deadline may be armed.
+                assertEquals(handshake.toNanos(), clock.armed.poll(5, TimeUnit.SECONDS));
+                if (firstRecord.compareTo(handshake) < 0)
+                    assertEquals(firstRecord.toNanos(), clock.armed.poll(5, TimeUnit.SECONDS));
                 var accepted = server.connections().getFirst();
                 accepted.eventLoop().submit(() -> {}).sync();
                 var peer = (InetSocketAddress) accepted.remoteSocketAddress();
@@ -232,8 +239,10 @@ class QuicServeTest {
                 assertNull(l.adapter().reserve(peer, null));
                 spare.release();
                 if (stop) l.close();
+                else clock.advance(ending.equals("handshake") ? handshake : firstRecord);
                 assertTrue(accepted.closeFuture().await(4, TimeUnit.SECONDS));
                 assertTrue(first.channel().closeFuture().await(4, TimeUnit.SECONDS));
+                assertTrue(clock.idle());
                 if (!stop) {
                     assertEquals(1, l.stats().setupFailures());
                     var returned = l.adapter().reserve(peer, null);

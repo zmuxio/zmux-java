@@ -63,7 +63,7 @@ class CompletionBlockingTest {
 
     @Test void aBlockingWriteBehindAPendingAsyncWriteThrows() throws Exception {
         var config = ZmuxConfig.builder().initialStreamReceiveWindow(16 * 1024)
-                .maxStreamReceiveWindow(16 * 1024).sendBuffer(16 * 1024).sendBufferMax(16 * 1024);
+                .maxStreamReceiveWindow(16 * 1024).sendBuffer(16 * 1024);
         try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(config.eventLoops(loops).build())) {
             ZmuxStream[] target = accepted(pair), trigger = accepted(pair);
             var pending = target[0].writeAsync(ByteBuffer.allocate(1 << 20)); // the peer reads nothing: it waits for credit

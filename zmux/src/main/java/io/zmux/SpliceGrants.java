@@ -3,6 +3,7 @@ package io.zmux;
 import io.zmux.helper.Limiter;
 import io.zmux.helper.Permit;
 import io.zmux.internal.loop.SerialCallbacks;
+import io.zmux.internal.platform.ZmuxThreads;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.LongConsumer;
@@ -94,7 +95,7 @@ final class SpliceGrants {
         if (datagram ? datagrams >= datagramLimit : reliable >= reliableLimit) return null;
         if (datagram) datagrams++; else reliable++;
         Request request = new Request(datagram);
-        Thread.ofVirtual().name("zmux-splice-grant").start(() -> {
+        ZmuxThreads.start("zmux-splice-grant", () -> {
             try {
                 if (datagram) {
                     long bytes = limiter.tryAcquire(min, max);

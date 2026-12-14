@@ -19,21 +19,19 @@ class HeldHelloTest {
 
     @Test void statusTwoIsAtTheSameOffsetAndAllowsAnEmptyFramesItem() throws Exception {
         byte[] encoded = hello(2, null);
-        var parsed = Schedule.parseHello(encoded, null, true);
+        var parsed = Schedule.parseHello(encoded, null);
         assertEquals(PipeStatus.HELD, parsed.payload().pipe().status());
         assertArrayEquals(encoded, Schedule.encodeHello(parsed.payload(), parsed.share()));
-        assertEquals(PipeStatus.HELD, Schedule.parseHello(hello(2, new byte[0]), null, true).payload().pipe().status());
+        assertEquals(PipeStatus.HELD, Schedule.parseHello(hello(2, new byte[0]), null).payload().pipe().status());
     }
 
-    @Test void anUnnegotiatedHeldStatusOrAnUnknownStatusIsBadField() {
+    @Test void anUnknownStatusIsBadField() {
         assertEquals(SecureCarrierException.Kind.BAD_FIELD,
-                assertThrows(SecureCarrierException.class, () -> Schedule.parseHello(hello(2, null), null, false)).kind());
-        assertEquals(SecureCarrierException.Kind.BAD_FIELD,
-                assertThrows(SecureCarrierException.class, () -> Schedule.parseHello(hello(3, null), null, true)).kind());
+                assertThrows(SecureCarrierException.class, () -> Schedule.parseHello(hello(3, null), null)).kind());
     }
 
     @Test void aHeldPipeWithAnyFirstBatchByteIsBadField() {
         assertEquals(SecureCarrierException.Kind.BAD_FIELD,
-                assertThrows(SecureCarrierException.class, () -> Schedule.parseHello(hello(2, new byte[] {0}), null, true)).kind());
+                assertThrows(SecureCarrierException.class, () -> Schedule.parseHello(hello(2, new byte[] {0}), null)).kind());
     }
 }

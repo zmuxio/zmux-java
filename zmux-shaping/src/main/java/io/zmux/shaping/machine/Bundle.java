@@ -8,7 +8,6 @@ import io.zmux.PoolPolicy;
 import io.zmux.Role;
 import io.zmux.carrier.HandshakeShaper;
 import io.zmux.shaping.GateRequirement;
-import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.ShaperFactory;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.machine.Definition.Scope;
@@ -54,7 +53,7 @@ public final class Bundle {
     }
 
     /** One message's plan as values. */
-    private record Unit(Value padTo, Value padMultiple, Value pad, Value delay) {
+    private record Unit(Value padTo, Value padMultiple, Value pad, Value delay, String charge) {
         List<Value> values() {
             List<Value> out = new ArrayList<>(4);
             for (Value v : new Value[] {padTo, padMultiple, pad, delay}) if (v != null) out.add(v);
@@ -63,7 +62,7 @@ public final class Bundle {
     }
 
     /** A selected candidate before its shared values are drawn. */
-    record Candidate(Map<String, Unit> units, Definition machines, MachinePoolPolicy.Spec pool) {
+    record Candidate(Map<String, Unit> units, Definition machines, MachinePoolPolicy.Spec pool, Definition.Names names) {
         private static final Set<String> FIELDS = Set.of("requires", "handshakes", "machines", "pool", "include_control");
 
         static Candidate read(Object c, DefinitionJson.Tables tables) throws DefinitionException {
@@ -72,7 +71,7 @@ public final class Bundle {
             boolean includeControl = DefinitionJson.flag(d, "include_control");
             Definition machines = d.containsKey("machines") ? DefinitionJson.machines(d.get("machines"), tables, includeControl) : null;
             MachinePoolPolicy.Spec pool = d.containsKey("pool") ? MachinePoolPolicy.Spec.read(d.get("pool"), tables) : null;
-            return new Candidate(units, machines, pool);
+            return new Candidate(units, machines, pool, tables.names);
         }
 
         private static Map<String, Unit> handshakes(Object x, DefinitionJson.Tables tables) throws DefinitionException {
@@ -84,9 +83,11 @@ public final class Bundle {
                 if (!(e.getValue() instanceof Map<?, ?> msgs)) throw err(TYPE, (String) e.getKey());
                 for (var m : msgs.entrySet()) {
                     if (!names.contains((String) m.getKey())) continue;
-                    Map<String, Object> u = DefinitionJson.members(m.getValue(), Set.of("pad_to", "pad_multiple", "pad", "delay"), "message");
+                    Map<String, Object> u = DefinitionJson.members(m.getValue(), Set.of("pad_to", "pad_multiple", "pad", "delay", "charge"), "message");
+                    int charge = DefinitionJson.charge(u, tables);
                     out.put(e.getKey() + "/" + m.getKey(), new Unit(unit(u, "pad_to", Family.LENGTH, tables), unit(u, "pad_multiple", Family.LENGTH, tables),
-                            unit(u, "pad", Family.LENGTH, tables), unit(u, "delay", Family.TIME, tables)));
+                            unit(u, "pad", Family.LENGTH, tables), unit(u, "delay", Family.TIME, tables),
+                            charge < 0 ? null : tables.names.charges().get(charge)));
                 }
             }
             return out;
@@ -94,6 +95,17 @@ public final class Bundle {
 
         private static Value unit(Map<String, Object> u, String k, Family f, DefinitionJson.Tables tables) throws DefinitionException {
             return u.containsKey(k) ? DefinitionJson.value(u.get(k), f, tables, DefinitionJson.NO_PIPE, k) : null;
+        }
+
+        /** Fails unless budget defines every name the candidate uses, with accounts of the kinds its actions need. */
+        void resolve(ShapingBudget budget, String direction) throws DefinitionException {
+            for (String charge : names.charges()) {
+                if (!budget.charges().containsKey(charge)) throw err(REFERENCE, direction + ": undefined charge: " + charge);
+            }
+            for (int i = 0; i < names.accounts().size(); i++) {
+                String wrong = names.misuse(i, budget.accounts().get(names.accounts().get(i)));
+                if (wrong != null) throw err(REFERENCE, direction + ": " + wrong);
+            }
         }
 
         /** Draws the shared values in order: handshakes, machines, pool. */
@@ -154,7 +166,7 @@ public final class Bundle {
             synchronized (sampler) {
                 int to = (int) val(u.padTo), multiple = (int) val(u.padMultiple), pad = (int) val(u.pad);
                 long delay = val(u.delay);
-                return new HandshakeShaper.UnitPlan(to, multiple, pad, delay == 0 ? null : Duration.ofNanos(delay * 1000));
+                return new HandshakeShaper.UnitPlan(to, multiple, pad, delay == 0 ? null : Duration.ofNanos(delay * 1000), u.charge);
             }
         }
     }
@@ -175,6 +187,7 @@ public final class Bundle {
         if (!(d.get("kinds") instanceof Map<?, ?> raw)) throw err(TYPE, "kinds");
         if (raw.get("default") == null) throw err(NO_DEFAULT, "kinds.default");
         Map<String, Kind> kinds = new LinkedHashMap<>();
+        List<Candidate> candidates = new ArrayList<>();
         Map<String, Integer> selected = new LinkedHashMap<>();
         List<String> unshaped = new ArrayList<>();
         for (String kind : KINDS) {
@@ -194,7 +207,9 @@ public final class Bundle {
                     }
                     if (!known) continue;
                 }
-                kinds.put(kind, Candidate.read(c, new DefinitionJson.Tables(tables, o.limits())).compile(Sampler.of(o), o));
+                Candidate candidate = Candidate.read(c, new DefinitionJson.Tables(tables, o.limits()));
+                candidates.add(candidate);
+                kinds.put(kind, candidate.compile(Sampler.of(o), o));
                 selected.put(kind, i);
                 chosen = true;
             }
@@ -211,18 +226,21 @@ public final class Bundle {
                 ? DefinitionJson.members(d.get("session_budget"), Set.of("up", "down"), "session_budget") : Map.of();
         var budgetTables = new DefinitionJson.Tables(tables, o.limits());
         return new Bundle(kinds, selected, List.copyOf(unshaped), gates,
-                directionBudget("up", directions, budgetTables, gates, o),
-                directionBudget("down", directions, budgetTables, gates, o));
+                directionBudget("up", directions, budgetTables, gates, candidates, o),
+                directionBudget("down", directions, budgetTables, gates, candidates, o));
     }
 
+    /** A direction's budget, checked against the gates and the names of every selected candidate; absent: Lightweight. */
     private static Supplier<ShapingBudget> directionBudget(String direction, Map<String, Object> directions,
-            DefinitionJson.Tables tables, GateRequirement gates, MachineOptions options) {
+            DefinitionJson.Tables tables, GateRequirement gates, List<Candidate> candidates, MachineOptions options) {
         var budget = directions.containsKey(direction) ? DefinitionJson.budget(directions.get(direction), tables) : null;
-        var profile = budget != null && budget.profile() != null ? budget.profile() : ProfileLimits.LIGHTWEIGHT;
-        long limit = profile.maxAddedDelay().toNanos() / 1000;
+        // Names, scopes and kinds are the same in every session's draw.
+        ShapingBudget shape = budget == null ? ShapingBudget.LIGHTWEIGHT : budget.draw(null);
+        long limit = shape.maxAddedDelay().toNanos() / 1000;
         if (gates.waitMicros() > limit) {
             throw err(CONFLICT, direction + " gates require " + gates.waitMicros() + " us, max_added_delay is " + limit);
         }
+        for (Candidate candidate : candidates) candidate.resolve(shape, direction);
         if (budget == null) return null;
         Sampler session = Sampler.of(options);
         return () -> {
@@ -259,6 +277,9 @@ public final class Bundle {
             @Override public GateRequirement gateRequirement() { return gates; }
             @Override public HandshakeShaper handshakeShaper() { return Bundle.this.handshakeShaper(); }
             @Override public Supplier<ShapingBudget> budget(Role role) { return role == Role.AUTO ? null : Bundle.this.budget(role); }
+            @Override public void install(io.zmux.shaping.ShapingNames names) {
+                for (Kind k : kinds.values()) if (k.machines != null) k.machines.resolve(names);
+            }
             @Override public io.zmux.shaping.Shaper create(io.zmux.shaping.ShapedPipe pipe) {
                 Kind k = of(pipe.carrier());
                 return k == null || k.machines == null ? null : k.machines.newShaper();

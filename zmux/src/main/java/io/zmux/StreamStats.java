@@ -19,14 +19,15 @@ package io.zmux;
  * @param datagramsDroppedRecv the stream's datagrams dropped from its queue, at its count or byte bound or for their queueing delay
  * @param datagramBytesSent payload bytes of the stream's datagrams handed to a carrier
  * @param datagramBytesReceived payload bytes of the stream's datagrams returned to the application
- * @param sendBuffered gauge: written bytes not yet released (unsent; unacknowledged in multipath)
+ * @param sendBuffered gauge: written bytes not yet handed to a pipe
+ * @param retained gauge: distinct unacknowledged multipath payload bytes
  * @param recvBuffered gauge: received bytes not yet read
  * @param recvWindow gauge: the current, auto-tuned receive window
  * @param pipe the pipe the sending direction is bound to under affinity; empty when unbound
  */
 public record StreamStats(long bytesWritten, long bytesSent, long bytesAcknowledged, long bytesReceived, long bytesRead,
                           long datagramsSent, long datagramsReceived, long datagramsDroppedRecv, long datagramBytesSent,
-                          long datagramBytesReceived, long sendBuffered, long recvBuffered, long recvWindow,
+                          long datagramBytesReceived, long sendBuffered, long retained, long recvBuffered, long recvWindow,
                           java.util.Optional<PipeId> pipe) {
     public StreamStats {
         java.util.Objects.requireNonNull(pipe);

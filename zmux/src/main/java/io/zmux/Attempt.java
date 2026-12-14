@@ -1,6 +1,8 @@
 package io.zmux;
 
 import io.zmux.internal.loop.SessionRuntime;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Lists;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
@@ -86,17 +88,17 @@ public final class Attempt {
     /** Why the attempt was started. */
     public Cause cause() { return cause; }
 
-    public CompletableFuture<Result> completion() { return outcome.copy(); }
+    public CompletableFuture<Result> completion() { return Futures.copy(outcome); }
 
     /** Observes the authenticated Replies for the whole member. */
-    public CompletableFuture<List<PipeId>> replies() { return replies.copy(); }
+    public CompletableFuture<List<PipeId>> replies() { return Futures.copy(replies); }
 
     /** Observes the end of the opener and of I/O ownership for all returned carriers. */
-    public CompletableFuture<Void> released() { return released.copy(); }
+    public CompletableFuture<Void> released() { return Futures.copy(released); }
 
     public Snapshot snapshot() {
         var end = terminal;
-        var stages = attachments.stream().map(join -> new Attachment(join.assignedPipe(), replied(join), confirmed(join))).toList();
+        var stages = attachments.stream().map(join -> new Attachment(join.assignedPipe(), replied(join), confirmed(join))).collect(Lists.toList());
         Long started = openerStartedAt;
         return new Snapshot(id, generation, batch, candidate, member, need, started == null ? reservedAt : started, end == null ? null : end.at(), stages,
                 end == null ? null : end.result(), cause);
@@ -149,7 +151,7 @@ public final class Attempt {
         attachments = group;
         CompletableFuture.allOf(group.stream().map(SessionRuntime.JoinAttempt::verifiedReply).toArray(CompletableFuture[]::new)).whenCompleteAsync((value, error) -> {
             if (error != null) replies.completeExceptionally(error);
-            else replies.complete(group.stream().map(SessionRuntime.JoinAttempt::assignedPipe).toList());
+            else replies.complete(group.stream().map(SessionRuntime.JoinAttempt::assignedPipe).collect(Lists.toList()));
         }, runtime::publishCompletion);
     }
 
@@ -184,7 +186,7 @@ public final class Attempt {
             at = returned.at();
         }
         var pipes = attachments.stream().map(SessionRuntime.JoinAttempt::assignedPipe)
-                .filter(pipe -> !pipe.equals(PipeId.UNASSIGNED)).toList();
+                .filter(pipe -> !pipe.equals(PipeId.UNASSIGNED)).collect(Lists.toList());
         var result = new Result(id, generation, batch, disposition, pipes.isEmpty() ? null : member, pipes, error);
         var end = new Terminal(result, at);
         terminal = end;

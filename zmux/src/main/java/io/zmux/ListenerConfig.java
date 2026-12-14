@@ -3,7 +3,6 @@ package io.zmux;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.OptionalInt;
-import java.util.OptionalLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
@@ -28,20 +27,20 @@ public final class ListenerConfig {
     private final int backlog;
     private final ListenerLimits limits;
     private final byte[] instanceId;
-    private final BiConsumer<Long, Long> memoryPressureListener;
+    private final java.util.function.Supplier<MemoryBudget> memoryBudget;
     private final Admission admission;
     private final Admission.Fallback fallback;
     private final InboundTransform inboundTransform;
     private final Consumer<RejectInfo> onReject;
     private final RejectInfo.Action rejection;
     private final SessionConfigs sessionConfigs;
-    private final System.Logger logger;
+    private final LogSink logger;
     private final BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached;
 
     private ListenerConfig(Builder b) {
         session = b.session; tls = b.tls; backlog = b.backlog;
         limits = b.limits.build();
-        instanceId = b.instanceId.clone(); memoryPressureListener = b.memoryPressureListener;
+        instanceId = b.instanceId.clone(); memoryBudget = b.memoryBudget;
         admission = b.admission; fallback = b.fallback;
         inboundTransform = b.inboundTransform; onReject = b.onReject; rejection = b.rejection;
         sessionConfigs = b.sessionConfigs; logger = b.logger; onPipeAttached = b.onPipeAttached;
@@ -59,7 +58,7 @@ public final class ListenerConfig {
         Builder b = new Builder();
         b.session = session; b.tls = tls; b.backlog = backlog;
         b.limits = limits.toBuilder();
-        b.instanceId = instanceId.clone(); b.memoryPressureListener = memoryPressureListener;
+        b.instanceId = instanceId.clone(); b.memoryBudget = memoryBudget;
         b.admission = admission; b.fallback = fallback;
         b.inboundTransform = inboundTransform; b.onReject = onReject; b.rejection = rejection;
         b.sessionConfigs = sessionConfigs; b.logger = logger; b.onPipeAttached = onPipeAttached;
@@ -74,12 +73,8 @@ public final class ListenerConfig {
     public int backlog() { return backlog; }
     /** Runs off the session loop for each successfully admitted attachment. */
     public BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached() { return onPipeAttached; }
-    /**
-     * The listener's shared budget for buffered and retained memory and advertised
-     * receive-window reservations. The default is 1 GiB. The empty value
-     * ({@link Builder#noMemoryBudget()}) means unlimited. This replaces each session's own budget.
-     */
-    public OptionalLong memoryBudget() { return limits.memoryBudget(); }
+    /** Shared budget or null for a private 1 GiB per listener. */
+    public MemoryBudget memoryBudget() { return memoryBudget == null ? null : memoryBudget.get(); }
     /**
      * The bound of the listener's carriers before a session, from arrival through the outer
      * handshake, the admission, the inbound transform, a split half's wait for its pair, the
@@ -108,8 +103,6 @@ public final class ListenerConfig {
      * listener's initial {@link ZmuxListener#limits()}.
      */
     public ListenerLimits limits() { return limits; }
-    /** Ordered off-loop callback with (used, limit) on pressure entry and recovery; may be null. */
-    public BiConsumer<Long, Long> memoryPressureListener() { return memoryPressureListener; }
     /**
      * The admission of every new carrier: the listener's socket and TLS carriers and those
      * given to {@link io.zmux.adapter.ListenerAdapter#handle}; null: none.
@@ -135,7 +128,7 @@ public final class ListenerConfig {
     public SessionConfigs sessionConfigs() { return sessionConfigs; }
 
     /** The listener's own logger; null: the logger of {@link #session()}. */
-    public System.Logger logger() { return logger; }
+    public LogSink logger() { return logger; }
 
     /**
      * Chooses each new session's configuration, for example {@link PipeAuth#exporter()} where the
@@ -173,14 +166,14 @@ public final class ListenerConfig {
         }
         private ListenerLimits.Builder limits = ListenerLimits.builder();
         private byte[] instanceId = new byte[0];
-        private BiConsumer<Long, Long> memoryPressureListener;
+        private java.util.function.Supplier<MemoryBudget> memoryBudget;
         private Admission admission;
         private Admission.Fallback fallback;
         private InboundTransform inboundTransform;
         private Consumer<RejectInfo> onReject;
         private RejectInfo.Action rejection = RejectInfo.Action.CLOSE;
         private SessionConfigs sessionConfigs;
-        private System.Logger logger;
+        private LogSink logger;
 
         private Builder() {}
 
@@ -192,7 +185,7 @@ public final class ListenerConfig {
          * {@link #sessionConfigs()}) among them. It is called outside every lock and must not block. Null
          * (the default): the logger of {@link #session()}. Sessions log to their own configuration's.
          */
-        public Builder logger(System.Logger l) { logger = l; return this; }
+        public Builder logger(LogSink l) { logger = l; return this; }
 
         /** The transform of every carrier after its admission ({@link InboundTransform}); null (the default): none. */
         public Builder inboundTransform(InboundTransform t) { inboundTransform = t; return this; }
@@ -232,11 +225,11 @@ public final class ListenerConfig {
             backlog = n; return this;
         }
 
-        /** The listener's memory budget ({@link ListenerConfig#memoryBudget()}), default 1 GiB; not negative. */
-        public Builder memoryBudget(long n) { limits.memoryBudget(n); return this; }
-
-        /** An unlimited memory budget. */
-        public Builder noMemoryBudget() { limits.noMemoryBudget(); return this; }
+        /** Use this budget for all sessions and carriers of the listener. */
+        public Builder memoryBudget(MemoryBudget budget) {
+            memoryBudget = budget.sharedSource();
+            return this;
+        }
 
         /** The bound of the listener's carriers before a session ({@link ListenerConfig#maxPending()}), default 1024; at least 1. */
         public Builder maxPending(int n) { limits.maxPending(n); return this; }
@@ -262,8 +255,6 @@ public final class ListenerConfig {
 
         /** All the bounds {@link ListenerLimits} holds at once, replacing those set before. */
         public Builder limits(ListenerLimits l) { limits = l.toBuilder(); return this; }
-
-        public Builder memoryPressureListener(BiConsumer<Long, Long> listener) { memoryPressureListener = listener; return this; }
 
         public ListenerConfig build() { return new ListenerConfig(this); }
     }

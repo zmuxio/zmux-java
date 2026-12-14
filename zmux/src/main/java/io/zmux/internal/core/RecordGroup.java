@@ -1,6 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.CarrierCharge;
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.shaping.RecordPlan;
@@ -111,7 +112,7 @@ final class RecordGroup {
 
         int prefix() {
             if (parts.isEmpty()) return 0;
-            var tail = parts.getLast();
+            var tail = Seq.last(parts);
             return frames + tail.size(true) - tail.size(false);
         }
 
@@ -125,7 +126,7 @@ final class RecordGroup {
         int headerExtra() { return headerExtra; }
 
         int assignFramingExtra(int sizeBytes, long remaining) {
-            var first = parts.getFirst();
+            var first = Seq.first(parts);
             if (first.from() != 0) {
                 headerExtra = (int) Math.min(remaining, first.frame().header(first.from(), first.length(), false));
             }
@@ -138,11 +139,11 @@ final class RecordGroup {
     private int prefix;
 
     void add(Frame f) {
-        if (!frames.isEmpty()) prefix += frames.getLast().size(true);
+        if (!frames.isEmpty()) prefix += Seq.last(frames).size(true);
         frames.add(f);
     }
 
-    int size(boolean explicit) { return frames.isEmpty() ? 0 : prefix + frames.getLast().size(explicit); }
+    int size(boolean explicit) { return frames.isEmpty() ? 0 : prefix + Seq.last(frames).size(explicit); }
 
     List<PlannedRecord> layout(RecordWriter w, Shaping.PipeShape shape) {
         var result = new ArrayList<PlannedRecord>();
@@ -174,7 +175,7 @@ final class RecordGroup {
     }
 
     private static PlannedRecord next(RecordWriter w, Shaping.PipeShape shape, ArrayList<PlannedRecord> records, CarrierInfo info) {
-        var previous = records.getLast();
+        var previous = Seq.last(records);
         boolean start = previous.plan.isFlush() || info.framing() == Framing.RECORDS;
         var plan = previous.plan.isStop() ? new RecordPlan() : shape.sample(w, records.size(), start);
         long wait = w.mayDelay() ? shape.suffixWait(w, plan) : 0;

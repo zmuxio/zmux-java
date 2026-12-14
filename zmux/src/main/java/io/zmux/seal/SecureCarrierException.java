@@ -41,7 +41,11 @@ public final class SecureCarrierException extends ZmuxException {
 
     private final Kind kind;
     private final int need;
-    /** An {@link Kind#INCOMPLETE} of the parsers, ordinary control flow: without a stack trace. */
+    /**
+     * An {@link Kind#INCOMPLETE} of the parsers, ordinary control flow: without a stack trace. The superclass
+     * constructor's fillInStackTrace records nothing (kind is still null then); the other constructors record the
+     * trace once their fields are set.
+     */
     private final transient boolean flow;
 
     public SecureCarrierException(Kind kind) {
@@ -53,23 +57,24 @@ public final class SecureCarrierException extends ZmuxException {
     }
 
     public SecureCarrierException(Kind kind, String detail, Throwable cause) {
+        super(detail, cause);
         this.kind = kind;
         this.need = 0;
         this.flow = false;
-        super(detail, cause);
+        super.fillInStackTrace();
     }
 
     private SecureCarrierException(int need) {
-        // Set before the superclass constructor asks fillInStackTrace, which then records nothing.
+        super("incomplete", null);
         this.kind = Kind.INCOMPLETE;
         this.need = need;
         this.flow = true;
-        super("incomplete", null);
     }
 
     @Override
     public Throwable fillInStackTrace() {
-        return flow ? this : super.fillInStackTrace();
+        // kind is null only inside the superclass constructor: the constructors below decide.
+        return flow || kind == null ? this : super.fillInStackTrace();
     }
 
     /** More stream bytes are needed: {@code need} in total. */

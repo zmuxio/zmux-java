@@ -1,5 +1,7 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
+
 
 /**
  * Stateless estimates over the pipes of a multipath session that several path components share: one-way delay, PTO,
@@ -11,6 +13,7 @@ final class PathMetrics {
     private final PipeTable pipes;
     private final AckEngine ack;
     private final Features feat;
+    private final long chunk;
     private Pipe openAs;
     /** Scripted measurements may be supplied by a deterministic test runner. */
     private java.util.function.LongFunction<Measurement> measured;
@@ -35,7 +38,8 @@ final class PathMetrics {
         return m == null ? p.mp().rtt().rttvar() : m.deviation();
     }
 
-    PathMetrics(PipeTable pipes, AckEngine ack, Features feat) {
+    PathMetrics(PipeTable pipes, AckEngine ack, Features feat, long chunk) {
+        this.chunk = chunk;
         this.pipes = pipes;
         this.ack = ack;
         this.feat = feat;
@@ -47,7 +51,7 @@ final class PathMetrics {
         if (!a.rtt().has()) return a.rtt().smoothed() / 2;
         long m = a.rtt().min();
         for (Pipe q : pipes.all()) {
-            if (q.mp() != null && q.out() != null && q.mp().liveOut() && q.mp().rtt().has() && q.mp().rtt().min() < m) m = q.mp().rtt().min();
+            if (q.liveOut() && q.mp().rtt().has() && q.mp().rtt().min() < m) m = q.mp().rtt().min();
         }
         return a.rtt().min() - m / 2;
     }
@@ -86,29 +90,52 @@ final class PathMetrics {
      * assigned to a pipe only when written, so nothing waits ahead of the carrier.
      */
     long queueBytes(Pipe p) {
-        if (p.out() == null) return 0;
-        long q = 0;
-        for (Pipe.OutLane ol : p.out().lanes) q = Time.add(q, ol.tx.queued());
-        return q;
+        return p.out() == null ? 0 : p.out().queuedBytes();
+    }
+
+    /** Each lane's log is ordered by handoff. ACKs on another lane or
+     * successful copies on another pipe do not retire its ranges. */
+    long outstandingAge(Pipe p, long now) {
+        long age = 0;
+        for (Pipe.OutLane lane : p.out().lanes) {
+            for (Retained range : lane.log) {
+                if (range.end <= lane.ack.acked() || !p.mp().sampleOk(range.sent)
+                        || range.d.kind() != FrameDesc.Kind.STREAM || range.d.n() == 0) continue;
+                age = Math.max(age, Time.sub(now, range.sent));
+                break;
+            }
+        }
+        return age;
+    }
+
+    /** Residual delay in seconds, excluding the queue already visible to placement. */
+    double residual(Pipe p, double visible, long now) {
+        long allowance = ack == null ? 25 * Time.MILLISECOND : ack.peerDelay();
+        long elapsed = Time.sub(outstandingAge(p, now), allowance);
+        long excess = Math.max(srtt(p), elapsed) - p.mp().minRtt();
+        return Math.max(0, excess / 1e9 - visible);
     }
 
     /** Q_p of the arrival estimate, at least the low-water mark while the carrier refuses bytes. */
     double queued(Pipe p) {
         double q = queueBytes(p);
-        if (!open(p)) q = Math.max(q, NOTSENT_LOWAT);
+        // Pacing is local, and a write in progress is already in queueBytes.
+        if (p.out() != null && openAs != p && Seq.first(p.out().lanes).tx.refused()) {
+            q = Math.max(q, NOTSENT_LOWAT);
+        }
         return q;
     }
 
     /** Whether a pipe's carrier takes bytes now (its lane 0). */
     boolean open(Pipe p) {
         if (p.out() == null || p.out().failed()) return false;
-        return laneOpen(p, p.out().lanes.getFirst());
+        return laneOpen(p, Seq.first(p.out().lanes));
     }
 
     /** An accepting lane whose current write owns its next write opportunity. */
     boolean writingOnAcceptingLane(Pipe p) {
         if (p.out() == null || p.out().failed() || Pacer.held(p)) return false;
-        var tx = p.out().lanes.getFirst().tx;
+        var tx = Seq.first(p.out().lanes).tx;
         return tx.writing() && !tx.notWritable();
     }
 
@@ -127,14 +154,26 @@ final class PathMetrics {
         openAs = p;
     }
 
+    long demand(Stream st) {
+        Refill refill = st.snd.refill;
+        if (refill == null || !refill.measured() || st.unsent() == 0 || st.snd.finWritten()
+                || st.snd.cancelled() || st.snd.errState() != null) return st.demand();
+        double horizon = 0;
+        for (Pipe pipe : pipes.all()) {
+            if (!pipeUsable(pipe, false) || !pipe.servingOut() || Pacer.held(pipe)) continue;
+            double rate = rateOf(pipe);
+            if (rate > 0) horizon = Math.max(horizon, owd(pipe) + chunk * 1e9 / rate);
+        }
+        return st.unsent() + Math.max(st.snd.waitingBytes(), refill.prediction(horizon));
+    }
+
     /** A stream direction's data ready within its own credit and not yet committed (the preamble counts). */
     long readyBytes(Stream st) {
         StreamSend.SendPart sp = st.snd;
-        long off = Math.max(sp.sent(), sp.q().base());
-        long end = sp.sendEnd();
-        if (end <= off) return 0;
-        long n = end - off;
-        if (st.tab.idSet()) n = Math.min(n, sp.maxData() - Math.min(sp.maxData(), off));
+        long off = Math.max(sp.sent(), sp.queueBase());
+        long n = demand(st);
+        if (n == 0) return 0;
+        if (st.idSet) n = Math.min(n, sp.maxData() - Math.min(sp.maxData(), off));
         else if (feat.preamble()) n += st.preSize();
         return n;
     }

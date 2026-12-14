@@ -1,5 +1,6 @@
 package io.zmux.internal.join;
 
+import io.zmux.internal.util.Bytes;
 import io.zmux.seal.SecureCarrierException;
 import static io.zmux.seal.SecureCarrierException.Kind.INVALID_CONFIG;
 import static io.zmux.seal.SecureCarrierException.Kind.TOO_LARGE;
@@ -127,7 +128,7 @@ public final class Joiner {
         Tlv.putVarint(head, c.suite.id());
         head.write(Hello.modeByte(c.mode, phase));
         head.write(locator.length);
-        head.writeBytes(locator);
+        Bytes.write(head, locator);
         Schedule.Entropy e;
         try {
             e = fixed != null ? fixed : Schedule.fresh(c.suite);
@@ -135,7 +136,7 @@ public final class Joiner {
             throw fail(x);
         }
         c.ri = c.nonceR(e, head.toByteArray(), plain);
-        head.writeBytes(c.ri);
+        Bytes.write(head, c.ri);
         byte[] clear = head.toByteArray();
         c.begin(clear, binding);
         byte[] ct = c.seal1(c.k0, plain);

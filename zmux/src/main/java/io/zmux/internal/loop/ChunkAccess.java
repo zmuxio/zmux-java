@@ -3,7 +3,7 @@ package io.zmux.internal.loop;
 import io.zmux.Chunk;
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.core.StreamRecv;
-import java.lang.invoke.MethodHandles;
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 import java.util.function.Function;
 
@@ -28,7 +28,7 @@ public final class ChunkAccess {
     static Chunk retain(ReadBuf owner, ByteBuffer data, int pos, int length) {
         owner.ref();
         try {
-            return owned(owner, data.slice(pos, length));
+            return owned(owner, Bufs.slice(data, pos, length));
         } catch (RuntimeException | Error failure) {
             owner.unref();
             throw failure;
@@ -39,8 +39,8 @@ public final class ChunkAccess {
     public static Chunk owned(ReadBuf owner, ByteBuffer view) {
         if (access == null) {
             try {
-                MethodHandles.lookup().ensureInitialized(Chunk.class);
-            } catch (IllegalAccessException impossible) {
+                Class.forName(Chunk.class.getName(), true, Chunk.class.getClassLoader()); // Chunk installs access
+            } catch (ClassNotFoundException impossible) {
                 throw new ExceptionInInitializerError(impossible);
             }
         }

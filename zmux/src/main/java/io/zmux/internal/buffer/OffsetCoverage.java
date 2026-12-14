@@ -41,7 +41,7 @@ public final class OffsetCoverage {
             while (from < to) {
                 long base = OffsetPageBits.base(from);
                 int end = (int) Math.min(OffsetPageBits.SIZE, to - base);
-                var bits = pages.computeIfAbsent(base, _ -> new OffsetPageBits());
+                var bits = pages.computeIfAbsent(base, key -> new OffsetPageBits());
                 added += bits.add((int) (from - base), end);
                 from = base + end;
             }

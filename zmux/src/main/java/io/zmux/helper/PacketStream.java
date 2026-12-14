@@ -14,7 +14,10 @@ import io.zmux.StreamDatagram;
 import io.zmux.ZmuxFuture;
 import io.zmux.ZmuxSession;
 import io.zmux.ZmuxStream;
+import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.Spi;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Num;
 import io.zmux.internal.wire.Capsule;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.VarInt;
@@ -244,7 +247,7 @@ public final class PacketStream implements AutoCloseable {
         return PacketForm.DATAGRAM;
     }
 
-    /** Asynchronously submits a packet; its remaining bytes are copied at once and consumed on success. */
+    /** Asynchronously submits a packet; the payload is borrowed until completion and consumed on success. */
     public ZmuxFuture<Void> sendAsync(long context, ByteBuffer payload) {
         return sendAsync(context, payload, DatagramSendOptions.INHERIT);
     }
@@ -252,13 +255,13 @@ public final class PacketStream implements AutoCloseable {
     /**
      * Asynchronously submits a packet with local-hop datagram options; it completes as
      * {@link #send(long, ByteBuffer, DatagramSendOptions)} returns. Cancelling it before the
-     * capsule is committed removes the capsule, which is then never sent.
+     * capsule is committed removes the capsule, which is then never sent. Keep the payload unchanged until completion.
      */
     public ZmuxFuture<Void> sendAsync(long context, ByteBuffer payload, DatagramSendOptions options) {
         try {
             checkSend(context, payload);
         } catch (IOException | RuntimeException error) {
-            return Spi.future(CompletableFuture.failedFuture(error), null);
+            return Spi.future(Futures.failed(error), null);
         }
         var sent = Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode(), false, true);
         return Spi.future(sent.thenApply(ignored -> {
@@ -331,7 +334,7 @@ public final class PacketStream implements AutoCloseable {
 
     /** Waits at most timeout for the next packet; {@link SocketTimeoutException} after it, the stream staying usable. */
     public StreamDatagram receive(Duration timeout) throws IOException {
-        return receive(Math.clamp(timeout.toNanos(), 0, Long.MAX_VALUE - 1));
+        return receive(Num.clamp(timeout.toNanos(), 0, Long.MAX_VALUE - 1));
     }
 
     /** Waits at most nanos; Long.MAX_VALUE: no bound. */
@@ -383,8 +386,8 @@ public final class PacketStream implements AutoCloseable {
     private void start() {
         if (started || closed) return;
         started = true;
-        capsuleReader = Thread.ofVirtual().name("zmux-packets").start(this::readCapsules);
-        datagramReader = Thread.ofVirtual().name("zmux-packet-datagrams").start(this::readDatagrams);
+        capsuleReader = ZmuxThreads.start("zmux-packets", this::readCapsules);
+        datagramReader = ZmuxThreads.start("zmux-packet-datagrams", this::readDatagrams);
     }
 
     /** Queues a packet, waiting for room; false once the packet stream is closed. */

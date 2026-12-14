@@ -15,7 +15,7 @@ class LaneOwnershipTest {
         Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "state", SessionState.ACTIVE);
         s.peer().maxLanes = 3; s.peer().maxStreamDataBidiRemote = 1 << 20;
         s.streams.peerLimits(10, 0); s.conn.sendLimit(1 << 20);
-        Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false, false));
+        Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false));
         Pipe p = s.pipes.get(0); Poke.set(p.out().lo, "offered", true);
         for (int i = 1; i <= extraLanes; i++) {
             var lane = new Pipe.OutLane(i, info, true); p.out().add(lane);
@@ -249,14 +249,21 @@ class LaneOwnershipTest {
         assertEquals(3L, stats.lanesIn());
         assertEquals(zero, stats.epoch());
         assertEquals(absent, stats.replaceBy());
+        assertEquals(absent, stats.bytesAcked());
+        assertTrue(stats.toString().contains("epoch=OptionalLong[0], replaceBy=OptionalLong.empty"));
+        var same = s.pipeStats(0, 0, 0);
+        assertEquals(stats, same);
+        assertEquals(stats.hashCode(), same.hashCode());
         assertEquals(List.of(
                 new LaneStats(0, zero, absent, zero),
                 new LaneStats(1, zero, absent, absent),
                 new LaneStats(2, absent, absent, zero),
                 new LaneStats(wide, absent, absent, OptionalLong.of(wide + 3))), stats.lanes());
 
-        Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false, false));
-        assertEquals(zero, s.pipeStats(0, 0, 0).lanes().get(1).positionAcked());
+        Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false));
+        var tracked = s.pipeStats(0, 0, 0);
+        assertEquals(zero, tracked.bytesAcked());
+        assertEquals(zero, tracked.lanes().get(1).positionAcked());
     }
 
     @Test void releasingAnUnopenedStreamNeverQueuesControlForAnUnassignedId() throws Exception {

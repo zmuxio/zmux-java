@@ -47,10 +47,7 @@ final class WebSocketServer {
 
     /** The subprotocol to select among offered: the first accepted identifier offered as it is or as its alias; null: none. */
     static String select(List<String> accepted, List<String> offered) {
-        for (String p : accepted) {
-            for (String form : ZmuxConfig.withAliases(List.of(p))) if (offered.contains(form)) return form;
-        }
-        return null;
+        return ZmuxConfig.selectAlpn(accepted, offered);
     }
 
     /** The subprotocols a request offers, in its order. */

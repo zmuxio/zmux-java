@@ -51,7 +51,7 @@ public final class ReceiveLoans {
      * still owns it.
      */
     public synchronized ReadBuf acquire(ReadBuf source, boolean move) {
-        return acquire(source, move, null);
+        return acquire(source, move, null, null, null);
     }
 
     /**
@@ -60,10 +60,23 @@ public final class ReceiveLoans {
      * the moved reference, which no longer occupies an application loan slot.
      */
     public synchronized ReadBuf transfer(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
-        return acquire(source, move, java.util.Objects.requireNonNull(fits));
+        return acquire(source, move, java.util.Objects.requireNonNull(fits), null, null);
     }
 
-    private ReadBuf acquire(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
+    public synchronized ReadBuf take(ReadBuf source, boolean move, Runnable reader, Runnable wake) {
+        return acquire(source, move, null, reader, wake);
+    }
+
+    private ReadBuf acquire(ReadBuf source, boolean move, Predicate<ReadBuf> fits, Runnable request, Runnable wake) {
+        // Compete with an exclusive transfer before reading the charging
+        // identity. The temporary reference never escapes this attempt.
+        if (!source.mayMove()) return acquirePinned(source, move, fits, request, wake);
+        if (!source.tryRef()) return null;
+        try { return acquirePinned(source, move, fits, request, wake); }
+        finally { source.unref(); }
+    }
+
+    private ReadBuf acquirePinned(ReadBuf source, boolean move, Predicate<ReadBuf> fits, Runnable request, Runnable wake) {
         if (slots >= slotLimit || !roots.pin(source, limit)) {
             borrowLimitFailures++;
             return null;
@@ -72,7 +85,10 @@ public final class ReceiveLoans {
         long before = funded.bytes();
         funded.pin(source, Long.MAX_VALUE);
         long replacement = source.claimsReceiveCredit() ? funded.bytes() - before : 0;
-        if (budget != null && !budget.reserveLoan(replacement, DESCRIPTOR)) {
+        boolean granted = (request != null && budget instanceof io.zmux.internal.memory.SharedMemory.Receive account)
+                ? account.borrow(replacement, DESCRIPTOR, request, wake)
+                : budget == null || budget.reserveLoan(replacement, DESCRIPTOR);
+        if (!granted) {
             funded.unpin(source);
             roots.unpin(source);
             return null;
@@ -82,6 +98,8 @@ public final class ReceiveLoans {
             if (fits != null && !fits.test(source)) return null;
             Consumer<ReadBuf> returnedTo = fits == null ? release : transferred;
             ReadBuf lease = move && source.moveIntoLoan(returnedTo) ? source : source.alias(returnedTo, move);
+            if (fits != null && lease == source) lease.allowTransfer(this);
+            source.external(true);
             if (fits == null) slots++;
             else {
                 roots.unpin(source);
@@ -103,8 +121,17 @@ public final class ReceiveLoans {
                 roots.unpin(lease);
                 slots--;
             }
+            lease.external(false);
             removeFunding(lease);
         }
+        returned();
+    }
+
+    boolean owns(Budget account) { return account == budget; }
+
+    synchronized void detach(ReadBuf root) { funded.unpin(root); }
+
+    void returned() {
         Runnable notify = returned;
         if (notify != null) notify.run();
     }

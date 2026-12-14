@@ -14,9 +14,12 @@ public final class Definition {
     final int pipeSlots, sharedSlots;
     final boolean includeControl;
     final GateRequirement gates;
+    /** The charges and accounts the machines name; plans, actions and conditions hold indices into them. */
+    final Names names;
 
-    Definition(List<Machine> machines, boolean includeControl) {
+    Definition(List<Machine> machines, boolean includeControl, Names names) {
         this.includeControl = includeControl;
+        this.names = names;
         this.machines = List.copyOf(machines);
         GateRequirement required = GateRequirement.NONE;
         for (Machine m : machines) {
@@ -79,7 +82,7 @@ public final class Definition {
             for (State st : m.states) {
                 addRule(out, st.record);
                 addRule(out, st.datagram);
-                for (Action a : st.enter) add(out, a.after, a.len, a.to, a.rate, a.burst, a.value);
+                for (Action a : st.enter) add(out, a.after, a.len, a.to, a.period, a.rate, a.burst, a.value);
                 for (Transition t : st.next) add(out, t.cond == null ? null : t.cond.value, t.prob);
             }
         }
@@ -133,15 +136,61 @@ public final class Definition {
 
     record State(RecordRule record, RecordRule datagram, List<Action> enter, List<Transition> next) {}
 
-    record RecordRule(Value target, Value maxLen, Value padTo, Value padMultiple, Value pad, Value delay, boolean flush) {}
+    /** charge: the index of the charge the plan names; -1: none. */
+    record RecordRule(Value target, Value maxLen, Value padTo, Value padMultiple, Value pad, Value delay, boolean flush,
+                      int charge) {}
 
-    enum Op { INJECT, RESET, PAUSE, RATE, TIMER, SET, ADD, SUB, WEIGHT, GRANT, STOP, RESTART }
+    enum Op { INJECT, RESET, PAUSE, RATE, TIMER, SET, ADD, SUB, WEIGHT, RELEASE, CREDIT, STOP, RESTART }
 
-    /** An operation; fields its op does not use are null. */
+    /**
+     * An operation; fields its op does not use are null. name is the index of the charge an inject names or of the
+     * account a release or a credit acts on, -1 without one; period is how long a release lasts.
+     */
     record Action(Op op, boolean cancel, int slot, Value after, Value len, Value rate, Value burst, Value value,
-                  Value to, Placement place) {
+                  Value to, Placement place, int name, Value period) {
         Action(Op op, boolean cancel, int slot, Value after, Value len, Value rate, Value burst, Value value) {
-            this(op, cancel, slot, after, len, rate, burst, value, null, Placement.MERGE_OPPORTUNISTIC);
+            this(op, cancel, slot, after, len, rate, burst, value, null, Placement.MERGE_OPPORTUNISTIC, -1, null);
+        }
+    }
+
+    /** The names of one candidate, in the order they first appear, and what its machines do with each account. */
+    static final class Names {
+        static final int RELEASED = 1, CREDITED = 2, READ = 4;
+        private final List<String> charges = new ArrayList<>(), accounts = new ArrayList<>();
+        private final List<Integer> uses = new ArrayList<>();
+
+        int charge(String name) {
+            int i = charges.indexOf(name);
+            if (i < 0) {
+                i = charges.size();
+                charges.add(name);
+            }
+            return i;
+        }
+
+        int account(String name, int use) {
+            int i = accounts.indexOf(name);
+            if (i < 0) {
+                i = accounts.size();
+                accounts.add(name);
+                uses.add(0);
+            }
+            uses.set(i, uses.get(i) | use);
+            return i;
+        }
+
+        List<String> charges() { return charges; }
+        List<String> accounts() { return accounts; }
+
+        /** Why definition cannot serve what is done with account i; null when it can. */
+        String misuse(int i, io.zmux.shaping.Account definition) {
+            String name = accounts.get(i);
+            int use = uses.get(i);
+            if (definition == null) return "undefined account: " + name;
+            boolean balance = definition.kind() == io.zmux.shaping.Account.Kind.BALANCE;
+            if ((use & RELEASED) != 0 && !(balance && definition.gated())) return "release of an account that is no gated balance: " + name;
+            if ((use & CREDITED) != 0 && !balance) return "credit of an account that is no balance: " + name;
+            return null;
         }
     }
 
@@ -152,15 +201,18 @@ public final class Definition {
     record Transition(Trigger on, int slot, int to, Cond cond, Value prob) {}
 
     enum Quantity {
-        COUNTER, LEN, SEQ, WIRE_LEFT, STALL_LEFT, WIRE_SPENT, EARNED_BYTES, WIRE_PPM, WIRE_OUT, WINDOW_OUT;
+        COUNTER, LEN, SEQ, STALL_LEFT, EARNED_BYTES, WIRE_OUT, WINDOW_OUT, LEFT, CONSUMED, PPM;
 
         /** A reading of the session's meters. */
         boolean metered() {
             return switch (this) {
                 case COUNTER, LEN, SEQ -> false;
-                case WIRE_LEFT, STALL_LEFT, WIRE_SPENT, EARNED_BYTES, WIRE_PPM, WIRE_OUT, WINDOW_OUT -> true;
+                case STALL_LEFT, EARNED_BYTES, WIRE_OUT, WINDOW_OUT, LEFT, CONSUMED, PPM -> true;
             };
         }
+
+        /** A reading of one account. */
+        boolean ofAccount() { return this == LEFT || this == CONSUMED || this == PPM; }
     }
 
     enum Comparison {
@@ -179,5 +231,6 @@ public final class Definition {
         }
     }
 
-    record Cond(Quantity what, int slot, Comparison cmp, Value value) {}
+    /** slot: the counter of a counter condition; account: the index of the account of an account condition; -1 otherwise. */
+    record Cond(Quantity what, int slot, int account, Comparison cmp, Value value) {}
 }

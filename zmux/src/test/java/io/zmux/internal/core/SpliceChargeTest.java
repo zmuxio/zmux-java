@@ -49,7 +49,7 @@ class SpliceChargeTest {
         int size = OffsetPageBits.SIZE;
         long working = ReceiveLayout.WORKING + 2 * ConnFlow.MIN_INITIAL_WINDOW;
         var budget = new MemoryBudget(working + 2 * page + fixed, null);
-        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, false, false);
+        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
         var settled = new ArrayList<Long>();
         var charge = new CarrierCharge(size + 2, false, settled::add);
         assertEquals(2 * page + fixed, charge.backingBytes());
@@ -83,9 +83,9 @@ class SpliceChargeTest {
     @Test void insufficientReceiptBackingWaitsForTheWholeGrantAndCanBeWithdrawn() throws Exception {
         long page = CarrierCharge.PAGE_CHARGE;
         long total = 2 * page + 256;
-        long working = ReceiveLayout.WORKING + 2 * ConnFlow.MIN_INITIAL_WINDOW + SendBacking.FLOOR;
+        long working = ReceiveLayout.WORKING + 2 * ConnFlow.MIN_INITIAL_WINDOW + ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
         var budget = new MemoryBudget(working + total, null);
-        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, false, false);
+        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
         var conn = new ConnFlow(ConnFlow.MIN_INITIAL_WINDOW, () -> {}, account, false, () -> {});
         assertEquals(1, conn.reserveStreams(1, false, true));
         var backing = conn.newBacking();

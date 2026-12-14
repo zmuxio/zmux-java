@@ -1,9 +1,11 @@
 package io.zmux.internal.loop;
 
 import io.zmux.carrier.OutboundBatch;
+import io.zmux.internal.core.WriteReadiness;
 import io.zmux.internal.core.Action;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 
 /**
@@ -209,7 +211,7 @@ public abstract non-sealed class AbstractTransport extends PhysicalTransport {
     }
 
     protected final void writableChanged(boolean on) {
-        in.writable(this, on);
+        in.writable(this, on ? WriteReadiness.READY : WriteReadiness.REFUSED);
     }
 
     /** An unexpected failure of a handler: true when the inbound took it as its own. */
@@ -219,7 +221,10 @@ public abstract non-sealed class AbstractTransport extends PhysicalTransport {
 
     /** Takes the read buffer for input (on the host). */
     protected final void openReader() {
-        if (reader == null) reader = new ChannelReader(loop.pool);
+        if (reader == null) {
+            reader = new ChannelReader(loop.pool, this instanceof SocketTransport);
+            reader.cache = cache;
+        }
     }
 
     /** Parses one owned provider view and releases the transport's reference afterwards. */
@@ -308,7 +313,7 @@ public abstract non-sealed class AbstractTransport extends PhysicalTransport {
     }
 
     private void copyInput(ByteBuffer data, ByteBuffer room, int n) {
-        room.put(room.position(), data, data.position(), n);
+        Bufs.put(room, room.position(), data, data.position(), n);
         data.position(data.position() + n);
         reader.lim += n;
         loop.copiedInput(n);

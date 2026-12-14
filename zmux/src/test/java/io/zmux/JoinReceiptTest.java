@@ -16,9 +16,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @Timeout(30)
 class JoinReceiptTest {
+    // The session arms only its earliest protocol timer. Keep the proof deadline ahead of delayed ACKs.
+    private static final long PROOF_DEADLINE = ManualClock.ACK_DELAY_NANOS / 2;
+
     private static ZmuxConfig config(EventLoops loops, int cap) {
+        return configBuilder(loops, cap).build();
+    }
+
+    private static ZmuxConfig.Builder configBuilder(EventLoops loops, int cap) {
         return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(cap).withJoinHeadroom(0)))
-                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
+                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd());
     }
 
     @Test void proofDeliveredAfterTimeoutCannotChangeAnyHandleOrRepeatTheOutcome() throws Exception {
@@ -101,12 +108,25 @@ class JoinReceiptTest {
         @Override public void close() { inner.close(); }
     }
 
+    /** After the proof verdict, let delayed ACKs flow for the full echo on the surviving pipes. */
+    private static void echo(ZmuxSession client, ZmuxSession server, ManualClock clock,
+                             ExecutorService workers) throws Exception {
+        var echoed = CompletableFuture.runAsync(() -> {
+            try { SealTest.echo(client, server); }
+            catch (Exception e) { throw new CompletionException(e); }
+        }, workers);
+        var delay = Duration.ofNanos((long) client.run(op -> io.zmux.internal.core.CoreProbe.ackDelay(client.core)));
+        SessionTestSupport.awaitWithAcks(clock, delay, echoed, CompletableFuture::get);
+        echoed.get();
+    }
+
     @Test void latePipeAckCannotReviveAJoinAfterItsCallerDeadline() throws Exception {
         // HS-23, HS-24.
         for (boolean early : new boolean[]{false, true}) {
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
                  var listener = Zmux.listener(ListenerConfig.of(config(loops, 4)))) {
-                var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).joinTimeout(Duration.ofMinutes(1))
+                var clock = new ManualClock();
+                var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).joinTimeout(Duration.ofMinutes(1))
                         .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                         .build();
                 var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -117,14 +137,10 @@ class JoinReceiptTest {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var incoming = listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     var opts = PipeOptions.builder().direction(PipeOptions.Direction.SEND_ONLY).returnOnReply(early).build();
-                    long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-                    var now = new java.util.concurrent.atomic.AtomicLong(deadline - 1);
-                    var proofWaiting = new CompletableFuture<Void>();
+                    long deadline = PROOF_DEADLINE;
                     var attempt = c.driver.addPipe(pair[0], opts.join());
-                    var adding = workers.submit(() -> c.joinCarrier(attempt, opts, deadline, null, () -> {
-                        proofWaiting.complete(null);
-                        return now.get();
-                    }));
+                    attempt.get(5, TimeUnit.SECONDS);
+                    var adding = workers.submit(() -> c.joinCarrier(attempt, opts, deadline));
                     incoming.awaitSetup();
                     Runnable deliver = ack.delivery.get(5, TimeUnit.SECONDS);
                     var observed = c.pipes().stream().filter(p -> !PipeId.BOOTSTRAP.equals(p.id())).findFirst().orElseThrow();
@@ -133,8 +149,8 @@ class JoinReceiptTest {
                     try {
                         var attached = observed.attached();
                         assertFalse(attached.isDone(), "the peer's positive PIPE_ACK is still in flight");
-                        proofWaiting.get(3, TimeUnit.SECONDS);
-                        now.set(deadline);
+                        SessionTestSupport.await(c, () -> clock.pending().contains(deadline));
+                        clock.jump(Duration.ofNanos(deadline));
                         c.driver.executeCarrier(() -> io.zmux.internal.core.ObserverFixture.wakeWaiters(c.core));
                         reason = early ? assertThrows(JoinTimeoutException.class, returned::awaitAttached)
                                 : assertThrows(ExecutionException.class, () -> adding.get(5, TimeUnit.SECONDS)).getCause();
@@ -146,7 +162,7 @@ class JoinReceiptTest {
                     } finally {
                         deliver.run();
                     }
-                    SealTest.echo(c, s); // The bootstrap consumed the released ACK before the echo response.
+                    echo(c, s, clock, workers); // The bootstrap consumed the released ACK before the echo response.
                     assertSame(reason, assertThrows(JoinTimeoutException.class, observed::awaitAttached));
                     assertSame(reason, assertThrows(JoinTimeoutException.class, returned::awaitAttached));
                     assertEquals(java.util.List.of(PipeId.BOOTSTRAP), c.pipes().stream().map(ZmuxPipe::id).toList());
@@ -159,27 +175,24 @@ class JoinReceiptTest {
     @Test void confirmationBeforeAtAndAfterTheDeadlineUsesOneReceipt() throws Exception {
         // HS-22.
         for (boolean early : new boolean[]{false, true}) for (int offset : new int[]{-1, 0, 1}) {
+            var clock = new ManualClock();
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
                  var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(loops, 4)));
-                 var c = Zmux.connect(l.localAddress(), config(loops, 4));
+                 var c = Zmux.connect(l.localAddress(), configBuilder(loops, 4).clockDomain(clock.domain()).build());
                  var server = l.accept()) {
                 var send = new CompletableFuture<Runnable>();
-                var ready = new CompletableFuture<Void>();
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(pair[1], JoinHint.inBand(null));
                 var opts = PipeOptions.builder().returnOnReply(early).build();
-                long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
-                var now = new java.util.concurrent.atomic.AtomicLong(deadline - 1);
+                long deadline = PROOF_DEADLINE;
                 var attempt = c.driver.addPipe(PipeIo.of(pair[0].reader(), new SessionTestSupport.LateConfirm(pair[0].writer(), send::complete)), opts.join());
-                var joining = workers.submit(() -> c.joinCarrier(attempt, opts, deadline, null, () -> {
-                    ready.complete(null);
-                    return now.get();
-                }));
-                ready.get(5, TimeUnit.SECONDS);
+                attempt.get(5, TimeUnit.SECONDS);
+                var joining = workers.submit(() -> c.joinCarrier(attempt, opts, deadline));
+                SessionTestSupport.await(c, () -> clock.pending().contains(deadline));
                 var handle = early ? joining.get(5, TimeUnit.SECONDS)
                         : c.pipes().stream().filter(p -> !p.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow();
                 var waiting = handle.attached();
-                now.set(deadline + offset);
+                clock.jump(Duration.ofNanos(deadline + offset));
                 send.get(5, TimeUnit.SECONDS).run();
                 if (offset < 0) {
                     assertEquals(handle.id(), joining.get(5, TimeUnit.SECONDS).id());
@@ -189,7 +202,7 @@ class JoinReceiptTest {
                     assertInstanceOf(JoinTimeoutException.class, error);
                     if (!early) assertSame(error, assertThrows(ExecutionException.class, () -> joining.get(5, TimeUnit.SECONDS)).getCause());
                 }
-                SealTest.echo(c, server);
+                echo(c, server, clock, workers);
             }
         }
     }
@@ -208,7 +221,7 @@ class JoinReceiptTest {
                     PipeStats.Failure reportedFailure = null;
                     if (timeout) {
                         // The hello arrived, but the peer will never send a reply. Advance only the
-                        // core timer on the real owner, before the driver's wall-clock gate can fire.
+                        // core timer on the real owner, before the driver's Join gate can fire.
                         var driver = f.client.driver;
                         var advanced = new CompletableFuture<PipeStats.Failure>();
                         driver.loop().execute(() -> {

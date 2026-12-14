@@ -15,6 +15,7 @@ import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.codec.http3.Http3ErrorCode;
 import io.netty.handler.codec.quic.QuicChannel;
 import io.netty.handler.codec.quic.QuicSslContextBuilder;
 import io.netty.handler.codec.quic.QuicStreamChannel;
@@ -47,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -129,16 +131,33 @@ class WebTransportDataStreamTest {
             }
         }
     }
+    // Each cancelled CONNECT has its own handler. A duplicate reset or any other error
+    // must still reach the pipeline's error check.
+    private abstract static class CancelledConnect extends SimpleChannelInboundHandler<HttpObject> {
+        private final LinkedBlockingQueue<Long> resets;
+        private boolean resetSeen;
+
+        CancelledConnect(LinkedBlockingQueue<Long> resets) { this.resets = resets; }
+
+        @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            if (!resetSeen && cause instanceof QuicStreamResetException reset) {
+                resetSeen = true;
+                resets.add(reset.applicationProtocolCode());
+            } else ctx.fireExceptionCaught(cause);
+        }
+    }
+
     @Test void connectFallbackWritesOneFinalStatusAndPreservesTheConnection() throws Exception {
         var transport = new Transport();
         var fallback = new AtomicInteger();
+        var resets = new LinkedBlockingQueue<Long>();
         var admission = Admission.builder(0, (info, prefix, deadline) ->
                 CompletableFuture.completedFuture(Admission.Decision.FALLBACK)).build();
         try (var listener = Zmux.listener(ListenerConfig.builder().admission(admission).build());
              var endpoint = HttpEndpoint.builder(listener).webTransport().build();
              var server = Http3Server.bind(new InetSocketAddress("127.0.0.1", 0),
                      QuicSslContextBuilder.forServer(H3TestSupport.kmf(), "changeit"), OPTIONS, endpoint,
-                     () -> new SimpleChannelInboundHandler<HttpObject>() {
+                     () -> new CancelledConnect(resets) {
                          @Override protected void channelRead0(ChannelHandlerContext ctx,
                                  HttpObject message) {
                              if (message instanceof HttpRequest) {
@@ -159,6 +178,7 @@ class WebTransportDataStreamTest {
                 var failure = assertThrows(ExecutionException.class,
                         () -> Http3Client.openWebTransportAsync(client, target, test.getValue(), null, LIMIT).get(5, SECONDS));
                 assertEquals(test.getKey().intValue(), assertInstanceOf(HttpStatusException.class, failure.getCause()).status());
+                assertEquals(Long.valueOf(Http3ErrorCode.H3_REQUEST_CANCELLED.code()), resets.poll(5, SECONDS));
             }
             assertEquals(1, fallback.get());
             assertEquals(1, HttpTransport.openConnections(client));
@@ -166,6 +186,7 @@ class WebTransportDataStreamTest {
     }
 
     @Test void cancellationWhileFinalHeadersAreHeldNeverHandsOffAPipe() throws Exception {
+        var resets = new LinkedBlockingQueue<Long>();
         var blocked = new CompletableFuture<Runnable>();
         var retired = new CompletableFuture<Void>();
         var fallback = new AtomicInteger();
@@ -198,7 +219,7 @@ class WebTransportDataStreamTest {
              var endpoint = HttpEndpoint.builder(listener).webTransport().build();
              var server = Http3Server.bind(new InetSocketAddress("127.0.0.1", 0),
                      QuicSslContextBuilder.forServer(H3TestSupport.kmf(), "changeit"), OPTIONS, endpoint,
-                     () -> new SimpleChannelInboundHandler<HttpObject>() {
+                     () -> new CancelledConnect(resets) {
                          @Override protected void channelRead0(ChannelHandlerContext ctx, HttpObject message) {
                              fallback.incrementAndGet();
                          }
@@ -212,6 +233,7 @@ class WebTransportDataStreamTest {
                 assertFalse(opening.isDone());
                 assertEquals(0, listener.stats().sessions());
                 assertTrue(opening.cancel(false));
+                assertEquals(Long.valueOf(Http3ErrorCode.H3_REQUEST_CANCELLED.code()), resets.poll(5, SECONDS));
             } finally {
                 failWrite.run();
             }
@@ -351,7 +373,7 @@ class WebTransportDataStreamTest {
                         var send = outgoing.capabilities().datagramChannel();
                         assertEquals(4, send.channelStreamId());
                         var sent = new CompletableFuture<CarrierChannel.Outcome>();
-                        send.send(new byte[]{4, 42}, Long.MAX_VALUE, sent::complete);
+                        send.send(new byte[]{4, 42}, () -> false, sent::complete);
                         assertEquals(CarrierChannel.Outcome.ACCEPTED, sent.get(5, SECONDS));
                         assertEquals((byte) 42, received.get(5, SECONDS));
                     } finally {

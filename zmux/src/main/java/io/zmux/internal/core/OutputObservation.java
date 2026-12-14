@@ -10,12 +10,17 @@ import java.util.function.IntToLongFunction;
 
 /** Proved attachment output and the possible output of its machine windows. */
 public final class OutputObservation {
-    private final IdentityHashMap<HandshakeCost.Unit, Boolean> transferred = new IdentityHashMap<>();
+    private IdentityHashMap<HandshakeCost.Unit, Boolean> transferred;
     private final Window initialWindow = new Window(0);
     private Window defaultWindow = initialWindow;
-    private final Map<Integer, Window> windows = new HashMap<>();
+    private Map<Integer, Window> windows = Map.of();
     private List<Window> activeWindows = List.of(initialWindow);
     private long proved;
+    /** The attachment's account scope, which lives as long as this observation; null until its first planned unit. */
+    private Accounts.Scope accounts;
+
+    public Accounts.Scope accounts() { return accounts; }
+    public void accounts(Accounts.Scope scope) { accounts = scope; }
 
     private static final class Window {
         private final long id;
@@ -52,11 +57,12 @@ public final class OutputObservation {
     /** Opens the new instance's windows on the same outbound attachment. */
     public void resetWindows() {
         defaultWindow = new Window(0);
-        windows.clear();
+        windows = Map.of();
         activeWindows = List.of(defaultWindow);
     }
 
     public void reset(int owner, long id) {
+        if (windows.isEmpty()) windows = new HashMap<>();
         windows.put(owner, new Window(id));
         var active = new ArrayList<Window>(windows.size() + 1);
         active.add(defaultWindow);
@@ -69,7 +75,7 @@ public final class OutputObservation {
         return new Dispatch(activeWindows, bytes);
     }
 
-    /** Tracks the original dispatch window across partial progress and profile replacement. */
+    /** Tracks the original dispatch window across partial progress and budget replacement. */
     public final class Dispatch {
         private final List<Window> originalWindows;
         private long possible;
@@ -85,19 +91,23 @@ public final class OutputObservation {
             closed = terminal;
             long drop = terminal ? possible : Math.min(possible, bytes);
             possible -= drop;
-            proved = WireMeter.addSat(proved, bytes);
+            proved = BalanceMeter.addSat(proved, bytes);
             for (Window w : originalWindows) {
-                w.proved = WireMeter.addSat(w.proved, bytes);
+                w.proved = BalanceMeter.addSat(w.proved, bytes);
                 w.pending -= drop;
             }
         }
     }
 
+    /** Whether the unit's bytes were transferred here already. */
+    boolean transferred(HandshakeCost.Unit unit) { return transferred != null && transferred.containsKey(unit); }
+
     boolean transfer(HandshakeCost.Unit unit) {
+        if (transferred == null) transferred = new IdentityHashMap<>(1);
         if (transferred.put(unit, Boolean.TRUE) != null) return false;
-        long bytes = WireMeter.addSat(unit.baselineBytes(), unit.extraBytes());
-        proved = WireMeter.addSat(proved, bytes);
-        initialWindow.proved = WireMeter.addSat(initialWindow.proved, bytes);
+        long bytes = BalanceMeter.addSat(unit.baselineBytes(), unit.extraBytes());
+        proved = BalanceMeter.addSat(proved, bytes);
+        initialWindow.proved = BalanceMeter.addSat(initialWindow.proved, bytes);
         return true;
     }
 }

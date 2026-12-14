@@ -1,9 +1,10 @@
 package io.zmux.internal.loop;
 
-import io.zmux.internal.core.TimerHeap;
+import io.zmux.ClockDomain;
 import io.zmux.internal.spi.AttachmentRelease;
 
 import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.concurrent.CompletableFuture;
@@ -523,7 +524,7 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
     }
 
     /** One owner-loop deadline. The first of release, expiry and loop shutdown removes both subscriptions. */
-    private static final class OpeningDeadline extends TimerHeap.Timer implements Runnable {
+    private static final class OpeningDeadline extends SessionHost.DomainTimer implements Runnable {
         private final CompletableFuture<Boolean> elapsed = new CompletableFuture<>();
 
         @Override public void fire(long now) { elapsed.complete(true); }
@@ -538,10 +539,10 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
                 if (loop.stopping()) { expired.accept(false); return; }
                 var timer = new OpeningDeadline();
                 loop.onShutdown(timer);
-                loop.schedule(timer, due);
+                timer.arm(loop, ClockDomain.system(), due);
                 CompletableFuture.anyOf(released, timer.elapsed).thenAccept(result -> {
                     Runnable remove = () -> {
-                        loop.schedule(timer, io.zmux.internal.core.Time.NEVER);
+                        timer.cancelTimer();
                         loop.removeShutdownHook(timer);
                     };
                     if (loop.inLoop()) remove.run(); else loop.tryExecute(remove);
@@ -570,8 +571,9 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
                 return;
             }
             hostWrite = stage(() -> java.util.Objects.requireNonNull(step.open(), "upgrade gave no stage"));
+            // The adapter's physical write is host I/O: its release is awaited on host time.
             OpeningDeadline.watch(loop, released, elapsed -> {
-                if (elapsed) Callbacks.EXECUTOR.execute(() -> listener.log(System.Logger.Level.DEBUG,
+                if (elapsed) Callbacks.EXECUTOR.execute(() -> listener.log(io.zmux.LogSink.Level.DEBUG,
                         "adapter opening write still awaits release after one linger", null));
             });
             // A host that ignores cancel retains only the relay after its carrier ends.
@@ -903,7 +905,7 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
                 return stage == null ? CompletableFuture.completedFuture(null) : stage.toCompletableFuture();
             });
         } catch (RuntimeException failed) {
-            return CompletableFuture.failedFuture(failed);
+            return Futures.failed(failed);
         }
     }
 

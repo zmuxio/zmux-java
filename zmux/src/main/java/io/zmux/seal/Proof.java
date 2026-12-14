@@ -5,6 +5,7 @@ import static java.nio.charset.StandardCharsets.US_ASCII;
 
 import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.join.Tlv;
+import io.zmux.internal.util.Bytes;
 import java.io.ByteArrayOutputStream;
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -40,8 +41,8 @@ record Proof(long alg, byte[] pub, byte[] sig, byte[] message) {
         ByteArrayOutputStream v = new ByteArrayOutputStream(VarInt.length(alg) + VarInt.length(pub.length) + pub.length + sig.length);
         Tlv.putVarint(v, alg);
         Tlv.putVarint(v, pub.length);
-        v.writeBytes(pub);
-        v.writeBytes(sig);
+        Bytes.write(v, pub);
+        Bytes.write(v, sig);
         return v.toByteArray();
     }
 

@@ -25,10 +25,7 @@ class SplitBootstrapTest {
                     PipeIo incoming = PipeIo.of(up[1].reader(), null).withFraming(framing), outgoing = PipeIo.of(null, down[1].writer()).withFraming(framing);
                     var first = listener.adapter().handle(upFirst ? incoming : outgoing, JoinHint.pair(token, upFirst, TestAddr.peer("client")));
                     // Both owner queues pass the first registration task before submitting its partner.
-                    var registered = new CountDownLatch(2);
-                    loops.group().next().execute(registered::countDown);
-                    loops.group().next().execute(registered::countDown);
-                    assertTrue(registered.await(5, TimeUnit.SECONDS));
+                    SessionTestSupport.awaitTurns(1, loops.group().next(), loops.group().next());
                     var connecting = workers.submit(() -> Zmux.open(PipeIo.split(PipeIo.of(null, up[0].writer()).withFraming(framing),
                             PipeIo.of(down[0].reader(), null).withFraming(framing)), Role.CLIENT, config));
                     var second = listener.adapter().handle(upFirst ? outgoing : incoming, JoinHint.pair(token, !upFirst, TestAddr.peer("client")));
@@ -139,9 +136,7 @@ class SplitBootstrapTest {
                     first.closed().get(5, TimeUnit.SECONDS);
                     second.closed().get(5, TimeUnit.SECONDS);
                     var fresh = boot.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
-                    var registered = new CountDownLatch(1);
-                    loops.group().next().execute(registered::countDown);
-                    assertTrue(registered.await(5, TimeUnit.SECONDS));
+                    SessionTestSupport.awaitTurns(1, loops.group().next());
                     assertFalse(fresh.closed().isDone());
                     io.zmux.internal.spi.AdapterPorts.setup(fresh).interrupt();
                     fresh.closed().get(5, TimeUnit.SECONDS);
@@ -161,9 +156,7 @@ class SplitBootstrapTest {
                 @Override public void close() { closing.countDown(); release.join(); }
             };
             var first = listener.adapter().handle(PipeIo.of(null, writer), JoinHint.pair(key, false, null));
-            var registered = new CountDownLatch(1);
-            loops.group().next().execute(registered::countDown);
-            assertTrue(registered.await(5, TimeUnit.SECONDS));
+            SessionTestSupport.awaitTurns(1, loops.group().next());
             io.zmux.internal.spi.AdapterPorts.setup(first).interrupt();
             try {
                 assertTrue(closing.await(5, TimeUnit.SECONDS));
@@ -275,10 +268,7 @@ class SplitBootstrapTest {
                     var reader = up[1].withHalves(up[1].reader(), null);
                     var writer = down[1].withHalves(null, down[1].writer());
                     var first = listener.adapter().handle(upFirst ? reader : writer, JoinHint.pair(key, upFirst, null));
-                    var registered = new CountDownLatch(2);
-                    loops.group().next().execute(registered::countDown);
-                    loops.group().next().execute(registered::countDown);
-                    assertTrue(registered.await(5, TimeUnit.SECONDS));
+                    SessionTestSupport.awaitTurns(1, loops.group().next(), loops.group().next());
                     var adding = workers.submit(() -> client.addPipe(PipeIo.split(up[0].withHalves(null, up[0].writer()),
                             down[0].withHalves(down[0].reader(), null)), PipeOptions.defaults()));
                     var second = listener.adapter().handle(upFirst ? writer : reader, JoinHint.pair(key, !upFirst, null));

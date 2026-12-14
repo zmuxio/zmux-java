@@ -5,9 +5,9 @@ import java.util.Locale;
 /** A cipher and hash combination, shared by Join Suites and Establish Profiles. */
 public final class Suite {
     /** AES-256-GCM with SHA-256. */
-    public static final Suite AES = new Suite(1, "AES/GCM/NoPadding", "AES");
+    public static final Suite AES = new Suite(1, "AES/GCM/NoPadding");
     /** ChaCha20-Poly1305 with SHA-256. */
-    public static final Suite CHACHA = new Suite(2, "ChaCha20-Poly1305", "ChaCha20");
+    public static final Suite CHACHA = new Suite(2, "ChaCha20-Poly1305");
 
     public static final int TAG_LEN = 16;
 
@@ -15,13 +15,11 @@ public final class Suite {
     private static final long CHACHA_ID = 2;
 
     private final int id;
-    final String transformation;
-    final String keyAlgorithm;
+    private final String transformation;
 
-    private Suite(int id, String transformation, String keyAlgorithm) {
+    private Suite(int id, String transformation) {
         this.id = id;
         this.transformation = transformation;
-        this.keyAlgorithm = keyAlgorithm;
     }
 
     public int id() {

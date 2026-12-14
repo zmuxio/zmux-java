@@ -1,9 +1,9 @@
 package io.zmux;
 
 import io.zmux.internal.core.CoreConfig;
+import io.zmux.internal.util.Bytes;
 import io.zmux.internal.wire.TransportParams;
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.Objects;
 
 /** No I/O and no second drain state: snapshots select; the losing session's core drains. */
@@ -35,10 +35,10 @@ final class Duplicates {
         int comparison; DuplicateResult.Rule rule;
         byte[] local = options.localIdentity(), peer = options.peerIdentity();
         if (local.length > 0) {
-            comparison = x.localDialer ? Arrays.compareUnsigned(local, peer) : Arrays.compareUnsigned(peer, local);
+            comparison = x.localDialer ? Bytes.compareUnsigned(local, peer) : Bytes.compareUnsigned(peer, local);
             rule = DuplicateResult.Rule.ENDPOINT_IDENTITY;
         } else if (x.multipath && y.multipath) {
-            comparison = Arrays.compareUnsigned(x.sessionNonce, y.sessionNonce); rule = DuplicateResult.Rule.SESSION_NONCE;
+            comparison = Bytes.compareUnsigned(x.sessionNonce, y.sessionNonce); rule = DuplicateResult.Rule.SESSION_NONCE;
         } else if (x.autoRole && y.autoRole) {
             comparison = Long.compareUnsigned(x.roleNonce, y.roleNonce); rule = DuplicateResult.Rule.ROLE_NONCE;
         } else throw new DuplicateUndecidedException(DuplicateUndecidedException.Reason.NO_COMMON_INPUT);

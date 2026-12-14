@@ -17,7 +17,7 @@ import java.util.Objects;
  */
 public record FirstBytes(Kind kind, int need) {
     /** The most bytes {@link #classify} needs. */
-    public static final int MAX = 5;
+    public static final int MAX = 9;
 
     private static final long MAX_RECORD_SIZE = 65535;
     private static final FirstBytes RECORD = new FirstBytes(Kind.RECORD, 0), OTHER = new FirstBytes(Kind.OTHER, 0);
@@ -34,8 +34,8 @@ public record FirstBytes(Kind kind, int need) {
 
     /**
      * Classifies b's first {@code remaining()} bytes, not moving its position: on a byte stream a
-     * Size of 9 up to the largest record size, as a variable-length integer of 1, 2 or 4 bytes,
-     * then a first frame type; in a message, the first frame type at once.
+     * Size of 9 up to the largest record size, as a variable-length integer of 1, 2, 4 or 8 bytes
+     * (shortest or not), then a first frame type; in a message, the first frame type at once.
      */
     public static FirstBytes classify(java.nio.ByteBuffer b, Framing framing) {
         Objects.requireNonNull(framing, "framing");
@@ -43,7 +43,10 @@ public record FirstBytes(Kind kind, int need) {
         if (have == 0) return new FirstBytes(Kind.NEED_MORE, 1);
         if (framing == Framing.MESSAGES) return firstLead(b.get(pos)) ? RECORD : OTHER;
         int first = b.get(pos) & 0xff, l = 1 << (first >> 6);
-        if (l == 8 || (l == 1 && first < 9) || (l == 4 && have >= 2 && b.get(pos + 1) != 0)) return OTHER;
+        if (l == 1 && first < 9) return OTHER;
+        // A Size of at most 65535 has every byte but the last two zero.
+        for (int i = 1; i < Math.min(have, l - 2); i++) if (b.get(pos + i) != 0) return OTHER;
+        if (l > 2 && (first & 0x3f) != 0) return OTHER;
         if (have < l) return new FirstBytes(Kind.NEED_MORE, l + 1);
         long size = first & 0x3f;
         for (int i = 1; i < l; i++) size = size << 8 | (b.get(pos + i) & 0xff);

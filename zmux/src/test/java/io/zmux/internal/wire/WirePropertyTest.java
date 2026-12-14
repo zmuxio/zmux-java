@@ -93,7 +93,7 @@ class WirePropertyTest {
         forAll(seed, rnd -> {
             long v = varint(rnd);
             int extra = rnd.nextInt(4);
-            int n = Math.min(8, Math.max(VarInt.length(v), 1 << extra));
+            int n = Math.clamp(1 << extra, VarInt.length(v), 8);
             var b = buffer(8);
             VarInt.putN(b, v, n);
             b.flip();

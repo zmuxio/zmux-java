@@ -293,7 +293,7 @@ public final class Benchmark {
     private static void loadedCase(EventLoops loops, ExecutorService workers, int pipes,
                                    Scheduler scheduler, int round, boolean reverse) throws Exception {
         var builder = ZmuxConfig.builder().eventLoops(loops).scheduler(scheduler);
-        if (pipes > 1) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(pipes))).pipeAuth(PipeAuth.psk(new byte[32])).probation(Duration.ZERO);
+        if (pipes > 1) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(pipes))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
         var config = builder.build();
         String key = "rr_tcp" + pipes + "_" + scheduler + (reverse ? "_reverse" : "_forward") + "_round" + round;
         System.out.println("BENCH_PROGRESS," + key);
@@ -396,14 +396,27 @@ public final class Benchmark {
     private static void warmFootprint(ExecutorService workers, ZmuxConfig config) throws Exception {
         for (int i = 0; i < 8; i++) {
             try (var pair = openPair(MemoryPipe.pair(Framing.BYTE_STREAM), config, workers)) {
-                for (int j = 0; j < 32; j++) pair.client.openStream().close();
+                var warm = new ArrayList<ZmuxStream>();
+                openAccepted(pair, warm, 32);
+                for (var stream : warm) stream.close();
             }
         }
     }
+    // Match IdleFootprint. Provisional streams consume credit but cannot trigger MAX_STREAMS.
+    private static void openAccepted(Pair pair, ArrayList<ZmuxStream> streams, int count) throws Exception {
+        for (int i = 0; i < count; i++) {
+            var writer = pair.client.openStream();
+            writer.id();
+            writer.flush();
+            streams.add(writer);
+            streams.add(pair.server.acceptStream());
+        }
+    }
+
     private static void footprint(EventLoops loops, ExecutorService workers, boolean multipath) throws Exception {
         int count = quick ? 20 : 200;
         var builder = ZmuxConfig.builder().eventLoops(loops);
-        if (multipath) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]));
+        if (multipath) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd());
         var config = builder.build();
         warmFootprint(workers, config);
         String prefix = multipath ? "mp_bootstrap_" : "";
@@ -415,13 +428,13 @@ public final class Benchmark {
         try {
             for (var pipe : pipes) pairs.add(openPair(pipe, config, workers));
             long sessions = heap(), directSessions = direct();
-            for (int i = 0; i < 200; i++) streams.add(pairs.getFirst().client.openStream());
+            openAccepted(pairs.getFirst(), streams, 200);
             long withStreams = heap();
             samples.put(prefix + "footprint_session_count", 2 * count);
             samples.put(prefix + "retained_heap_per_session_estimate", (sessions - baseline) / (2L * count));
             samples.put(prefix + "direct_bytes_per_session_estimate", (directSessions - directBaseline) / (2L * count));
-            samples.put(prefix + "footprint_unassigned_stream_count", streams.size());
-            samples.put(prefix + "retained_heap_per_unassigned_stream_estimate", (withStreams - sessions) / streams.size());
+            samples.put(prefix + "footprint_accepted_stream_pairs", streams.size() / 2);
+            samples.put(prefix + "retained_heap_per_accepted_stream_pair_estimate", (withStreams - sessions) / (streams.size() / 2));
         } finally {
             java.lang.ref.Reference.reachabilityFence(pipes);
             java.lang.ref.Reference.reachabilityFence(pairs);

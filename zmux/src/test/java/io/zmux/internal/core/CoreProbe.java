@@ -45,6 +45,9 @@ public final class CoreProbe {
         return s.pipes().get(pipe).mp().link.unacked();
     }
 
+    /** Whether a caller waits for the peer's attachment proof of a joined pipe. */
+    public static boolean peerAttachedWaiting(Session s) { return s.mp().peerAttachedWaiting(); }
+
     /**
      * Whether any attached pipe has a frame its peer has not acknowledged or a write its carrier has not completed:
      * either starts a stall clock. On the owner.

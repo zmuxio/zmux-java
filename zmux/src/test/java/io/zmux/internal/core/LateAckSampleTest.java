@@ -3,7 +3,6 @@ package io.zmux.internal.core;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.TransportParams;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -16,7 +15,7 @@ class LateAckSampleTest {
     private static final long MS = Time.MILLISECOND;
     private final CarrierInfo info = new CarrierInfo(Framing.BYTES, false, false, false, true);
     private final Pipe pipe = new Pipe(0, null, new Pipe.OutDir(info), null, null);
-    private final Pipe.OutLane lane = pipe.out().lanes.get(0);
+    private final Pipe.OutLane lane = pipe.out().lanes.getFirst();
     private final List<Long> sampled = new ArrayList<>();
     private final AckEngine engine;
     private long end;
@@ -39,9 +38,7 @@ class LateAckSampleTest {
         long start = end;
         end += 100;
         Poke.set(ps, "so", end);
-        Field samples = AckEngine.Send.class.getDeclaredField("samples");
-        samples.setAccessible(true);
-        ((ArrayList<Pipe.Sample>) samples.get(ps)).add(new Pipe.Sample(end, sent, 0, sent, sent, 0, false, 0, 0, false));
+        ps.samples().add(new Pipe.Sample(end, sent, 0, sent, sent, 0, false, 0, 0, false));
         lane.segs.add(start, end, start);
         engine.acked(lane, end);
         engine.advanced(pipe, lane, end, delayMicros, now);

@@ -1,5 +1,7 @@
 package io.zmux.seal;
 
+import io.zmux.internal.util.Hex;
+
 /**
  * An {@link Anchor}'s acceptance of a peer.
  *
@@ -33,7 +35,7 @@ public record VerifyVerdict(Principal principal, byte[] proofKeyId, Object value
 
     @Override
     public String toString() {
-        return "VerifyVerdict[" + principal + ", proofKeyId=" + (proofKeyId == null ? "none" : java.util.HexFormat.of().formatHex(proofKeyId))
+        return "VerifyVerdict[" + principal + ", proofKeyId=" + (proofKeyId == null ? "none" : Hex.format(proofKeyId))
                 + ", value=" + value + "]";
     }
 }

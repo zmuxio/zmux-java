@@ -15,7 +15,125 @@ import static io.zmux.internal.buffer.OffsetPageBits.SIZE;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SendHistoryTest {
-    @Test void selectiveAckLossAndCopyAreExactForOneByteFragments() {
+    @Test void standaloneSendBlockReturnsToItsBudgetCacheOnlyAfterTheLastPin() {
+        var budget = new MemoryBudget(16L << 20, null);
+        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535);
+        var backing = new SendBacking(null, account, 0);
+        long initial = budget.used();
+        try {
+            var block = backing.block();
+            assertNotNull(block);
+            block.ref();
+            block.unref();
+            assertEquals(initial + SendBacking.BLOCK_CHARGE, budget.used());
+            // Registration survives a concurrent trim or reuse by another host.
+            var pools = (java.util.Map<?, ?>) Poke.get(budget.cache, "pools");
+            assertTrue(pools.isEmpty());
+            block.unref();
+            assertEquals(initial, budget.used());
+            assertFalse(pools.isEmpty());
+            budget.limit(initial);
+            assertEquals(0, budget.snapshot().idleCache());
+            assertNull(backing.block());
+        } finally {
+            backing.close(() -> {});
+            account.close();
+        }
+        assertEquals(0, budget.used());
+    }
+
+    @Test void aContiguousPrepaidMarkNeedsNoArrayUntilSplit() {
+        var ack = io.zmux.internal.buffer.OffsetPageBits.fixedPage();
+        assertEquals(128, ack.add(61, 189));
+        assertEquals(3, ack.add(58, 64));
+        assertEquals(SIZE - 189, ack.add(189, SIZE));
+        assertEquals(58, ack.next(0, true));
+        assertEquals(SIZE, ack.next(58, false));
+        assertNull(Poke.get(ack, "words"));
+        var loss = io.zmux.internal.buffer.OffsetPageBits.fixedPage();
+        assertEquals(58, loss.addMissing(0, SIZE, ack));
+        assertEquals(7, ack.remove(62, 69));
+        assertEquals(62, ack.next(58, false));
+        assertEquals(69, ack.next(62, true));
+        assertEquals(SIZE - 65, ack.covered(0, SIZE));
+    }
+
+    @Test void selectiveAckUsesTheFurthestPositionPerSegmentAndChargesSharedRootsOnce() {
+        var budget = new MemoryBudget(32L << 20, null);
+        var s = new Session(CoreConfig.builder().budget(budget).build(), 0);
+        var root = new ReadBuf(ByteBuffer.allocate(1024), null);
+        var q = new SendQueue();
+        var other = new SendQueue();
+        try {
+            // Non-adjacent views remain distinct through page growth, wrap and shrink.
+            for (int i = 0; i < 200; i++) {
+                root.data().putInt(i * 5, i);
+                q.writeRef(root.data().slice(i * 5, 4), root, false, null);
+            }
+            other.writeRef(root.data().slice(0, 4), root, false, null);
+            for (int i = 199; i >= 0; i--) assertEquals(i, q.peek(i * 4L, 4).data().getInt());
+            q.gaps(s.conn, 397, 799);
+            q.gaps(s.conn, 797, 798);
+            other.gaps(s.conn, 1, 3);
+            assertEquals(1024, s.statsSnapshot().gauges().memory().gapPinned());
+            q.release(798);
+            assertEquals(2, q.peek(798, 4).data().remaining());
+            other.drop();
+            assertEquals(1024, s.statsSnapshot().gauges().memory().gapPinned());
+            q.release(799);
+            assertEquals(0, s.statsSnapshot().gauges().memory().gapPinned());
+            assertEquals(1, q.peek(799, 4).data().remaining());
+        } finally {
+            other.drop();
+            q.drop();
+            root.unref();
+            s.finishClose();
+        }
+    }
+
+    @Test void firstReplyDispatchAndLossNeedNoNewGrant() throws Exception {
+        var budget = new MemoryBudget(24L << 20, null);
+        var ends = CounterSemanticsTest.establishedPair(builder -> {
+            builder.budget(budget);
+            builder.local().maxStreamsBidi = 2;
+        });
+        var s = ends[0];
+        try {
+            var a = s.streams.lookup(1, true);
+            var b = s.streams.lookup(5, true);
+            long cap = budget.used() + 2 * SendBacking.BLOCK_CHARGE;
+            budget.limit(cap);
+            assertEquals(SIZE, s.send.write(a, ByteBuffer.allocate(SIZE), false));
+            assertEquals(SIZE, s.send.write(b, ByteBuffer.allocate(SIZE), false));
+            assertEquals(cap, budget.used());
+            assertEquals(1536, SendHistory.PAGE_CHARGE);
+            var batch = new Batch();
+            assertTrue(s.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 0));
+            assertEquals(2 * SIZE, a.snd.sent() + b.snd.sent());
+            var cut = s.statsSnapshot().gauges().memory();
+            assertEquals(2 * SIZE, cut.flightBytes());
+            assertEquals(2 * SIZE, cut.retained());
+            assertEquals(0, cut.sendBuffered());
+            assertEquals(cut.committed(), cut.liveUniqueBacking() + cut.unfulfilledCreditReserve()
+                    + cut.metadataReserve() + cut.unspentProgressWorkspace());
+            assertEquals(cap, budget.snapshot().committed());
+            assertEquals(cut.flightBytes(), budget.snapshot().flightBytes());
+            s.writeDone(batch, null, 0);
+            var ret = s.mp().retention;
+            ret.reinjectPipe(s.pipes.get(0));
+            assertEquals(SIZE, a.snd.mp().ret.history.resendBytes());
+            assertTrue(s.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, Time.SECOND));
+            s.writeDone(batch, null, Time.SECOND);
+            assertEquals(0, a.snd.mp().ret.history.resendBytes());
+            assertEquals(cap, budget.used());
+            for (var st : new Stream[] {a, b}) ret.acked(FrameDesc.stream(st.id, 0, SIZE, false));
+            assertEquals(0, ret.retained());
+            assertEquals(0, a.snd.mp().ret.history.pageCount());
+        } finally { for (var end : ends) end.finishClose(); }
+        assertEquals(0, budget.used());
+    }
+
+    @Test void selectiveAckAndLossAreExactForOneByteFragments() {
         var h = new SendHistory(null);
         long preamble = SIZE - 2;
         long end = 2L * SIZE;
@@ -24,13 +142,11 @@ class SendHistoryTest {
         for (int i = 0; i < 512; i++) {
             long offset = preamble + i * 2L + 1;
             h.acknowledge(offset, offset + 1, preamble);
-            h.copied(offset, offset + 1);
         }
         h.lost(0, end);
         assertEquals(512, h.applicationAcked());
         assertEquals(end - 512, h.resendBytes());
         assertEquals(2, h.pageCount());
-        assertEquals(preamble + 2, h.nextUncopied(preamble + 1, end));
         assertEquals(preamble + 1, h.resendEnd(0));
         h.resent(0, preamble + 1);
         assertEquals(preamble + 2, h.nextResend(0));
@@ -43,6 +159,26 @@ class SendHistoryTest {
         assertEquals(end - preamble, h.applicationAcked());
         assertEquals(Long.MAX_VALUE, h.nextResend(0));
         assertEquals(0, h.pageCount());
+    }
+
+    @Test void partialRepairsExtendOnlyTheOutstandingPrefixAcrossPages() {
+        var h = new SendHistory(null);
+        h.reserve(0, 3 * SIZE);
+        h.repaired(0, SIZE - 1);
+        h.acknowledge(0, SIZE / 2, 0);
+        assertEquals(SIZE - 1, h.nextRepair());
+        h.repaired(SIZE - 1, SIZE + 1);
+        assertEquals(0, h.markedPages());
+        h.acknowledge(SIZE + 2, 2 * SIZE, 0);
+        assertEquals(SIZE + 2, h.repairableEnd(h.nextRepair(), 3 * SIZE));
+        h.repaired(SIZE + 1, SIZE + 2);
+        assertEquals(SIZE + 2, h.repairableEnd(h.nextRepair(), 3 * SIZE));
+        h.acknowledge(SIZE / 2, SIZE + 2, 0);
+        assertEquals(2 * SIZE, h.nextRepair());
+        assertThrows(IllegalStateException.class, () -> h.repaired(2 * SIZE + 1, 3 * SIZE));
+        h.repaired(2 * SIZE, 3 * SIZE);
+        assertEquals(3 * SIZE, h.nextRepair());
+        assertEquals(0, h.markedPages());
     }
 
     @Test void overlappingReportsMatchAnOffsetReferenceModel() {
@@ -128,7 +264,8 @@ class SendHistoryTest {
         long cap = ReceiveLayout.WORKING + credit * ConnFlow.RECEIVE_COST
                 + ReceiveLayout.STREAM_CHARGE + ConnFlow.sendFloor(true);
         var budget = new MemoryBudget(cap, null);
-        var account = ConnFlow.reserveInitial(budget, credit, true, true);
+        var account = ConnFlow.reserveInitial(budget, credit, 0, 0, true, 65535);
+        assertEquals(1, account.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, ConnFlow.sendFloor(true)));
         var notifications = new AtomicInteger();
         var conn = new ConnFlow(credit, () -> {}, account, true, notifications::incrementAndGet);
         var backing = conn.newBacking();
@@ -194,7 +331,7 @@ class SendHistoryTest {
             assertFalse(ret.queueCopy(st, 0, n, false, target), "a second pending copy has no physical backing");
             assertThrows(IllegalArgumentException.class, () -> budget.limit(committed));
 
-            ret.acked(FrameDesc.stream(st.tab.id(), 0, n, false));
+            ret.acked(FrameDesc.stream(st.id, 0, n, false));
             assertTrue(target.isEmpty(), "the stream ACK removes the target's pending reference");
             assertEquals(0, ret.copiesOutstanding());
             budget.limit(committed);

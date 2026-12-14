@@ -1,8 +1,7 @@
 package io.zmux.shaping.machine;
 
 import java.security.SecureRandom;
-import java.util.random.RandomGenerator;
-import java.util.random.RandomGeneratorFactory;
+import java.util.function.LongSupplier;
 
 /**
  * Integer draws from a random source: a value from a table of segments, a probability in parts per million, a jitter.
@@ -10,33 +9,37 @@ import java.util.random.RandomGeneratorFactory;
  * It is as thread-safe as its source.
  */
 public final class Sampler {
-    private static final RandomGeneratorFactory<RandomGenerator> DEFAULT = RandomGeneratorFactory.of("L64X256MixRandom");
-    /** Bytes covering the whole L64X256MixRandom state: a, s and the 256-bit xoshiro part. */
-    private static final int SEED_BYTES = (64 + 64 + 256) / 8;
     private static final SecureRandom SEEDS = new SecureRandom();
     private static final long MILLION = 1_000_000;
     /** floor(2^64 / 10^6). */
     private static final long JITTER_SCALE = 18446744073709L;
 
-    private final RandomGenerator source;
+    private final LongSupplier source;
 
-    public Sampler(RandomGenerator source) { this.source = source; }
+    /** A sampler of a source of 64-bit words. */
+    public Sampler(LongSupplier source) { this.source = source; }
 
-    /** A sampler of a generator whose full state is seeded from {@link SecureRandom}. */
+    /** A sampler of an L64X256MixRandom generator whose full state is seeded from {@link SecureRandom}. */
     public static Sampler seeded() {
-        byte[] seed = new byte[SEED_BYTES];
-        SEEDS.nextBytes(seed);
-        return new Sampler(DEFAULT.create(seed));
+        byte[] seed = new byte[Lxm.SEED_BYTES];
+        do SEEDS.nextBytes(seed);
+        while (zeroTail(seed));
+        return new Sampler(new Lxm(seed));
+    }
+
+    private static boolean zeroTail(byte[] seed) {
+        for (int i = 16; i < seed.length; i++) if (seed[i] != 0) return false;
+        return true;
     }
 
     /** The options' source, or {@link #seeded}. */
     static Sampler of(MachineOptions o) {
-        RandomGenerator r = o.newSource() == null ? null : o.newSource().get();
+        LongSupplier r = o.newSource() == null ? null : o.newSource().get();
         return r != null ? new Sampler(r) : seeded();
     }
 
     /** One word of the source, unsigned. */
-    public long next() { return source.nextLong(); }
+    public long next() { return source.getAsLong(); }
 
     /**
      * A value of a table, flat as weight, lo, hi of each segment. One segment takes no word to choose, and a segment of

@@ -26,15 +26,15 @@ class CustomPickTest {
         Stream st = s.streams.openStream(true);
         s.send.write(st, ByteBuffer.allocate(100), false);
         write(s, s.pipes.get(0));
-        assertFalse(st.tab.idSet(), "asked before its first frame");
+        assertFalse(st.idSet, "asked before its first frame");
         var req = new PathScheduler.PickRequest();
         assertTrue(s.takePick(req));
-        assertTrue(st.tab.idSet(), "pinned when the question is taken");
-        assertNotEquals(first.tab.id(), st.tab.id());
+        assertTrue(st.idSet, "pinned when the question is taken");
+        assertNotEquals(first.id, st.id);
         int i = 0;
         while (req.stream(i) != st) i++;
-        assertEquals(st.tab.id(), req.frames.get(i).stream());
-        for (var f : req.frames) if (f != req.frames.get(i)) assertNotEquals(st.tab.id(), f.stream());
+        assertEquals(st.id, req.frames.get(i).stream());
+        for (var f : req.frames) if (f != req.frames.get(i)) assertNotEquals(st.id, f.stream());
     }
 
     @Test void aQuestionWithdrawnAfterTheFallbackCarriedTheDataIsAskedAgain() throws Exception {
@@ -59,6 +59,6 @@ class CustomPickTest {
         assertTrue(s.wantsPick());
         req = new PathScheduler.PickRequest();
         assertTrue(s.takePick(req));
-        assertEquals(st.tab.id(), req.frames.getFirst().stream());
+        assertEquals(st.id, req.frames.getFirst().stream());
     }
 }

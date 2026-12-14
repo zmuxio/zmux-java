@@ -1,6 +1,8 @@
 package io.zmux.internal.loop;
 
 import io.zmux.internal.core.Time;
+import io.zmux.internal.platform.Logs;
+import io.zmux.internal.platform.ZmuxThreads;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.ClosedChannelException;
@@ -11,8 +13,6 @@ import java.util.Iterator;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 /**
  * One NIO event loop: a platform thread with a {@link Selector} that owns the state of the
@@ -21,7 +21,6 @@ import java.util.logging.Logger;
  * touched in the round drive its output and wake-ups once (W7).
  */
 public final class EventLoop extends SessionHost {
-    private static final Logger LOG = Logger.getLogger(EventLoop.class.getName());
 
     /** A handler of a registered channel. */
     interface IoHandler {
@@ -47,7 +46,7 @@ public final class EventLoop extends SessionHost {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        thread = Thread.ofPlatform().name(name).daemon(daemon).unstarted(this::run);
+        thread = ZmuxThreads.platform(name, daemon, this::run);
         thread.start();
     }
 
@@ -121,7 +120,7 @@ public final class EventLoop extends SessionHost {
             Runnable r;
             while ((r = tasks.poll()) != null) safe(r);
         } catch (Throwable t) {
-            LOG.log(Level.SEVERE, "zmux event loop failed", t);
+            Logs.log(io.zmux.LogSink.Level.ERROR, "zmux event loop failed", t);
         } finally {
             closing = true;
             runShutdownHooks();
@@ -183,7 +182,7 @@ public final class EventLoop extends SessionHost {
                     h.failed(t);
                 } catch (Throwable t2) {
                     rethrowFatal(t2);
-                    LOG.log(Level.WARNING, "zmux handler failure", t2);
+                    Logs.log(io.zmux.LogSink.Level.WARNING, "zmux handler failure", t2);
                 }
             }
         }

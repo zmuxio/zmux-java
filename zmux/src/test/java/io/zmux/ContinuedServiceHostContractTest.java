@@ -38,8 +38,8 @@ public final class ContinuedServiceHostContractTest {
         var setup = object(test.get("setup"));
         require("send".equals(setup.get("direction")) && Boolean.TRUE.equals(setup.get("continuous_service_proof")),
                 "unsupported continued-service setup");
-        var clock = new HostClock();
-        long origin = clock.nanoTime();
+        var clock = ManualClock.host();
+        long origin = clock.now();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain());
         try (var loops = EventLoops.create(2)) {
             var config = configBuilder(loops, 4).clockDomain(clock.domain()).noMaxIdleTimeout().resumeTimeout(Duration.ofMinutes(2))
@@ -57,7 +57,7 @@ public final class ContinuedServiceHostContractTest {
                     var session = opened.session();
                     try (var peer = listener.accept(GUARD)) {
                         require(peer != null && opened.control() != null, "the managed fixture did not negotiate multipath");
-                        run(test, session, opened.control(), cache, clock, origin);
+                        run(test, session, peer, opened.control(), cache, clock, origin);
                     } finally {
                         session.abort(0, "");
                     }
@@ -66,8 +66,9 @@ public final class ContinuedServiceHostContractTest {
         }
     }
 
-    private static void run(Map<String, Object> test, ZmuxSession session, SessionControl control, CarrierCache cache,
-                            HostClock clock, long start) throws Exception {
+    private static void run(Map<String, Object> test, ZmuxSession session, ZmuxSession peer,
+                            SessionControl control, CarrierCache cache,
+                            ManualClock clock, long start) throws Exception {
         // The script's time zero is the moment its member is proven: evidence counts from the attachment's stable time.
         long[] origin = {start};
         for (Object raw : list(test.get("steps"))) {
@@ -82,14 +83,18 @@ public final class ContinuedServiceHostContractTest {
                             SessionTestSupport.awaitCapacity(session, capacity -> {
                                 var health = capacity.members().getFirst().paths().getFirst().health().send();
                                 return health.settled() && health.canCarry() && health.proofKind() != DirectionHealth.ProofKind.NONE;
-                            }, () -> clock.advanceWithin(HostClock.ACK_DELAY_NANOS));
+                            }, () -> clock.advanceWithin(ManualClock.ACK_DELAY_NANOS));
                             // Drain the ACK-eliciting work before moving the script clock. ACK-only
                             // bytes can stay in flight without an acknowledgement deadline.
                             long guard = System.nanoTime() + GUARD.toNanos();
-                            while (clock.advanceWithin(HostClock.ACK_DELAY_NANOS) || !idle(session)) {
+                            // Both owners must finish publishing their writes before inspecting ACK debt.
+                            // Otherwise a peer probe can arrive after the 70-second scripted jump and
+                            // invalidate the first interval by moving stableSince past its start.
+                            do {
+                                SessionTestSupport.quiesce(session, peer, clock);
                                 if (System.nanoTime() >= guard) throw new AssertionError("the probe was never acknowledged: " + clock);
-                            }
-                            origin[0] = clock.nanoTime();
+                            } while (clock.advanceWithin(ManualClock.ACK_DELAY_NANOS) || !idle(session) || !idle(peer));
+                            origin[0] = clock.now();
                         }
                         case "ack_interval" -> session.recordDelivery(PipeId.BOOTSTRAP, origin[0] + nanos(args.get("start_us")),
                                 origin[0] + nanos(args.get("end_us")), integer(args.get("delivered_bytes")));
@@ -99,7 +104,7 @@ public final class ContinuedServiceHostContractTest {
                 case "advance" -> clock.advance(origin[0] + nanos(step.get("at_us")));
                 case "barrier" -> {
                     require("quiesce".equals(step.get("action")), "unknown barrier");
-                    session.run(op -> null);
+                    SessionTestSupport.awaitOwners(session);
                 }
                 case "expect" -> compare(object(step.get("values")), observation(string(step.get("target")), session, control, cache));
                 default -> throw new IllegalArgumentException("unknown step " + step);

@@ -1,7 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.shaping.RecordPlan;
-import io.zmux.shaping.WireAccount;
+import io.zmux.shaping.Account;
 import java.math.BigInteger;
 
 /** The integer gate of a pipe: bytes, against the session clock in microseconds. Tokens may go negative. */
@@ -24,7 +24,7 @@ final class TokenBucket {
         long least = RecordPlan.MIN_MAX_LENGTH;
         if (burst == 0) return Math.max(recordMax, least);
         if (Long.compareUnsigned(burst, least) < 0) return least;
-        return Long.compareUnsigned(burst, WireAccount.MAX_CEILING) < 0 ? burst : WireAccount.MAX_CEILING;
+        return Long.compareUnsigned(burst, Account.MAX_BYTES) < 0 ? burst : Account.MAX_BYTES;
     }
 
     void reset(long us) {
@@ -35,7 +35,7 @@ final class TokenBucket {
 
     void fill(long us) {
         if (Long.compareUnsigned(us, filled) <= 0) return;
-        long add = WireMeter.refill(us - filled, rate, rem);
+        long add = BalanceMeter.refill(us - filled, rate, rem);
         filled = us;
         long room = burst - tokens; // burst at most 2^53, and the debt is what a session sent
         if (room <= 0 || Long.compareUnsigned(add, room) >= 0) {

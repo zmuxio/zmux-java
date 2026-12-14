@@ -11,6 +11,7 @@ import java.util.concurrent.TimeUnit;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.internal.core.CoreProbe;
+import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.testutil.Watchdog;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -21,6 +22,8 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(60)
 class CapacityDeadlineEventTimeTest {
+    private interface ObservedWriter extends io.zmux.carrier.PipeWriter, AdapterPorts.ReleasingHalf {}
+
     private static final AttachmentSpec DUPLEX = new AttachmentSpec(Directions.BOTH, PipeOptions.defaults());
 
     private static ZmuxConfig config(EventLoops loops) {
@@ -48,7 +51,7 @@ class CapacityDeadlineEventTimeTest {
 
     private static void passDeadline(ZmuxSession session, ChangeRequest request) throws Exception {
         session.driver.loop().advanceTimersForTests(request.timeout().toNanos()).get(20, TimeUnit.SECONDS);
-        CloseLingerTest.afterRound(session);
+        SessionTestSupport.afterRound(session);
     }
 
     @Test void aBatchReadyBeforeItsDeadlineCommitsAtTheVerdict() throws Exception {
@@ -120,7 +123,8 @@ class CapacityDeadlineEventTimeTest {
     }
 
     @Test void aJoinTheSessionConfirmedBeforeTheDeadlineCommitsThoughItsWorkerReportsLate() throws Exception {
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(config(loops))) {
+        var clock = new ManualClock();
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(eventTimeConfig(loops, clock))) {
             var session = fixture.client;
             var request = grow(session);
             try (var change = session.beginChange(request)) {
@@ -136,26 +140,16 @@ class CapacityDeadlineEventTimeTest {
                     // The session holds the member complete before the deadline; the worker has not reported it.
                     SessionTestSupport.awaitCapacity(session, view -> view.members().size() == 2
                             && view.members().stream().allMatch(member -> member.complete()));
-                    // Jumping a minute also passes the stall suspicion of any frame unacknowledged or write
-                    // incomplete, which comes before the verdict (below): the jump starts with both ends quiet.
-                    awaitAcknowledged(session);
-                    passDeadline(session, request);
+                    // Apply both ends' delayed ACKs before later stall checks, keeping the worker behind the verdict.
+                    SessionTestSupport.quiesce(fixture, clock);
+                    clock.advanceInSteps(request.timeout(), () -> SessionTestSupport.quiesce(fixture, clock));
+                    change.done().get(20, TimeUnit.SECONDS);
                 } finally {
                     report.countDown();
                 }
                 assertEquals(Attempt.Disposition.CONFIRMED, attempt.completion().get(20, TimeUnit.SECONDS).disposition());
                 assertEquals(CapacityChange.Status.COMMITTED, change.commit().status());
             }
-        }
-    }
-
-    /** Waits until no pipe of this session has an unacknowledged frame or an incomplete carrier write. */
-    private static void awaitAcknowledged(ZmuxSession session) throws Exception {
-        long deadline = Watchdog.deadline();
-        while ((boolean) session.run(op -> CoreProbe.anyStallPending(session.core))) {
-            Watchdog.remaining(deadline, "the acknowledgements", () -> "unacknowledged frames");
-            // The peer acknowledges within its ack delay; poll at a millisecond rather than every owner round.
-            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
         }
     }
 
@@ -254,7 +248,7 @@ class CapacityDeadlineEventTimeTest {
                     SessionTestSupport.awaitCapacity(session, capacity -> capacity.covered() == Directions.BOTH);
                     // Both alternatives' deadlines pass: the winner's worker has not reported, the alternate still opens.
                     session.driver.loop().advanceTimersForTests(Duration.ofMinutes(3).toNanos()).get(20, TimeUnit.SECONDS);
-                    CloseLingerTest.afterRound(session);
+                    SessionTestSupport.afterRound(session);
                     report.countDown();
                     // The winner ends confirmed; the alternate still opening ends at its own verdict or as unneeded.
                     var seen = new java.util.ArrayList<Attempt.Disposition>();
@@ -289,15 +283,15 @@ class CapacityDeadlineEventTimeTest {
     private static void verdictAppliesTheArrivedAcknowledgement(Duration late) throws Exception {
         // Each end has its own clock: the acceptor's acknowledgement delay can end without the joiner's timers
         // moving.
-        var clock = new SpliceHooksTest.ManualClock();
-        var acceptorClock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
+        var acceptorClock = new ManualClock();
         var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
         var acceptorPipe0 = pair[1].writer();
         var acknowledged = new CompletableFuture<Void>();
         var acceptor = new CompletableFuture<ZmuxSession>();
         var holding = new java.util.concurrent.atomic.AtomicReference<io.zmux.internal.loop.SessionHost>();
         var nextWrite = new java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>>();
-        pair[1] = pair[1].withHalves(pair[1].reader(), new io.zmux.carrier.PipeWriter() {
+        pair[1] = pair[1].withHalves(pair[1].reader(), new ObservedWriter() {
             @Override public void write(io.zmux.carrier.OutboundBatch batch, Completion done) {
                 // On the acceptor's owner: the write that reports the joined pipe's bytes acknowledged.
                 var held = holding.get();
@@ -311,6 +305,7 @@ class CapacityDeadlineEventTimeTest {
                 var observer = nextWrite.getAndSet(null);
                 if (observer != null) observer.complete(null);
             }
+            @Override public java.util.concurrent.CompletionStage<Void> released() { return AdapterPorts.releasedHalf(acceptorPipe0); }
             @Override public void close() { acceptorPipe0.close(); }
             @Override public void abort(Throwable cause) { acceptorPipe0.abort(cause); }
         });
@@ -324,7 +319,7 @@ class CapacityDeadlineEventTimeTest {
             var confirmRead = new CompletableFuture<Void>();
             CarrierOpener opener = SessionTestSupport.memoryOpener(fixture.listener, (spec, carrier) -> {
                 var lower = carrier.writer();
-                return carrier.withHalves(carrier.reader(), new io.zmux.carrier.PipeWriter() {
+                return carrier.withHalves(carrier.reader(), new ObservedWriter() {
                     int writes;
                     @Override public void write(io.zmux.carrier.OutboundBatch batch, Completion done) {
                         if (++writes != 2) {
@@ -337,6 +332,7 @@ class CapacityDeadlineEventTimeTest {
                             @Override public void failed(Throwable cause) { done.failed(cause); confirmRead.completeExceptionally(cause); }
                         }));
                     }
+                    @Override public java.util.concurrent.CompletionStage<Void> released() { return AdapterPorts.releasedHalf(lower); }
                     @Override public void close() { lower.close(); }
                     @Override public void abort(Throwable cause) { lower.abort(cause); }
                 });
@@ -362,7 +358,7 @@ class CapacityDeadlineEventTimeTest {
                     long delay = (long) fixture.server.run(op -> CoreProbe.ackDelay(fixture.server.core));
                     while (!acknowledged.isDone()) {
                         if (System.nanoTime() > end) throw new AssertionError("the acceptor never acknowledged the Confirm");
-                        CloseLingerTest.afterRound(fixture.server);
+                        SessionTestSupport.afterRound(fixture.server);
                         if (!acknowledged.isDone()) acceptorClock.advance(Duration.ofNanos(delay));
                     }
                     var stalled = new CompletableFuture<Void>();
@@ -386,7 +382,7 @@ class CapacityDeadlineEventTimeTest {
         }
     }
 
-    private static ZmuxConfig eventTimeConfig(EventLoops loops, SpliceHooksTest.ManualClock clock) {
+    private static ZmuxConfig eventTimeConfig(EventLoops loops, ManualClock clock) {
         return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
                 .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2)))
                 .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noMaxIdleTimeout()
@@ -394,8 +390,8 @@ class CapacityDeadlineEventTimeTest {
     }
 
     @Test void aStartRefusedBeforeTheVerdictKeepsItsDialAfterThoughTheWorkerResumesAfterIt() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).build())) {
             CarrierOpener opener = (setup, request) -> { throw new AssertionError("a refused start opens nothing"); };

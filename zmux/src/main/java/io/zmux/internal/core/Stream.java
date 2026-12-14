@@ -18,18 +18,27 @@ public final class Stream {
     /** The packet-stream sending state, from the first packet; written on the owner, read anywhere. */
     private volatile PacketSend.Flow packet;
 
+    /** Whether the packet writer already owns this direction. Checked on the loop. */
+    public boolean hasPacketFlow() { return packet != null; }
+
     PacketSend.Flow packet() { return packet; }
 
     void packet(PacketSend.Flow flow) { packet = flow; }
-    /** The stream's own statistics counters that its parts do not keep. */
-    final Counters counters = new Counters();
+    private Counters datagramCounters;
+
+    void read(long n) { rcv.readPayload(n); }
+
+    Counters datagramCounters() {
+        if (datagramCounters == null) datagramCounters = new Counters();
+        return datagramCounters;
+    }
     /** The final statistics, taken when the session released the stream; null before. */
     private volatile io.zmux.StreamStats released;
     final StreamRecv.RecvPart rcv;
 
     /** The stream's place in the scheduler and in the control queue. */
-    final StreamScheduler.Node sch = new StreamScheduler.Node(this);
-    final ControlQueue.Entry cq = new ControlQueue.Entry(this);
+    StreamScheduler.Node sch;
+    ControlQueue.Entry cq;
 
     private io.zmux.DatagramSendOptions datagramDefaults = io.zmux.DatagramSendOptions.INHERIT;
 
@@ -55,7 +64,33 @@ public final class Stream {
     /** Whether this endpoint can receive on the stream. */
     public boolean hasRecv() { return hasRecv; }
 
-    final StreamTable.Ident tab = new StreamTable.Ident();
+    // Identity, release flags and priority. StreamTable is the sole writer.
+    long id;
+    boolean idSet;
+    boolean offered;
+    boolean accepted;
+    boolean releasedSend;
+    boolean releasedRecv;
+    boolean stackReject;
+    boolean discarded;
+    /** Released by the application finishing both parts: the queued datagrams outlive the discard. */
+    boolean keepDatagrams;
+    /** Counted by the read drain as holding unread data. */
+    boolean drainUnread;
+    boolean pinned;
+    /** Flush before establishment: the opening frame is owed once the stream may open. */
+    boolean openWant;
+    boolean opened;
+    /** The scheduler's copy of the priority, on the loop; see {@link #held}. */
+    int urgency = 3;
+    boolean incremental = true;
+    /** The held priority, urgency * 2 + incremental: any thread writes it, the loop applies it to the two fields above. */
+    volatile int held = 3 << 1 | 1;
+    /** The receive window last set (any thread writes it); null: never set. The cap is 0 when set automatic. */
+    volatile StreamTable.HeldWindow heldWindow;
+    StreamTable.PreambleSpec pre;
+    long prioSeqApplied;
+    boolean prioApplied;
 
     Stream(boolean bidi, boolean local) {
         this.bidi = bidi;
@@ -68,17 +103,15 @@ public final class Stream {
     /** One registered send-capacity wait. */
     record CapacityWait(Waiter sig, long min) {}
 
-    /** Counts of one stream, written on its session's loop. */
+    /** Only streams using the datagram API need these counters. */
     static final class Counters {
-        private long bytesSent;
-        private long bytesRead;
+        private static final Counters EMPTY = new Counters();
         private long datagramsSent;
         private long datagramsReceived;
         private long datagramsDroppedRecv;
         private long datagramBytesSent;
         private long datagramBytesReceived;
 
-        void read(long n) { bytesRead += n; }
 
         /** A datagram of payload bytes went to a carrier; a negative count takes a refused one back. */
         void datagramSent(int count, long payload) { datagramsSent += count; datagramBytesSent += payload; }
@@ -93,35 +126,38 @@ public final class Stream {
     /** STREAM frame data [off, off + n) was put into a record: its payload bytes, the preamble excluded. */
     void payloadSent(long off, long n) {
         long from = Math.max(off, snd.preLen());
-        if (off + n > from) counters.bytesSent += off + n - from;
+        if (off + n > from) snd.countPayload(off + n - from);
     }
 
-    void payloadRewound(long bytes) { counters.bytesSent -= bytes; }
+    void payloadRewound(long bytes) { snd.countPayload(-bytes); }
 
     /** The stream's statistics now; on its session's loop. */
     public io.zmux.StreamStats stats() {
-        long sent = 0, acked = 0, sendBuffered = 0, written = 0;
+        long sent = 0, acked = 0, sendBuffered = 0, retained = 0, written = 0;
         java.util.Optional<io.zmux.PipeId> pipe = java.util.Optional.empty();
         if (hasSend) {
             long pre = snd.preLen();
             written = snd.appWritten();
             PathStreamState m = snd.mps();
             acked = m != null ? m.ret.history.applicationAcked() : Math.max(0, snd.sent() - pre);
-            sendBuffered = Math.max(0, snd.q().end() - Math.max(snd.q().base(), pre));
+            sendBuffered = Math.max(0, snd.sendEnd() - Math.max(pre, Math.max(snd.sent(), snd.queueBase())));
             if (m != null && m.sched.bound() >= 0) pipe = java.util.Optional.of(io.zmux.PipeId.of(m.sched.bound()));
-            sent = counters.bytesSent;
+            if (m != null && snd.state() != SEND_RESET_RECVD && snd.state() != SEND_DATA_RECVD)
+                retained = Math.max(0, snd.sent() - pre - acked);
+            sent = snd.payloadSent();
         }
         long received = 0, recvBuffered = 0, window = 0;
         if (hasRecv) {
             StreamRecv.RecvPart r = rcv;
             long pre = r.preSize();
-            received = Math.max(0, (r.stopped() ? r.highest() : r.arrived().total()) - pre);
-            recvBuffered = r.buf().bytes() + Math.max(0, r.pushOff() - r.readOff());
+            received = Math.max(0, (r.stopped() ? r.highest() : r.receivedBytes()) - pre);
+            recvBuffered = r.queuedBytes() + Math.max(0, r.pushOff() - r.readOff());
             window = r.window();
         }
-        return new io.zmux.StreamStats(written, sent, acked, received, counters.bytesRead, counters.datagramsSent,
+        Counters counters = datagramCounters == null ? Counters.EMPTY : datagramCounters;
+        return new io.zmux.StreamStats(written, sent, acked, received, rcv.payloadRead(), counters.datagramsSent,
                 counters.datagramsReceived, counters.datagramsDroppedRecv, counters.datagramBytesSent,
-                counters.datagramBytesReceived, sendBuffered, recvBuffered, window, pipe);
+                counters.datagramBytesReceived, sendBuffered, retained, recvBuffered, window, pipe);
     }
 
     /** The final statistics once the session released the stream, or null; any thread. */
@@ -131,48 +167,37 @@ public final class Stream {
 
     /** Encoded size of the local preamble (1: an empty one). */
     int preSize() {
-        return tab.pre() == null ? 1 : tab.pre().toPreamble(null).encodedSize();
+        return pre == null ? 1 : pre.toPreamble(null).encodedSize();
     }
 
     /** The most a "small" stream direction holds. */
-    static final long SMALL_HELD = 64 << 10;
-
-    /**
-     * The direction's place in the send-buffer accounting: held bytes << 2 | small << 1 | big.
-     * Every change of the held bytes or the waiting state is bracketed by heldClass before and
-     * {@link ConnFlow#held}(before, {@link #heldAfter}) after: the single authority of the sums.
-     */
-    long heldClass() {
-        long h = snd.q().end() - snd.q().base() + snd.leased();
-        boolean small = h <= SMALL_HELD && !snd.wwait();
-        return h << 2 | (small && h > 0 ? 2 : 0) | (small ? 0 : 1);
-    }
-
-    /** The class after a change; a discarded or cancelled direction holds nothing. */
-    long heldAfter() {
-        return tab.discarded() || snd.cancelled() ? 0 : heldClass();
-    }
+    static final long SMALL_HELD = io.zmux.internal.memory.MemoryBudget.SendLedger.SMALL;
 
     /** Bytes the part holds and has not sent yet. */
     long unsent() {
         long end = snd.sendEnd();
-        long from = Math.max(snd.sent(), snd.q().base());
+        long from = Math.max(snd.sent(), snd.queueBase());
         return end > from ? end - from : 0;
+    }
+
+    /** Demand estimates include only a real outstanding write, never a short tryWrite. */
+    long demand() {
+        return unsent() + snd.waitingBytes();
     }
 
     /** Whether the stream has anything for the data scheduler. */
     boolean sendable() {
-        if (!hasSend || snd.cancelled() || tab.discarded()) return false;
+        if (!hasSend || snd.cancelled() || discarded) return false;
         int st = snd.state();
         if (st == SEND_DATA_RECVD || st == SEND_RESET_RECVD || st == SEND_RESET_SENT) return false;
         if (unsent() > 0) return true;
         if (snd.mps() != null && (snd.mps().ret.history.resendBytes() != 0 || snd.mps().ret.finResend())) return true;
         if (snd.finWritten() && !snd.finSent() && !snd.reset()) return true;
-        return ((tab.pinned() || tab.openWant()) && !tab.opened()) || (!tab.idSet() && (snd.finWritten() || snd.q().end() > snd.q().base()));
+        return ((pinned || openWant) && !opened) || (!idSet && (snd.finWritten() || snd.queueEnd() > snd.queueBase()));
     }
 
-    public long id() { return tab.id(); }
-    public boolean idSet() { return tab.idSet(); }
+    public long id() { return id; }
+    public boolean idSet() { return idSet; }
     public boolean local() { return local; }
     public boolean bidi() { return bidi; }
     /** The peer's preamble, or null. */

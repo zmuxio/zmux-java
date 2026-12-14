@@ -61,12 +61,12 @@ class PendingLocatorTest {
     }
 
     private interface Scenario {
-        void run(ZmuxListener l, EventLoops loops, SpliceHooksTest.ManualClock clock, Held held, java.util.concurrent.Future<ZmuxPipe> join) throws Exception;
+        void run(ZmuxListener l, EventLoops loops, ManualClock clock, Held held, java.util.concurrent.Future<ZmuxPipe> join) throws Exception;
     }
 
     private static void run(Scenario scenario) throws Exception {
         try (EventLoops loops = EventLoops.create(1); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             var cfg = SessionTestSupport.configBuilder(loops, 4).handshakeTimeout(HANDSHAKE).clockDomain(clock.domain()).build();
             var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(Duration.ofMinutes(10)).build();
             try (var l = Zmux.listener(lc)) {

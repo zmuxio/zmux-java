@@ -42,7 +42,7 @@ public final class WireException extends Exception {
     public static WireException withDetails(long code, String reason, Object... kv) {
         StringBuilder b = new StringBuilder();
         for (int i = 0; i + 1 < kv.length; i += 2) {
-            if (!b.isEmpty()) b.append(' ');
+            if (i > 0) b.append(' ');
             b.append(kv[i]).append('=').append(kv[i + 1] instanceof Number n ? Long.toUnsignedString(n.longValue()) : "0");
         }
         return new WireException(code, 0, reason, b.toString());

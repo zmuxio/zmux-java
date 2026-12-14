@@ -1,6 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.util.Bufs;
 import io.zmux.internal.wire.Capsule;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
@@ -13,9 +14,8 @@ import java.util.function.LongSupplier;
  * Each packet stream's FIFO capsule queue, its share of the stream's datagram budget,
  * and its send-side counters.
  * The try and the blocking write share the one queue, so stream bytes follow queue order. A
- * capsule is committed to the stream send buffer whole, by ownership transfer, only while the
- * stream holds at most one capsule unsent: everything else waits here, where try entries can be
- * dropped. Owner-only, except that an {@link Entry} may be withdrawn and counters read from any thread.
+ * capsule commits its order once, then stages as much as the stream can fund.
+ * A committed suffix stays in the FIFO and cannot be evicted. Owner-only, except that an {@link Entry} may be withdrawn and counters read from any thread.
  */
 public final class PacketSend {
     /** Indexes of {@link Counts#values}. */
@@ -42,8 +42,8 @@ public final class PacketSend {
     public static final class Entry {
         private static final int NEW = 0, QUEUED = 1, COMMITTED = 2, REMOVED = 3, DATAGRAM = 4, WITHDRAWN = 5;
         private final AtomicInteger state = new AtomicInteger();
-        /** The encoded capsule: header, then payload; null for a finish marker. */
-        final byte[] bytes;
+        /** Borrowed until the owner has a grant, or until cancellation. */
+        private ByteBuffer source;
         final long context;
         final int header, payload;
         final boolean evictable;
@@ -52,26 +52,39 @@ public final class PacketSend {
         private Waiter waiter;
         private volatile CoreException error;
 
-        private Entry(byte[] bytes, long context, int header, int payload, boolean evictable) {
-            this.bytes = bytes; this.context = context; this.header = header; this.payload = payload; this.evictable = evictable;
+        private Entry(ByteBuffer source, long context, int header, int payload, boolean evictable) {
+            this.source = source;
+            this.context = context;
+            this.header = header;
+            this.payload = payload;
+            this.evictable = evictable;
         }
 
-        /** Copies payload's remaining bytes (not consumed) into a capsule; evictable for a try write. */
         public static Entry packet(long context, ByteBuffer payload, boolean evictable) {
             int n = payload.remaining();
-            int h = Capsule.datagramHeaderLength(context, n);
-            byte[] b = new byte[h + n];
-            Capsule.putDatagramHeader(b, 0, context, n);
-            payload.get(payload.position(), b, h, n);
-            return new Entry(b, context, h, n, evictable);
+            return new Entry(payload.duplicate(), context, Capsule.datagramHeaderLength(context, n), n, evictable);
+        }
+
+        /** One grant and one array for either representation. No queue is touched on denial. */
+        boolean capture(Datagrams dg, boolean capsule) throws CoreException {
+            root = dg.packetRoot(header + payload, !evictable, capsule);
+            if (root == null) return false;
+            byte[] bytes = root.data().array();
+            Capsule.putDatagramHeader(bytes, 0, context, payload);
+            Bufs.get(source, source.position(), bytes, header, payload);
+            source = null;
+            return true;
+        }
+
+        ReadBuf takeRoot() {
+            ReadBuf captured = root;
+            root = null;
+            return captured;
         }
 
         /** A marker committed once every entry before it was: its caller then finishes the sending part. */
         public static Entry finish() { return new Entry(null, 0, 0, 0, false); }
 
-        /** The payload as a datagram would carry it. */
-        public byte[] array() { return bytes; }
-        public int offset() { return header; }
         public int length() { return payload; }
 
         /** Gives the entry up before the owner committed it; false once its fate was decided. */
@@ -99,7 +112,7 @@ public final class PacketSend {
         boolean takeAsDatagram() { return state.compareAndSet(NEW, DATAGRAM); }
 
         /** Whether this is a finish marker. */
-        public boolean finishMarker() { return bytes == null; }
+        public boolean finishMarker() { return header == 0; }
     }
 
     /** A packet stream's sending state; on its {@link Stream} from the first packet. */
@@ -110,6 +123,10 @@ public final class PacketSend {
         /** Ends (stream offsets) and payloads of committed capsules not yet written. */
         private final ArrayDeque<long[]> committed = new ArrayDeque<>();
         private long queuedPayload, committedPayload;
+        private Entry staging;
+        private int staged;
+
+        boolean staging() { return staging != null; }
         /** The largest capsule's encoded size: the bound of the committed, unsent bytes. */
         private int largest;
         private boolean dispatching;
@@ -127,7 +144,7 @@ public final class PacketSend {
             return queuedPayload + committedPayload;
         }
 
-        int entries() { return queue.size(); }
+        int entries() { return queue.size() + committed.size(); }
 
         /** The oldest queued try entry, or null. */
         Entry oldestEvictable() {
@@ -138,8 +155,21 @@ public final class PacketSend {
         void count(int counter) { counts.values.incrementAndGet(counter); }
 
         private void prune() {
-            long sent = Math.max(st.snd.sent(), st.snd.q().base());
-            while (!committed.isEmpty() && committed.peekFirst()[0] <= sent) committedPayload -= committed.pollFirst()[1];
+            long sent = Math.max(st.snd.sent(), st.snd.queueBase()) - st.snd.preLen();
+            while (!committed.isEmpty() && committed.peekFirst()[0] <= sent) {
+                long n = committed.pollFirst()[1];
+                committedPayload -= n;
+                owner.datagrams.releaseCapsule(n);
+            }
+            if (!committed.isEmpty()) {
+                long[] head = committed.peekFirst();
+                long consumed = head[1] - Math.min(head[1], head[0] - sent);
+                if (consumed > 0) {
+                    head[1] -= consumed;
+                    committedPayload -= consumed;
+                    owner.datagrams.releaseCapsulePayload(consumed);
+                }
+            }
             gauge();
         }
 
@@ -163,9 +193,12 @@ public final class PacketSend {
     private final SessionStats stats;
     private final Outbox outbox;
     private final LongSupplier clock;
-    private final ArrayList<Flow> flows = new ArrayList<>(0);
+    private ArrayList<Flow> flows;
 
-    PacketSend(StreamSend send, SessionStats stats, Outbox outbox, LongSupplier clock) {
+    private final Datagrams datagrams;
+
+    PacketSend(StreamSend send, SessionStats stats, Outbox outbox, LongSupplier clock, Datagrams datagrams) {
+        this.datagrams = datagrams;
         this.send = send; this.stats = stats; this.outbox = outbox; this.clock = clock;
     }
 
@@ -181,6 +214,7 @@ public final class PacketSend {
         if (f == null) {
             f = new Flow(this, st);
             st.packet(f);
+            if (flows == null) flows = new ArrayList<>();
             flows.add(f);
         }
         f.largest = Math.max(f.largest, Capsule.MAX_DATAGRAM_HEADER + maxPacket);
@@ -211,28 +245,19 @@ public final class PacketSend {
 
     /**
      * Queues a capsule (or a finish marker) behind f's entries after making room in the stream's
-     * budget, and commits what may go now. The caller already evicted for this packet.
+     * budget, and commits what may go now. Reserve backing before evicting anything.
      */
     void queue(Flow f, Entry e, long deadline, long order) throws CoreException {
         Stream st = f.st;
         CoreException closed = send.writeError(st);
         if (closed != null) throw closed;
-        if (!e.finishMarker()) {
-            var root = new ReadBuf(ByteBuffer.wrap(e.bytes), null);
-            if (!send.backing(st).reserveSlice(root)) {
-                root.unref();
-                f.count(OVERFLOW);
-                stats.capsuleDropped(CoreException.DatagramDrop.QUEUE_OVERFLOW);
-                throw CoreException.datagramDropped(CoreException.DatagramDrop.QUEUE_OVERFLOW);
-            }
-            e.root = root;
-        }
         e.order = order;
         e.deadline = deadline;
         if (!e.state.compareAndSet(Entry.NEW, Entry.QUEUED)) {
-            release(f, e);
+            release(e);
             return;
         }
+        if (!e.finishMarker()) datagrams.admitCapsule(f, e);
         f.queue.add(e);
         f.queuedPayload += e.payload;
         dispatch(f);
@@ -242,7 +267,10 @@ public final class PacketSend {
 
     /** Drops the oldest try entry to make room: counted as queue overflow. */
     void evict(Flow f, Entry e) {
-        if (!e.state.compareAndSet(Entry.QUEUED, Entry.REMOVED)) return;
+        if (!e.state.compareAndSet(Entry.QUEUED, Entry.REMOVED)) {
+            if (e.withdrawn()) unlink(f, e);
+            return;
+        }
         e.error = CoreException.datagramDropped(CoreException.DatagramDrop.QUEUE_OVERFLOW);
         unlink(f, e);
         f.count(OVERFLOW);
@@ -259,25 +287,36 @@ public final class PacketSend {
 
     private void unlink(Flow f, Entry e) {
         f.queue.remove(e);
+        if (!e.finishMarker()) datagrams.removeCapsule(e);
         f.queuedPayload -= e.payload;
-        release(f, e);
+        release(e);
         f.gauge();
         outbox.wake(e.waiter);
     }
 
-    private void release(Flow f, Entry e) {
+    private static void release(Entry e) {
         ReadBuf root = e.root;
         if (root == null) return;
         e.root = null;
         root.unref();
-        send.backing(f.st).releaseSlice();
     }
 
-    /**
-     * Commits head entries while the stream holds no unsent bytes, or while the head fits in one
-     * largest capsule with what is unsent and in the send buffer's room. Ends the queue when the
-     * sending part can no longer take bytes.
-     */
+    /** A committed capsule owns the byte order until the entire suffix has been staged. */
+    private boolean stage(Flow f) {
+        Entry entry = f.staging;
+        int remaining = (entry.header + entry.payload) - f.staged;
+        int n = (int) Math.min(remaining, send.logicalRoom(f.st));
+        if (n == 0) return false;
+        send.stageCapsule(f.st, entry.root, f.staged, n);
+        f.staged += n;
+        if (f.staged < (entry.header + entry.payload)) return false;
+        entry.root.unref();
+        entry.root = null;
+        f.staging = null;
+        f.staged = 0;
+        return true;
+    }
+
     void dispatch(Flow f) {
         if (f.dispatching) return;
         f.dispatching = true;
@@ -290,6 +329,7 @@ public final class PacketSend {
                 return;
             }
             long now = clock.getAsLong();
+            if (f.staging != null && !stage(f)) return;
             for (Entry h; (h = f.queue.peekFirst()) != null; ) {
                 if (h.withdrawn()) { unlink(f, h); continue; }
                 if (h.finishMarker()) {
@@ -307,19 +347,21 @@ public final class PacketSend {
                     continue;
                 }
                 long unsent = st.unsent();
-                int length = h.bytes.length;
-                if (unsent != 0 && (unsent + length > f.largest || send.sendRoom(st) < length)) break;
+                int length = h.header + h.payload;
+                long room = send.logicalRoom(st);
+                if (room == 0 || (unsent != 0 && (unsent + length > f.largest || room < length))) break;
                 if (!h.state.compareAndSet(Entry.QUEUED, Entry.COMMITTED)) continue;
                 f.queue.pollFirst();
+                datagrams.protectCapsule(h);
                 f.queuedPayload -= h.payload;
-                ReadBuf root = h.root;
-                h.root = null;
-                long end = send.commitCapsule(st, root);
+                f.staging = h;
+                long end = st.snd.queueEnd() - st.snd.preLen() + length;
                 f.committed.add(new long[] {end, h.payload});
                 f.committedPayload += h.payload;
                 f.count(SENT_CAPSULES);
                 stats.capsuleSent(h.payload);
                 outbox.wake(h.waiter);
+                if (!stage(f)) break;
             }
         } finally {
             f.dispatching = false;
@@ -330,8 +372,9 @@ public final class PacketSend {
     /** Ends f's queue: try entries count as flow_closed, blocking ones report error. */
     private void close(Flow f, CoreException error) {
         for (Entry e; (e = f.queue.pollFirst()) != null; ) {
+            if (!e.finishMarker()) datagrams.removeCapsule(e);
             f.queuedPayload -= e.payload;
-            if (!e.state.compareAndSet(Entry.QUEUED, Entry.REMOVED)) { release(f, e); continue; }
+            if (!e.state.compareAndSet(Entry.QUEUED, Entry.REMOVED)) { release(e); continue; }
             if (e.evictable) {
                 e.error = CoreException.datagramDropped(CoreException.DatagramDrop.FLOW_CLOSED);
                 f.count(CLOSED);
@@ -339,24 +382,29 @@ public final class PacketSend {
             } else {
                 e.error = error;
             }
-            release(f, e);
+            release(e);
             outbox.wake(e.waiter);
         }
-        f.committed.clear();
+        if (f.staging != null) {
+            release(f.staging);
+            f.staging = null;
+            f.staged = 0;
+        }
+        while (!f.committed.isEmpty()) datagrams.releaseCapsule(f.committed.removeFirst()[1]);
         f.committedPayload = 0;
         f.gauge();
     }
 
     /** The session ended: every queue ends with error. */
     void closeAll(CoreException error) {
-        for (Flow f : flows) close(f, error);
+        if (flows != null) for (Flow f : flows) close(f, error);
     }
 
     /** st is gone: its queue ends and the flow is forgotten (its counters stay readable). */
     void discarded(Stream st) {
         Flow f = st.packet();
         if (f == null) return;
-        close(f, CoreException.stream(StreamError.of(StreamError.Kind.CLOSED_LOCALLY, st.tab.id())));
+        close(f, CoreException.stream(StreamError.of(StreamError.Kind.CLOSED_LOCALLY, st.id)));
         flows.remove(f);
     }
 }

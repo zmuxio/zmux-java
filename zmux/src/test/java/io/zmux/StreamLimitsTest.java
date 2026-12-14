@@ -65,17 +65,18 @@ class StreamLimitsTest {
         assertEquals(512 << 10, ZmuxConfig.DEFAULT_DATAGRAM_STREAM_BYTES);
     }
 
-    @Test void theStreamCreditMaximumIsAdvertisedAndRaised() throws Exception {
+    @Test void theStreamCreditMaximumIsBatchedAtBootstrapAndRaisedExplicitly() throws Exception {
         long max = Zmux.MAX_STREAM_CREDIT;
         assertEquals(1L << 60, max);
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().maxIncomingStreams(max + 1));
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().maxIncomingUniStreams(max + 1));
         try (EventLoops loops = EventLoops.create(2)) {
-            try (var p = pair(loops, b -> b.noMemoryBudget().maxIncomingStreams(max).maxIncomingUniStreams(max))) {
-                assertEquals(max, CoreProbe.peerStreamCredit(p.client().core, true));
-                assertEquals(max, CoreProbe.peerStreamCredit(p.client().core, false));
+            try (var p = pair(loops, b -> b.memoryBudget(MemoryBudget.unlimited()).maxIncomingStreams(max).maxIncomingUniStreams(max))) {
+                // The bootstrap funds one quarter of the default 256 KiB window per kind, even without a cap.
+                assertEquals(128, CoreProbe.peerStreamCredit(p.client().core, true));
+                assertEquals(256, CoreProbe.peerStreamCredit(p.client().core, false));
             }
-            try (var p = pair(loops, b -> b.noMemoryBudget().maxIncomingUniStreams(16))) {
+            try (var p = pair(loops, b -> b.memoryBudget(MemoryBudget.unlimited()).maxIncomingUniStreams(16))) {
                 assertThrows(IllegalArgumentException.class, () -> p.server().raiseIncomingStreams(max + 1, 0));
                 assertThrows(IllegalArgumentException.class, () -> p.server().raiseIncomingStreams(0, max + 1));
                 p.server().raiseIncomingStreams(max, max);

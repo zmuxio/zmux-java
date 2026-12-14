@@ -3,13 +3,11 @@ package io.zmux;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.OptionalInt;
-import java.util.OptionalLong;
 
 /**
  * The bounds of a {@link ZmuxListener} that {@link ZmuxListener#setLimits} changes while it runs,
- * immutable; {@link #defaults()} or {@link #builder()}. Each value means what the {@link
- * ListenerConfig} accessor of the same name means; {@link ListenerConfig#limits()} gives the
- * initial values, the listener holds the live ones ({@link ZmuxListener#limits()}).
+ * immutable; {@link #defaults()} or {@link #builder()}. {@link ListenerConfig#limits()} gives
+ * the initial values, and {@link ZmuxListener#limits()} gives the live values.
  *
  * <p>The other settings of a {@link ListenerConfig} are fixed for the listener's life: the
  * backlog (the capacity of the accept queue), the instance ID, the callbacks and the session configuration, whose handshake
@@ -21,8 +19,6 @@ import java.util.OptionalLong;
 public final class ListenerLimits {
     /** {@link #maxPending()} unlimited. */
     private static final int NO_MAX_PENDING = -1;
-    /** {@link #memoryBudget()} unlimited. */
-    private static final long NO_BUDGET = -1;
     /** {@link #sourcePrefixV4()} and {@link #sourcePrefixV6()} unset. */
     private static final int UNSET_PREFIX = -1;
     /** The IPv4 source prefix when none is set: the address on its own. */
@@ -35,12 +31,13 @@ public final class ListenerLimits {
     private final int maxPendingPerSource;
     private final int maxSuspended;
     private final Duration firstRecordTimeout;
-    private final long memoryBudget; // NO_BUDGET: unlimited
+    private final long sessionReceiveGrowthLimit;
     private final int sourcePrefixV4, sourcePrefixV6; // UNSET_PREFIX: the default
 
     private ListenerLimits(Builder b) {
         maxPending = b.maxPending; maxPendingPerSource = b.maxPendingPerSource;
-        maxSuspended = b.maxSuspended; firstRecordTimeout = b.firstRecordTimeout; memoryBudget = b.memoryBudget;
+        maxSuspended = b.maxSuspended; firstRecordTimeout = b.firstRecordTimeout;
+        sessionReceiveGrowthLimit = b.sessionReceiveGrowthLimit;
         sourcePrefixV4 = b.sourcePrefixV4; sourcePrefixV6 = b.sourcePrefixV6;
     }
 
@@ -52,7 +49,8 @@ public final class ListenerLimits {
     public Builder toBuilder() {
         Builder b = new Builder();
         b.maxPending = maxPending; b.maxPendingPerSource = maxPendingPerSource;
-        b.maxSuspended = maxSuspended; b.firstRecordTimeout = firstRecordTimeout; b.memoryBudget = memoryBudget;
+        b.maxSuspended = maxSuspended; b.firstRecordTimeout = firstRecordTimeout;
+        b.sessionReceiveGrowthLimit = sessionReceiveGrowthLimit;
         b.sourcePrefixV4 = sourcePrefixV4; b.sourcePrefixV6 = sourcePrefixV6;
         return b;
     }
@@ -72,8 +70,14 @@ public final class ListenerLimits {
     public int maxSuspended() { return maxSuspended; }
     /** {@link ListenerConfig#firstRecordTimeout()}. */
     public Duration firstRecordTimeout() { return firstRecordTimeout; }
-    /** {@link ListenerConfig#memoryBudget()}; empty: unlimited. */
-    public OptionalLong memoryBudget() { return memoryBudget == NO_BUDGET ? OptionalLong.empty() : OptionalLong.of(memoryBudget); }
+
+    /**
+     * Physical bytes a session can add to its receive-window reservation above the amount reserved
+     * at bootstrap. Zero (the default) uses a quarter of the current listener budget, or unlimited
+     * growth with an unlimited budget. A negative value removes the per-session cap. The shared
+     * budget still applies. Changes affect new reservations for existing sessions as well.
+     */
+    public long sessionReceiveGrowthLimit() { return sessionReceiveGrowthLimit; }
 
     /**
      * The leading bits of an IPv4 source address that name its client, 0 to 32; empty: {@link
@@ -94,18 +98,19 @@ public final class ListenerLimits {
     public boolean equals(Object o) {
         return o instanceof ListenerLimits l && maxPending == l.maxPending && maxPendingPerSource == l.maxPendingPerSource
                 && maxSuspended == l.maxSuspended
-                && firstRecordTimeout.equals(l.firstRecordTimeout) && memoryBudget == l.memoryBudget
+                && firstRecordTimeout.equals(l.firstRecordTimeout)
+                && sessionReceiveGrowthLimit == l.sessionReceiveGrowthLimit
                 && sourcePrefixV4 == l.sourcePrefixV4 && sourcePrefixV6 == l.sourcePrefixV6;
     }
 
     @Override
-    public int hashCode() { return Objects.hash(maxPending, maxPendingPerSource, maxSuspended, firstRecordTimeout, memoryBudget, sourcePrefixV4, sourcePrefixV6); }
+    public int hashCode() { return Objects.hash(maxPending, maxPendingPerSource, maxSuspended, firstRecordTimeout, sessionReceiveGrowthLimit, sourcePrefixV4, sourcePrefixV6); }
 
     @Override
     public String toString() {
         return "ListenerLimits[maxPending=" + (maxPending == NO_MAX_PENDING ? "unlimited" : maxPending) + ", maxPendingPerSource=" + maxPendingPerSource
                 + ", maxSuspended=" + maxSuspended + ", firstRecordTimeout=" + firstRecordTimeout
-                + ", memoryBudget=" + (memoryBudget == NO_BUDGET ? "unlimited" : memoryBudget)
+                + ", sessionReceiveGrowthLimit=" + sessionReceiveGrowthLimit
                 + ", sourcePrefixV4=" + (sourcePrefixV4 == UNSET_PREFIX ? "default" : sourcePrefixV4)
                 + ", sourcePrefixV6=" + (sourcePrefixV6 == UNSET_PREFIX ? "default" : sourcePrefixV6) + "]";
     }
@@ -116,7 +121,7 @@ public final class ListenerLimits {
         private int maxPendingPerSource = 8;
         private int maxSuspended = 1024;
         private Duration firstRecordTimeout = ListenerConfig.DEFAULT_FIRST_RECORD_TIMEOUT;
-        private long memoryBudget = 1L << 30;
+        private long sessionReceiveGrowthLimit;
         private int sourcePrefixV4 = UNSET_PREFIX, sourcePrefixV6 = UNSET_PREFIX;
 
         private Builder() {}
@@ -148,14 +153,9 @@ public final class ListenerLimits {
             firstRecordTimeout = d; return this;
         }
 
-        /** The listener's memory budget ({@link ListenerConfig#memoryBudget()}), default 1 GiB; not negative. */
-        public Builder memoryBudget(long n) {
-            if (n < 0) throw new IllegalArgumentException("negative memoryBudget");
-            memoryBudget = n; return this;
-        }
 
-        /** An unlimited memory budget. */
-        public Builder noMemoryBudget() { memoryBudget = NO_BUDGET; return this; }
+        /** The per-session limit on additional receive-window backing ({@link ListenerLimits#sessionReceiveGrowthLimit()}). */
+        public Builder sessionReceiveGrowthLimit(long bytes) { sessionReceiveGrowthLimit = bytes; return this; }
 
         /** The IPv4 source prefix ({@link ListenerLimits#sourcePrefixV4()}), unset by default (32); from 0 to 32. */
         public Builder sourcePrefixV4(int bits) {

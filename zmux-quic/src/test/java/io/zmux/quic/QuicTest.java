@@ -111,13 +111,17 @@ class QuicTest {
         };
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var ccfg = ZmuxConfig.builder().eventLoops(loops).shaper(delayAll).build();
-            var scfg = ZmuxConfig.builder().eventLoops(loops).build();
+            // The client delays even its transport parameters. Keep the listener's first-record
+            // deadline independent of when the client gets CPU to deliver that first write.
+            var clock = new SetupClock();
+            var scfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(scfg));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
                  var endpoint = new QuicClient(TestTls.client, options, null)) {
                 ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ccfg).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10)); assertNotNull(accepted);
+                clock.resume();
                 transfer(workers, client, accepted, 16, 256 << 10);
                 assertTrue(client.pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
                 var laneStats = client.pipeStats().getFirst();
@@ -139,13 +143,16 @@ class QuicTest {
             var seenClient = new CopyOnWriteArrayList<io.zmux.shaping.ShapedPipe>();
             var seenServer = new CopyOnWriteArrayList<io.zmux.shaping.ShapedPipe>();
             var ccfg = ZmuxConfig.builder().eventLoops(loops).shaper(p -> { seenClient.add(p); return null; }).build();
-            var scfg = ZmuxConfig.builder().eventLoops(loops).shaper(p -> { seenServer.add(p); return null; }).build();
+            var clock = new SetupClock();
+            var scfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain)
+                    .shaper(p -> { seenServer.add(p); return null; }).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(scfg));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
                  var endpoint = new QuicClient(TestTls.client, options, null)) {
                 ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ccfg).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10)); assertNotNull(accepted);
+                clock.resume();
                 transfer(workers, client, accepted, 1, 1024);
                 transfer(workers, accepted, client, 1, 1024);
                 assertFalse(seenClient.isEmpty()); assertFalse(seenServer.isEmpty());

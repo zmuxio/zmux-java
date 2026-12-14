@@ -41,8 +41,8 @@ public interface PipeWriter {
     /**
      * The bytes a write took that the carrier has not yet transmitted (for example
      * {@code tcpi_notsent_bytes}, or the adapter's own buffer), or empty when the carrier
-     * cannot tell; empty by default. The driver calls it on its own thread, outside the
-     * session's lock, while it hands over batches and takes statistics: it must not block and
+     * cannot tell; empty by default. The driver calls it on the session's own
+     * thread while it hands over batches and takes statistics: it must not block and
      * must not call into the session.
      */
     default OptionalLong unsent() {

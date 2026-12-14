@@ -2,6 +2,8 @@ package io.zmux.internal.loop;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.zmux.ClockDomain;
+import io.zmux.ManualClock;
 import io.zmux.PipeState;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.CarrierChannel;
@@ -24,6 +26,8 @@ import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -35,7 +39,7 @@ class WriteReadyTest {
         private long wake = Time.NEVER;
         private int wakeChanges;
         private boolean rejectPosts;
-        private long now;
+        private final ManualClock clock = new ManualClock();
 
         Host() { super(0); }
         @Override public boolean inLoop() { return !rejectPosts; }
@@ -46,7 +50,23 @@ class WriteReadyTest {
         }
         @Override protected void requestRoundEnd() {}
         @Override protected void wakeAt(long deadline) { wake = deadline; wakeChanges++; }
-        @Override protected long timerNow() { return now; }
+        @Override protected long timerNow() { return clock.now(); }
+
+        // Read manual time but leave dispatch to the real host heap. A jump must neither run
+        // that heap nor change the fixed wall time used by this isolated driver.
+        DriverHooks hooks() {
+            return DriverHooks.NONE.withClock(new ClockDomain(new ClockDomain.Source() {
+                @Override public long nanoTime() { return timerNow(); }
+                @Override public Instant wallTime() { return Instant.EPOCH; }
+                @Override public Runnable schedule(long delay, Runnable task) {
+                    var timer = new TimerHeap.Timer() {
+                        @Override public void fire(long now) { task.run(); }
+                    };
+                    Host.this.schedule(timer, Time.add(timerNow(), delay));
+                    return () -> Host.this.schedule(timer, Time.NEVER);
+                }
+            }));
+        }
     }
 
     private static final class Out extends CarrierActionsTest.Carrier {
@@ -103,6 +123,7 @@ class WriteReadyTest {
         int submitted;
         Runnable query, stop = () -> {}, unwatch;
         boolean hold;
+        Expiry expiry;
         java.util.function.Consumer<Outcome> receipt;
 
         @Override public long channelStreamId() { return -1; }
@@ -113,26 +134,12 @@ class WriteReadyTest {
         @Override public int channelDatagramLimit(int currentRoom) { return 1200; }
         @Override public Runnable watch(Runnable changed) { return unwatch; }
         @Override public Runnable receive(Sink sink) { return stop; }
-        @Override public void send(byte[] datagram, long expiry, java.util.function.Consumer<Outcome> completed) {
+        @Override public void send(byte[] datagram, Expiry expiry, java.util.function.Consumer<Outcome> completed) {
             submitted++;
+            this.expiry = expiry;
             if (hold) receipt = completed;
             else completed.accept(Outcome.ACCEPTED);
         }
-    }
-
-
-    private static DriverHooks fixedClock(Host host) {
-        return DriverHooks.NONE.withClock(new io.zmux.ClockDomain(new io.zmux.ClockDomain.Source() {
-            @Override public long nanoTime() { return host.timerNow(); }
-            @Override public java.time.Instant wallTime() { return java.time.Instant.EPOCH; }
-            @Override public Runnable schedule(long delay, Runnable task) {
-                var timer = new TimerHeap.Timer() {
-                    @Override public void fire(long now) { task.run(); }
-                };
-                host.schedule(timer, Time.add(host.timerNow(), delay));
-                return () -> host.schedule(timer, Time.NEVER);
-            }
-        }));
     }
 
     private static void establishNative(Host host, SessionRuntime driver, Out out) {
@@ -176,7 +183,7 @@ class WriteReadyTest {
         channel.room = 1200;
         var out = new CarrierSetup().own(() -> new Out(host, channel));
         var core = datagrams(CoreConfig.Role.INITIATOR);
-        var driver = new SessionRuntime(host, core, fixedClock(host));
+        var driver = new SessionRuntime(host, core, host.hooks());
         try {
             establishNative(host, driver, out);
             var settled = new java.util.ArrayList<Long>();
@@ -196,9 +203,9 @@ class WriteReadyTest {
             assertEquals(sequence + 1, core.datagrams().sendSnapshot().nextSequence());
             assertEquals(0, channel.submitted);
             assertEquals(java.util.List.of(0L), settled);
-            var overhead = core.shapingMeters().overhead();
-            assertEquals(0, overhead.policy().reservedBytes());
-            assertEquals(io.zmux.shaping.OverheadMeters.Precision.EXACT, overhead.precision());
+            var stats = core.shapingStats();
+            assertEquals(0, io.zmux.TestBudgets.account(stats, "ongoing").reservedBytes());
+            assertEquals(io.zmux.shaping.ShapingStats.Precision.EXACT, stats.precision());
         } finally {
             host.runShutdownHooks();
         }
@@ -212,14 +219,14 @@ class WriteReadyTest {
             channel.hold = true;
             var out = new CarrierSetup().own(() -> new Out(host, channel));
             var core = datagrams(CoreConfig.Role.INITIATOR);
-            var driver = new SessionRuntime(host, core, fixedClock(host));
+            var driver = new SessionRuntime(host, core, host.hooks());
             var settled = new java.util.ArrayList<Long>();
             try {
                 establishNative(host, driver, out);
                 queuePaddedNative(core, settled);
                 host.endRound();
                 assertEquals(1, channel.submitted);
-                assertEquals(4, core.shapingMeters().overhead().policy().reservedBytes());
+                assertEquals(4, io.zmux.TestBudgets.account(core.shapingStats(), "ongoing").reservedBytes());
                 assertTrue(settled.isEmpty());
                 if (reported) {
                     host.rejectPosts = true;
@@ -233,11 +240,14 @@ class WriteReadyTest {
             }
             channel.receipt.accept(CarrierChannel.Outcome.ACCEPTED);
             assertEquals(java.util.List.of(reported ? 1L : 0L), settled);
-            var overhead = core.shapingMeters().overhead();
-            assertEquals(reported ? 0 : 4, overhead.policy().reservedBytes());
-            assertEquals(reported ? 4 : 0, overhead.measuredBytes());
-            assertEquals(reported ? io.zmux.shaping.OverheadMeters.Precision.EXACT
-                    : io.zmux.shaping.OverheadMeters.Precision.UNAVAILABLE, overhead.precision());
+            var stats = core.shapingStats();
+            var ongoing = io.zmux.TestBudgets.account(stats, "ongoing");
+            // An unreported datagram ends unknown: its padding stays as an unresolved estimate.
+            assertEquals(0, ongoing.reservedBytes());
+            assertEquals(reported ? 0 : 4, ongoing.unresolvedBytes());
+            assertEquals(reported ? 4 : 0, ongoing.consumedBytes());
+            assertEquals(reported ? io.zmux.shaping.ShapingStats.Precision.EXACT
+                    : io.zmux.shaping.ShapingStats.Precision.UNAVAILABLE, stats.precision());
         }
     }
 
@@ -256,7 +266,7 @@ class WriteReadyTest {
             };
             var out = new Out(host, channel);
             var core = datagrams(CoreConfig.Role.INITIATOR);
-            var driver = new SessionRuntime(host, core, fixedClock(host));
+            var driver = new SessionRuntime(host, core, host.hooks());
             try {
                 driver.attachBootstrap(out);
                 var attached = driver.carriers().get(0);
@@ -285,20 +295,22 @@ class WriteReadyTest {
             var send = driver.lanes.of(stream).send();
             send.drain(); // Publish a payload lease before exercising receipt admission.
             long committed = budget.used();
-            budget.limit(committed);
             var denied = new CarrierCharge(1, false, acknowledged -> assertEquals(0, acknowledged));
+            // A refundable commitment makes this shortage temporary. An impossible receipt fails immediately.
+            budget.limit(committed + denied.backingBytes());
+            assertTrue(budget.tryCharge(denied.backingBytes()));
             var first = new ReadBuf(ByteBuffer.wrap(new byte[] {1}), null);
             var blocked = send.writeAsync(null, first.data(), first, Long.MAX_VALUE, denied, 0);
             host.endRound();
             assertFalse(blocked.isDone());
             assertEquals(0, SendLane.written(blocked));
-            assertEquals(committed, budget.used());
+            assertEquals(committed + denied.backingBytes(), budget.used());
             assertTrue(blocked.cancel());
+            budget.release(denied.backingBytes());
             denied.release();
             assertEquals(1, send.tryWrite(ByteBuffer.wrap(new byte[] {2})));
 
             var paid = new CarrierCharge(1, false, acknowledged -> assertEquals(0, acknowledged));
-            budget.limit(committed + paid.backingBytes());
             var second = new ReadBuf(ByteBuffer.wrap(new byte[] {3}), null);
             var sent = send.writeAsync(null, second.data(), second, Long.MAX_VALUE, paid, 0);
             assertTrue(sent.isDone());
@@ -312,6 +324,31 @@ class WriteReadyTest {
             host.runShutdownHooks();
         }
         assertEquals(0, budget.used());
+    }
+
+    @Test void queuedNativeDatagramStillChecksTheSendingClockAtHandoff() throws Exception {
+        var host = new Host();
+        var channel = new NativeChannel();
+        channel.room = 1200;
+        channel.hold = true;
+        var out = new CarrierSetup().own(() -> new Out(host, channel));
+        var core = datagrams(CoreConfig.Role.INITIATOR);
+        var driver = new SessionRuntime(host, core, host.hooks());
+        try {
+            establishNative(host, driver, out);
+            var options = new io.zmux.DatagramSendOptions(new io.zmux.DatagramSendOptions.Deadline.At(Time.SECOND),
+                    io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE, null, null, null);
+            core.sendDatagram(null, 0, new byte[] {42}, options, driver.now());
+            host.endRound();
+            assertEquals(1, channel.submitted);
+            host.clock.jump(Duration.ofNanos(Time.SECOND - 1));
+            assertFalse(channel.expiry.expired());
+            host.clock.jump(Duration.ofNanos(1));
+            assertTrue(channel.expiry.expired());
+            channel.receipt.accept(CarrierChannel.Outcome.EXPIRED);
+        } finally {
+            host.runShutdownHooks();
+        }
     }
 
     @Test void nativeCapacityWithoutASignalRechecksOnlyPendingPackets() throws Exception {
@@ -365,7 +402,7 @@ class WriteReadyTest {
     @Test void completionRestoresWritabilityAfterTheLastPartialWrite() {
         var host = new Host();
         var core = datagrams(CoreConfig.Role.INITIATOR);
-        var driver = new SessionRuntime(host, core, fixedClock(host));
+        var driver = new SessionRuntime(host, core, host.hooks());
         var out = new CarrierSetup().own(() -> new Out(host));
         try {
             out.hold = true;
@@ -388,11 +425,11 @@ class WriteReadyTest {
     void backupRemainsUsableAfterPartialReinjection(boolean abruptPrimaryEnd) throws Exception {
         var fixture = BatchFixture.beforeReinjection();
         var host = new Host();
-        host.now = fixture.now();
+        host.clock.jump(Duration.ofNanos(fixture.now()));
         var core = fixture.session();
         var primary = new CarrierSetup().own(() -> new Out(host));
         var backup = new CarrierSetup().own(() -> new Out(host));
-        var driver = new SessionRuntime(host, core, fixedClock(host));
+        var driver = new SessionRuntime(host, core, host.hooks());
         backup.wire = new ArrayList<>();
         try {
             driver.carriers().attach(primary, 0, 0, null);
@@ -407,7 +444,7 @@ class WriteReadyTest {
                 primary.inputEnded(true, false);
             } else {
                 tick(host, driver, 250 * Time.MILLISECOND);
-                assertEquals(PipeState.Outbound.SUSPECT, core.pipeStats(0, host.now, host.now).outbound());
+                assertEquals(PipeState.Outbound.SUSPECT, core.pipeStats(0, host.timerNow(), host.timerNow()).outbound());
             }
             round(host, driver);
             assertTrue(backup.writing(), "the original stream bytes must be reinjected on the backup");
@@ -421,7 +458,7 @@ class WriteReadyTest {
             backup.writableChanged(true);
             backup.releaseWrite();
             acknowledgeBackup(host, core, backup);
-            assertEquals(0, core.pipeStats(2, host.now, host.now).bytesInFlight().orElseThrow());
+            assertEquals(0, core.pipeStats(2, host.timerNow(), host.timerNow()).bytesInFlight().orElseThrow());
             round(host, driver);
             acknowledgeBackup(host, core, backup);
             tick(host, driver, 250 * Time.MILLISECOND);
@@ -442,13 +479,13 @@ class WriteReadyTest {
     }
 
     private static void tick(Host host, SessionRuntime driver, long elapsed) {
-        host.now += elapsed;
-        driver.core.handleTimeout(host.now);
+        host.clock.jump(Duration.ofNanos(elapsed));
+        driver.core.handleTimeout(host.timerNow());
         round(host, driver);
     }
 
     private static void acknowledgeBackup(Host host, Session core, Out backup) {
-        long position = core.pipeStats(2, host.now, host.now).bytesSent();
+        long position = core.pipeStats(2, host.timerNow(), host.timerNow()).bytesSent();
         var frames = ByteBuffer.allocate(64);
         FrameEncoder.pipeAckHeader(frames, 1);
         FrameEncoder.ackEntry(frames, 2, 0, position, 0);
@@ -490,7 +527,7 @@ class WriteReadyTest {
         local.local().present &= ~TransportParams.PREAMBLE;
         peer.local().present &= ~TransportParams.PREAMBLE;
         var core = new Session(local.build(), 0);
-        var driver = new SessionRuntime(host, core, DriverHooks.NONE);
+        var driver = new SessionRuntime(host, core, host.hooks());
         var carrier = new CarrierSetup().own(() -> new Out(host));
         try {
             driver.attachBootstrap(carrier);
@@ -563,7 +600,7 @@ class WriteReadyTest {
         var setup = new CarrierSetup();
         var out = setup.own(() -> new Out(host));
         var core = new Session(CoreConfig.builder().role(CoreConfig.Role.INITIATOR).keepAlive(CoreConfig.OFF).build(), 0);
-        var driver = new SessionRuntime(host, core, DriverHooks.NONE);
+        var driver = new SessionRuntime(host, core, host.hooks());
         driver.attachBootstrap(out);
         host.endRound();
 
@@ -617,7 +654,7 @@ class WriteReadyTest {
         var out = setup.own(() -> new Out(host));
         var config = CoreConfig.builder().role(CoreConfig.Role.INITIATOR).keepAlive(CoreConfig.OFF);
         var core = new Session(config.build(), 0);
-        var driver = new SessionRuntime(host, core, DriverHooks.NONE);
+        var driver = new SessionRuntime(host, core, host.hooks());
         try {
             driver.attachBootstrap(out);
             host.endRound();
@@ -664,7 +701,7 @@ class WriteReadyTest {
     @Test void replacementDiscardsAnAlreadyQueuedPermission() {
         Host host = new Host();
         var core = new Session(CoreConfig.builder().keepAlive(CoreConfig.OFF).build(), 0);
-        var driver = new SessionRuntime(host, core, DriverHooks.NONE);
+        var driver = new SessionRuntime(host, core, host.hooks());
         var old = new CarrierSetup().own(() -> new Out(host));
         var replacement = new CarrierSetup().own(() -> new Out(host));
         try {
@@ -684,7 +721,7 @@ class WriteReadyTest {
         Host host = new Host();
         var core = multipath(CoreConfig.Role.INITIATOR);
         var peer = multipath(CoreConfig.Role.RESPONDER);
-        var driver = new SessionRuntime(host, core, DriverHooks.NONE);
+        var driver = new SessionRuntime(host, core, host.hooks());
         var out = new CarrierSetup().own(() -> new Out(host));
         try {
             driver.attachBootstrap(out);

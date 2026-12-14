@@ -173,7 +173,7 @@ class NextBatchTransportTest {
             H3TestSupport.exchange(server, client, 2301);
             byte[] payload = {0x61, 0};
             for (var direction : java.util.List.of(java.util.List.of(client, server), java.util.List.of(server, client))) {
-                var from = direction.get(0);
+                var from = direction.getFirst();
                 var to = direction.get(1);
                 from.datagrams().send(java.nio.ByteBuffer.wrap(payload));
                 assertArrayEquals(payload, to.datagrams().receive());

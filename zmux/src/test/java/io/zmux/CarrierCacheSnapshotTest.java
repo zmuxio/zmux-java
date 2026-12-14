@@ -18,17 +18,16 @@ class CarrierCacheSnapshotTest {
 
     private static final class Time {
         private Instant origin = ORIGIN;
-        private Duration elapsed = Duration.ZERO;
-        Instant now() { return origin.plus(elapsed); }
-        long monotonic() { return elapsed.toNanos(); }
-        void advance(Duration span) { elapsed = elapsed.plus(span); }
+        private final ManualClock clock = ManualClock.cacheOnly(Instant.EPOCH);
+        Instant now() { return origin.plusNanos(clock.now()); }
+        void advance(Duration span) { clock.advance(span); }
         void rollBack(Duration span) { origin = origin.minus(span); }
         CarrierCache open() {
             var c = CarrierCache.Config.DEFAULT;
-            return open(c.withBackoff(Backoff.defaults().withRange(Duration.ofMinutes(1), Duration.ofHours(6)).withJitter(0)), new Random(1));
+            return open(c.withBackoff(Backoff.defaults().withRange(Duration.ofMinutes(1), Duration.ofHours(6)).withJitter(0)), new Random(1)::nextDouble);
         }
-        CarrierCache open(CarrierCache.Config config, Random random) {
-            return new CarrierCache(config, this::now, this::monotonic, random);
+        CarrierCache open(CarrierCache.Config config, java.util.function.DoubleSupplier random) {
+            return new CarrierCache(config, this::now, clock::now, random);
         }
     }
 
@@ -79,10 +78,8 @@ class CarrierCacheSnapshotTest {
         var defaults = CarrierCache.Config.DEFAULT;
         var profile = defaults.withShortDropResilience();
         assertEquals(new Backoff(Duration.ofSeconds(30), Duration.ofMinutes(30), 0.2, 0.2), profile.backoff());
-        var plain = time.open(defaults.withBackoff(profile.backoff()), new Random(0));
-        var resilient = time.open(profile, new Random(0) {
-            @Override public double nextDouble() { return 0; }
-        });
+        var plain = time.open(defaults.withBackoff(profile.backoff()), new Random(0)::nextDouble);
+        var resilient = time.open(profile, () -> 0);
         for (var span : new Duration[] { Duration.ZERO, Duration.ofMinutes(5), Duration.ofMinutes(5) }) {
             time.advance(span);
             plain.report(KEY, QUIC, VARIANT, SHORT_DROP);
@@ -93,19 +90,7 @@ class CarrierCacheSnapshotTest {
         plain.report(KEY, QUIC, VARIANT, SHORT_DROP);
         var connection = new io.zmux.carrier.CarrierFaultException.Episode(new Object());
         var cooled = new java.util.concurrent.CompletableFuture<CarrierCache.CooldownStarted>();
-        var subscribed = new java.util.concurrent.CompletableFuture<Void>();
-        resilient.cooldownEvents().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
-            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
-                subscription.request(Long.MAX_VALUE);
-                subscribed.complete(null);
-            }
-            @Override public void onNext(CarrierCache.CooldownEvent event) {
-                if (event instanceof CarrierCache.CooldownStarted started) cooled.complete(started);
-            }
-            @Override public void onError(Throwable failure) { cooled.completeExceptionally(failure); }
-            @Override public void onComplete() { }
-        });
-        subscribed.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        resilient.onCooldownEvent(event -> { if (event instanceof CarrierCache.CooldownStarted started) cooled.complete(started); });
         resilient.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection, null);
         resilient.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection, null);
         assertEquals(Duration.ofMinutes(8), cooled.get(5, java.util.concurrent.TimeUnit.SECONDS).sampledWait());
@@ -158,7 +143,7 @@ class CarrierCacheSnapshotTest {
     @Test void anExportWhileACooldownDrawIsPendingImports() throws Exception {
         var time = new Time();
         var draw = new HeldDraw();
-        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, time::now, time::monotonic, draw);
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, time::now, time.clock::now, draw);
         try {
             cache.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), null, null);
             assertTrue(draw.entered.await(30, java.util.concurrent.TimeUnit.SECONDS));
@@ -173,18 +158,17 @@ class CarrierCacheSnapshotTest {
     }
 
     /** A jitter draw that waits until released. */
-    private static final class HeldDraw implements java.util.random.RandomGenerator {
+    private static final class HeldDraw implements java.util.function.DoubleSupplier {
         final java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
 
-        @Override public double nextDouble() {
+        @Override public double getAsDouble() {
             entered.countDown();
             try { release.await(); }
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             return 0;
         }
 
-        @Override public long nextLong() { return 0; }
     }
 
     /**
@@ -197,14 +181,14 @@ class CarrierCacheSnapshotTest {
             var cache = time.open();
             double unscored = cache.score(KEY, QUIC, VARIANT).score();
             cache.report(KEY, QUIC, VARIANT, PERFORMANCE,
-                    CarrierCache.Observation.NOW.withAt(time.now()).withRtt(Duration.ofMillis(10)).withValidFor(validFor));
+                    CarrierCache.Observation.NOW.withAt(time.now()).withRtt(Duration.ZERO).withValidFor(validFor));
             Duration expected = validFor.isZero() ? CarrierCache.Config.DEFAULT.performanceWindow() : validFor;
             time.advance(expected.minusNanos(1));
             var live = cache.score(KEY, QUIC, VARIANT);
             var rtt = live.rttSeconds().orElseThrow(() -> new AssertionError(validFor + ": gone before its validity"));
             assertEquals(expected, rtt.validFor(), validFor.toString());
-            assertEquals(0.01, rtt.value(), TOLERANCE);
-            assertNotEquals(unscored, live.score(), validFor + ": a fresh 10 ms RTT scores");
+            assertEquals(0, rtt.value(), TOLERANCE);
+            assertNotEquals(unscored, live.score(), validFor + ": a fresh zero RTT scores");
             time.advance(Duration.ofNanos(1));
             var expired = cache.score(KEY, QUIC, VARIANT);
             assertTrue(expired.rttSeconds().isEmpty(), validFor + ": reported at its validity");
@@ -226,18 +210,8 @@ class CarrierCacheSnapshotTest {
         var time = new Time();
         var cache = time.open();
         var events = new java.util.concurrent.LinkedBlockingQueue<CarrierCache.CooldownEvent>();
-        var subscribed = new java.util.concurrent.CompletableFuture<Void>();
-        cache.cooldownEvents().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
-            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
-                subscription.request(Long.MAX_VALUE);
-                subscribed.complete(null);
-            }
-            @Override public void onNext(CarrierCache.CooldownEvent event) { events.add(event); }
-            @Override public void onError(Throwable failure) { subscribed.completeExceptionally(failure); }
-            @Override public void onComplete() { }
-        });
+        cache.onCooldownEvent(events::add);
         var seconds = java.util.concurrent.TimeUnit.SECONDS;
-        subscribed.get(5, seconds);
         var connection = new io.zmux.carrier.CarrierFaultException.Episode(new Object());
         for (int i = 0; i < 2; i++) cache.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), connection, null);
 

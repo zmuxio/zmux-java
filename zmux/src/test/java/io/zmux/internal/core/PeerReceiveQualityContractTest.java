@@ -173,14 +173,14 @@ public final class PeerReceiveQualityContractTest {
         Case.seed(pipe, 0, test.now);
         var report = test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE);
         assertNotNull(report);
-        var profile = new io.zmux.shaping.ProfileLimits(10, 0, 100, Duration.ZERO);
+        var budget = io.zmux.TestBudgets.window(10, 0, 100, Duration.ZERO);
         test.s.setShaper(shaped ? ignored -> new io.zmux.shaping.Shaper() {
             @Override public java.util.Set<io.zmux.shaping.Capability> capabilities() {
                 return java.util.Set.of(io.zmux.shaping.Capability.PLAN);
             }
 
             @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
-        } : null, new io.zmux.shaping.ShapingBudget(null, profile, true));
+        } : null, budget);
         var batch = new Batch();
         batch.reset(0, 0);
         var writer = new RecordWriter();
@@ -192,6 +192,32 @@ public final class PeerReceiveQualityContractTest {
         assertEquals(shaped ? report.size() + 1 : 0, writer.added());
         assertNull(test.quality.plan(test.now + Time.SECOND, FrameEncoder.MAX_QUALITY_SIZE));
         batch.release();
+    }
+
+    /** With shaping disabled a report goes as it would unshaped: the frozen accounts do not hold it back. */
+    @Test void aDisabledShapingLeavesReportsUnshaped() throws Exception {
+        var test = new Case(Map.of());
+        var pipe = test.reportPath;
+        test.now = 250_000 * US;
+        test.s.setNow(test.now);
+        Case.seed(pipe, 0, test.now);
+        assertNotNull(test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE));
+        test.s.setShaper(null, io.zmux.TestBudgets.window(10, 0, 0, Duration.ZERO));
+        for (boolean disabled : new boolean[] {false, true}) {
+            if (disabled) test.s.disableShaping();
+            var batch = new Batch();
+            batch.reset(0, 0);
+            var writer = new RecordWriter();
+            writer.init(batch, Framing.BYTES, 8192, 8192, pipe);
+            writer.shape(pipe.shape());
+            writer.peerQuality(test.quality, test.now, false, test.s.pipes().shaping());
+            assertTrue(writer.stream(0, 0, ByteBuffer.wrap(new byte[]{1}), Pin.NONE, false, true));
+            writer.end();
+            assertEquals(0, writer.added());
+            // Enabled, the empty window admits no report; disabled, the report is sent.
+            assertEquals(disabled, test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE) == null);
+            batch.release();
+        }
     }
 
     private record Ref(Pipe pipe, QualityReference reference) {
@@ -527,7 +553,7 @@ public final class PeerReceiveQualityContractTest {
                     return _ -> new io.zmux.shaping.RecordPlan().padTo(10 + plannedPadding);
                 }
                 @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
-            }, new io.zmux.shaping.ShapingBudget(null, new io.zmux.shaping.ProfileLimits(10, 0, 49, Duration.ZERO), true));
+            }, io.zmux.TestBudgets.window(10, 0, 49, Duration.ZERO));
         }
 
         private void drain(String target) {

@@ -4,6 +4,7 @@ import io.zmux.internal.core.Action;
 import io.zmux.internal.core.Event;
 import io.zmux.internal.core.PipeInfo;
 import io.zmux.internal.core.Waiter;
+import io.zmux.internal.util.Seq;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,7 +41,8 @@ final class EventQueue {
     private static final Event.Kind[] PIPE_UNDIRECTED = {Event.Kind.PIPE_ADDED, Event.Kind.PIPE_JOINED, Event.Kind.PIPE_QUALITY, Event.Kind.PIPE_PRIORITY, Event.Kind.PIPE_HOLD, Event.Kind.PIPE_HOLD_SETTLED};
 
     private final LinkedHashMap<Key, Object> pending = new LinkedHashMap<>();
-    private final List<Waiter> waiters = new ArrayList<>(1);
+    private static final List<Waiter> NO_WAITERS = java.util.Collections.emptyList();
+    private List<Waiter> waiters = NO_WAITERS;
     private SessionRuntime.RetiredPipes summary;
     /** The live pipes of which the application has read a PipeFailed or PipeClosed (bounded by the pipes the session holds). */
     private final java.util.Set<Long> terminalRead = new java.util.HashSet<>();
@@ -121,7 +123,7 @@ final class EventQueue {
         var s = summary == null ? new SessionRuntime.RetiredPipes(0, 0, 0, List.of()) : summary;
         List<Long> ids = new ArrayList<>(s.last());
         ids.add(pipe);
-        if (ids.size() > SUMMARY_IDS) ids.removeFirst();
+        if (ids.size() > SUMMARY_IDS) Seq.removeFirst(ids);
         summary = new SessionRuntime.RetiredPipes(s.retired() + 1, s.failed() + (!read && failed ? 1 : 0),
                 s.closed() + (!read && !failed ? 1 : 0), List.copyOf(ids));
         pending.remove(SUMMARY);
@@ -136,10 +138,11 @@ final class EventQueue {
             it.remove();
             if (SUMMARY.equals(first.getKey())) summary = null;
             else if (first.getValue() instanceof Event ev && ev.pipeTerminal()) terminalRead.add(ev.pipe());
-            waiters.remove(waiter);
+            if (waiters != NO_WAITERS) waiters.remove(waiter);
             if (!pending.isEmpty()) wakeFirst();
             return first.getValue();
         }
+        if (waiters == NO_WAITERS) waiters = new ArrayList<>(1);
         if (!waiters.contains(waiter)) waiters.add(waiter);
         return null;
     }
@@ -150,16 +153,17 @@ final class EventQueue {
     }
 
     private void wakeFirst() {
-        if (!waiters.isEmpty()) waiters.getFirst().wake();
+        if (!waiters.isEmpty()) Seq.first(waiters).wake();
     }
 
     void cancel(Waiter waiter) {
-        waiters.remove(waiter);
-        if (!pending.isEmpty() && !waiters.isEmpty()) waiters.getFirst().wake();
+        if (waiters != NO_WAITERS) waiters.remove(waiter);
+        if (!pending.isEmpty() && !waiters.isEmpty()) Seq.first(waiters).wake();
     }
 
     /** The mailbox has closed. No consumer can begin another poll. */
     void end() {
+        if (waiters.isEmpty()) return;
         for (Waiter w : new ArrayList<>(waiters)) w.wake();
         waiters.clear();
     }

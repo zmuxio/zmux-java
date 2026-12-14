@@ -18,6 +18,12 @@ public final class FrameDecoder {
     private boolean bad;
     private boolean ackTime;
 
+    /** Release borrowed input when the owner has finished dispatching the frame. */
+    public void releaseInput(Frame frame) {
+        b = frame.src = null;
+        spans = frame.spans = null;
+    }
+
     /** Whether PIPE_ACK carries ACK Time (zmux_ack_time in use); false by default. */
     public void ackTime(boolean on) { ackTime = on; }
 
@@ -244,7 +250,7 @@ public final class FrameDecoder {
             f.seq = varint();
             f.status = varint();
             f.priority = varint();
-            if (!bad && !PipeStatus.valid(f.status, true)) throw WireException.frame(t, "PIPE_STATUS status");
+            if (!bad && !PipeStatus.valid(f.status)) throw WireException.frame(t, "PIPE_STATUS status");
         } else {
             throw WireException.frame(t, "unknown or prohibited frame type");
         }

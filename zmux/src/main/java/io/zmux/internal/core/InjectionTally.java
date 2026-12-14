@@ -11,11 +11,11 @@ public final class InjectionTally {
 
     public void record(RuntimeReason reason) {
         if (reason == null) {
-            accepted = WireMeter.addSat(accepted, 1);
+            accepted = BalanceMeter.addSat(accepted, 1);
         } else {
             switch (reason) {
-                case TARGET_MET, DISABLED, RATE_LIMIT, CLIPPED_ROOM, INSUFFICIENT_COVER_CREDIT, OVERHEAD_LIMIT ->
-                        counts.merge(reason, 1L, WireMeter::addSat);
+                case TARGET_MET, DISABLED, RATE_LIMIT, CLIPPED_ROOM, INSUFFICIENT_CREDIT, OVERHEAD_LIMIT ->
+                        counts.merge(reason, 1L, BalanceMeter::addSat);
                 default -> { }
             }
         }
@@ -26,6 +26,6 @@ public final class InjectionTally {
     public InjectionStats snapshot() {
         return new InjectionStats(accepted, count(RuntimeReason.TARGET_MET), count(RuntimeReason.DISABLED),
                 count(RuntimeReason.RATE_LIMIT), count(RuntimeReason.CLIPPED_ROOM),
-                count(RuntimeReason.INSUFFICIENT_COVER_CREDIT), count(RuntimeReason.OVERHEAD_LIMIT));
+                count(RuntimeReason.INSUFFICIENT_CREDIT), count(RuntimeReason.OVERHEAD_LIMIT));
     }
 }

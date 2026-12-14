@@ -137,7 +137,7 @@ class ProbeStormTest {
         path.advance(PROBE_INTERVAL);
         for (var side : new AckSimTest.End[] {path.client, path.server}) {
             assertTrue(side.s.features().multipath());
-            side.s.setShaper(null, new io.zmux.shaping.ShapingBudget(null, new io.zmux.shaping.ProfileLimits(10, 0, 0, Duration.ofNanos(SHAPING_DELAY)), true));
+            side.s.setShaper(null, io.zmux.TestBudgets.window(10, 0, 0, Duration.ofNanos(SHAPING_DELAY)));
             side.s.setShaper(pipe -> new Shaper() {
                 @Override public Set<Capability> capabilities() { return Set.of(Capability.PLAN); }
                 @Override public RecordCursor beginRecords() {

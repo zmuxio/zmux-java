@@ -10,11 +10,17 @@ public interface Shaper {
     /** Static rate constraints to validate before installation. */
     default GateRequirement gateRequirement() { return GateRequirement.NONE; }
 
+    /**
+     * Called once, before {@link #capabilities}, with the names of the budget the instance is installed under. An
+     * exception fails the installation.
+     */
+    default void install(ShapingNames names) {}
+
     /** Called once, when the instance is installed. */
     Set<Capability> capabilities();
 
     /** Opens a private cursor for outgoing records with {@link Capability#PLAN}. */
-    default RecordCursor beginRecords() { return _ -> new RecordPlan(); }
+    default RecordCursor beginRecords() { return send -> new RecordPlan(); }
 
     /** Called for a selected native datagram when requested by the instance. */
     default void planDatagram(DatagramView view, UnitPlan plan, Effects effects) {}

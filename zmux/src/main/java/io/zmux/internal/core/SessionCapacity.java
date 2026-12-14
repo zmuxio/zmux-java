@@ -6,6 +6,7 @@ import io.zmux.PipeHealth;
 import io.zmux.Directions;
 import io.zmux.MemberId;
 import io.zmux.PipeId;
+import io.zmux.internal.util.Lists;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -271,8 +272,12 @@ public final class SessionCapacity {
             if (quality != null) pipe.out().snd.qualityEvidence.observe(quality, loss, session.now());
             var receive = session.peerQuality() == null || pipe.in() == null ? null
                     : session.peerQuality().view(pipe, session.now(), session.config().rttEvidenceValidity());
-            member.paths.add(new Path(PipeId.of(pipe.id), pipe.held(), health, quality, loss,
-                    quality == null ? List.of() : pipe.out().snd.qualityEvidence.latest(), receive));
+            List<PathEvidence.Sample> samples = quality == null ? List.of()
+                    : pipe.out().snd.qualityEvidence.latest(session.conn.receiveAccount());
+            if (session.peerQuality() != null) {
+                for (var sample : samples) session.peerQuality().track(sample.validUntil());
+            }
+            member.paths.add(new Path(PipeId.of(pipe.id), pipe.held(), health, quality, loss, samples, receive));
             member.include(covered, stable);
             member.draining |= attach != null && attach.health.draining();
             // Completeness looks through a hold; service and coverage do not.
@@ -353,7 +358,7 @@ public final class SessionCapacity {
         }
         if (!found.equals(ids)) return false;
         if (remaining != Action.DIR_BIDI && selected.stream().anyMatch(pipe -> !pipe.held())) return false;
-        if (beforeDrain != null && !beforeDrain.test(selected.stream().map(pipe -> new PipeId(pipe.id)).toList())) return false;
+        if (beforeDrain != null && !beforeDrain.test(selected.stream().map(pipe -> new PipeId(pipe.id)).collect(Lists.toList()))) return false;
         for (Pipe pipe : selected) path.health.removePipe(pipe.id, true);
         return true;
     }

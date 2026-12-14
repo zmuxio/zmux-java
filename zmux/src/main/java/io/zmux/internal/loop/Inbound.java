@@ -1,8 +1,10 @@
 package io.zmux.internal.loop;
 
+import io.zmux.internal.core.WriteReadiness;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.buffer.ReceiveSpans;
+import io.zmux.internal.util.Num;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
 
@@ -36,7 +38,7 @@ public interface Inbound {
         int have = lim - pos;
         int head = VarInt.lengthOf(data.get(pos));
         if (have < head) return head - have;
-        return Math.clamp(head + VarInt.get(data, pos, lim) - have, 1, Integer.MAX_VALUE);
+        return Num.clamp(head + VarInt.get(data, pos, lim) - have, 1, Integer.MAX_VALUE);
     }
 
     /**
@@ -60,7 +62,7 @@ public interface Inbound {
     void ended(Transport t, boolean graceful, boolean partial);
 
     /** The output half's writability changed. */
-    default void writable(Transport t, boolean on) {}
+    default void writable(Transport t, WriteReadiness state) {}
 
     /** The transport's write side is shut: FIN, close_notify or a stream FIN went to the carrier. */
     default void outputShut(Transport t) {}

@@ -3,7 +3,6 @@ package io.zmux.internal.core;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.FrameKind;
-import io.zmux.internal.wire.TransportParams;
 import io.zmux.hosttest.Json;
 import io.zmux.testutil.SpecFixtures;
 import java.nio.ByteBuffer;
@@ -17,20 +16,15 @@ class HeldFrameGateTest {
     private static final String DATAGRAM = "ext/datagram/copies_next_tier.ndjson";
     private static final String EPOCH = "multipath/epoch/answer_repeated_same_bytes.ndjson";
 
-    /** Replay the existing first flight with hold advertised on both sides. */
+    /** Replay the existing first flight; hold needs only multipath in use. */
     private static TraceRunner replay(String trace, int through, boolean sendParametersFirst) throws Exception {
         var steps = SpecFixtures.ndjson("traces/" + trace);
         var profiles = Json.object(Files.readString(SpecFixtures.root().resolve("fixtures/profiles.json")));
         var runner = new TraceRunner(steps.getFirst(), profiles);
-        runner.config.local().present |= TransportParams.PIPE_HOLD;
-        var firstFlight = steps.get(3);
-        firstFlight.remove("hex");
-        var record = TraceFrames.list(TraceFrames.list(firstFlight.get("records")).getFirst());
-        TraceFrames.list(TraceFrames.map(record.getFirst()).get("params")).add(Map.of("id", "zmux_pipe_hold"));
         for (int i = 1; i <= through; i++) {
             if (i != 2 || sendParametersFirst) runner.step(steps.get(i));
         }
-        assertTrue(runner.s.features().pipeHold());
+        assertTrue(runner.s.features().multipath());
         return runner;
     }
 

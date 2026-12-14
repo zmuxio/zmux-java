@@ -364,30 +364,45 @@ public class CarrierActionsTest {
 
     @Test void aGracefulCloseThatNeverCompletesIsAbortedAfterTheLinger() throws Exception {
         EventLoop loop = new EventLoop("close-bound", true, BufferPool.DEFAULT_IDLE_BYTES);
-        io.zmux.internal.diag.Diagnostics.lingerForTests(java.time.Duration.ofMillis(300));
+        var clock = io.zmux.ManualClock.eagerHost();
+        var hooks = DriverHooks.NONE.withClock(clock.domain());
         try {
             Hanging graceful = new Hanging(loop), abortive = new Hanging(loop);
-            long[] t0 = new long[1];
             ExternalTransportTest.run(loop, () -> {
-                var driver = new SessionRuntime(loop, new Session(CoreConfig.defaults(), Clock.now()), DriverHooks.NONE);
+                var driver = new SessionRuntime(loop, new Session(CoreConfig.defaults(), 0), hooks);
                 var a = driver.carriers().attach(graceful, 0, 1, null);
                 var b = driver.carriers().attach(abortive, 0, 2, null);
-                t0[0] = System.nanoTime();
                 driver.carriers().remove(a, null);
                 driver.carriers().remove(b, new java.io.IOException("failed"));
+                // The bound waits on the OS close: host time, not the session clock.
+                assertTrue(clock.pending().isEmpty());
                 assertNull(graceful.aborted);
             });
-            long until = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
-            while (graceful.aborted == null && System.nanoTime() < until) Thread.sleep(2);
-            assertNotNull(graceful.aborted, "the graceful close was bounded");
-            long took = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0[0]);
-            assertTrue(took >= 250 && took < 1_500, "aborted after the linger: " + took + " ms");
+            loop.advanceTimersForTests(Session.MAX_LINGER).get();
+            ExternalTransportTest.run(loop, () -> assertNotNull(graceful.aborted));
             assertNull(abortive.aborted, "an abortive close needs no bound");
         } finally {
-            io.zmux.internal.diag.Diagnostics.lingerForTests(java.time.Duration.ZERO);
             loop.close();
         }
     }
+    @Test void sessionReleaseWaitEndsOnHostTimeWhileTheSessionClockStands() throws Exception {
+        var loop = new EventLoop("release-bound", true, BufferPool.DEFAULT_IDLE_BYTES);
+        var clock = io.zmux.ManualClock.eagerHost();
+        var hooks = DriverHooks.NONE.withClock(clock.domain());
+        try {
+            var ended = new java.util.concurrent.CompletableFuture<Void>();
+            ExternalTransportTest.run(loop, () -> {
+                var driver = new SessionRuntime(loop, new Session(CoreConfig.defaults(), 0), hooks);
+                driver.carriers().attach(new Hanging(loop), 0, 1, null);
+                driver.closedFuture().thenRun(() -> ended.complete(null));
+                driver.failInternalNow(new java.io.IOException("end the session"));
+            });
+            assertFalse(clock.pending().contains(Session.MAX_LINGER));
+            // One maximum linger of host time ends it; the session clock never moves.
+            ended.get(Session.MAX_LINGER + java.util.concurrent.TimeUnit.SECONDS.toNanos(10), java.util.concurrent.TimeUnit.NANOSECONDS);
+        } finally { loop.close(); }
+    }
+
     @Test void closingInputLeavesTheBidirectionalOutputUsable() throws Exception {
         EventLoop loop = new EventLoop("carrier-half-close", true, BufferPool.DEFAULT_IDLE_BYTES);
         try {

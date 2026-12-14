@@ -10,6 +10,41 @@ import org.junit.jupiter.api.Timeout;
 /** The session's datagram send byte bound ({@code send_bytes}) and copy degradation counts. */
 @Timeout(30)
 class DatagramSendBytesTest {
+    @Test void originalAndCopyShareThePaidEncodingUntilBothBatchesReturn() throws Exception {
+        var ledger = new io.zmux.internal.memory.MemoryBudget(16L << 20, null);
+        var s = PipeTargetTest.session(CoreConfig.builder().budget(ledger).datagrams(true).probation(0)
+                .datagramCopyPolicy(new DatagramCopyPolicy(2, 100, false)));
+        try {
+            for (int i = 0; i < 2; i++) PipeTargetTest.appendOut(s, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
+            s.setWritable(0, 0, false, 0);
+            var dg = s.datagrams();
+            dg.peer(65535, 65535, true);
+            long initial = ledger.used();
+            long refundable = ledger.snapshot().netReleasable();
+            var first = writer();
+            var second = writer();
+            dg.enqueueSingle(null, 0, new byte[600], Time.NEVER, duplicate(2), null);
+            assertTrue(dg.write(first, pipe(s, 0), 7));
+            assertTrue(dg.write(second, pipe(s, 1), 7));
+            long encoding = ledger.used() - initial;
+            assertTrue(encoding > 600);
+            assertEquals(refundable, ledger.snapshot().netReleasable());
+            first.b().discard();
+            assertEquals(initial + encoding, ledger.used());
+            second.b().discard();
+            assertEquals(initial, ledger.used());
+            var capsule = dg.packetRoot(619, false, true);
+            assertEquals(619, ledger.snapshot().capsuleBacking());
+            capsule.ref();
+            capsule.unref();
+            assertEquals(619, s.statsSnapshot().gauges().memory().capsuleBacking());
+            capsule.unref();
+            assertEquals(0, ledger.snapshot().capsuleBacking());
+            assertEquals(initial, ledger.used());
+        } finally { s.finishClose(); }
+        assertEquals(0, ledger.used());
+    }
+
     private static Session session(long sendBytes, int maxCopies, int pipes) throws Exception {
         var session = PipeTargetTest.session(CoreConfig.builder().datagrams(true).probation(0).datagramSendBytes(sendBytes)
                 .datagramCopyPolicy(new DatagramCopyPolicy(maxCopies, 100, false)));
@@ -94,7 +129,7 @@ class DatagramSendBytesTest {
         Features f = session.features();
         Poke.set(session, "feat", new Features(f.role(), f.goAway(), f.preamble(), f.priority(), f.flows(), f.multipath(),
                 f.pipeAck(), f.resume(), f.lanesOut(), f.lanesIn(), f.joinSecurityUnavailable(), true, false,
-                f.pipeHold(), f.ackTime(), f.peerQuality()));
+                f.ackTime(), f.peerQuality()));
         DatagramChannel channel = new DatagramChannel() {
             @Override public long channelStreamId() { return io.zmux.internal.wire.ChannelDatagram.NO_ID; }
             @Override public int maxChannelDatagram() { return 1200; }

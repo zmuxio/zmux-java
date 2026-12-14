@@ -71,7 +71,7 @@ class ReviewRegressionTest {
     /** An answer that repeats a pause a limit shortened counts it once. */
     @Test void aPauseWithoutEligibleDataCostsNoTime() {
         Session s = HeldControlTest.session(CoreConfig.Role.INITIATOR);
-        s.setShaper(null, new io.zmux.shaping.ShapingBudget(null, new io.zmux.shaping.ProfileLimits(10, 0, 0, Duration.ofMillis(10)), true));
+        s.setShaper(null, io.zmux.TestBudgets.window(10, 0, 0, Duration.ofMillis(10)));
         s.setShaper(pipe -> new Planner() {});
         var ps = s.pipes.get(0).shape();
         long now = Time.SECOND;

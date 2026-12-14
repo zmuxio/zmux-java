@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Hex;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
@@ -172,7 +173,7 @@ public final class CarrierAdmission {
         if (b.length == 4 || mapped(b)) { from = b.length - 4; bits = prefixV4; }
         byte[] key = java.util.Arrays.copyOfRange(b, from, from + Math.ceilDiv(bits, 8));
         if (bits % 8 != 0) key[key.length - 1] &= (byte) (0xff << (8 - bits % 8));
-        return (b.length - from == 4 ? "4/" : "6/") + bits + "/" + java.util.HexFormat.of().formatHex(key);
+        return (b.length - from == 4 ? "4/" : "6/") + bits + "/" + Hex.format(key);
     }
 
     /** Whether b is an IPv4-mapped IPv6 address (::ffff:a.b.c.d). */
@@ -224,7 +225,7 @@ public final class CarrierAdmission {
 
         /** Consume the waiting generation only after both owners have admitted the match. */
         public Offer<T> offer(byte[] token, boolean up, T carrier, java.util.function.Predicate<T> match) {
-            String key = java.util.HexFormat.of().formatHex(token);
+            String key = Hex.format(token);
             Token<T> slot = active.get(key);
             if (slot == null) {
                 slot = new Token<>(this, key, up, carrier);

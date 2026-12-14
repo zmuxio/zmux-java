@@ -28,7 +28,6 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Scripted carriers exercise bootstrap and both listener entry points without automatically returning PIPE_ACK. */
@@ -39,7 +38,7 @@ public final class FirstRttAdmissionContract {
 
     public static void run(List<Map<String, Object>> steps) throws Exception {
         String entry = (String) steps.getFirst().get("action");
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (EventLoops loops = EventLoops.create(1); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).noHandshakeTimeout().build();
             PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -48,17 +47,17 @@ public final class FirstRttAdmissionContract {
         }
     }
 
-    private static void secure(List<Map<String, Object>> steps, SpliceHooksTest.ManualClock clock,
+    private static void secure(List<Map<String, Object>> steps, ManualClock clock,
                                ZmuxConfig cfg, ExecutorService workers, PipeIo[] pair) throws Exception {
         var server = Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build());
         var inbound = server.transform(pair[1], new InboundTransform.Context(JoinHint.inBand(null), Optional.empty(),
-                new Admission.Deadline(Long.MAX_VALUE), InboundTransform.Presenter.NONE)).toCompletableFuture();
-        var secured = Seal.establish(pair[0], SealTest.client().noHandshakeTimeout().build()).get(5, TimeUnit.SECONDS);
-        try (var peer = new Peer(inbound.get(5, TimeUnit.SECONDS))) {
+                new Admission.Deadline(ClockDomain.system(), Long.MAX_VALUE, () -> false), InboundTransform.Presenter.NONE)).toCompletableFuture();
+        var secured = Seal.establish(pair[0], SealTest.client().noHandshakeTimeout().build()).get();
+        try (var peer = new Peer(inbound.get())) {
             var opening = workers.submit(() -> Zmux.open(secured, Role.CLIENT, cfg));
             parameters(peer);
             long initial = readParameters(peer);
-            try (var session = opening.get(5, TimeUnit.SECONDS)) {
+            try (var session = opening.get()) {
                 var pipe = session.pipe(0);
                 assertNotNull(pipe);
                 assertEquals(0, pipe.id().value());
@@ -67,7 +66,7 @@ public final class FirstRttAdmissionContract {
         }
     }
 
-    private static void admit(List<Map<String, Object>> steps, SpliceHooksTest.ManualClock clock,
+    private static void admit(List<Map<String, Object>> steps, ManualClock clock,
                               ZmuxConfig cfg, ExecutorService workers, PipeIo[] pair, String entry) throws Exception {
         var callbacks = new AtomicInteger();
         var attached = new CompletableFuture<AdmissionPoint>();
@@ -81,11 +80,13 @@ public final class FirstRttAdmissionContract {
                 else listener.adapter().handle(pair[1], hint).awaitSetup();
                 return null;
             });
-            parameters(peer);
+            // Read the listener's preface even if it pauses input until its write is consumed.
+            var sending = workers.submit(() -> { parameters(peer); return null; });
             long initial = readParameters(peer);
-            try (var session = listener.accept(Duration.ofSeconds(5))) {
-                admission.get(5, TimeUnit.SECONDS);
-                var point = attached.get(5, TimeUnit.SECONDS);
+            sending.get();
+            try (var session = listener.accept()) {
+                admission.get();
+                var point = attached.get();
                 assertSame(session, point.session());
                 verify(steps, clock, session, point.pipe(), peer, initial);
                 assertEquals(1, callbacks.get());
@@ -93,7 +94,7 @@ public final class FirstRttAdmissionContract {
         }
     }
 
-    private static void verify(List<Map<String, Object>> steps, SpliceHooksTest.ManualClock clock, ZmuxSession session,
+    private static void verify(List<Map<String, Object>> steps, ManualClock clock, ZmuxSession session,
                                ZmuxPipe pipe, Peer peer, long initialPosition) throws Exception {
         // The handle returned by admission and the session's lookup retain the same first result.
         var lookup = session.pipe(pipe.id().value());
@@ -126,20 +127,15 @@ public final class FirstRttAdmissionContract {
             FrameEncoder.pipeAckHeader(ack, 1);
             FrameEncoder.ackEntry(ack, 0, 0, pos, 0);
             peer.write(ack.flip());
-            wait.get(5, TimeUnit.SECONDS);
-            independent.get(5, TimeUnit.SECONDS);
-            pipe.waitFirstRtt().toCompletableFuture().get(5, TimeUnit.SECONDS);
+            wait.get();
+            independent.get();
+            pipe.waitFirstRtt().toCompletableFuture().get();
         }
     }
 
     private static long readParameters(Peer peer) throws Exception {
-        if (peer.protection != null) {
-            int size = peer.record().remaining();
-            return (long) VarInt.length(size) + size;
-        }
-        int size = peer.channel.read(ByteBuffer.allocate(65536));
-        assertTrue(size > 0);
-        return size;
+        int size = peer.record().remaining();
+        return (long) VarInt.length(size) + size;
     }
 
     private static void parameters(Peer peer) throws Exception {

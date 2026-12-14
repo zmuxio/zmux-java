@@ -160,7 +160,7 @@ public sealed interface SessionEvent {
      * Follows {@link SessionSuspended} when the session can rejoin but nothing in the library
      * will dial for it: it has no active {@link SessionControl control binding}. It ends at the grace period unless the
      * application adds a pipe; one that resumes by its own {@link ZmuxSession#addPipe} calls
-     * can ignore this event. Also logged as a warning ({@link ZmuxConfig.Builder#logger(System.Logger)}).
+     * can ignore this event. Also logged as a warning ({@link ZmuxConfig.Builder#logger(LogSink)}).
      */
     record ResumeUnattended() implements SessionEvent {}
 

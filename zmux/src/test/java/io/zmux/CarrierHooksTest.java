@@ -282,7 +282,7 @@ class CarrierHooksTest {
 
     @Test void shapingLimitsAreReplacedAtRuntime() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()), x -> x)) {
-            var l = ShapingLimits.defaults().withWire(new io.zmux.shaping.WireAccount(5, 5, 0, 0));
+            var l = ShapingLimits.defaults().withRequired("cap", io.zmux.shaping.Account.balance(io.zmux.shaping.Account.Scope.DIRECTION, 5, 5, 0, 0));
             p.client.setShapingLimits(l);
             assertEquals(l, p.client.shapingLimits());
         }
@@ -358,16 +358,23 @@ class CarrierHooksTest {
     /** The peek timeout during a round of more prefix ends the carrier undecided: no decision on too short a prefix. */
     @Test void moreRoundTimeoutAbandons() throws Exception {
         var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var clock = new ManualClock();
+        var timeout = Duration.ofMillis(100);
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((i, b) -> {
                 calls.incrementAndGet();
                 return b.remaining() < 8 ? Admission.Decision.more(8) : Admission.Decision.CLOSE;
-            })).maxPeek(8).peekTimeout(Duration.ofMillis(100)).build();
+            })).maxPeek(8).peekTimeout(timeout).build();
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var h = l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
                 write(p[0], new byte[] {1});
+                // The second write is consumed only after MORE resumes input, still short of eight bytes.
+                write(p[0], new byte[] {2});
+                assertFalse(h.closed().isDone());
+                assertEquals(List.of(timeout.toNanos()), clock.pending());
+                clock.advance(timeout);
                 h.closed().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
                 assertEquals(1, calls.get());
                 assertEquals(1, l.stats().admission().peekTimedOut());

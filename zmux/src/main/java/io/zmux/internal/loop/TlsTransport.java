@@ -1,10 +1,13 @@
 package io.zmux.internal.loop;
 
 import io.zmux.internal.memory.SharedMemory;
-import io.zmux.internal.core.TimerHeap;
+import io.zmux.ClockDomain;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.internal.core.CarrierInfo;
 import io.zmux.internal.core.Framing;
+import io.zmux.internal.platform.Alpn;
+import io.zmux.internal.platform.Tls;
+import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
@@ -44,12 +47,13 @@ final class TlsTransport extends NioTransport {
     private int srcFrom, srcEnd;
     private BiConsumer<TlsTransport, Throwable> onHandshake;
     private boolean handshaking = true;
+    private boolean tasksRunning;
     private TransportInfo info;
     private boolean shutAfterWrite;
     private boolean closeNotifyPending;
     private final java.util.concurrent.CompletableFuture<Void> released = new java.util.concurrent.CompletableFuture<>();
     @Override java.util.List<RecordWorkspace> tlsWorkspaces() { return java.util.List.of(records); }
-    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return released.minimalCompletionStage(); }
+    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return Futures.minimal(released); }
 
     static TlsTransport create(EventLoop loop, SocketChannel channel, SSLEngine engine,
                                SharedMemory budget) {
@@ -73,7 +77,7 @@ final class TlsTransport extends NioTransport {
     static final class RecordWorkspace {
         private final java.util.concurrent.CompletableFuture<Void> closed = new java.util.concurrent.CompletableFuture<>();
 
-        Runnable acquire(SharedMemory budget) { return budget.acquireCarrier(this, RECORD_WORKSPACE, 0); }
+        SharedMemory.Carrier acquire(SharedMemory budget) { return budget.acquireCarrier(this, RECORD_WORKSPACE, 0); }
 
         void releaseOnClose(Runnable lease) { closed.whenComplete((v, error) -> lease.run()); }
     }
@@ -89,7 +93,7 @@ final class TlsTransport extends NioTransport {
     }
 
     /** Runs the handshake of engine over ch on loop; done receives the carrier or the failure, on the loop. */
-    static Runnable handshake(EventLoop loop, SocketChannel ch, SSLEngine engine, long timeout, boolean secure,
+    static Runnable handshake(EventLoop loop, SocketChannel ch, SSLEngine engine, ClockDomain clock, long timeout, boolean secure,
                               SharedMemory budget, BiConsumer<TlsTransport, Throwable> done) {
          TlsTransport transport;
         try {
@@ -100,16 +104,16 @@ final class TlsTransport extends NioTransport {
             if (!loop.tryExecute(() -> done.accept(null, exhausted))) done.accept(null, exhausted);
             return () -> {};
         }
-        return transport.handshake(timeout, secure, done);
+        return transport.handshake(clock, timeout, secure, done);
     }
 
-    Runnable handshake(long timeout, boolean secure, BiConsumer<TlsTransport, Throwable> done) {
+    Runnable handshake(ClockDomain clock, long timeout, boolean secure, BiConsumer<TlsTransport, Throwable> done) {
         declaredSecure = secure;
         onHandshake = done;
         if (!nio.tryExecute(() -> {
             try {
                 nio.onShutdown(handshakeShutdown);
-                nio.schedule(handshakeTimer, io.zmux.internal.core.Time.add(Clock.now(), timeout));
+                handshakeTimer.arm(nio, clock, io.zmux.internal.core.Time.add(clock.now(), timeout));
                 ch.configureBlocking(false);
                 key = nio.register(ch, true, this);
                 engine.beginHandshake();
@@ -142,8 +146,7 @@ final class TlsTransport extends NioTransport {
 
     /** The negotiated application protocol, or "" when none. */
     String applicationProtocol() {
-        String p = engine.getApplicationProtocol();
-        return p == null ? "" : p;
+        return Alpn.negotiated(engine);
     }
 
     SSLEngine engine() {
@@ -164,7 +167,7 @@ final class TlsTransport extends NioTransport {
     }
 
     @Override
-    public boolean exporterPresent() { return true; }
+    public boolean exporterPresent() { return Tls.exporter(); }
 
     @Override
     public boolean isSecure() {
@@ -189,11 +192,7 @@ final class TlsTransport extends NioTransport {
 
     @Override
     public byte[] export(String label, byte[] context, int length) {
-        try {
-            return ((ExtendedSSLSession) engine.getSession()).exportKeyingMaterialData(label, context, length);
-        } catch (SSLException | UnsupportedOperationException | ClassCastException e) {
-            return null;
-        }
+        return Tls.export(engine, label, context, length);
     }
 
     @Override
@@ -242,11 +241,14 @@ final class TlsTransport extends NioTransport {
                     if (!flushNet()) return;
                     wrapInto(NONE, 0, 0);
                 }
-                case NEED_UNWRAP, NEED_UNWRAP_AGAIN -> {
+                case NEED_UNWRAP -> {
                     if (!flushNet()) return;
                     if (!unwrapOnce()) return;
                 }
                 case NEED_TASK -> {
+                    // Readiness keeps calling step() while the tasks run; they report back on their own.
+                    if (tasksRunning) return;
+                    tasksRunning = true;
                     Runnable task = engine.getDelegatedTask();
                     DELEGATED_TASKS.execute(() -> {
                         RuntimeException failure = null;
@@ -255,6 +257,7 @@ final class TlsTransport extends NioTransport {
                         } catch (RuntimeException e) { failure = e; }
                         RuntimeException taskFailure = failure;
                         loop.tryExecute(() -> {
+                            tasksRunning = false;
                             // The handshake may have timed out, been cancelled or failed meanwhile.
                             if (closed || !handshaking) return;
                             if (taskFailure != null) { handshakeFailed(taskFailure); return; }
@@ -267,21 +270,23 @@ final class TlsTransport extends NioTransport {
                     });
                     return;
                 }
-                default -> {
+                case FINISHED, NOT_HANDSHAKING -> {
                     if (!flushNet()) return;
                     handshaking = false;
                     loop.removeShutdownHook(handshakeShutdown);
-                    loop.schedule(handshakeTimer, io.zmux.internal.core.Time.NEVER);
+                    handshakeTimer.cancelTimer();
                     BiConsumer<TlsTransport, Throwable> d = onHandshake;
                     onHandshake = null;
                     d.accept(this, null);
                     return;
                 }
+                // NEED_UNWRAP_AGAIN, of DTLS only: a TLS engine never reports it.
+                default -> throw new SSLException("unexpected TLS handshake status " + hs);
             }
         }
     }
 
-    private final TimerHeap.Timer handshakeTimer = new TimerHeap.Timer() {
+    private final SessionHost.DomainTimer handshakeTimer = new SessionHost.DomainTimer() {
         @Override
         public void fire(long now) {
             if (handshaking) handshakeFailed(new java.net.SocketTimeoutException("TLS handshake timed out"));
@@ -291,7 +296,7 @@ final class TlsTransport extends NioTransport {
     private void handshakeFailed(Throwable e) {
         handshaking = false;
         loop.removeShutdownHook(handshakeShutdown);
-        loop.schedule(handshakeTimer, io.zmux.internal.core.Time.NEVER);
+        handshakeTimer.cancelTimer();
         BiConsumer<TlsTransport, Throwable> d = onHandshake;
         onHandshake = null;
         CarrierSetup.connectionLost(this, e);

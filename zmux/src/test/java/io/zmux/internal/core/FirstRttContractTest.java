@@ -41,6 +41,43 @@ public final class FirstRttContractTest {
                 assertInstanceOf(CoreException.class, late.exceptionNow()).reason());
     }
 
+    @Test void zeroPingIsReportedOnASinglePipe() throws Exception {
+        var clientConfig = CoreConfig.builder().keepAlive(CoreConfig.OFF).probeInterval(CoreConfig.OFF);
+        var serverConfig = CoreConfig.builder().role(CoreConfig.Role.RESPONDER).transportRole(CoreConfig.Role.RESPONDER)
+                .keepAlive(CoreConfig.OFF).probeInterval(CoreConfig.OFF);
+        int ack = TransportParams.PIPE_ACK | TransportParams.ACK_TIME | TransportParams.LANES;
+        clientConfig.local().present &= ~ack;
+        serverConfig.local().present &= ~ack;
+        var client = new Session(clientConfig.build(), 0);
+        var server = new Session(serverConfig.build(), 0);
+        var carrier = new CarrierInfo(Framing.BYTES, false, true, false, true);
+        client.attachBootstrap(carrier, carrier);
+        server.attachBootstrap(carrier, carrier);
+        HeldControlTest.pump(client, server);
+        assertNull(client.pipeStats(0, 0, 0).latestRtt());
+
+        long ticket = client.ping(null);
+        HeldControlTest.pump(client, server);
+        assertEquals(0, client.pingResult(ticket));
+        var stats = client.pipeStats(0, Time.MILLISECOND, Time.MILLISECOND);
+        assertEquals(io.zmux.PipeStats.RttSource.PING, stats.rttSource());
+        assertEquals(java.time.Duration.ZERO, stats.latestRtt());
+        assertEquals(java.time.Duration.ZERO, stats.smoothedRtt());
+        assertEquals(java.time.Duration.ofMillis(1), stats.sinceLastRtt());
+    }
+
+    @Test void aMultipathProbeCanMeasureZeroRtt() throws Exception {
+        var fixture = new Case(Map.of("direction", "send"));
+        fixture.carrier("write_ack_eliciting_record", Map.of("kind", "pipe_ping"));
+        fixture.carrier("ack_record", Map.of("ack_delay_us", 0L));
+        var stats = fixture.s.pipeStats(fixture.attachment.id, Time.MILLISECOND, Time.MILLISECOND);
+        assertEquals(io.zmux.PipeStats.RttSource.ACK, stats.rttSource());
+        assertEquals(java.time.Duration.ZERO, stats.smoothedRtt());
+        assertEquals(java.time.Duration.ZERO, stats.minRtt());
+        assertEquals(java.time.Duration.ZERO, stats.latestRtt());
+        assertEquals(java.time.Duration.ofMillis(1), stats.sinceLastRtt());
+    }
+
     public static void execute(Map<String, Object> row) throws Exception {
         var steps = list(row.get("steps")).stream().map(TraceFrames::map).toList();
         String first = (String) steps.getFirst().get("action");

@@ -591,13 +591,13 @@ class QuicPoolTest {
         try (var f=new Fixture();var pool=f.poolWithClock(policy, clock)) {
             var pipe=get(pool);
             clock.set(TimeUnit.MILLISECONDS.toNanos(70));
-            until(() -> seen.get() != null && seen.get().size()==1 && seen.get().get(0).pipes()==1);
-            assertEquals(Duration.ZERO, seen.get().get(0).idle());
+            until(() -> seen.get() != null && seen.get().size()==1 && seen.get().getFirst().pipes()==1);
+            assertEquals(Duration.ZERO, seen.get().getFirst().idle());
             release(pipe);
-            until(() -> seen.get().get(0).pipes()==0);
+            until(() -> seen.get().getFirst().pipes()==0);
             clock.set(TimeUnit.MILLISECONDS.toNanos(100));
-            until(() -> seen.get().get(0).idle().toMillis()==30);
-            assertTrue(seen.get().get(0).age().compareTo(seen.get().get(0).idle())>0, "idle counts from the last pipe, not from the connection's birth");
+            until(() -> seen.get().getFirst().idle().toMillis()==30);
+            assertTrue(seen.get().getFirst().age().compareTo(seen.get().getFirst().idle())>0, "idle counts from the last pipe, not from the connection's birth");
         }
     }
 }

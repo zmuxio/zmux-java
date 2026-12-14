@@ -7,6 +7,7 @@ import io.zmux.internal.core.Session;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.join.Kdf;
 import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.util.Futures;
 import java.nio.channels.SocketChannel;
 import java.util.concurrent.CompletableFuture;
 import javax.net.ssl.SSLEngine;
@@ -99,11 +100,10 @@ public final class Bootstrap {
             SessionRuntime driver = null;
             Runnable unregister = () -> {};
             try {
-                CoreConfig admitted = cfg.withMemoryLedger();
-                if (!CarrierCapacity.reserve(c, admitted.budget(), false)) {
+                if (!CarrierCapacity.reserve(c, cfg.budget(), false)) {
                     throw new IllegalStateException("carrier backing exceeds memory budget");
                 }
-                SessionRuntime d = new SessionRuntime(loop, new Session(admitted, hooks.clockDomain().now()), hooks);
+                SessionRuntime d = new SessionRuntime(loop, new Session(cfg, hooks.clockDomain().now()), hooks);
                 driver = d;
                 if (early != null) {
                     byte[] block = early.rememberedParameters();
@@ -201,9 +201,9 @@ public final class Bootstrap {
     }
 
     /** Runs the TLS handshake of engine over ch; f gets the connection as a pipe input. */
-    public static void tlsPipe(EventLoop loop, CoreConfig cfg, SocketChannel ch, SSLEngine engine, boolean secure,
+    public static void tlsPipe(EventLoop loop, CoreConfig cfg, io.zmux.ClockDomain clock, SocketChannel ch, SSLEngine engine, boolean secure,
                                CompletableFuture<PipeIo> f) {
-        TlsTransport.handshake(loop, ch, engine, cfg.handshakeTimeout(), secure, cfg.withMemoryLedger().budget(), (c, err) -> {
+        TlsTransport.handshake(loop, ch, engine, clock, cfg.handshakeTimeout(), secure, cfg.budget(), (c, err) -> {
             if (err != null) Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(err));
             else {
                 PipeIo io = c.asPipe();
@@ -242,7 +242,7 @@ public final class Bootstrap {
         if (early != null && (io.reader() == null || records != null)) {
             var invalid = new IllegalArgumentException("plain QMux resumption requires an untransformed bidirectional pipe");
             discard(io, invalid);
-            return CompletableFuture.failedFuture(invalid);
+            return Futures.failed(invalid);
         }
         Transport carrier = early == null ? Transport.claim(io) : null;
         if (carrier == null) carrier = new ExternalTransport(loop.get(), io);
@@ -250,13 +250,13 @@ public final class Bootstrap {
             if (records != null) carrier = new SealedTransport(carrier, records, io.capabilities().exporter());
         } catch (IllegalArgumentException belowFloor) {
             carrier.reject(belowFloor); // The carrier owns io now: the caller must not close io again.
-            return CompletableFuture.failedFuture(belowFloor);
+            return Futures.failed(belowFloor);
         }
         try {
             cfg = withExporter(cfg, carrier);
         } catch (IllegalArgumentException invalid) {
             // The carrier owns io now and was closed: the caller must not close io again.
-            return CompletableFuture.failedFuture(invalid);
+            return Futures.failed(invalid);
         }
         return start(carrier.loop(), cfg, carrier, io.capabilities().applicationProtocol(), hooks, registration, null, early);
     }
@@ -287,8 +287,7 @@ public final class Bootstrap {
                                                 DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration,
                                                 Presenter presenter) {
         CompletableFuture<Started> f = new CompletableFuture<>();
-        CoreConfig admitted = cfg.withMemoryLedger();
-        TlsTransport.handshake(loop, ch, engine, cfg.handshakeTimeout(), secure, admitted.budget(), (c, err) -> {
+        TlsTransport.handshake(loop, ch, engine, hooks.clockDomain(), cfg.handshakeTimeout(), secure, cfg.budget(), (c, err) -> {
             if (err != null) {
                 Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(err));
                 return;
@@ -303,7 +302,7 @@ public final class Bootstrap {
             }
             CoreConfig sc;
             try {
-                sc = withExporter(admitted, c);
+                sc = withExporter(cfg, c);
             } catch (IllegalArgumentException invalid) {
                 Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(invalid));
                 return;

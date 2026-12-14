@@ -8,7 +8,7 @@ public final class PipeStatus {
     public static final int STANDBY = 1;
     public static final int HELD = 2;
 
-    public static boolean valid(long status, boolean holdNegotiated) {
-        return status == AVAILABLE || status == STANDBY || (status == HELD && holdNegotiated);
+    public static boolean valid(long status) {
+        return status == AVAILABLE || status == STANDBY || status == HELD;
     }
 }

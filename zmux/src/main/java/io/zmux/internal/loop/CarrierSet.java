@@ -2,6 +2,7 @@ package io.zmux.internal.loop;
 
 import io.zmux.carrier.CarrierChannel;
 
+import io.zmux.internal.core.WriteReadiness;
 import io.zmux.internal.core.TimerHeap;
 import io.zmux.internal.core.Time;
 import io.zmux.internal.spi.AttachmentRelease;
@@ -11,6 +12,8 @@ import io.zmux.internal.core.Action;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.buffer.ReceiveSpans;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -146,10 +149,10 @@ final class CarrierSet {
         }
 
         @Override
-        public void writable(Transport t, boolean on) {
+        public void writable(Transport t, WriteReadiness state) {
             if (!ownsWriter()) return;
-            publishWritable(on && batch.ready());
-            if (on) rt.core.pipes().wakeWriters(pipe);
+            publishWritable(state.whileHeld(!batch.ready()));
+            if (state == WriteReadiness.READY) rt.core.pipes().wakeWriters(pipe);
             rt.markDirty();
         }
 
@@ -167,14 +170,14 @@ final class CarrierSet {
             rt.written(b, confirmed, cause);
             if (pipe == 0 && lane == 0) rt.bootstrapProgress(this);
             if (!ownsWriter()) return;
-            if (!batch.ready()) publishWritable(false);
+            if (!batch.ready()) publishWritable(WriteReadiness.HELD);
             // A partial NIO write can signal readiness before the batch is returned.
-            else if (writeBlocked && cause == null) publishWritable(t.writable());
+            else if (writeBlocked && cause == null) publishWritable(WriteReadiness.READY.whileHeld(!t.writable()));
         }
 
-        private void publishWritable(boolean on) {
-            writeBlocked = !on;
-            rt.core.setWritable(pipe, lane, on, rt.now());
+        private void publishWritable(WriteReadiness state) {
+            writeBlocked = state != WriteReadiness.READY;
+            rt.core.setWriteReadiness(pipe, lane, state, rt.now());
         }
 
         private boolean ownsWriter() {
@@ -220,7 +223,7 @@ final class CarrierSet {
                 return;
             }
             if (!ownsWriter()) return;
-            if (t.writable()) publishWritable(true);
+            if (t.writable()) publishWritable(WriteReadiness.READY);
             rt.core.pipes().wakeWriters(pipe);
         }
 
@@ -311,7 +314,7 @@ final class CarrierSet {
         if (hold) rt.core.holdActive(pipe, io.zmux.internal.core.HoldState.ACTIVATING);
         if (lane == 0) {
             // A split transport lists its inbound resource first, separately from the sending connection.
-            rt.core.pipes().setQualityCarriers(pipe, t.physicalConnections().getFirst(), t.carrierIdentity());
+            rt.core.pipes().setQualityCarriers(pipe, Seq.first(t.physicalConnections()), t.carrierIdentity());
             var done = a.attachment.completion();
             retiring.put(pipe, done);
             done.whenComplete((v, e) -> retiring.remove(pipe, done));
@@ -513,13 +516,14 @@ final class CarrierSet {
     private void boundClose(PhysicalTransport t, java.util.function.Consumer<Throwable> escalate) {
         var deadline = new CloseDeadline(rt.loop, escalate);
         if (rt.loop.stopping()) { deadline.run(); return; }
-        rt.loop.schedule(deadline, io.zmux.internal.core.Time.add(rt.loop.timerNow(), rt.core.lingerTimeout()));
+        // Bounds host I/O (the OS close), so it runs on host time even when the session clock stops.
+        deadline.arm(rt.loop, io.zmux.ClockDomain.system(), Time.add(rt.loop.timerNow(), rt.core.lingerTimeout()));
         rt.loop.onShutdown(deadline);
         t.whenClosed().whenComplete((v, e) -> deadline.loop.release(deadline::disarm));
     }
 
     /** The owner loop consumes the escalation on expiry or shutdown, or discards it on release. */
-    private static final class CloseDeadline extends TimerHeap.Timer implements Runnable {
+    private static final class CloseDeadline extends SessionHost.DomainTimer implements Runnable {
         private final SessionHost loop;
         private java.util.function.Consumer<Throwable> action;
 
@@ -531,7 +535,7 @@ final class CarrierSet {
         void disarm() {
             if (action == null) return; // Shutdown may already have consumed it.
             action = null;
-            loop.schedule(this, io.zmux.internal.core.Time.NEVER);
+            cancelTimer();
             loop.removeShutdownHook(this);
         }
 
@@ -564,7 +568,7 @@ final class CarrierSet {
 
     java.util.concurrent.CompletionStage<Void> pipeClosed(long pipe) {
         var done = retiring.get(pipe);
-        return done == null ? Transport.RELEASED : done.minimalCompletionStage();
+        return done == null ? Transport.RELEASED : Futures.minimal(done);
     }
 
     java.util.concurrent.CompletableFuture<Void> released() {

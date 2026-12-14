@@ -25,6 +25,10 @@ class LongMapTest {
 
     @Test void dropsExpandedArraysAsStreamIdsRetire() {
         var streams = new LongMap<Long>(Long[]::new);
+        assertNull(Poke.get(streams, "keys"));
+        assertNull(streams.get(0));
+        assertFalse(streams.values().iterator().hasNext());
+        streams.put(0, 0L);
         int initialSlots = ((long[]) Poke.get(streams, "keys")).length;
         for (long id = 0; id < 512; id++) streams.put(id, id);
         for (long id = 0; id < 511; id++) assertEquals(id, streams.remove(id));

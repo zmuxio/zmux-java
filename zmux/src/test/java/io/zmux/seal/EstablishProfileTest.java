@@ -8,8 +8,6 @@ import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeWriter;
 import io.zmux.internal.core.CoreConfig;
 import io.zmux.internal.core.Session;
-import io.zmux.shaping.ProfileLimits;
-import io.zmux.shaping.ShapingBudget;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,6 +22,49 @@ class EstablishProfileTest {
         }
     }
 
+    /**
+     * The handshake charge of the selected budget bounds what an Establish pads, over all of its messages; the
+     * session takes the receipts as one unit and refuses the attachment when its accounts cannot pay them all.
+     */
+    @Test void aBalanceBoundsEstablishPaddingAndAttachmentTakesTheReceiptsWhole() throws Exception {
+        var budget = io.zmux.TestBudgets.handshake(300);
+        var limits = io.zmux.shaping.ShapingLimits.defaults();
+        var carrier = PipeIo.of(new io.zmux.carrier.PipeReader() {
+            @Override public void start(Sink sink) {}
+            @Override public void close() {}
+        }, new PipeWriter() {
+            @Override public void write(io.zmux.carrier.OutboundBatch batch, Completion completed) {
+                completed.completed();
+            }
+            @Override public void close() {}
+        });
+        HandshakeShaper shaper = view -> new HandshakeShaper.UnitPlan(4000, 0, 0, null);
+        var cost = new Seal.ShapeCost();
+        var writes = new HandshakeIo(carrier);
+        int paid = 0;
+        for (String message : List.of("hello", "finish")) {
+            Seal.shape(shaper, limits, budget, carrier, message, 128, 128, cost, nanos -> { });
+            assertTrue(cost.extra <= 300 - paid, message + " pads " + cost.extra + " after " + paid);
+            paid += cost.extra;
+            cost.write(writes, new byte[128 + cost.extra], 0);
+        }
+        assertTrue(paid > 0);
+        var receipts = new HandshakeCost(cost.units);
+
+        var poorer = new Session(CoreConfig.builder().shapingBudget(io.zmux.TestBudgets.handshake(paid - 1)).build(), 0);
+        assertNull(poorer.admitHandshake(-1, receipts));
+        var stats = io.zmux.TestBudgets.account(poorer.shapingStats(), "handshake");
+        assertEquals(0, stats.reservedBytes());
+        assertEquals(paid - 1, stats.left().orElseThrow());
+
+        var session = new Session(CoreConfig.builder().shapingBudget(budget).build(), 0);
+        var admitted = session.admitHandshake(-1, receipts);
+        assertNotNull(admitted);
+        assertEquals(paid, io.zmux.TestBudgets.account(session.shapingStats(), "handshake").reservedBytes());
+        session.cancelHandshake(admitted);
+        assertEquals(300, io.zmux.TestBudgets.left(session.shapingStats(), "handshake"));
+    }
+
     private static void checkProfiles(StaticKey key) throws Exception {
         var gate = new Gate() {
             @Override public io.zmux.seal.Resolution resolve(byte[] handle, java.net.SocketAddress source) { return null; }
@@ -31,11 +72,11 @@ class EstablishProfileTest {
             @Override public Object commit(CommitRequest request, java.net.SocketAddress source) { return null; }
         };
         for (long micros : new long[] {500, 4000}) {
-            var profile = new ProfileLimits(10, 50_000, 540, Duration.ofNanos(micros * 1000));
-            var client = ClientConfig.builder().shapingProfile(profile).build();
-            var server = ServerConfig.builder(gate, key).shapingProfile(profile).build();
+            var budget = io.zmux.TestBudgets.window(10, 50_000, 540, Duration.ofNanos(micros * 1000));
+            var client = ClientConfig.builder().shapingBudget(budget).build();
+            var server = ServerConfig.builder(gate, key).shapingBudget(budget).build();
             var session = new Session(CoreConfig.builder()
-                    .shapingBudget(new ShapingBudget(null, profile, false)).build(), 0);
+                    .shapingBudget(budget.withInjection(false)).build(), 0);
             var carrier = PipeIo.of(null, new PipeWriter() {
                 @Override public void write(io.zmux.carrier.OutboundBatch batch, Completion completed) {
                     completed.completed();
@@ -45,14 +86,17 @@ class EstablishProfileTest {
             HandshakeShaper shaper = view -> new HandshakeShaper.UnitPlan(0, 0, 0, Duration.ofMillis(8));
             var clock = new AtomicLong();
             for (String message : List.of("hello", "reply", "finish")) {
-                var limits = message.equals("reply") ? server.establishLimits() : client.establishLimits();
+                var limits = message.equals("reply") ? server.shapingLimits() : client.shapingLimits();
+                var under = message.equals("reply") ? server.shapingBudget() : client.shapingBudget();
                 var cost = new Seal.ShapeCost();
                 long before = clock.get();
-                Seal.shape(shaper, limits, carrier, message, 128, 128, cost, clock::addAndGet);
+                Seal.shape(shaper, limits, under, carrier, message, 128, 128, cost, clock::addAndGet);
                 assertEquals(micros * 1000, clock.get() - before);
                 assertEquals(clock.get() - before, cost.delay);
-                assertTrue(session.handshakeFits(new HandshakeCost(List.of(
-                        new HandshakeCost.Unit(clock.get(), 128, cost.allowance, cost.extra, cost.delay)))));
+                var admitted = session.admitHandshake(-1, new HandshakeCost(List.of(
+                        new HandshakeCost.Unit(clock.get(), 128, cost.extra, cost.charge, cost.delay))));
+                assertNotNull(admitted);
+                session.cancelHandshake(admitted);
             }
         }
     }

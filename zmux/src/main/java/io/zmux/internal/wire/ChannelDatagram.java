@@ -4,10 +4,9 @@ package io.zmux.internal.wire;
 import java.nio.ByteBuffer;
 
 /**
- * Channel datagrams: one DATAGRAM frame sent on a carrier's own
- * datagram channel instead of in a record, after the Pipe Stream ID on channels shared by the
- * pipes of a connection (QUIC, WebTransport) and alone where the channel belongs to the pipe
- * (HTTP/3). The only place channel datagrams are encoded and decoded.
+ * Encodes and decodes one DATAGRAM frame on a carrier channel.
+ * QUIC and WebTransport use a Pipe Stream ID to route the datagram
+ * among pipes sharing the channel.
  */
 public final class ChannelDatagram {
     /** No Pipe Stream ID: the channel belongs to the pipe. */

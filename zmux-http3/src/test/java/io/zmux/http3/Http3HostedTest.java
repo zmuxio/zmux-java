@@ -144,6 +144,40 @@ class Http3HostedTest {
         }
     }
 
+    @Test void resetBeforeRequestHeadersClosesOnlyTheRequestStream() throws Exception {
+        var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        var opened = new CompletableFuture<Channel>();
+        Supplier<ChannelHandler> host = () -> new SimpleChannelInboundHandler<HttpObject>() {
+            @Override public void handlerAdded(ChannelHandlerContext ctx) {
+                opened.complete(ctx.channel());
+            }
+
+            @Override protected void channelRead0(ChannelHandlerContext ctx, HttpObject msg) {
+                if (msg instanceof LastHttpContent) reply(ctx, "ok");
+            }
+        };
+        try (var listener = Zmux.listener(ListenerConfig.builder().build());
+             var endpoint = HttpEndpoint.builder(listener).build();
+             var server = bind(group, endpoint, host)) {
+            var client = connect(group, server.uri());
+            try {
+                var partial = client.createStream(QuicStreamType.BIDIRECTIONAL, new ChannelInboundHandlerAdapter())
+                        .get(5, TimeUnit.SECONDS);
+                // Send the HEADERS frame type alone, then cancel before routing starts.
+                partial.writeAndFlush(Unpooled.wrappedBuffer(new byte[]{1})).get(5, TimeUnit.SECONDS);
+                var child = opened.get(5, TimeUnit.SECONDS);
+                partial.shutdownOutput(Http3ErrorCode.H3_REQUEST_CANCELLED.code()).get(5, TimeUnit.SECONDS);
+                child.closeFuture().get(5, TimeUnit.SECONDS);
+                partial.close().sync();
+                assertEquals("ok", request(client, headers("GET", "/ok"), true).body().get(5, TimeUnit.SECONDS));
+            } finally {
+                client.close().awaitUninterruptibly(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            group.shutdownGracefully(0, 0, TimeUnit.MILLISECONDS).awaitUninterruptibly(5, TimeUnit.SECONDS);
+        }
+    }
+
     @Test void resetBeforeTheFullAssociationHeaderLeavesTheFirstPipeAvailable() throws Exception {
         var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         var prefixSeen = new CompletableFuture<Void>();

@@ -1,5 +1,6 @@
 package io.zmux.shaping;
 
+import io.zmux.internal.util.Num;
 import io.zmux.internal.wire.TransportParams;
 
 /** Worst recovery over the reachable rate/burst pairs before preamble negotiation. */
@@ -7,7 +8,7 @@ public record GateRequirement(long waitMicros, long slowestRate) {
     public static final GateRequirement NONE = new GateRequirement(0, 0);
 
     public GateRequirement {
-        if (waitMicros < 0 || slowestRate < 0 || slowestRate > WireAccount.MAX_RATE) {
+        if (waitMicros < 0 || slowestRate < 0 || slowestRate > Account.MAX_RATE) {
             throw new IllegalArgumentException("invalid gate requirement");
         }
     }
@@ -16,7 +17,7 @@ public record GateRequirement(long waitMicros, long slowestRate) {
         if (rate == 0) return 0;
         // The recovery quantum has a 64-byte floor even when the burst is smaller: the upper bound is raised to the
         // floor so the bounds stay ordered.
-        long quantum = Math.clamp(rate / 1000, 64, Math.max(64, burst));
+        long quantum = Num.clamp(rate / 1000, 64, Math.max(64, burst));
         long need = Math.max(0, Math.subtractExact(quantum, minTokens));
         return Math.ceilDiv(Math.multiplyExact(need, 1_000_000), rate);
     }

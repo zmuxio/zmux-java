@@ -2,6 +2,8 @@ package io.zmux.shaping.machine;
 
 import static io.zmux.shaping.machine.DefinitionException.Category.*;
 
+import io.zmux.internal.util.Lists;
+import io.zmux.internal.util.Seq;
 import io.zmux.shaping.machine.Definition.*;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -25,7 +27,7 @@ final class Structure {
         int publishers = 0, immediate = 0;
         boolean external = false;
         for (Machine m : machines) {
-            var actions = m.states().stream().flatMap(s -> played(s).stream()).filter(Structure::publishes).toList();
+            var actions = m.states().stream().flatMap(s -> played(s).stream()).filter(Structure::publishes).collect(Lists.toList());
             if (!actions.isEmpty()) publishers++;
             if (actions.stream().anyMatch(Structure::zeroAccept)) immediate++;
             external |= m.states().stream().flatMap(s -> s.next().stream()).anyMatch(t -> EXTERNAL.contains(t.on()));
@@ -44,7 +46,7 @@ final class Structure {
             throw DefinitionJson.err(CYCLE, "enter, zero or restart");
         }
 
-        var summaries = states.stream().map(Structure::played).toList();
+        var summaries = states.stream().map(Structure::played).collect(Lists.toList());
         var timers = new ArrayList<Map<Integer, Action>>(n);
         var intents = summaries.stream().map(Structure::lastInject).toArray(Action[]::new);
         var chain = empty(n);
@@ -62,7 +64,7 @@ final class Structure {
                 continue;
             }
             var entries = possible(states.get(i), Trigger.ENTER, -1);
-            if (entries.isEmpty() || !unconditional(entries.getLast())) terminal.set(i);
+            if (entries.isEmpty() || !unconditional(Seq.last(entries))) terminal.set(i);
             edges(chain[i], entries);
             for (Action a : actions) if (enqueuesZero(a)) edges(chain[i], possible(states.get(i), Trigger.ZERO, a.slot()));
         }
@@ -167,7 +169,7 @@ final class Structure {
                 }
                 var state = states.get(i);
                 var zero = possible(state, Trigger.ZERO, slot);
-                if (zero.isEmpty() || !unconditional(zero.getLast()) || zero.stream().anyMatch(t -> group.get(t.to()))
+                if (zero.isEmpty() || !unconditional(Seq.last(zero)) || zero.stream().anyMatch(t -> group.get(t.to()))
                         || has(ops, Op.RESTART)) continue;
                 for (Action a : ops) {
                     if (a.op() == Op.SUB && a.slot() == slot && a.value().lower() > 0) {
@@ -197,7 +199,7 @@ final class Structure {
     }
 
     private static Action lastInject(List<Action> actions) {
-        for (Action a : actions.reversed()) if (a.op() == Op.INJECT) return a;
+        for (int i = actions.size() - 1; i >= 0; i--) if (actions.get(i).op() == Op.INJECT) return actions.get(i);
         return null;
     }
 

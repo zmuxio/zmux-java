@@ -1,5 +1,8 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Num;
+import io.zmux.internal.util.Seq;
+
 /**
  * Pacing of the outbound pipes of a session with acknowledgement:
  * one {@link Limiter} per pipe whose carrier is not queue-bound. Owned by the session's loop;
@@ -35,14 +38,14 @@ final class Pacer {
 
     /** Whether the limiter paces p: its carrier has neither a low-water mark nor a reported backlog. */
     static boolean paced(Pipe p) {
-        return p.out() != null && !p.out().lanes.getFirst().st.info().lowWater() && !p.out().pace.backlog;
+        return p.out() != null && !Seq.first(p.out().lanes).st.info().lowWater() && !p.out().pace.backlog;
     }
 
     /**
      * A carrier that reports its unsent bytes but has no low-water mark: the core applies its own backlog bound.
      */
     static boolean backlogBound(Pipe p) {
-        return p.out() != null && p.out().pace.backlog && !p.out().lanes.getFirst().st.info().lowWater();
+        return p.out() != null && p.out().pace.backlog && !Seq.first(p.out().lanes).st.info().lowWater();
     }
 
     /**
@@ -84,7 +87,7 @@ final class Pacer {
         // The release threshold is rounded down to a whole byte.
         long releaseThreshold = mark / 2;
         long wait = r > 0 ? (long) ((q - releaseThreshold) / r * 1e9) : 20 * Time.MILLISECOND;
-        wait = Math.clamp(wait, Time.MILLISECOND, 20 * Time.MILLISECOND);
+        wait = Num.clamp(wait, Time.MILLISECOND, 20 * Time.MILLISECOND);
         s.gated = true;
         if (s.gate == null) s.gate = new Gate(p);
         releases.schedule(s.gate, now + wait);
@@ -119,7 +122,7 @@ final class Pacer {
         for (Pipe.OutLane l : d.lanes) {
             for (int i = 0; i < l.segs.size(); i++) {
                 long a = l.segs.a(i), b = l.segs.b(i);
-                unacked += b - Math.clamp(l.ack.acked(), a, b);
+                unacked += b - Num.clamp(l.ack.acked(), a, b);
             }
         }
         long beyond = d.snd.so() - Math.min(d.snd.so(), d.snd.cum());
@@ -128,8 +131,8 @@ final class Pacer {
 
     private static long srttOf(Pipe p) {
         // An attached pipe's estimator starts at its initial estimate; a bootstrap pipe's has none before a sample.
-        long s = p.out().snd.rtt().smoothed();
-        return s > 0 ? s : 333 * Time.MILLISECOND;
+        RttEstimator rtt = p.out().snd.rtt();
+        return rtt.has() || p.mp() != null ? rtt.smoothed() : 333 * Time.MILLISECOND;
     }
 
     /** p's limiter, created when p is paced; none without pipe acknowledgement, whose sessions have no limiter. */
@@ -152,13 +155,13 @@ final class Pacer {
     }
 
     /** An acknowledgement advanced p's cumulative point. */
-    void onAck(Pipe p, long rtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long now) {
+    void onAck(Pipe p, long rtt, boolean hasRtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long now) {
         Limiter l = limiterOf(p, now);
         if (l == null) return;
         AckEngine.Send ps = p.out().snd;
         long held = heldBytes(p);
         l.heldMin.update(now, (double) held, l.baseOr(srttOf(p)));
-        var ev = new Limiter.Ack(rtt, rttSentAt, fwd, hasFwd, rate, roundEnd, ps.cum(), Math.max(ps.elicitEnd(), ps.cum()), l.leftOut(held));
+        var ev = new Limiter.Ack(rtt, hasRtt, rttSentAt, fwd, hasFwd, rate, roundEnd, ps.cum(), Math.max(ps.elicitEnd(), ps.cum()), l.leftOut(held));
         boolean was = l.held();
         l.onAck(now, ev, ps.re(), srttOf(p), params);
         schedule(p, l);

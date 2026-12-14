@@ -33,6 +33,11 @@ public final class RecordPlan {
     public RecordPlan flush(boolean on) { flush = on; return this; }
     /** Stream data of the pipe waits this long, nanoseconds; 0: none. */
     public RecordPlan delayNanos(long nanos) { unit.delayNanos(nanos); return this; }
+    /**
+     * The charge the record's increment pays under; null: the default of records. A record group pays under its first
+     * plan's charge, and a write boundary a flush adds under the charge of the plan that asked for it.
+     */
+    public RecordPlan charge(Charge named) { unit.charge(named); return this; }
     /** Shaping of the pipe ends after this record. */
     public RecordPlan stop(boolean on) { stop = on; return this; }
     /** Applied when the plan is made. */
@@ -44,6 +49,7 @@ public final class RecordPlan {
     public int pad() { return unit.pad(); }
     public boolean isFlush() { return flush; }
     public long delayNanos() { return unit.delayNanos(); }
+    public Charge charge() { return unit.charge(); }
     public boolean isStop() { return stop; }
 
     /** Resets every field. */

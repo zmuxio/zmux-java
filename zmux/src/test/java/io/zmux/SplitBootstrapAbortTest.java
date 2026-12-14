@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
+import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.testutil.Watchdog;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
@@ -17,7 +18,7 @@ import org.junit.jupiter.api.Test;
 
 /** {@link RedialHostContractTest.Split}'s wait after aborting pipe 0, when pipe 0 retires before the wait begins. */
 class SplitBootstrapAbortTest {
-    private static ZmuxConfig config(EventLoops loops, HostClock clock) {
+    private static ZmuxConfig config(EventLoops loops, ManualClock clock) {
         return SessionTestSupport.configBuilder(loops, 4).clockDomain(clock.domain()).noMaxIdleTimeout()
                 .resumeTimeout(Duration.ofMinutes(2)).build();
     }
@@ -28,10 +29,10 @@ class SplitBootstrapAbortTest {
      * retires pipe 0 though the host clock never moves. Pipe 0 is then no longer listed in the capacity.
      */
     @Test void aPipeZeroRetiredBeforeTheWaitCoversNothing() throws Exception {
-        var clock = new HostClock();
+        var clock = ManualClock.host();
+        var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM);
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
-             var fixture = new SessionTestSupport.Fixture(config(clientLoops, clock), config(serverLoops, clock),
-                     MemoryPipe.pair(Framing.BYTE_STREAM))) {
+             var fixture = new SessionTestSupport.Fixture(config(clientLoops, clock), config(serverLoops, clock), bootstrap)) {
             add(fixture, new MemberSpec("send", SEND));
             add(fixture, new MemberSpec("receive", RECEIVE));
             var held = new CountDownLatch(1);
@@ -43,8 +44,10 @@ class SplitBootstrapAbortTest {
             }));
             assertTrue(held.await(Watchdog.DURATION.toNanos(), TimeUnit.NANOSECONDS));
             RedialHostContractTest.Split.abortBootstrap(fixture.client, () -> {
-                fixture.client.capacity(); // after the abort's round, which wrote the PIPE_ABANDON and ended the carrier
-                release.complete(null);
+                fixture.client.capacity(); // after the abort round that wrote PIPE_ABANDON
+                // Closing the writer runs separately. Keep the server held until its end is enqueued too.
+                AdapterPorts.releasedHalf(bootstrap[0].writer()).get(Watchdog.DURATION.toNanos(), TimeUnit.NANOSECONDS);
+                assertTrue(release.complete(null), "server hold expired before writer release");
                 return awaitCapacity(fixture.client, capacity -> capacity.members().stream()
                         .noneMatch(member -> member.pipes().contains(PipeId.BOOTSTRAP)));
             });

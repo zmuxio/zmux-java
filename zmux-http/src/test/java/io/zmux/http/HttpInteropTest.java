@@ -70,11 +70,14 @@ class HttpInteropTest {
         List<String> cmd = peer(env);
         assumeTrue(!cmd.isEmpty(), env + " not set");
         List<String> failed = new ArrayList<>();
+        // config() maps the Go fixture's empty input to a 32-byte zero key.
+        // The Rust runner requires that same test key in explicit hexadecimal.
+        String zeroKey = env.equals("ZMUX_RS_EXCHANGE_PEER") ? "00".repeat(32) : "";
         for (boolean javaServer : new boolean[] {true, false}) {
-            for (String psk : new String[] {PSK, ""}) {
+            for (String psk : new String[] {PSK, zeroKey}) {
                 for (boolean b64 : new boolean[] {false, true}) {
                     for (boolean split : new boolean[] {false, true}) {
-                        String tag = (javaServer ? "java-server" : "java-client") + " psk=" + !psk.isEmpty() + " b64=" + b64 + " split=" + split;
+                        String tag = (javaServer ? "java-server" : "java-client") + " zeroKey=" + psk.equals(zeroKey) + " b64=" + b64 + " split=" + split;
                         try {
                             if (javaServer) javaServer(cmd, psk, b64, split);
                             else javaClient(cmd, psk, b64, split);

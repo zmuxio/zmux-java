@@ -25,7 +25,7 @@ final class HeldFixture {
         var ends = CounterSemanticsTest.establishedPair(cfg -> {
             cfg.standbyProbe(standbyProbe).probeJitter(0).probation(0).epochs(CoreConfig.Epochs.MANUAL).datagrams(true);
             var tp = cfg.local();
-            tp.present |= TransportParams.PIPE_HOLD | TransportParams.DATAGRAM;
+            tp.present |= TransportParams.DATAGRAM;
             tp.maxDatagramFrameSize = 1200;
             if (resume) {
                 cfg.resume(30 * Time.SECOND);
@@ -34,7 +34,7 @@ final class HeldFixture {
                 tp.locator = new byte[] {1};
             }
         });
-        assertTrue(ends[1].features().pipeHold());
+        assertTrue(ends[1].features().multipath());
         assertEquals(resume, ends[1].features().resume());
         return ends;
     }

@@ -93,7 +93,7 @@ class BodyCarrierBacklogTest {
             ch.runPendingTasks();
             assertEquals(3, hold.held.size());
             assertEquals(9, writer.unsent().orElseThrow());
-            hold.held.get(0).setSuccess();
+            hold.held.getFirst().setSuccess();
             assertEquals(7, writer.unsent().orElseThrow());
             hold.held.get(1).setFailure(new java.io.IOException("reset"));
             assertEquals(4, writer.unsent().orElseThrow());

@@ -67,8 +67,7 @@ public sealed interface ZmuxReceiveStream extends AutoCloseable permits ZmuxStre
      * initial below the window in force changes only what {@link #receiveWindow} reads back. Queued
      * like {@link ZmuxSendStream#setPriority}.
      *
-     * @throws IllegalArgumentException a negative value, an {@code initial} below 4096 (the floor of
-     *     {@link ZmuxConfig.Builder#initialStreamReceiveWindow}), or a nonzero {@code max} below
+     * @throws IllegalArgumentException a negative value, an {@code initial} of 0, or a nonzero {@code max} below
      *     {@code initial} (nothing changed)
      * @throws IllegalStateException the stream has no receiving part (a unidirectional stream this endpoint opened)
      */

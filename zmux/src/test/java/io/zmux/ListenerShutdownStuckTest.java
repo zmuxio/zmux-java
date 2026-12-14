@@ -59,8 +59,9 @@ class ListenerShutdownStuckTest {
 
     @Test void cancellingALaterShutdownBoundsTheRunningOne() throws Exception {
         try (EventLoops serverLoops = EventLoops.create(1); EventLoops clientLoops = EventLoops.create(1)) {
-            var l = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
-                    ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(serverLoops).build()).build());
+            var clock = new ManualClock();
+            var config = ZmuxConfig.builder().eventLoops(serverLoops).clockDomain(clock.domain()).build();
+            var l = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ListenerConfig.of(config));
             var stuck = new CountDownLatch(1);
             ZmuxSession peer = Zmux.connect(l.localAddress(), ZmuxConfig.builder().eventLoops(clientLoops).build());
             try {
@@ -78,6 +79,9 @@ class ListenerShutdownStuckTest {
                             assertTrue(bounded.cancel(false));
                             first.get(30, TimeUnit.SECONDS);
                             assertTrue(l.isClosed());
+                            var closingAt = new CompletableFuture<Long>();
+                            accepted.driver.loop().execute(() -> closingAt.complete(accepted.core.now()));
+                            assertEquals(clock.now(), closingAt.get(), "shutdown must not advance the session clock");
                         } finally {
                             stuck.countDown();
                         }

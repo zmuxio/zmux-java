@@ -3,7 +3,6 @@ package io.zmux.internal.core;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.TransportParams;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -19,7 +18,7 @@ class SuspicionPingSampleTest {
     private final CarrierInfo info = new CarrierInfo(Framing.BYTES, false, false, false, true);
     private final Attach attach = new Attach(true, 2, 0, 0, 0, -1, Double.NaN, Attach.OUT_ACTIVE, Attach.IN_OPEN, false, 0);
     private final Pipe pipe = new Pipe(0, null, new Pipe.OutDir(info), attach, null);
-    private final Pipe.OutLane lane = pipe.out().lanes.get(0);
+    private final Pipe.OutLane lane = pipe.out().lanes.getFirst();
     private final List<Long> sampled = new ArrayList<>();
     private final AckEngine engine;
     private long end;
@@ -49,9 +48,7 @@ class SuspicionPingSampleTest {
         long start = end;
         end += 100;
         Poke.set(ps, "so", end);
-        Field samples = AckEngine.Send.class.getDeclaredField("samples");
-        samples.setAccessible(true);
-        ((ArrayList<Pipe.Sample>) samples.get(ps)).add(new Pipe.Sample(end, sent, 0, sent, sent, 0, false, 0, 0, probe));
+        ps.samples().add(new Pipe.Sample(end, sent, 0, sent, sent, 0, false, 0, 0, probe));
         lane.segs.add(start, end, start);
     }
 

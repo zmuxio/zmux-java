@@ -798,21 +798,25 @@ class ExchangeTest {
 
     /** Both halves can close while the server is returning unusable replies. */
     @Test void aClosedCarrierEndsWhileItsServerIsGone() throws Exception {
-        var requestArrived = new CompletableFuture<Void>();
+        var uploadArrived = new CompletableFuture<Void>();
         var badReplies = new TestProxy.Faults(0, 0, 0, 0, 0, 0, body -> {
-            requestArrived.complete(null);
+            // DOWN polling starts immediately. Only an UP request proves a write is in flight.
+            if (body[Exchange.CID] == Exchange.KIND_UP) uploadArrived.complete(null);
             return new byte[3];
         });
         try (var f = Fixture.plain(b -> b.exchange(cfg().build()));
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), badReplies, 1);
              var hc = f.client(b -> b)) {
-            var cl = cfg().backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(20), Duration.ofMillis(100)).withJitter(0.5)).build();
+            // Graceful close can wait for the current attempt. Keep its timeout below
+            // the 20 s guard, and the carrier's 30 s retry deadline above the guard.
+            var cl = cfg().requestTimeout(Duration.ofSeconds(3))
+                    .backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(20), Duration.ofMillis(100)).withJitter(0.5)).build();
             PipeIo p = hc.exchangePipe(px.base.toString(), cl);
             p.writer().write(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[] {'x'})), new io.zmux.carrier.PipeWriter.Completion() {
                 @Override public void completed() { }
                 @Override public void failed(Throwable cause) { }
             });
-            requestArrived.get(20, TimeUnit.SECONDS);
+            uploadArrived.get(20, TimeUnit.SECONDS);
             assertFalse(hc.exchanges.isEmpty());
             p.writer().close();
             p.reader().close();

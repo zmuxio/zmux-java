@@ -6,6 +6,7 @@ import io.zmux.adapter.JoinLookup;
 import io.zmux.adapter.ListenerAdapter;
 import io.zmux.adapter.SessionAdapter;
 import io.zmux.carrier.PipeIo;
+import io.zmux.internal.util.Futures;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -70,12 +71,12 @@ public final class AdapterPorts {
         private volatile io.zmux.internal.loop.Handback takeover;
 
         /** The verdict; completed by the listener only. */
-        public CompletionStage<AdmissionVerdict> verdict() { return verdict.minimalCompletionStage(); }
+        public CompletionStage<AdmissionVerdict> verdict() { return Futures.minimal(verdict); }
 
         /** The verdict once decided, or null. */
         public AdmissionVerdict decided() { return verdict.isDone() && !verdict.isCompletedExceptionally() ? verdict.join() : null; }
 
-        public CompletionStage<Boolean> taken() { return taken.minimalCompletionStage(); }
+        public CompletionStage<Boolean> taken() { return Futures.minimal(taken); }
 
         public CompletionStage<Void> closed() { return setup.closed(); }
 

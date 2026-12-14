@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Seq;
 import java.io.IOException;
 
 import java.util.ArrayList;
@@ -9,6 +10,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.LinkedHashMap;
 import io.zmux.internal.core.Time;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.util.Bytes;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Lists;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -143,11 +148,10 @@ public final class SessionControl implements AutoCloseable {
     }
     private record RecoveryStart(Recovery recovery, Blocking blocked) {}
     /**
-     * A recovery choice: the available candidates in rank order, the earliest next start, what blocks it when none is
-     * available, and the blocked starts that count (those ranked before the first available one, every one when none
-     * is).
+     * One recovery start opportunity: the first available candidate and the blocked prefix of its ranking.
+     * If none is available, the plan also carries the next retry and includes every blocked candidate.
      */
-    private record RecoveryPlan(List<Provision> available, Long retry, Blocking blocked,
+    private record RecoveryPlan(Provision available, Long retry, Blocking blocked,
                                 List<SessionController.BlockedStart> suppressed) {}
     private record ReplacementPlan(LinkedHashSet<MemberId> retire, Map<String, Long> avoid, long epoch, boolean stale) {}
     /**
@@ -220,7 +224,7 @@ public final class SessionControl implements AutoCloseable {
         anchors = new QuotaAnchors(QuotaAnchors.ports(controller, () -> planned, this::after,
                 (candidate, need, now) -> eligibility.degradedUntil(candidate, need, now, planned)));
         feedback = new MemberFeedback(controller, session);
-        worker = Thread.ofVirtual().name("zmux-session-control").unstarted(this::run);
+        worker = ZmuxThreads.unstarted("zmux-session-control", this::run);
     }
 
     ZmuxSession session() { return session; }
@@ -524,7 +528,7 @@ public final class SessionControl implements AutoCloseable {
     }
 
     private Set<String> degraded(java.util.Collection<String> ids, Directions need) {
-        var candidates = ids.stream().map(controller::candidate).filter(Objects::nonNull).toList();
+        var candidates = ids.stream().map(controller::candidate).filter(Objects::nonNull).collect(Lists.toList());
         return eligibility.degraded(candidates, need, controller.clock().now(), planned);
     }
 
@@ -533,6 +537,7 @@ public final class SessionControl implements AutoCloseable {
         return new CarrierCache.HostGates() {
             @Override public long dialAfter() { return after(candidate); }
             @Override public long degradedUntil() { return need == null ? 0 : SessionControl.this.degradedUntil(candidate, need); }
+            @Override public long refusalUntil() { return session.core.joinRefusalUntil(); }
         };
     }
 
@@ -541,12 +546,12 @@ public final class SessionControl implements AutoCloseable {
     /** Waits for a publication after the observed snapshot, or for the binding to close. */
     synchronized CompletableFuture<Snapshot> awaitSnapshotChange(Snapshot observed) {
         if (snapshot != observed) return CompletableFuture.completedFuture(snapshot);
-        if (snapshotFailure != null) return CompletableFuture.failedFuture(snapshotFailure);
+        if (snapshotFailure != null) return Futures.failed(snapshotFailure);
         if (nextSnapshot == null) nextSnapshot = new CompletableFuture<>();
-        return nextSnapshot.copy();
+        return Futures.copy(nextSnapshot);
     }
 
-    public CompletableFuture<Void> done() { return done.copy(); }
+    public CompletableFuture<Void> done() { return Futures.copy(done); }
 
     synchronized SessionControl replaceWith(SessionController replacement, SessionTarget target, String bootstrapCandidate) throws IOException {
         return replacement.bind(session, target, bootstrapCandidate, false, replacement.new Owner(), this);
@@ -582,14 +587,15 @@ public final class SessionControl implements AutoCloseable {
                 Target desired = target;
                 long seen = controller.changes().version();
                 var capacity = session.capacity();
+                planned = capacity;
                 Directions need = missing(capacity);
                 owner.prepare(desired.value().revision());
                 new Fence(desired).submit(op -> {
                     fence().demand();
                     return null;
                 }, null);
-                var recovery = need == Directions.NONE ? null : planRecovery(desired, capacity, need, Set.of());
-                if (recovery != null && !recovery.available().isEmpty()) {
+                var recovery = need == Directions.NONE ? null : recoveryPlan(desired, capacity, need, Set.of());
+                if (recovery != null && recovery.available() != null) {
                     // The recovery runs over the following passes, one wait each.
                     recovering = beginRecovery(desired, seen);
                     continue;
@@ -600,16 +606,13 @@ public final class SessionControl implements AutoCloseable {
                 if (recovery == null) {
                     // The choice is pure: the snapshot and anchor observations are applied before it, and what it
                     // decides (member policies, blocked starts) after it, here, in one place.
-                    planned = capacity;
                     observeAnchors(desired, capacity.members());
                     plan = plan(desired, capacity, suppressed, policies);
                     applyMemberPolicies(desired, policies);
-                } else plan = new Plan(List.of(), Set.of(), 0, Blocking.NO_ELIGIBLE_CANDIDATE, recovery.retry(), null);
-                // A recovery choice applies its own suppressions.
-                if (recovery == null) {
-                    if (plan.add().isEmpty() && (plan.epoch() <= capacity.epoch())) suppress(desired, suppressed);
-                    else suppress(desired, suppressed.stream()
-                            .filter(start -> start.reason() == CarrierCache.Suppression.CANDIDATE_AVOIDED).toList());
+                    if (plan.epoch() <= capacity.epoch()) suppress(desired, suppressed);
+                } else {
+                    suppress(desired, recovery.suppressed());
+                    plan = new Plan(List.of(), Set.of(), 0, Blocking.NO_ELIGIBLE_CANDIDATE, recovery.retry(), null);
                 }
                 var blocked = plan.blocked();
                 Long retry = earliest(plan.retry(), recovery == null ? null : recovery.retry());
@@ -710,7 +713,7 @@ public final class SessionControl implements AutoCloseable {
 
     private List<ReplacementState> replacements(SessionTarget desired, CapacitySnapshot capacity) {
         return desired.replace().stream().flatMap(intent -> intent.members().stream()
-                .map(id -> replacement(intent, id, capacity))).toList();
+                .map(id -> replacement(intent, id, capacity))).collect(Lists.toList());
     }
 
     private boolean evidenceValid(SessionTarget desired, CapacitySnapshot capacity) {
@@ -732,7 +735,8 @@ public final class SessionControl implements AutoCloseable {
     private void suppress(Target desired, List<SessionController.BlockedStart> starts) throws IOException {
         if (starts.isEmpty()) return;
         new Fence(desired).submit(op -> {
-            starts.forEach(owner::suppressDue);
+            long cutoff = recoveryCutoff();
+            for (var start : starts) owner.suppressDue(start.candidate(), Blocking.of(start.reason()), 0, cutoff);
             return null;
         }, null);
     }
@@ -765,179 +769,262 @@ public final class SessionControl implements AutoCloseable {
      */
     private Plan plan(Target targetAtPlan, CapacitySnapshot capacity, List<SessionController.BlockedStart> suppressed,
                       Map<MemberId, MemberPolicy> policies) throws IOException {
-        SessionTarget desired = targetAtPlan.value();
-        boolean recovering = missing(capacity) != Directions.NONE;
-        List<CapacitySnapshot.Member> members = capacity.members();
-        var replacement = planReplacements(targetAtPlan, members);
-        var retire = replacement.retire();
-        long epoch = replacement.epoch();
-        var slots = new ArrayList<Slot>();
-        desired.groups().stream().sorted(Comparator.comparing(SessionTarget.Group::id)).forEach(group ->
-            group.quotas().stream().sorted(Comparator.comparing(SessionTarget.Quota::id)).forEach(quota -> {
-                for (int i = 0; i < Math.min(quota.count(), members.size() + 1L); i++) slots.add(new Slot(group, quota));
-            }));
-        int[] matches = new int[members.size()];
-        java.util.Arrays.fill(matches, -1);
-        for (int i = 0; i < slots.size(); i++) match(i, slots, members, retire, matches, new boolean[matches.length]);
-        var fulfilled = new boolean[slots.size()];
-        var memberForSlot = new int[slots.size()];
-        var preferences = policies;
-        Long retry = null, hostRetry = null;
-        long now = controller.clock().now();
-        for (int i = 0; i < matches.length; i++) {
-            var member = members.get(i);
-            if (matches[i] >= 0) {
-                var slot = slots.get(matches[i]);
-                memberForSlot[matches[i]] = i;
-                var candidate = controller.candidate(member.candidate());
-                var rotation = slot.group().rotation();
-                preferences.put(member.id(), new MemberPolicy(candidate.preferences(slot.quota()), rotation,
-                        new QuotaAnchors.Key(slot.group().id(), slot.quota().id()), slot.quota().primaryPercent() != 0, false));
-                long ageDue = rotation.maxAge().isZero() ? Time.NEVER : Time.add(member.joinedAt(), Time.nanos(rotation.maxAge()));
-                if (member.rotationDue() || ageDue <= now) {
-                    if (!recovering) retire.add(member.id());
-                    else fulfilled[matches[i]] = true;
-                } else {
-                    fulfilled[matches[i]] = true;
-                    if (ageDue != Time.NEVER) retry = earliest(retry, ageDue);
-                }
-            } else if (!desired.groups().isEmpty() && !member.draining() && !member.candidate().isEmpty()) retire.add(member.id());
+        var pass = new PlanPass(targetAtPlan, capacity, suppressed, policies);
+        pass.matchMembers();
+        assignRoles(pass.slots, pass.matches, pass.members, policies, pass.now);
+        pass.pivot = pass.firstSlotAfterLastPool();
+        return pass.deficit() ? pass.growDeficit() : pass.maintainFilled();
+    }
+
+    /**
+     * The state of one {@link #plan} pass: the slots of the target, the members matched to them and the retry hints
+     * collected on the way. A step returns a plan to stop the pass, or null to go on with the next slot.
+     */
+    private final class PlanPass {
+        private final SessionTarget desired;
+        private final CapacitySnapshot capacity;
+        private final List<SessionController.BlockedStart> suppressed;
+        private final Map<MemberId, MemberPolicy> policies;
+        private final boolean recovering;
+        private final List<CapacitySnapshot.Member> members;
+        private final ReplacementPlan replacement;
+        private final LinkedHashSet<MemberId> retire;
+        private final long epoch;
+        private final List<Slot> slots = new ArrayList<>();
+        private final int[] matches;
+        private final boolean[] fulfilled;
+        private final int[] memberForSlot;
+        private final long now;
+        private final long refusal;
+        private final LinkedHashSet<QuotaAnchors.Key> anchored = new LinkedHashSet<>();
+        private Long retry;
+        private Long hostRetry;
+        private Blocking noCandidate = Blocking.NO_ELIGIBLE_CANDIDATE;
+        private Blocking first;
+        private int pivot;
+
+        PlanPass(Target targetAtPlan, CapacitySnapshot capacity, List<SessionController.BlockedStart> suppressed,
+                 Map<MemberId, MemberPolicy> policies) throws IOException {
+            this.desired = targetAtPlan.value();
+            this.capacity = capacity;
+            this.suppressed = suppressed;
+            this.policies = policies;
+            this.recovering = missing(capacity) != Directions.NONE;
+            this.members = capacity.members();
+            this.replacement = planReplacements(targetAtPlan, members);
+            this.retire = replacement.retire();
+            this.epoch = replacement.epoch();
+            desired.groups().stream().sorted(Comparator.comparing(SessionTarget.Group::id)).forEach(group ->
+                group.quotas().stream().sorted(Comparator.comparing(SessionTarget.Quota::id)).forEach(quota -> {
+                    for (int i = 0; i < Math.min(quota.count(), members.size() + 1L); i++) slots.add(new Slot(group, quota));
+                }));
+            matches = new int[members.size()];
+            java.util.Arrays.fill(matches, -1);
+            for (int i = 0; i < slots.size(); i++) match(i, slots, members, retire, matches, new boolean[matches.length]);
+            fulfilled = new boolean[slots.size()];
+            memberForSlot = new int[slots.size()];
+            now = controller.clock().now();
+            refusal = joinRefusalUntil(targetAtPlan);
         }
-        assignRoles(slots, matches, members, preferences, now);
-        var anchored = new LinkedHashSet<QuotaAnchors.Key>();
-        int pivot = 0;
-        if (lastPool != null) {
-            while (pivot < slots.size() && slots.get(pivot).group().id().compareTo(lastPool) <= 0) pivot++;
+
+        /** Records each matched member's policy and whether its slot is filled, and retires the members that match nothing. */
+        void matchMembers() {
+            for (int i = 0; i < matches.length; i++) {
+                var member = members.get(i);
+                if (matches[i] >= 0) {
+                    var slot = slots.get(matches[i]);
+                    memberForSlot[matches[i]] = i;
+                    var candidate = controller.candidate(member.candidate());
+                    var rotation = slot.group().rotation();
+                    policies.put(member.id(), new MemberPolicy(candidate.preferences(slot.quota()), rotation,
+                            new QuotaAnchors.Key(slot.group().id(), slot.quota().id()), slot.quota().primaryPercent() != 0, false));
+                    long ageDue = rotation.maxAge().isZero() ? Time.NEVER : Time.add(member.joinedAt(), Time.nanos(rotation.maxAge()));
+                    if (member.rotationDue() || ageDue <= now) {
+                        if (!recovering) retire.add(member.id());
+                        else fulfilled[matches[i]] = true;
+                    } else {
+                        fulfilled[matches[i]] = true;
+                        if (ageDue != Time.NEVER) retry = earliest(retry, ageDue);
+                    }
+                } else if (!desired.groups().isEmpty() && !member.draining() && !member.candidate().isEmpty()) retire.add(member.id());
+            }
         }
-        boolean deficit = false;
-        boolean avoided = false;
-        Blocking first = null;
-        for (boolean matched : fulfilled) deficit |= !matched;
-        if (!deficit) {
+
+        /** The rotation start: the first slot after the group the last start came from. */
+        int firstSlotAfterLastPool() {
+            int start = 0;
+            if (lastPool != null) {
+                while (start < slots.size() && slots.get(start).group().id().compareTo(lastPool) <= 0) start++;
+            }
+            return start;
+        }
+
+        boolean deficit() {
+            for (boolean matched : fulfilled) if (!matched) return true;
+            return false;
+        }
+
+        private int slotAt(int offset) { return (pivot + offset) % slots.size(); }
+
+        /** Every slot is filled: maintain the anchored quotas, upgrade members, else only drain one stale member. */
+        Plan maintainFilled() {
             if (!recovering && retire.isEmpty()) {
                 for (int offset = 0; offset < slots.size(); offset++) {
-                    int i = (pivot + offset) % slots.size();
-                    var slot = slots.get(i);
-                    var quota = slot.quota();
-                    if (QuotaAnchors.enabled(quota)) {
-                        var key = new QuotaAnchors.Key(slot.group().id(), quota.id());
-                        if (!anchored.add(key)) continue;
-                        var matched = new ArrayList<CapacitySnapshot.Member>();
-                        for (int m = 0; m < matches.length; m++) {
-                            if (matches[m] >= 0 && slots.get(matches[m]).group() == slot.group() && slots.get(matches[m]).quota() == quota) {
-                                matched.add(members.get(m));
-                            }
-                        }
-                        var maintenance = anchors.maintain(key, quota, matched, suppressed);
-                        if (maintenance == null) continue;
-                        if (maintenance.add() != null) {
-                            return new Plan(List.of(new Provision(maintenance.add(), quota)), Set.of(maintenance.drain()), 0,
-                                    Blocking.NONE, retry, slot.group().id());
-                        }
-                        if (maintenance.hostWait()) hostRetry = earliest(hostRetry, maintenance.retry());
-                        else retry = earliest(retry, maintenance.retry());
-                        continue;
-                    }
-                    var member = members.get(memberForSlot[i]);
-                    if (member.stable() != member.expected()) continue;
-                    var degradedUpgrades = degraded(quota.candidates(), quota.directions());
-                    for (var upgrade : controller.upgrades(controller.candidate(member.candidate()), quota, capacity, degradedUpgrades)) {
-                        var gate = controller.planGate(upgrade, false, Time.NEVER, after(upgrade), degradedUntil(upgrade, quota.directions()));
-                        if (gate.reason() == null) {
-                            return new Plan(List.of(new Provision(upgrade, quota)), Set.of(member.id()), 0, Blocking.NONE, retry, slot.group().id());
-                        }
-                        suppressed.add(new SessionController.BlockedStart(upgrade, gate.reason(), gate.next()));
-                        if (gate.reason() == CarrierCache.Suppression.DIAL_AFTER) hostRetry = earliest(hostRetry, gate.next());
-                        else retry = earliest(retry, gate.next());
-                    }
+                    int i = slotAt(offset);
+                    var plan = QuotaAnchors.enabled(slots.get(i).quota()) ? maintainAnchored(slots.get(i)) : upgradeMember(i);
+                    if (plan != null) return plan;
                 }
             }
             var blocked = replacement.stale() ? Blocking.STALE_DECISION : recovering ? Blocking.NO_ELIGIBLE_CANDIDATE : Blocking.NONE;
             if (hostRetry != null && (retry == null || hostRetry <= retry)) blocked = Blocking.DIAL_AFTER;
-            return new Plan(List.of(), recovering || retire.isEmpty() ? Set.of() : Set.of(retire.getFirst()),
+            return new Plan(List.of(), recovering || retire.isEmpty() ? Set.of() : Set.of(Seq.first(retire)),
                     epoch, blocked, earliest(retry, hostRetry), null);
         }
-        for (int offset = 0; offset < slots.size(); offset++) {
-            int i = (pivot + offset) % slots.size();
-            if (fulfilled[i]) continue;
-            Slot slot = slots.get(i);
-            if (QuotaAnchors.enabled(slot.quota())) {
-                var key = new QuotaAnchors.Key(slot.group().id(), slot.quota().id());
-                if (!anchored.add(key)) continue;
-                var growth = anchors.growth(key, slot.quota(), replacement.avoid(), suppressed);
-                avoided |= growth.avoided();
-                if (growth.candidate() != null) {
-                    var drains = recovering || retire.isEmpty() ? Set.<MemberId>of() : Set.of(retire.getFirst());
-                    // Every other unfilled slot of the quota uses the same candidate and waits for this attempt.
-                    // (Slots are bounded by the member count; the quota's own count is the outstanding demand.)
-                    int behind = slot.quota().count() - 1;
-                    for (int j = 0; j < slots.size(); j++) {
-                        if (fulfilled[j] && slots.get(j).group() == slot.group() && slots.get(j).quota() == slot.quota()) behind--;
-                    }
-                    return new Plan(List.of(new Provision(growth.candidate(), slot.quota())), drains, epoch,
-                            Blocking.NONE, earliest(retry, hostRetry), slot.group().id(), behind);
+
+        private Plan maintainAnchored(Slot slot) {
+            var quota = slot.quota();
+            var key = new QuotaAnchors.Key(slot.group().id(), quota.id());
+            if (!anchored.add(key)) return null;
+            var matched = new ArrayList<CapacitySnapshot.Member>();
+            for (int m = 0; m < matches.length; m++) {
+                if (matches[m] >= 0 && slots.get(matches[m]).group() == slot.group() && slots.get(matches[m]).quota() == quota) {
+                    matched.add(members.get(m));
                 }
-                if (growth.hostWait()) hostRetry = earliest(hostRetry, growth.retry());
-                else retry = earliest(retry, growth.retry());
-                continue;
             }
+            var maintenance = anchors.maintain(key, quota, matched, suppressed);
+            if (maintenance == null) return null;
+            if (maintenance.add() != null) {
+                return new Plan(List.of(new Provision(maintenance.add(), quota)), Set.of(maintenance.drain()), 0,
+                        Blocking.NONE, retry, slot.group().id());
+            }
+            if (maintenance.hostWait()) hostRetry = earliest(hostRetry, maintenance.retry());
+            else retry = earliest(retry, maintenance.retry());
+            return null;
+        }
+
+        private Plan upgradeMember(int i) {
+            var quota = slots.get(i).quota();
+            var member = members.get(memberForSlot[i]);
+            if (member.stable() != member.expected()) return null;
+            var degradedUpgrades = degraded(quota.candidates(), quota.directions());
+            for (var upgrade : controller.upgrades(controller.candidate(member.candidate()), quota, capacity, degradedUpgrades)) {
+                var gate = controller.gate(upgrade, false, Time.NEVER, after(upgrade),
+                        degradedUntil(upgrade, quota.directions()), refusal, false);
+                if (gate.reason() == null) {
+                    return new Plan(List.of(new Provision(upgrade, quota)), Set.of(member.id()), 0, Blocking.NONE, retry,
+                            slots.get(i).group().id());
+                }
+                suppressed.add(new SessionController.BlockedStart(upgrade, gate.reason(), gate.next()));
+                if (gate.reason() == CarrierCache.Suppression.DIAL_AFTER) hostRetry = earliest(hostRetry, gate.next());
+                else retry = earliest(retry, gate.next());
+            }
+            return null;
+        }
+
+        /** Some slot is unfilled: start a candidate for the first one that can take it, else report why none can. */
+        Plan growDeficit() throws IOException {
+            for (int offset = 0; offset < slots.size(); offset++) {
+                int i = slotAt(offset);
+                if (fulfilled[i]) continue;
+                Slot slot = slots.get(i);
+                var plan = QuotaAnchors.enabled(slot.quota()) ? growAnchored(slot) : startRanked(slot);
+                if (plan != null) return plan;
+            }
+            // The first-ranked blocked candidate's first failing gate; an affinity quota's host wait or avoidance otherwise.
+            Blocking blocked = replacement.stale() ? Blocking.STALE_DECISION : first != null ? first
+                    : hostRetry != null && (retry == null || hostRetry <= retry) ? Blocking.DIAL_AFTER
+                    : noCandidate;
+            return new Plan(List.of(), Set.of(), epoch, blocked, earliest(retry, hostRetry), null);
+        }
+
+        private Plan growAnchored(Slot slot) {
+            var key = new QuotaAnchors.Key(slot.group().id(), slot.quota().id());
+            if (!anchored.add(key)) return null;
+            var growth = anchors.growth(key, slot.quota(), replacement.avoid(), suppressed);
+            if (growth.avoided()) noCandidate = Blocking.CANDIDATE_AVOIDED;
+            if (growth.candidate() != null) {
+                var drains = recovering || retire.isEmpty() ? Set.<MemberId>of() : Set.of(Seq.first(retire));
+                // Every other unfilled slot of the quota uses the same candidate and waits for this attempt.
+                // (Slots are bounded by the member count; the quota's own count is the outstanding demand.)
+                int behind = slot.quota().count() - 1;
+                for (int j = 0; j < slots.size(); j++) {
+                    if (fulfilled[j] && slots.get(j).group() == slot.group() && slots.get(j).quota() == slot.quota()) behind--;
+                }
+                return new Plan(List.of(new Provision(growth.candidate(), slot.quota())), drains, epoch,
+                        Blocking.NONE, earliest(retry, hostRetry), slot.group().id(), behind);
+            }
+            if (growth.hostWait()) hostRetry = earliest(hostRetry, growth.retry());
+            else retry = earliest(retry, growth.retry());
+            return null;
+        }
+
+        private Plan startRanked(Slot slot) throws IOException {
             var directions = slot.quota().directions();
             for (var candidate : controller.ranked(slot.quota().candidates(), false, now, Set.of(),
                     degraded(slot.quota().candidates(), directions))) {
-                // The hard gates in their fixed order: authorization, avoidance, then the timed gates.
-                if (!allowed(capacity, candidate)) {
-                    suppressed.add(new SessionController.BlockedStart(candidate, CarrierCache.Suppression.UNAUTHORIZED, null));
-                    if (first == null) first = Blocking.UNAUTHORIZED;
-                    continue;
-                }
-                Long until = replacement.avoid().get(candidate.id());
-                if (!recovering && until != null && now < until) {
-                    Long wake = until == Time.NEVER ? null : until;
-                    suppressed.add(new SessionController.BlockedStart(candidate, CarrierCache.Suppression.CANDIDATE_AVOIDED, wake));
-                    retry = earliest(retry, wake);
-                    avoided = true;
-                    if (first == null) first = Blocking.CANDIDATE_AVOIDED;
-                    continue;
-                }
-                // Degradation gates an ordinary start; repairing missing coverage uses it for ranking only.
-                var gate = controller.planGate(candidate, false, Time.NEVER, after(candidate),
-                        recovering ? 0 : degradedUntil(candidate, directions));
-                if (gate.reason() != null) {
-                    suppressed.add(new SessionController.BlockedStart(candidate, gate.reason(), gate.next()));
-                    retry = earliest(retry, gate.next());
-                    if (first == null) first = Blocking.of(gate.reason());
-                    continue;
-                }
-                Long wake = earliest(retry, hostRetry);
-                var provision = new Provision(candidate, slot.quota());
-                if (recovering || retire.isEmpty()) {
-                    return new Plan(List.of(provision), Set.of(), epoch, Blocking.NONE, wake, slot.group().id());
-                }
-                long count = slot.group().quotas().stream().mapToLong(SessionTarget.Quota::count).sum();
-                int missing = 0;
-                for (int j = 0; j < slots.size(); j++) {
-                    if (!fulfilled[j] && slots.get(j).equals(slot)) missing++;
-                }
-                int limit = (int) Math.min((count + 1) / 2, slot.group().maxReplaceBatch());
-                int batchSize = Math.min(Math.min(limit, missing), retire.size());
-                int attachments = candidate.member().attachments().size();
-                // The room depends on the drained prefix: only its local attachments return a steady slot.
-                while (batchSize > 0 && session.replacementJoinRoom(prefix(retire, batchSize)) < batchSize * attachments) {
-                    batchSize--;
-                }
-                if (batchSize == 0) {
-                    return new Plan(List.of(), Set.of(), epoch, Blocking.NO_JOIN_CAPACITY, wake, slot.group().id());
-                }
-                var drains = prefix(retire, batchSize);
-                return new Plan(java.util.Collections.nCopies(batchSize, provision), drains, epoch,
-                        Blocking.NONE, wake, slot.group().id());
+                var gate = controller.gate(candidate, false, Time.NEVER, after(candidate),
+                        recovering ? 0 : degradedUntil(candidate, directions), refusal, false);
+                if (!passesGates(candidate, gate)) continue;
+                return startCandidate(slot, candidate);
             }
+            return null;
         }
-        // The first-ranked blocked candidate's first failing gate; an affinity quota's host wait or avoidance otherwise.
-        Blocking blocked = replacement.stale() ? Blocking.STALE_DECISION : first != null ? first
-                : hostRetry != null && (retry == null || hostRetry <= retry) ? Blocking.DIAL_AFTER
-                : avoided ? Blocking.CANDIDATE_AVOIDED : Blocking.NO_ELIGIBLE_CANDIDATE;
-        return new Plan(List.of(), Set.of(), epoch, blocked, earliest(retry, hostRetry), null);
+
+        /**
+         * The hard gates in their fixed order: authorization, avoidance, then the timed gates. A refusal records its
+         * suppression and retry, and the first refusal's reason.
+         */
+        private boolean passesGates(SessionController.Candidate candidate, CarrierCache.Gate gate) {
+            if (!allowed(capacity, candidate)) {
+                suppressed.add(new SessionController.BlockedStart(candidate, CarrierCache.Suppression.UNAUTHORIZED, gate.next()));
+                retry = earliest(retry, gate.next());
+                if (first == null) first = Blocking.UNAUTHORIZED;
+                return false;
+            }
+            Long until = replacement.avoid().get(candidate.id());
+            if (!recovering && until != null && now < until) {
+                Long wake = later(gate.next(), until == Time.NEVER ? null : until);
+                suppressed.add(new SessionController.BlockedStart(candidate, CarrierCache.Suppression.CANDIDATE_AVOIDED, wake));
+                retry = earliest(retry, wake);
+                noCandidate = Blocking.CANDIDATE_AVOIDED;
+                if (first == null) first = Blocking.CANDIDATE_AVOIDED;
+                return false;
+            }
+            if (gate.reason() != null) {
+                suppressed.add(new SessionController.BlockedStart(candidate, gate.reason(), gate.next()));
+                retry = earliest(retry, gate.next());
+                if (first == null) first = Blocking.of(gate.reason());
+                return false;
+            }
+            return true;
+        }
+
+        /** The plan that starts an open candidate: plain while recovering or nothing retires, else a bounded replacement batch. */
+        private Plan startCandidate(Slot slot, SessionController.Candidate candidate) throws IOException {
+            Long wake = earliest(retry, hostRetry);
+            var provision = new Provision(candidate, slot.quota());
+            if (recovering || retire.isEmpty()) {
+                return new Plan(List.of(provision), Set.of(), epoch, Blocking.NONE, wake, slot.group().id());
+            }
+            long count = slot.group().quotas().stream().mapToLong(SessionTarget.Quota::count).sum();
+            int missing = 0;
+            for (int j = 0; j < slots.size(); j++) {
+                if (!fulfilled[j] && slots.get(j).equals(slot)) missing++;
+            }
+            int limit = (int) Math.min((count + 1) / 2, slot.group().maxReplaceBatch());
+            int batchSize = Math.min(Math.min(limit, missing), retire.size());
+            int attachments = candidate.member().attachments().size();
+            // The room depends on the drained prefix: only its local attachments return a steady slot.
+            while (batchSize > 0 && session.replacementJoinRoom(prefix(retire, batchSize)) < batchSize * attachments) {
+                batchSize--;
+            }
+            if (batchSize == 0) {
+                return new Plan(List.of(), Set.of(), epoch, Blocking.NO_JOIN_CAPACITY, wake, slot.group().id());
+            }
+            var drains = prefix(retire, batchSize);
+            return new Plan(java.util.Collections.nCopies(batchSize, provision), drains, epoch,
+                    Blocking.NONE, wake, slot.group().id());
+        }
     }
 
     /** Applies the anchor commit points on the owner, publishing each change in the same commit. */
@@ -983,49 +1070,42 @@ public final class SessionControl implements AutoCloseable {
         return (first.sends() && second.sends()) || (first.receives() && second.receives());
     }
 
-    /**
-     * Chooses the recovery candidates and applies the choice's blocked starts: the one place a recovery choice is
-     * applied, for the binding's pass and the recovery loop alike.
-     */
-    private RecoveryPlan planRecovery(Target desired, CapacitySnapshot capacity, Directions need, Set<String> launched) throws IOException {
-        var plan = recoveryPlan(desired.value(), capacity, need, launched);
-        suppress(desired, plan.suppressed());
-        return plan;
+    private long joinRefusalUntil(Target desired) throws IOException {
+        return (long) new Fence(desired).submit(op -> session.core.joinRefusalUntil(), 0L);
     }
 
-    private RecoveryPlan recoveryPlan(SessionTarget desired, CapacitySnapshot capacity, Directions need, Set<String> launched) {
-        var ids = controller.candidates().stream().map(SessionController.Candidate::id).toList();
-        var available = new ArrayList<Provision>();
+    private RecoveryPlan recoveryPlan(Target desired, CapacitySnapshot capacity, Directions need, Set<String> skipped) throws IOException {
+        var ids = controller.candidates().stream().map(SessionController.Candidate::id).collect(Lists.toList());
         var suppressed = new ArrayList<SessionController.BlockedStart>();
         Long retry = null;
         Blocking first = null;
         long now = controller.clock().now();
         long cutoff = recoveryCutoff();
-        boolean excluded = false, permitted = false;
+        long refusal = joinRefusalUntil(desired);
+        var avoid = planReplacements(desired, capacity.members()).avoid();
         for (var candidate : controller.ranked(ids, true, now, anchors.anchors(), degraded(ids, need))) {
             if (candidate.attachments().isEmpty() || !intersects(need, candidate.member().directions())) continue;
-            if (!allowed(capacity, candidate)) {
-                excluded = true;
+            boolean allowed = allowed(capacity, candidate);
+            if (skipped.contains(candidate.id())) {
+                if (!allowed && first == null) first = Blocking.UNAUTHORIZED;
                 continue;
             }
-            permitted = true;
-            if (launched.contains(candidate.id())) continue;
-            var gate = controller.gate(candidate, true, cutoff, after(candidate));
-            if (gate.reason() != null) {
-                retry = earliest(retry, gate.next());
-                if (first == null) first = Blocking.of(gate.reason());
-                // Only the blocked candidates ranked before the one that starts are due; waiting for the recovery
-                // time itself is no suppression.
-                Long due = controller.cache.retryMetrics(candidate.cacheKey(), candidate.kind(), candidate.variant()).recoveryRetryAt();
-                if (available.isEmpty() && (due == null || due <= now)) {
-                    suppressed.add(new SessionController.BlockedStart(candidate, gate.reason(), gate.next()));
-                }
-                continue;
+            var gate = controller.gate(candidate, true, cutoff, after(candidate), 0, refusal, true);
+            Long until = avoid.get(candidate.id());
+            if (!allowed) {
+                gate = new CarrierCache.Gate(CarrierCache.Suppression.UNAUTHORIZED, gate.next());
+            } else if (until != null && now < until) {
+                gate = new CarrierCache.Gate(CarrierCache.Suppression.CANDIDATE_AVOIDED,
+                        later(gate.next(), until == Time.NEVER ? null : until));
             }
-            available.add(new Provision(candidate, quotaFor(desired, candidate)));
+            if (gate.reason() == null) {
+                return new RecoveryPlan(new Provision(candidate, quotaFor(desired.value(), candidate)), null, Blocking.NONE, suppressed);
+            }
+            retry = earliest(retry, gate.next());
+            if (first == null) first = Blocking.of(gate.reason());
+            suppressed.add(new SessionController.BlockedStart(candidate, gate.reason(), gate.next()));
         }
-        Blocking blocked = excluded && !permitted ? Blocking.UNAUTHORIZED : first != null ? first : Blocking.NO_ELIGIBLE_CANDIDATE;
-        return new RecoveryPlan(available, retry, blocked, suppressed);
+        return new RecoveryPlan(null, retry, first != null ? first : Blocking.NO_ELIGIBLE_CANDIDATE, suppressed);
     }
 
     /** Required service still missing after adopting the confirmed alternatives. */
@@ -1169,32 +1249,40 @@ public final class SessionControl implements AutoCloseable {
         owner.recoveryStagger(stagger);
         long now = controller.clock().now();
         // A start held by its race stagger counts no suppression: the key owner's counter judges that.
-        var plan = planRecovery(desired, capacity, need.missing(), recovery.launched);
+        var skipped = new java.util.HashSet<>(recovery.launched);
+        var plan = recoveryPlan(desired, capacity, need.missing(), skipped);
         Long retry = plan.retry();
         Blocking blocked = plan.blocked();
         if (recovery.awaitingStart == null && now >= stagger) {
-            for (var provision : plan.available()) {
+            while (true) {
+                suppress(desired, plan.suppressed());
+                var provision = plan.available();
+                if (provision == null) break;
                 var started = startRecovery(desired, capacity, need.missing(), provision, recovery.batch);
                 if (started.blocked() != Blocking.NONE) {
                     blocked = started.blocked();
                     if (blocked == Blocking.BLOCKED_CLEANUP || blocked == Blocking.BLOCKED_EXECUTION || blocked == Blocking.QUEUE_FULL) break;
-                    continue;
                 }
                 Recovery work = started.recovery();
-                if (work == null) continue;
-                running.add(work);
-                recovery.launched.add(provision.candidate().id());
-                recovery.awaitingStart = work.attempt();
-                break;
+                if (work != null) {
+                    running.add(work);
+                    recovery.launched.add(provision.candidate().id());
+                    recovery.awaitingStart = work.attempt();
+                    break;
+                }
+                skipped.add(provision.candidate().id());
+                plan = recoveryPlan(desired, capacity, need.missing(), skipped);
+                retry = earliest(retry, plan.retry());
+                if (plan.blocked() != Blocking.NO_ELIGIBLE_CANDIDATE) blocked = plan.blocked();
             }
         }
         if (stagger > now) {
-            if (!plan.available().isEmpty()) retry = stagger;
+            if (plan.available() != null) retry = stagger;
             else if (retry != null) retry = Math.max(retry, stagger);
         }
         if (running.isEmpty()) {
             if (recovery.launched.isEmpty()) {
-                publish(desired, capacity, blocked, List.of());
+                publish(desired, capacity, blocked, List.of(), retry);
                 return new Step.Wait(desired, waitsFor(blocked, capacity.observed(), seen, retry));
             }
             Step.Wait wait = null;
@@ -1207,7 +1295,7 @@ public final class SessionControl implements AutoCloseable {
             }
             return endsRecovery(recovery, retry, wait);
         }
-        var ids = running.stream().map(work -> work.attempt().id()).filter(id -> id != 0).toList();
+        var ids = running.stream().map(work -> work.attempt().id()).filter(id -> id != 0).collect(Lists.toList());
         publish(desired, capacity, Blocking.CONFIRMATION, ids, retry);
         var changed = new ArrayList<CompletableFuture<?>>();
         if (recovery.awaitingStart != null) changed.add(recovery.awaitingStart.opening());
@@ -1247,7 +1335,7 @@ public final class SessionControl implements AutoCloseable {
                                                   SessionController.Candidate candidate, RecoveryBatch recovery) throws IOException {
         try {
             return CapacityChange.begin(session, request, owner, candidate, recovery != null,
-                    host(candidate, recovery != null || request.add().isEmpty() ? null : request.add().getFirst().directions()),
+                    host(candidate, recovery != null || request.add().isEmpty() ? null : Seq.first(request.add()).directions()),
                     new Fence(desired), recovery);
         } catch (SessionController.QueueFullException full) {
             return refusedAdmission(desired, candidate, Blocking.QUEUE_FULL);
@@ -1261,7 +1349,7 @@ public final class SessionControl implements AutoCloseable {
                                                             Blocking reason) throws IOException {
         new Fence(desired).submit(op -> {
             owner.blocked();
-            if (candidate != null) owner.suppressDue(candidate, reason, 0);
+            if (candidate != null) owner.suppressDue(candidate, reason, 0, recoveryCutoff());
             return null;
         }, null);
         return new CapacityChange.ControlledChange(null, reason);
@@ -1323,7 +1411,7 @@ public final class SessionControl implements AutoCloseable {
                 var prior = previous.get(member.id());
                 return new PrimaryRoles.Member(member.id(), member.candidate(), member.stable() == member.expected(),
                         member.heldAttachments() > 0 || member.draining(), prior != null && key.equals(prior.quota()) && !prior.standby());
-            }).toList();
+            }).collect(Lists.toList());
             var primaries = PrimaryRoles.primaries(quota.primaryPercent(), ranking, inputs);
             for (var member : matched) {
                 if (primaries.contains(member.id())) continue;
@@ -1366,12 +1454,16 @@ public final class SessionControl implements AutoCloseable {
     long roleNotifications() { return roleNotifications.get(); }
 
     private static int utf8Order(String a, String b) {
-        return java.util.Arrays.compareUnsigned(a.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+        return Bytes.compareUnsigned(a.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 b.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private static Long earliest(Long first, Long second) {
         return first == null || (second != null && second < first) ? second : first;
+    }
+
+    private static Long later(Long first, Long second) {
+        return first == null || (second != null && second > first) ? second : first;
     }
 
     private static Blocking blocking(CapacityChangeException blocked) {
@@ -1488,14 +1580,14 @@ public final class SessionControl implements AutoCloseable {
             throws IOException {
         // A member started for a quota with a primary ratio serves as standby until an evaluation admits it.
         var additions = plan.add().stream().map(provision ->
-                provision.candidate().member(provision.quota(), provision.quota().primaryPercent() != 0)).toList();
+                provision.candidate().member(provision.quota(), provision.quota().primaryPercent() != 0)).collect(Lists.toList());
         if (!plan.drain().isEmpty() && !additions.isEmpty()
                 && session.replacementJoinRoom(plan.drain()) < additions.stream().mapToInt(member -> member.attachments().size()).sum()) {
             publish(desired, capacity, Blocking.NO_JOIN_CAPACITY, List.of());
             return new Execution(desired, capacity, plan, seen, retry, null, additions);
         }
         var request = new ChangeRequest(capacity.policyRevision(), capacity.observed(), controller.timeout(), additions, plan.drain(), plan.epoch());
-        var candidate = plan.add().isEmpty() ? null : plan.add().getFirst().candidate();
+        var candidate = plan.add().isEmpty() ? null : Seq.first(plan.add()).candidate();
         var admitted = admit(desired, request, candidate, null);
         if (admitted.refused()) {
             Long after = null;
@@ -1518,7 +1610,7 @@ public final class SessionControl implements AutoCloseable {
         var plan = execution.plan;
         try {
             while (execution.index < execution.additions.size()) {
-                var adding = Objects.requireNonNull(plan.add().getFirst().candidate(), "a plan with additions has a candidate");
+                var adding = Objects.requireNonNull(Seq.first(plan.add()).candidate(), "a plan with additions has a candidate");
                 if (execution.attempt == null) {
                     execution.attempt = startAttempt(change, execution.index, adding, null,
                             plan.drain().isEmpty() ? Attempt.Cause.GROWTH : Attempt.Cause.REPLACE,
@@ -1591,7 +1683,7 @@ public final class SessionControl implements AutoCloseable {
             publish(desired, execution.capacity, refused.blocked, List.of());
             return new Step.Blocked();
         } catch (CapacityChangeException blocked) {
-            suppress(desired, plan.add().stream().map(Provision::candidate).toList(), blocking(blocked));
+            suppress(desired, plan.add().stream().map(Provision::candidate).collect(Lists.toList()), blocking(blocked));
             publish(desired, execution.capacity, blocking(blocked), List.of());
             return new Step.Blocked();
         }
@@ -1602,7 +1694,7 @@ public final class SessionControl implements AutoCloseable {
         CarrierOpener opener = (setup, open) -> {
             var result = candidate.opener().open(setup, open);
             return new CarrierOpener.Opened(result.carriers().stream()
-                    .map(io -> io.withCarrier(candidate.kind()).withVariant(candidate.variant())).toList(), result.failure());
+                    .map(io -> io.withCarrier(candidate.kind()).withVariant(candidate.variant())).collect(Lists.toList()), result.failure());
         };
         return change.startControllerMember(index, opener, need, cause, candidate, host);
     }
@@ -1686,7 +1778,7 @@ public final class SessionControl implements AutoCloseable {
         if (waits.domain()) events.add(controller.changes().after(waits.seen()));
         try {
             if (retry != null && controller.clock().now() >= retry) timer.complete(null);
-            CompletableFuture.anyOf(events.toArray(CompletableFuture[]::new)).get();
+            CompletableFuture.anyOf(events.toArray(new CompletableFuture<?>[0])).get();
         } finally {
             cancel.run();
             change.cancel(false);

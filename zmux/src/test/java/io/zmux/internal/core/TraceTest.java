@@ -93,7 +93,9 @@ class TraceTest {
     }
 
     static void run(Map<String, Object> h, Map<String, Object> profiles, List<String> lines) {
-        TraceRunner r = new TraceRunner(h, profiles);
+        boolean seal = lines.stream().skip(1).map(Json::object).anyMatch(st -> "pipe_up".equals(st.get("op"))
+                && "seal".equals(st.get("handshake")) && !"listener".equals(st.get("via")));
+        TraceRunner r = new TraceRunner(h, profiles, seal);
         for (int i = 1; i < lines.size(); i++) {
             Map<String, Object> st = Json.object(lines.get(i));
             try {

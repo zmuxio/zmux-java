@@ -41,7 +41,7 @@ public final class RedialHostContractTest {
 
     /** A session whose send direction is carried by member S and its receive direction by member R. */
     static final class Split implements AutoCloseable {
-        final HostClock clock = new HostClock();
+        final ManualClock clock = ManualClock.host();
         final EventLoops loops = EventLoops.create(2);
         final SessionTestSupport.Fixture fixture;
         final MemberId send;
@@ -111,7 +111,7 @@ public final class RedialHostContractTest {
 
         /** Reads what the session has committed so far; an empty queue is declared after a short bounded wait. */
         void drain() throws Exception {
-            quiesce(session);
+            awaitOwners(session);
             for (;;) {
                 try {
                     var event = session.nextEvent(Duration.ofMillis(100));
@@ -211,7 +211,7 @@ public final class RedialHostContractTest {
                                 get(hook.entered);
                                 observed.await(SessionEvent.AttemptStarted.class);
                                 if (replied) get(confirm.requested());
-                                quiesce(session);
+                                awaitOwners(session);
                             }
                             case "expect" -> {
                                 require("session".equals(target0), "unexpected observation target");

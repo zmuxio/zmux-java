@@ -1,5 +1,7 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Num;
+import io.zmux.internal.util.Seq;
 import java.time.Duration;
 
 import io.zmux.shaping.Capability;
@@ -20,7 +22,8 @@ import io.zmux.shaping.ShaperFactory;
 import io.zmux.shaping.ShapingLimits;
 import io.zmux.shaping.ShapingMeters;
 import io.zmux.shaping.ShapingStats;
-import io.zmux.shaping.WireAccount;
+import io.zmux.shaping.ShapingBudget;
+import io.zmux.shaping.UnitClass;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -40,8 +43,6 @@ final class Shaping {
         boolean peerZmux();
         boolean standaloneRoom(int earlier);
         void markStandalone();
-        /** The session's own bytes sent: no padding, injections or copies. */
-        long earnBytes();
         /** Stream data waits to be scheduled. */
         boolean dataWaiting();
         boolean coverEligible(Pipe p);
@@ -59,51 +60,66 @@ final class Shaping {
 
     private final Port port;
     private final PipeTable pipes;
-    private final WireMeter account;
-    private final WireMeter grantAccount;
+    private final Accounts accounts;
     /** Effective policy and host restrictions. Delay is measured in nanoseconds. */
     private boolean noPadding, noPause, noInjection;
     private long maxDelay;
-    private final OverheadLedger ledger;
-    private ShapingLimits.Effective effective;
+    private final long origin;
+    private ShapingBudget budget;
+    private ShapingLimits limits;
     private record JoinHold(long start, long due, long generation, java.util.function.BooleanSupplier live,
                             Runnable release) {}
-    private final java.util.LinkedHashMap<Object, JoinHold> handshakeHolds = new java.util.LinkedHashMap<>();
+    private java.util.LinkedHashMap<Object, JoinHold> handshakeHolds;
     private ShaperFactory factory;
     private java.util.function.Consumer<Event> observation;
     /** Bumped by setShaper: a pipe's instance of an older generation is replaced. */
     private long gen;
     private long turn;
-    private final java.util.ArrayDeque<CoverFeedback> feedback = new java.util.ArrayDeque<>();
+    private java.util.ArrayDeque<CoverFeedback> feedback;
     private record CoverFeedback(PipeShape shape, Event event) {}
     // Counters.
     private long stallSpent, maxAddedDelay, injectionChanges, acceptedBytes, sentBytes, clamped, faults, reasonChanges;
-    private long reservedCover;
     private final InjectionTally injection = new InjectionTally();
-    private final EnumMap<RuntimeReason, Long> reasons = new EnumMap<>(RuntimeReason.class);
-    /** The account starts accruing when its first parameters take effect. */
-    Shaping(Port port, PipeTable pipes, ShapingLimits.Effective inForce, long origin, long start) {
+    private EnumMap<RuntimeReason, Long> reasons;
+    /**
+     * accounts: the session's, on the clock of origin in microseconds. The budget is installed there when this
+     * shaping is published; a candidate that is not leaves them as they are.
+     */
+    Shaping(Port port, PipeTable pipes, Accounts accounts, ShapingBudget budget, ShapingLimits limits, long origin) {
         this.port = port;
         this.pipes = pipes;
-        account = new WireMeter(us(start));
-        grantAccount = new WireMeter(us(start));
-        ledger = new OverheadLedger(origin, port::now, inForce);
-        take(inForce);
-        account.set(us(start), inForce.wire());
-        grantAccount.set(us(start), inForce.grant());
+        this.origin = origin;
+        this.accounts = accounts;
+        policy(budget, limits);
     }
 
-    private void take(ShapingLimits.Effective l) {
-        effective = l;
-        ledger.configure(l);
-        noPadding = !l.padding();
-        noPause = !l.pause();
-        noInjection = !l.injection();
-        maxDelay = Time.nanos(l.maxAddedDelay());
+    /** The session publishes this shaping: its budget takes effect in the accounts. */
+    void published() {
+        if (accounts.budget() != budget) accounts.install(budget, limits);
     }
+
+    private void take(ShapingBudget b, ShapingLimits l) {
+        policy(b, l);
+        accounts.install(b, l);
+    }
+
+    /** b null: shaping is disabled, and nothing is added to any unit. */
+    private void policy(ShapingBudget b, ShapingLimits l) {
+        budget = b;
+        limits = l;
+        noPadding = b == null || !l.padding();
+        noPause = b == null || !l.pause();
+        noInjection = b == null || !l.injection() || !b.injection();
+        maxDelay = b == null ? 0 : Time.nanos(l.maxAddedDelay(b));
+    }
+
+    ShapingBudget budget() { return budget; }
+
+    /** Whether shaping is disabled: every account is frozen, and units go as they would unshaped. */
+    boolean disabled() { return budget == null; }
 
     /** Replaces limits after validation and tightens outstanding holds in place. */
-    void limits(ShapingLimits.Effective inForce) {
+    void limits(ShapingBudget nextBudget, ShapingLimits nextLimits) {
         long changedAt = port.now();
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
@@ -112,10 +128,8 @@ final class Shaping {
             if (ps.recordDelayLane != null) ps.advanceRecordDelay(changedAt);
             if (ps.nativeHold != null) ps.nativeHold.advance(changedAt, ps.nativeReady);
         }
-        take(inForce);
-        account.set(us(changedAt), inForce.wire());
-        grantAccount.set(us(changedAt), inForce.grant());
-        handshakeHolds.replaceAll((key, h) -> {
+        take(nextBudget, nextLimits);
+        if (handshakeHolds != null && !handshakeHolds.isEmpty()) handshakeHolds.replaceAll((key, h) -> {
             long updated = Math.max(changedAt, Time.add(h.start, noPause ? 0 : maxDelay));
             // A policy change can shorten a hold, even after its original deadline.
             return new JoinHold(h.start, Math.min(h.due, updated), h.generation, h.live, h.release);
@@ -123,7 +137,7 @@ final class Shaping {
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
             if (ps == null || !ps.active()) continue;
-            if (noPadding || noInjection || reservedCover > account.left(us(changedAt))) ps.withdrawParkedCover();
+            if (noPadding || noInjection) ps.withdrawParkedCover();
             if (noPause) {
                 ps.hold = Long.MIN_VALUE;
                 ps.rateAsked = 0;
@@ -144,75 +158,98 @@ final class Shaping {
         pipes.wakeWriters();
     }
 
-    boolean exact() { return ledger.exact(); }
+    /** The scope of p's outbound attachment, which starts at its first planned unit; null without one. */
+    Accounts.Scope scope(Pipe p) {
+        if (p == null || p.out() == null) return null;
+        return p.out().failed() ? p.accounts() : scope(p.wireObservation());
+    }
 
-    long profileRoom() { return ledger.room(); }
+    Accounts.Scope scope(OutputObservation output) {
+        if (output == null) return null;
+        if (output.accounts() == null) output.accounts(accounts.attach());
+        return output.accounts();
+    }
 
-    void unknownProgress() {
-        if (exact()) return; // A late receipt can already be outside every window.
-        long now = port.now();
-        for (Pipe p : pipes.all()) {
-            PipeShape ps = p.shape();
-            if (ps == null) continue;
-            ps.settleHeld();
-            if (ps.nativeReservation != null) {
-                ps.nativeReservation.release();
-                ps.nativeReservation = null;
+    /** The chains a unit of class c pays under: those of the charge its plan names, else of the class's default. */
+    Accounts.Chains chains(io.zmux.shaping.Charge named, UnitClass c) { return accounts.chains(named, c); }
+
+    /** What chains admit for a unit of pipe now, live reservations counted. */
+    long room(Pipe pipe, Accounts.Chains chains) { return accounts.room(scope(pipe), chains); }
+
+    /** Why chains cannot pay want for a unit of pipe; null when they can. */
+    RuntimeReason shortfall(Pipe pipe, Accounts.Chains chains, long want) { return accounts.shortfall(scope(pipe), chains, want); }
+
+    /** The session's accounts. */
+    Accounts accounts() { return accounts; }
+
+    /** Opens a payment for units of pipe: it carries their increments and the ordinary bytes of their dispatch. */
+    long open(Pipe pipe) { return accounts.open(scope(pipe)); }
+
+    /**
+     * Reserves the increment of one unit of pipe into payment, whole or not at all, under key, its place in the
+     * dispatch; clipped: the accompanying padding its charge did not admit. The layout was chosen within what the
+     * chains admit in this turn, so a shortfall is a broken invariant.
+     */
+    void admit(long payment, Accounts.Chains chains, long extra, int key, long clipped) {
+        if (accounts.admit(payment, chains, extra, true, key, clipped) != extra) {
+            throw new IllegalStateException("layout exceeds shaping allowance");
+        }
+    }
+
+    /** Reserves and commits the padding of the native datagram that pipe's shaper planned last; the payment of the datagram. */
+    long submit(long extra, Pipe pipe) {
+        PipeShape ps = pipe.shape();
+        long payment = open(pipe);
+        try {
+            admit(payment, ps == null || ps.nativeChains == null ? chains(null, UnitClass.DATAGRAM) : ps.nativeChains, extra, 0,
+                    ps == null ? 0 : ps.nativeClipped);
+        } catch (IllegalStateException invalid) {
+            accounts.release(payment);
+            throw invalid;
+        }
+        if (ps != null) ps.nativeClipped = 0;
+        accounts.commit(payment);
+        return payment;
+    }
+
+    /** The releases and credits a shaper of pipe asked for take effect, in execution order. */
+    private void transfer(Pipe pipe, Effects effects) {
+        var transfers = effects.transfers();
+        if (transfers.isEmpty()) return;
+        Accounts.Scope scope = scope(pipe);
+        for (var t : transfers) {
+            switch (t.kind()) {
+                case RELEASE -> accounts.release(scope, t.account(), t.bytes(), t.forMicros());
+                case CREDIT -> accounts.credit(scope, t.account(), t.bytes(), false);
+                case CREDIT_TO -> accounts.credit(scope, t.account(), t.bytes(), true);
             }
-            if (ps.nativeItem != null) ps.nativeReady = Math.min(ps.nativeReady, now);
-            if (ps.recordDelayLane != null) ps.recordReady = Math.min(ps.recordReady, now);
-        }
-        pipes.wakeWriters();
-    }
-
-    OverheadLedger.Reservation reserve(long extra, Pipe pipe) { return ledger.reserve(extra, pipe); }
-
-    OverheadLedger.Reservation submit(long extra, Pipe pipe) {
-        var receipt = ledger.reserve(extra, pipe);
-        receipt.commit();
-        return receipt;
-    }
-
-    OverheadLedger.HandshakeReservation submitHandshake(int size, int fixed, HandshakePlans.Padding padding, boolean atomic,
-                                                         OutputObservation output) {
-        return ledger.new HandshakeReservation(size, fixed, padding, atomic, output);
-    }
-
-    void earn(long bytes) {
-        if (bytes == 0) return;
-        long now = us(port.now());
-        account.accrue(now, bytes);
-        grantAccount.accrue(now, bytes);
-    }
-
-    private void grant(Pipe pipe, Effects effects) {
-        long now = us(port.now());
-        for (var requested : effects.grants()) {
-            long taken = Math.min(requested, grantAccount.left(now));
-            if (taken == 0) break;
-            grantAccount.charge(now, taken);
-            ledger.grant(pipe, taken);
         }
     }
 
-    io.zmux.shaping.GrantStats pipeGrantStats(Pipe pipe) {
-        ledger.expireGrants();
-        return pipe.grantStats();
+    java.util.Map<String, io.zmux.shaping.AccountStats> pipeAccounts(Pipe pipe, boolean local) {
+        Accounts.Scope scope = pipe.accounts();
+        return scope == null ? java.util.Map.of() : accounts.stats(scope, local);
     }
 
-    /** Microseconds of the session clock. */
-    private static long us(long t) { return Math.max(t, 0) / 1000; }
+    long pipeClipped(Pipe pipe) {
+        Accounts.Scope scope = pipe.accounts();
+        return scope == null ? 0 : accounts.clippedBytes(scope);
+    }
+
+    /** The session clock relative to its origin, in microseconds; negative before it. */
+    private long us(long t) { return Math.floorDiv(Time.sub(t, origin), 1000); }
 
     /** A decision was reduced to a limit. */
     void clamp() { clip(RuntimeReason.CLIPPED_ROOM); }
 
     void clip(RuntimeReason reason) {
-        clamped = WireMeter.addSat(clamped, 1);
+        clamped = BalanceMeter.addSat(clamped, 1);
         reason(reason);
     }
 
     void reason(RuntimeReason reason) {
-        reasons.merge(reason, 1L, WireMeter::addSat);
+        if (reasons == null) reasons = new EnumMap<>(RuntimeReason.class);
+        reasons.merge(reason, 1L, BalanceMeter::addSat);
         reasonChanges++;
     }
 
@@ -224,29 +261,36 @@ final class Shaping {
     private ShapingMeters meters(long delay) { return meters(delay, null); }
 
     private ShapingMeters meters(long delay, OutputObservation output) {
-        return new ShapingMeters(account.left(us(port.now())), -1L, account.spent(), stallSpent / 1000,
-                port.earnBytes(), ledger.snapshot(), Duration.ofNanos(delay), gen,
-                output == null ? 0 : output.proved(), output == null ? owner -> 0 : output.snapshotWindows());
+        return meters(delay, output, null);
+    }
+
+    private ShapingMeters meters(long delay, OutputObservation output, ShapingMeters.Accounts reader) {
+        return new ShapingMeters(-1L, stallSpent / 1000, accounts.earned(),
+                accounts.exact() ? ShapingStats.Precision.EXACT : ShapingStats.Precision.UNAVAILABLE, Duration.ofNanos(delay), gen,
+                output == null ? 0 : output.proved(), output == null ? owner -> 0 : output.snapshotWindows(),
+                reader == null ? ShapingMeters.ZERO.accounts() : reader);
     }
 
     long signature() {
-        return account.spent() + acceptedBytes + sentBytes + injectionChanges + clamped + stallSpent
-                + faults + recordSplits + recordSplitRejectedOverheadLimit + maxAddedDelay + port.earnBytes() + ledger.revision() + reasonChanges;
+        return accounts.revision() + acceptedBytes + sentBytes + injectionChanges + clamped + stallSpent
+                + faults + recordSplits + recordSplitRejectedOverheadLimit + maxAddedDelay + port.now() / Time.SECOND + reasonChanges;
     }
 
     private long recordSplits, recordSplitRejectedOverheadLimit;
 
     ShapingStats stats(long handshakeFaults, long handshakeUnplanned) {
-        return new ShapingStats(account.spent(), Duration.ofNanos(stallSpent), Duration.ofNanos(maxConsumedDelay()),
-                port.earnBytes(), ledger.snapshot(), acceptedBytes, sentBytes, injection.snapshot(), reasons, clamped,
-                WireMeter.addSat(faults, handshakeFaults), handshakeUnplanned,
-                recordSplits, recordSplitRejectedOverheadLimit, ledger.grants());
+        return new ShapingStats(Duration.ofNanos(stallSpent), Duration.ofNanos(maxConsumedDelay()), accounts.earned(),
+                accounts.exact() ? ShapingStats.Precision.EXACT : ShapingStats.Precision.UNAVAILABLE,
+                accounts.stats(false), accounts.stats(true), accounts.clippedBytes(),
+                acceptedBytes, sentBytes, injection.snapshot(), reasons == null ? java.util.Map.of() : reasons, clamped,
+                BalanceMeter.addSat(faults, handshakeFaults), handshakeUnplanned,
+                recordSplits, recordSplitRejectedOverheadLimit);
     }
 
     private long maxConsumedDelay() {
         long now = port.now();
         long max = maxAddedDelay;
-        for (JoinHold hold : handshakeHolds.values()) max = Math.max(max, Math.max(0, Math.min(now, releaseAt(hold)) - hold.start));
+        if (handshakeHolds != null) for (JoinHold hold : handshakeHolds.values()) max = Math.max(max, Math.max(0, Math.min(now, releaseAt(hold)) - hold.start));
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
             if (ps == null) continue;
@@ -373,29 +417,149 @@ final class Shaping {
         }
     }
 
-    boolean handshakeFits(io.zmux.carrier.HandshakeCost cost) {
-        return cost.units().stream().allMatch(unit -> unit.addedDelayNanos() <= maxDelay
-                && (!noPause || unit.addedDelayNanos() == 0) && (!noPadding || unit.extraBytes() == 0));
+    /**
+     * Admits the Establish receipts of a carrier for the attachment that output observes, or for a new one when
+     * output is null, as one unit: each receipt keeps within the delay bounds and pays its optional bytes in full
+     * under its charge, after the receipts before it. Null when one does not, and then none of them holds anything.
+     */
+    HandshakeAdmission admitHandshake(OutputObservation output, io.zmux.carrier.HandshakeCost cost) {
+        var units = cost.units();
+        for (var unit : units) {
+            if (output != null && output.transferred(unit)) continue;
+            if (unit.addedDelayNanos() > maxDelay || (noPause && unit.addedDelayNanos() != 0)
+                    || (noPadding && unit.extraBytes() != 0)) return null;
+        }
+        Accounts.Scope scope = output == null ? null : output.accounts();
+        boolean fresh = scope == null;
+        if (fresh) scope = accounts.prepareAttachment();
+        long[] payments = accounts.admitHandshake(scope, units, output);
+        if (payments == null) {
+            if (fresh) scope.end();
+            return null;
+        }
+        if (fresh && output != null) output.accounts(scope);
+        return new HandshakeAdmission(scope, fresh, units, payments);
     }
 
-    void transferHandshake(OutputObservation output, io.zmux.carrier.HandshakeCost cost, long observedNanoTime) {
-        if (output == null) return;
-        for (var unit : cost.units()) {
-            if (!output.transfer(unit)) continue;
+    /**
+     * The admitted receipts move to the attachment that output observes: the ordinary bytes to their dispatch bins,
+     * and each part to its account.
+     */
+    void transferHandshake(HandshakeAdmission admitted, OutputObservation output, long observedNanoTime) {
+        if (!admitted.take()) return;
+        if (output.accounts() == null) output.accounts(admitted.scope());
+        else if (output.accounts() != admitted.scope()) throw new IllegalStateException("handshake admitted for another attachment");
+        admitted.scope().publish();
+        var units = admitted.units();
+        for (int i = 0; i < units.size(); i++) {
+            long payment = admitted.payment(i);
+            if (payment == Accounts.NONE) continue;
+            var unit = units.get(i);
+            if (!output.transfer(unit)) {
+                accounts.release(payment);
+                continue;
+            }
             long age = Math.max(0, observedNanoTime - unit.dispatchNanoTime());
-            ledger.transferHandshake(unit.baselineBytes(), unit.extraBytes(), age);
+            accounts.commit(payment);
+            accounts.dispatchedAt(payment, us(Time.sub(port.now(), age)));
+            accounts.settle(payment, unit.baselineBytes(), unit.extraBytes(), false);
             addStall(unit.addedDelayNanos());
             maxAddedDelay = Math.max(maxAddedDelay, unit.addedDelayNanos());
         }
     }
 
+    /** Admitted receipts that are not transferred give everything back; a scope started for them leaves no reading. */
+    void cancelHandshake(HandshakeAdmission admitted) {
+        if (!admitted.take()) return;
+        for (int i = admitted.units().size() - 1; i >= 0; i--) {
+            long payment = admitted.payment(i);
+            if (payment != Accounts.NONE) accounts.release(payment);
+        }
+        if (admitted.fresh()) admitted.scope().end();
+    }
+
+    /** What the charge of this name, or the default of handshake messages, admits for a message of output's attachment. */
+    long handshakeRoom(OutputObservation output, String charge) {
+        return disabled() ? 0 : accounts.room(scope(output), accounts.chains(charge, UnitClass.HANDSHAKE));
+    }
+
+    /**
+     * Reserves bytes of optional padding of a Join message for output's attachment, whole, under the charge of this
+     * name or the default of handshake messages. The message was laid out within that charge's room in this turn.
+     */
+    long reserveHandshake(OutputObservation output, String charge, int bytes) {
+        long payment = accounts.open(scope(output));
+        if (accounts.admit(payment, accounts.chains(charge, UnitClass.HANDSHAKE), bytes, true, 0, 0) != bytes) {
+            accounts.release(payment);
+            throw new IllegalStateException("handshake layout exceeds shaping allowance");
+        }
+        return payment;
+    }
+
+    /** A Join message that will not be submitted gives its reservation back. */
+    void dropHandshake(HandshakePlans.Padding padding) {
+        if (accounts.uncommitted(padding.payment())) accounts.release(padding.payment());
+    }
+
+    /** A submitted Join message: its optional bytes are one span, paid like any other increment. */
+    final class HandshakeWrite {
+        private final int size, fixed;
+        private final HandshakePlans.Padding padding;
+        private final boolean atomic;
+        private final long payment;
+        private final OutputObservation.Dispatch output;
+        private int prefix, covered;
+        private boolean closed;
+
+        HandshakeWrite(int size, int fixed, HandshakePlans.Padding padding, boolean atomic, OutputObservation observation) {
+            if (padding.offset() > size - padding.length() || fixed < 0) throw new IllegalArgumentException("invalid handshake layout");
+            this.size = size;
+            this.fixed = fixed;
+            this.padding = padding;
+            this.atomic = atomic;
+            // The encoder reserved the padding as it laid the message out; a message without any carries its ordinary bytes.
+            payment = padding.payment() != Accounts.NONE ? padding.payment() : accounts.open(scope(observation));
+            if (accounts.amount(payment) != padding.length()) throw new IllegalStateException("handshake padding is not reserved");
+            accounts.commit(payment);
+            output = observation == null ? null : observation.submit((long) size + fixed);
+        }
+
+        void report(int confirmed, boolean terminal, boolean unknown) {
+            if (closed) return;
+            if (confirmed < 0 || confirmed > size || (atomic && confirmed != 0 && confirmed < size)) {
+                unknown = true;
+                confirmed = prefix;
+            }
+            int proved = Math.max(prefix, confirmed);
+            int extra = Num.clamp(proved - padding.offset(), 0, padding.length());
+            int delta = extra - covered;
+            long base = proved - prefix - delta + (proved == size && prefix < size ? (long) fixed : 0);
+            if (output != null) output.progress(base + delta, terminal);
+            prefix = proved;
+            covered = extra;
+            if (terminal) {
+                accounts.settle(payment, base, delta, unknown);
+                closed = true;
+            } else {
+                accounts.progress(payment, base, delta);
+            }
+        }
+    }
+
+    HandshakeWrite submitHandshake(int size, int fixed, HandshakePlans.Padding padding, boolean atomic,
+                                   OutputObservation output) {
+        return new HandshakeWrite(size, fixed, padding, atomic, output);
+    }
+
     long generation() { return gen; }
 
     void holdJoin(Object key, long wait, java.util.function.BooleanSupplier live, Runnable release) {
+        if (handshakeHolds == null) handshakeHolds = new java.util.LinkedHashMap<>();
         handshakeHolds.put(key, new JoinHold(port.now(), Time.add(port.now(), wait), gen, live, release));
     }
 
     void cancelJoinHold(Object key) {
+        if (handshakeHolds == null || handshakeHolds.isEmpty()) return;
         JoinHold hold = handshakeHolds.remove(key);
         if (hold != null) settleJoinHold(hold, port.now());
     }
@@ -407,12 +571,12 @@ final class Shaping {
     }
 
     private long releaseAt(JoinHold hold) {
-        return hold.generation == gen && !noPause && exact()
+        return hold.generation == gen && !noPause
                 ? hold.due : Math.min(hold.due, port.now());
     }
 
     private void releaseJoins(long now) {
-        if (handshakeHolds.isEmpty()) return;
+        if (handshakeHolds == null || handshakeHolds.isEmpty()) return;
         for (Object key : java.util.List.copyOf(handshakeHolds.keySet())) {
             JoinHold hold = handshakeHolds.get(key);
             if (hold == null || releaseAt(hold) > now) continue;
@@ -425,13 +589,15 @@ final class Shaping {
     boolean noPadding() { return noPadding; }
     boolean peerZmux() { return port.peerZmux(); }
 
-    private void validate(io.zmux.shaping.GateRequirement gates, ShapingLimits.Effective bounds) {
-        if (!gates.fits(bounds.maxAddedDelay().toNanos() / 1000, port.preambleLimit())) {
+    private void validate(io.zmux.shaping.GateRequirement gates, Duration bound) {
+        if (!gates.fits(bound.toNanos() / 1000, port.preambleLimit())) {
             throw new IllegalArgumentException("conflict: rate/burst recovery exceeds max_added_delay");
         }
     }
 
-    void validateLimits(ShapingLimits.Effective bounds) {
+    void validateLimits(ShapingLimits next) {
+        if (budget == null) return;
+        Duration bounds = next.maxAddedDelay(budget);
         if (factory != null) validate(factory.gateRequirement(), bounds);
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
@@ -444,10 +610,12 @@ final class Shaping {
                 p.carrier(), writeOverhead(p), p.variant()));
     }
 
-    private PipeShape prepare(Pipe p, Shaper x, long generation, ShapingLimits.Effective bounds) {
+    /** x is installed under candidate: it resolves its names there, before its capabilities are read. */
+    private PipeShape prepare(Pipe p, Shaper x, long generation, ShapingBudget candidate, ShapingLimits bounds) {
         PipeShape ps = new PipeShape(p, x, generation);
         if (x != null) {
-            validate(x.gateRequirement(), bounds);
+            validate(x.gateRequirement(), bounds.maxAddedDelay(candidate));
+            x.install(accounts.names(candidate));
             Set<Capability> caps = Set.copyOf(x.capabilities());
             ps.plan = caps.contains(Capability.PLAN);
             ps.datagram = caps.contains(Capability.DATAGRAM_PLAN);
@@ -459,20 +627,27 @@ final class Shaping {
         return ps;
     }
 
-    void setFactory(ShaperFactory f, ShapingLimits.Effective bounds, Runnable publish) {
-        if (f != null) validate(f.gateRequirement(), bounds);
+    /** candidate null disables shaping, and then f is null. */
+    void setFactory(ShaperFactory f, ShapingBudget candidate, ShapingLimits bounds, Runnable publish) {
+        if (candidate == null && f != null) throw new IllegalArgumentException("a disabled direction has no shaper");
+        if (f != null) {
+            validate(f.gateRequirement(), bounds.maxAddedDelay(candidate));
+            // Whatever pipes exist now, a name the candidate lacks refuses the whole installation.
+            f.install(accounts.names(candidate));
+        }
         var prepared = new java.util.ArrayList<PipeShape>();
         for (Pipe p : pipes.all()) {
-            if (available(p)) prepared.add(prepare(p, create(f, p), gen + 1, bounds));
+            if (f != null && available(p)) prepared.add(prepare(p, create(f, p), gen + 1, candidate, bounds));
         }
         publish.run();
         factory = f;
         gen++;
         for (Pipe p : pipes.all()) {
             retire(p);
+            p.shape(null);
             p.wireObservation().resetWindows();
         }
-        limits(bounds);
+        limits(candidate, bounds);
         for (PipeShape ps : prepared) activate(ps);
         pipes.wakeWriters();
     }
@@ -480,7 +655,8 @@ final class Shaping {
     boolean setPipe(long id, Shaper x, Runnable publish) {
         Pipe p = pipes.get(id);
         if (p == null || p.out() == null) return false;
-        PipeShape ps = prepare(p, x, gen, effective);
+        if (budget == null && x != null) throw new IllegalStateException("shaping is disabled");
+        PipeShape ps = prepare(p, x, gen, budget, limits);
         publish.run();
         retire(p);
         p.wireObservation().resetWindows();
@@ -497,8 +673,9 @@ final class Shaping {
         if (!available(p)) return null;
         PipeShape ps = p.shape();
         if (ps == null || ps.gen != gen) {
+            if (factory == null) return null;
             try {
-                ps = prepare(p, create(factory, p), gen, effective);
+                ps = prepare(p, create(factory, p), gen, budget, limits);
             } catch (RuntimeException | AssertionError invalid) {
                 faults++;
                 ps = new PipeShape(p, null, gen);
@@ -511,7 +688,7 @@ final class Shaping {
     /** The write overhead of p's outbound carrier (lane 0). */
     private static int writeOverhead(Pipe p) {
         var out = p.out();
-        return out == null || out.lanes.isEmpty() ? 0 : out.lanes.getFirst().st.info().overhead(true);
+        return out == null || out.lanes.isEmpty() ? 0 : Seq.first(out.lanes).st.info().overhead(true);
     }
 
     private static void retire(Pipe p) {
@@ -532,8 +709,8 @@ final class Shaping {
     private long boundedDelay(long asked) { return boundedDelay(asked, 0); }
 
     private long boundedDelay(long asked, long prior) {
-        if (noPause || !exact()) return 0;
-        return Math.clamp(asked, 0, Math.max(0, maxDelay - prior));
+        if (noPause) return 0;
+        return Num.clamp(asked, 0, Math.max(0, maxDelay - prior));
     }
 
     /** Bounds a pause and meters the granted wait. */
@@ -581,25 +758,42 @@ final class Shaping {
     }
 
     CoverAdmission admit(PipeShape ps, CoverIntent request, int capacity, java.util.function.IntUnaryOperator cost,
-                         long candidate, long room, boolean limited, int earlier) {
+                         long candidate, boolean limited, int earlier) {
+        var chains = chains(request.charge(), UnitClass.COVER);
         return CoverAdmission.decide(request, capacity, 1, cost, ps.output.proved(request.owner(), request.window()),
-                ps.output.pending(request.owner(), request.window()), candidate, Math.max(0, account.left(us(port.now())) - reservedCover), room,
-                noInjection || noPadding, limited && !port.standaloneRoom(earlier));
+                ps.output.pending(request.owner(), request.window()), candidate, room(ps.p, chains),
+                want -> shortfall(ps.p, chains, want), noInjection || noPadding, limited && !port.standaloneRoom(earlier));
     }
 
     void commit(RecordWriter w) {
-        if (w.b().bytes() != 0) w.b().reserveWrites(this, w.pipe());
+        if (w.b().bytes() != 0) w.b().payment(this, w.pipe());
         for (var result : w.coverResults()) if (result.rejection() != null) reportCover(result);
     }
 
-    OverheadLedger.Reservation reserveCover(RecordWriter.CoverResult result, Pipe pipe) {
-        var reservation = reserve(result.cost(), pipe);
-        reservedCover += result.cost();
-        return reservation;
+    /** Reserves the cost of an admitted cover request under its charge, in a payment of its own until its record is committed. */
+    long reserveCover(RecordWriter.CoverResult result, Pipe pipe) {
+        long payment = open(pipe);
+        try {
+            admit(payment, chains(result.request().charge(), UnitClass.COVER), result.cost(), 0, 0);
+        } catch (IllegalStateException invalid) {
+            accounts.release(payment);
+            throw invalid;
+        }
+        return payment;
+    }
+
+    /**
+     * A parked cover request is admitted again against the current state of its accounts, its own reservation
+     * excluded; the payment that holds what is admitted now.
+     */
+    long readmitCover(long held, RecordWriter.CoverResult result, Pipe pipe) {
+        accounts.release(held);
+        long payment = open(pipe);
+        accounts.admit(payment, chains(result.request().charge(), UnitClass.COVER), result.cost(), true, 0, 0);
+        return payment;
     }
 
     void finishCover(RecordWriter.CoverResult result, RuntimeReason rejection) {
-        reservedCover -= result.cost();
         if (rejection == null) reportCover(result);
         else reportCover(new RecordWriter.CoverResult(result.shape(), result.request(), 0, 0,
                 result.standalone(), rejection));
@@ -614,9 +808,8 @@ final class Shaping {
         injectionChanges++;
         EventKind kind;
         if (rejection == null) {
-            account.charge(us(port.now()), result.cost());
             if (result.standalone() && !port.peerZmux()) port.markStandalone();
-            acceptedBytes = WireMeter.addSat(acceptedBytes, result.bytes());
+            acceptedBytes = BalanceMeter.addSat(acceptedBytes, result.bytes());
             kind = EventKind.INJECTION_ACCEPTED;
         } else {
             if (rejection != RuntimeReason.TARGET_MET) reason(rejection);
@@ -624,12 +817,13 @@ final class Shaping {
         }
         Event event = ps.snapshot(kind, 0, result.bytes(), 0, null, false, false,
                 result.request().id(), result.cost(), result.rejection(), result.request().owner());
+        if (feedback == null) feedback = new java.util.ArrayDeque<>();
         feedback.addLast(new CoverFeedback(ps, event));
-        if (observation != null) observation.accept(event);
+        if (observation != null) ps.observe(event);
     }
 
     boolean feedbackPending() {
-        if (!feedback.isEmpty()) return true;
+        if (feedback != null && !feedback.isEmpty()) return true;
         for (Pipe p : pipes.all()) {
             PipeShape ps = p.shape();
             if (ps == null || !port.coverEligible(p)) continue;
@@ -643,7 +837,7 @@ final class Shaping {
 
     void beginTurn() {
         turn++;
-        int ready = feedback.size();
+        int ready = feedback == null ? 0 : feedback.size();
         for (int i = 0; i < ready; i++) {
             var entry = feedback.removeFirst();
             if (entry.shape().current()) entry.shape().deliverFeedback(entry.event());
@@ -658,7 +852,7 @@ final class Shaping {
 
     void observe(java.util.function.Consumer<Event> observer) { observation = observer; }
 
-    void coverSent(int bytes) { sentBytes = WireMeter.addSat(sentBytes, bytes); }
+    void coverSent(int bytes) { sentBytes = BalanceMeter.addSat(sentBytes, bytes); }
 
     void completeCover(PipeShape origin, long lane, long id, int bytes, RuntimeReason result) {
         if (result != null) reason(result);
@@ -691,7 +885,7 @@ final class Shaping {
     /** The earliest shaping timer. */
     long deadline() {
         long t = Time.NEVER;
-        for (JoinHold hold : handshakeHolds.values()) t = Math.min(t, releaseAt(hold));
+        if (handshakeHolds != null) for (JoinHold hold : handshakeHolds.values()) t = Math.min(t, releaseAt(hold));
         boolean waiting = port.dataWaiting();
         for (Pipe p : pipes.all()) {
             if (p.out() != null) for (var lane : p.out().lanes) {
@@ -755,6 +949,7 @@ final class Shaping {
 
     /** Ends shaping of a pipe whose outbound direction failed. */
     static void pipeDown(Pipe p) {
+        if (p.accounts() != null) p.accounts().end();
         PipeShape ps = p.shape();
         if (ps != null && ps.sh != null) {
             ps.event(EventKind.PIPE_FAILED, 0);
@@ -824,7 +1019,23 @@ final class Shaping {
         private Datagrams direction;
         private DatagramHold nativeHold, recordDatagrams;
         private Datagrams.ChannelUse nativeChannel;
-        private OverheadLedger.Reservation nativeReservation;
+        private long nativeReservation;
+        /** The chains of the native datagram planned last, and the padding its charge did not admit at its release. */
+        private Accounts.Chains nativeChains;
+        private long nativeClipped;
+        /** Open calls during which the account readings of this pipe's meters may be taken. */
+        private int reading;
+        private final ShapingMeters.Accounts reader = new ShapingMeters.Accounts() {
+            @Override public long left(io.zmux.shaping.AccountRef account) { return accounts.left(readable(), account); }
+            @Override public long consumed(io.zmux.shaping.AccountRef account) { return accounts.consumed(readable(), account); }
+            @Override public long earned(io.zmux.shaping.AccountRef account) { return accounts.earned(readable(), account); }
+        };
+
+        /** The scope the readings are taken in, while a call that delivered them runs on the owner. */
+        private Accounts.Scope readable() {
+            if (reading == 0) throw new IllegalStateException("account readings are valid only during the call that delivered them");
+            return scope(p);
+        }
         private long nativeReady;
         private boolean nativeWake, recordWake;
         private long recordStart, recordReady;
@@ -860,6 +1071,16 @@ final class Shaping {
         PipeShape(Pipe p, Shaper sh, long gen) { this.p = p; this.sh = sh; this.gen = gen; pid = io.zmux.PipeId.of(p.id); }
 
         Shaping owner() { return Shaping.this; }
+
+        /** The observer sees an adjudication as it is made, its readings with it. */
+        private void observe(Event event) {
+            reading++;
+            try {
+                observation.accept(event);
+            } finally {
+                reading--;
+            }
+        }
 
         /** The plan applies to the record being built. */
         boolean planned() { return planned; }
@@ -907,7 +1128,7 @@ final class Shaping {
 
         boolean current() { return active() && p.shape() == this && pipes.get(p.id) == p; }
 
-        ShapingMeters pipeMeters() { return meters(maxAddedDelay, output); }
+        ShapingMeters pipeMeters() { return meters(maxAddedDelay, output, reader); }
 
         Event snapshot(EventKind kind, long lane, int length, long stream, Event.Unit unit, boolean data,
                        boolean control, long id, int cost, RuntimeReason reason, int requestOwner) {
@@ -938,6 +1159,7 @@ final class Shaping {
             Shaper x = sh;
             if (x == null) return;
             effects.clear();
+            reading++;
             try {
                 if (observe && observation != null) observation.accept(event);
                 if (event.kind() == EventKind.REPLACED || event.kind() == EventKind.PIPE_FAILED)
@@ -947,6 +1169,8 @@ final class Shaping {
             } catch (RuntimeException | AssertionError failed) {
                 fault();
                 return;
+            } finally {
+                reading--;
             }
             if (event.kind().mayInject()) apply(effects, event);
         }
@@ -999,7 +1223,7 @@ final class Shaping {
         void resolveMeasuredTarget() {
             withdrawParkedCover(this::targetMet, RuntimeReason.TARGET_MET);
             if (measuredTargetDue() && port.coverEligible(p)) {
-                reject(admit(this, intent, 0, i -> 0, 0, 0, false, 0).reason());
+                reject(admit(this, intent, 0, i -> 0, 0, false, 0).reason());
             }
         }
 
@@ -1021,7 +1245,7 @@ final class Shaping {
         boolean serialNative() { return active() && (datagram || outbound); }
 
         private void withdrawParkedCover() {
-            withdrawParkedCover(_ -> true, RuntimeReason.CANCELLED);
+            withdrawParkedCover(any -> true, RuntimeReason.CANCELLED);
         }
 
         private void withdrawParkedCover(Predicate<CoverIntent> selected, RuntimeReason reason) {
@@ -1038,7 +1262,7 @@ final class Shaping {
 
         void apply(Effects e, Event origin) {
             if (e.isEmpty()) return;
-            grant(p, e);
+            transfer(p, e);
             if (e.isStopRequested()) {
                 stop(true);
                 return;
@@ -1053,7 +1277,7 @@ final class Shaping {
             boolean peerUniFirst = origin != null && origin.peerUnidirectional() && next != null
                     && next.placement() == Placement.MERGE_STREAM_FIRST_FRAME;
             if (e.isInjectSet() && !peerUniFirst) {
-                withdrawParkedCover(_ -> true, RuntimeReason.CLIPPED_ROOM);
+                withdrawParkedCover(any -> true, RuntimeReason.CLIPPED_ROOM);
                 if (intent != null) reject(RuntimeReason.CLIPPED_ROOM);
                 if (next != null) {
                     if (next.id() != 0) {
@@ -1076,7 +1300,7 @@ final class Shaping {
             if (e.isGateSet() && !noPause) {
                 hold = Math.max(hold, e.gatePauseUntilNanos());
                 // Both are unsigned: what lies above a bound takes the bound.
-                long r = unsignedMin(e.gateRate(), WireAccount.MAX_RATE);
+                long r = unsignedMin(e.gateRate(), io.zmux.shaping.Account.MAX_RATE);
                 long b = TokenBucket.burstFloor(e.gateBurst(), port.peerRecordLimit());
                 if (r != rateAsked || b != bucket.burst()) {
                     if (r != 0 && e.gateBurst() != 0 && Long.compareUnsigned(e.gateBurst(), RecordPlan.MIN_MAX_LENGTH) < 0) clamped++;
@@ -1133,7 +1357,7 @@ final class Shaping {
                 long at = bucket.release();
                 release = Math.max(release, at < 0 ? Time.NEVER : Time.mul(at, Time.MICROSECOND));
             }
-            if (release <= now || noPause || !exact()) {
+            if (release <= now || noPause) {
                 settleHeld();
                 return false;
             }
@@ -1148,14 +1372,14 @@ final class Shaping {
             if (room <= 0) return room;
             Pipe.OutLane lane = writerLane(w);
             if (held(lane, port.now())) return 0;
-            if (bucket.rate() == 0 || !exact() || lane.shapeDelay.spent >= maxDelay) return room;
-            return Math.clamp(bucket.tokens(), 0, room);
+            if (bucket.rate() == 0 || lane.shapeDelay.spent >= maxDelay) return room;
+            return Num.clamp(bucket.tokens(), 0, room);
         }
 
         void spent(long n) {
-            if (bucket.rate() <= 0 || !exact()) return;
+            if (bucket.rate() <= 0) return;
             // Once the deadline opens the gate, exempt bytes cannot create debt for the next unit.
-            if (gateLane != null && gateLane.shapeDelay.spent >= maxDelay) n = Math.clamp(bucket.tokens(), 0, n);
+            if (gateLane != null && gateLane.shapeDelay.spent >= maxDelay) n = Num.clamp(bucket.tokens(), 0, n);
             bucket.take(n);
         }
 
@@ -1192,6 +1416,7 @@ final class Shaping {
 
         RecordPlan sample(RecordWriter w, int index, boolean start) {
             if (!plan || sh == null) return new RecordPlan();
+            reading++;
             try {
                 if (cursor == null) {
                     cursor = java.util.Objects.requireNonNull(sh.beginRecords());
@@ -1204,6 +1429,8 @@ final class Shaping {
             } catch (RuntimeException | AssertionError e) {
                 fault();
                 return new RecordPlan();
+            } finally {
+                reading--;
             }
         }
 
@@ -1212,7 +1439,7 @@ final class Shaping {
             cursor = null;
             if (current == null) return;
             try {
-                current.finish(Math.clamp(accepted - acceptedBeforeEvent, 0, validSamples));
+                current.finish(Num.clamp(accepted - acceptedBeforeEvent, 0, validSamples));
             } catch (RuntimeException | AssertionError e) {
                 fault();
             }
@@ -1236,7 +1463,7 @@ final class Shaping {
             if (rp.padMultiple() > r) { rp.padMultiple(r); clamp(); }
             if (rp.pad() > r) { rp.pad(r); clamp(); }
             if (rp.isStop()) {
-                grant(p, rp.effects());
+                transfer(p, rp.effects());
                 clearInjection();
             } else apply(rp.effects(), null);
         }
@@ -1257,8 +1484,8 @@ final class Shaping {
         }
 
         void countBoundaries(int boundaries, boolean accepted) {
-            if (accepted) recordSplits = WireMeter.addSat(recordSplits, boundaries);
-            else recordSplitRejectedOverheadLimit = WireMeter.addSat(recordSplitRejectedOverheadLimit, boundaries);
+            if (accepted) recordSplits = BalanceMeter.addSat(recordSplits, boundaries);
+            else recordSplitRejectedOverheadLimit = BalanceMeter.addSat(recordSplitRejectedOverheadLimit, boundaries);
             p.recordSplits(boundaries, accepted);
         }
 
@@ -1325,9 +1552,9 @@ final class Shaping {
             nativeChannel = null;
             direction = null;
             if (nativeItem instanceof Datagrams.Out out) out.releaseReservation(this);
-            if (nativeReservation != null) {
-                nativeReservation.release();
-                nativeReservation = null;
+            if (nativeReservation != Accounts.NONE) {
+                accounts.release(nativeReservation);
+                nativeReservation = Accounts.NONE;
             }
             nativeItem = null;
             nativeReady = 0;
@@ -1355,6 +1582,7 @@ final class Shaping {
                 if (flow != null && flow.hold() != null) flow.hold().close();
                 nativePlan.clear();
                 effects.clear();
+                reading++;
                 try {
                     beforeEvent();
                     sh.planDatagram(new DatagramView(pid, now, base, channel.limit(), channel.room(), padding, replica,
@@ -1362,6 +1590,8 @@ final class Shaping {
                 } catch (RuntimeException | AssertionError failed) {
                     fault();
                     return 0;
+                } finally {
+                    reading--;
                 }
                 apply(effects, null);
                 if (!active()) return 0;
@@ -1375,8 +1605,11 @@ final class Shaping {
                     nativeChannel = channel;
                     if (padding) {
                         int target = UnitPlan.target(base, nativePlan.padTo(), nativePlan.padMultiple(), nativePlan.pad());
-                        long extra = Math.min(profileRoom(), Math.min(room, target) - base);
-                        if (extra > 0) nativeReservation = ledger.reserve(extra, p);
+                        long extra = Math.min(nativeRoom(), Math.min(room, target) - base);
+                        if (extra > 0) {
+                            nativeReservation = open(p);
+                            admit(nativeReservation, nativeChains, extra, 0, 0);
+                        }
                     }
                     nativeReady = Time.add(now, wait);
                     nativeHold = new DatagramHold(item, flow, candidate ->
@@ -1387,14 +1620,23 @@ final class Shaping {
                 }
             }
             int target = UnitPlan.target(base, nativePlan.padTo(), nativePlan.padMultiple(), nativePlan.pad());
-            int extra = padding ? (int) Math.min(room - base, profileRoom()) : 0;
+            nativeClipped = 0;
+            int extra = padding ? (int) Math.min(room - base, nativeRoom()) : 0;
             if (target - base > extra) {
                 var reason = !channel.padding() ? RuntimeReason.UNSUPPORTED_CAPABILITY
                         : noPadding ? RuntimeReason.DISABLED
                         : extra < room - base ? RuntimeReason.OVERHEAD_LIMIT : RuntimeReason.CLIPPED_ROOM;
                 clip(reason);
+                // The structural limit and the channel's room cut first; the charge sees what is left.
+                if (padding) nativeClipped = (long) Math.min(target, room) - base - extra;
             }
             return Math.min(target - base, extra);
+        }
+
+        /** What the charge of the planned native datagram admits. */
+        private long nativeRoom() {
+            nativeChains = chains(nativePlan.charge(), UnitClass.DATAGRAM);
+            return room(p, nativeChains);
         }
 
         void recordDatagram(RecordWriter writer, Datagrams.NativeWork item, Datagrams.SendFlow flow,

@@ -35,6 +35,88 @@ final class SendBackingWaitTest {
         }
     }
 
+    @Test void timeoutBeforeOwnerDeliveryHandsTheOpenToTheNextOperation() throws Exception {
+        var budget = new MemoryBudget(16L << 20, null);
+        var config = CoreConfig.builder().budget(budget);
+        config.local().maxStreamsBidi = config.local().maxStreamsUni = 0;
+        var host = new ControlledSession(config.build());
+        var pending = new java.util.ArrayDeque<Runnable>();
+        host.core.onMemoryCommand(pending::addLast);
+        var streams = host.core.streams();
+        // Price an open using a separate account to keep this owner's
+        // initial stream-count state untouched.
+        var probe = new Session(config.build(), 0);
+        long before = budget.used();
+        probe.streams().openStream(true);
+        long unit = budget.used() - before;
+        probe.finishUnstarted();
+        long base = budget.used();
+        budget.limit(base + unit);
+        assertTrue(budget.tryCharge(unit));
+        Operation.Step step = op -> {
+            try { return streams.openStream(true, op); }
+            catch (CoreException denied) {
+                assertEquals(CoreException.Reason.MEMORY_BUDGET, denied.reason());
+                host.core.waitOpenMemory(true, op);
+                return Operation.PENDING;
+            }
+        };
+        Operation.Withdraw withdraw = op -> streams.cancelOpenWait(true, op);
+        var first = new Operation<>(host.owner, step, withdraw);
+        var second = new Operation<>(host.owner, step, withdraw);
+        try {
+            first.run();
+            second.run();
+            budget.release(unit);
+            assertEquals(1, pending.size());
+            assertTrue(first.settle(new SocketTimeoutException("scripted expiry")));
+            assertEquals(2, pending.size());
+            assertFalse(budget.tryCharge(1));
+            pending.removeLast().run();
+            assertTrue(second.isDone());
+            assertInstanceOf(io.zmux.internal.core.Stream.class, second.outcome());
+            pending.removeFirst().run();
+            assertInstanceOf(SocketTimeoutException.class, first.outcome());
+            assertEquals(budget.limit(), budget.used());
+        } finally { host.core.finishUnstarted(); }
+        assertEquals(0, budget.used());
+    }
+
+    @Test void publishedBufferLimitAppliesBeforeTheNextLoopTurn() throws Exception {
+        var host = new ControlledSession(CoreConfig.defaults());
+        try {
+            var stream = host.core.streams().openStream(false);
+            var lane = host.owner.lanes.of(stream).send();
+            host.core.streams().holdSendBuffer(stream, 16384);
+            assertEquals(16384, lane.tryWrite(ByteBuffer.allocate(65536)));
+            assertEquals(0, lane.tryWrite(ByteBuffer.allocate(1)));
+            host.core.streams().holdSendBuffer(stream, 32768);
+            assertEquals(16384, lane.tryWrite(ByteBuffer.allocate(65536)));
+            lane.drain();
+            assertEquals(32768, host.core.statsSnapshot().gauges().sendBuffered());
+        } finally { host.core.finishUnstarted(); }
+    }
+
+    @Test void aDrainedTailReleasesBothProducerAndRingReferences() throws Exception {
+        var memory = new MemoryBudget(CoreConfig.UNLIMITED, null);
+        var host = new ControlledSession(CoreConfig.builder().budget(memory).build());
+        var stream = host.core.streams().openStream(false);
+        var lane = host.owner.lanes.of(stream).send();
+        assertEquals(1, lane.tryWrite(ByteBuffer.wrap(new byte[] {1})));
+        var published = host.core.statsSnapshot().gauges().memory();
+        assertEquals(1, published.sendBuffered());
+        assertEquals(0, published.reservedUncommitted());
+        lane.drain();
+        var cut = host.core.statsSnapshot().gauges().memory();
+        assertEquals(1, cut.sendBuffered());
+        assertEquals(0, cut.reservedUncommitted());
+        assertEquals(16896, cut.workspaceInUse());
+        host.core.sending().reset(stream, 0);
+        assertEquals(0, memory.snapshot().workspaceInUse());
+        host.core.finishUnstarted();
+        assertEquals(0, memory.snapshot().committed());
+    }
+
     @Test void aWriteWaitingForBackingCanBeCancelledTimedOutAndClosed() throws Exception {
         var budget = new MemoryBudget(CoreConfig.UNLIMITED, null);
         var config = CoreConfig.builder().budget(budget);

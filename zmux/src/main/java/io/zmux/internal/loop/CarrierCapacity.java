@@ -7,13 +7,12 @@ import java.util.concurrent.CompletionStage;
 
 /** Accounts for each physical connection once, until its last I/O owner exits. */
 final class CarrierCapacity {
-    static final long OUTBOUND_WORKSPACE = io.zmux.internal.core.Batch.ENCODING_WORKSPACE
-            + io.zmux.internal.core.Session.FRAME_HISTORY_WORKSPACE;
+    static final long OUTBOUND_WORKSPACE = io.zmux.internal.core.Batch.ENCODING_WORKSPACE;
 
     private final SessionRuntime runtime;
     private static final class Users { int count; }
 
-    private final IdentityHashMap<Object, Users> connections = new IdentityHashMap<>();
+    private final IdentityHashMap<Object, Users> connections = new IdentityHashMap<>(1);
 
     CarrierCapacity(SessionRuntime runtime) { this.runtime = runtime; }
 
@@ -39,24 +38,33 @@ final class CarrierCapacity {
         var tls = physical.tlsWorkspaces();
         if (connection == null && info.receiveMemory() == 0 && local == 0 && tls.isEmpty()) return true;
         Object backing = connection == null ? CarrierSetup.binding(transport) : connection;
-        Runnable release = budget.acquireCarrier(io.zmux.internal.spi.CarrierBudget.physical(backing), info.receiveMemory(), local);
+        var release = budget.acquireCarrier(io.zmux.internal.spi.CarrierBudget.physical(backing), info.receiveMemory(), local);
         if (release == null) return false;
-        if (!tls.isEmpty() && !reserveTls(tls, budget)) {
+        if (!tls.isEmpty() && !reserveTls(physical, tls, budget)) {
             release.run();
             return false;
         }
+        physical.reserved(release);
+        physical.cache(budget.ledger().cache);
+        // One subscription during the transport lifetime. The encoder and history
+        // can only start draining after physical close and the preceding workspace.
         var closed = transport.whenClosed();
         if (addSeal) closed = physical.nextSeal().closeAfter(closed);
         if ((transport.directions() & io.zmux.internal.core.Action.DIR_OUT) != 0) {
-            closed = physical.encoder().closeAfter(closed);
-            closed = physical.history().closeAfter(closed);
+            var encoder = physical.encoder();
+            var history = physical.history();
+            history.fundHistory(release);
+            closed.whenComplete((v, error) -> encoder.drain()
+                    .thenCompose(ignored -> history.drain())
+                    .whenComplete((ignored, failure) -> release.run()));
+        } else {
+            closed.whenComplete((v, error) -> release.run());
         }
-        closed.whenComplete((v, error) -> release.run());
         return true;
     }
 
-    private static boolean reserveTls(List<TlsTransport.RecordWorkspace> workspaces, SharedMemory budget) {
-        var leases = new Runnable[workspaces.size()];
+    private static boolean reserveTls(PhysicalTransport physical, List<TlsTransport.RecordWorkspace> workspaces, SharedMemory budget) {
+        var leases = new SharedMemory.Carrier[workspaces.size()];
         for (int i = 0; i < leases.length; i++) {
             leases[i] = workspaces.get(i).acquire(budget);
             if (leases[i] == null) {
@@ -64,6 +72,7 @@ final class CarrierCapacity {
                 return false;
             }
         }
+        physical.recordGrants = leases;
         for (int i = 0; i < leases.length; i++) workspaces.get(i).releaseOnClose(leases[i]);
         return true;
     }
@@ -73,6 +82,7 @@ final class CarrierCapacity {
         int newConnections = 0;
         for (Object id : ids) if (!connections.containsKey(id)) newConnections++;
         if (!runtime.core.acquireCarriers(newConnections)) return null;
+        ((PhysicalTransport) transport).attribute(runtime.core);
         for (Object id : ids) connections.computeIfAbsent(id, key -> new Users()).count++;
         return new Lease(ids);
     }

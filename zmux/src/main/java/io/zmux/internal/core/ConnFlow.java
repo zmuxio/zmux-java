@@ -1,38 +1,43 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.memory.SharedMemory;
+import io.zmux.internal.util.Num;
 
 /**
  * Session-level flow control: the receive window, its released
  * and held credit, the buffered count, and the send credit with the send-buffer sums. The
- * caller supplies the buffer cap and memory pressure, which depend on the stream table and the
- * memory budget; a due MAX_DATA is reported through the injected callback.
+ * stream table supplies the buffer cap and the budget supplies pressure.
+ * The callback reports a due MAX_DATA.
  */
-final class ConnFlow {
+final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     private final Runnable creditDue;
-    private final SharedMemory.Receive budget;
     private final long sendFloor;
+    private final boolean multipath;
     private final Runnable historyRoom;
+    private io.zmux.internal.buffer.ReadBuf.SendPool pool;
+
+    io.zmux.internal.buffer.ReadBuf.SendPool pool() { return pool; }
     private final OwnerQueue<SendHistory> historyWaiters = new OwnerQueue<>();
-    private volatile boolean historyWaiting;
-    // Sparse nodes leave with their waiting direction, even after a high stream-count watermark.
-    private final java.util.concurrent.ConcurrentSkipListMap<Long, SendBacking> backingWaiters =
-            new java.util.concurrent.ConcurrentSkipListMap<>();
-    private long nextBacking;
+    private Runnable roomReady;
     /** Backing capacity reserved per byte of the receive window. */
     static final long RECEIVE_COST = ReceiveLayout.CREDIT_COST;
     static final long MIN_INITIAL_WINDOW = 16L << 10;
 
     // receiving
+    private final long initialWindow;
     private long win;
     private long adv;
     private long rel;
     private long recv;
     private long buffered;
+    private long bufferCap = Long.MAX_VALUE;
+    private boolean growthPaused;
     private long settled;
-    private long held;
+    private long held; // Unread positions without paid replacement, whatever the blocking condition.
     private long blockSeen;
     private boolean peerBlock;
+    private long pendingRelease; // Earned on consumption or discard, independent of the buffer cap.
+    private boolean memoryPressure;
     private Tuner tune;
 
     // sending
@@ -40,24 +45,25 @@ final class ConnFlow {
     private long sent;
     private long blocked;
     private long creditAt;
-    private long sendHeld;
-    private long smallHeld;
-    private int bigCount;
 
     ConnFlow(long initialWindow, Runnable creditDue, SharedMemory.Receive budget, boolean multipath, Runnable historyRoom) {
+        super(budget);
         this.creditDue = creditDue;
-        this.budget = budget;
+        this.multipath = multipath;
         this.sendFloor = sendFloor(multipath);
         this.historyRoom = historyRoom;
+        this.initialWindow = initialWindow;
         win = initialWindow;
         adv = initialWindow;
     }
 
-    static SharedMemory.Receive reserveInitial(SharedMemory budget, long desired, boolean bidi, boolean multipath) {
+    static SharedMemory.Receive reserveInitial(SharedMemory budget, long desired, long bidi, long uni,
+                                               boolean multipath, long recordSize) {
         if (budget == null) return null;
-        SharedMemory.Receive receive = budget.reserveReceive(Math.min(desired, MIN_INITIAL_WINDOW), desired, RECEIVE_COST,
-                ReceiveLayout.WORKING, ReceiveLayout.LOAN_FLOOR,
-                bidi ? ReceiveLayout.STREAM_CHARGE : 0, bidi ? sendFloor(multipath) : 0);
+        SharedMemory.Receive receive = budget.reserveReceive(new SharedMemory.Admission(
+                Math.min(desired, MIN_INITIAL_WINDOW), desired, RECEIVE_COST, ReceiveLayout.WORKING,
+                ReceiveLayout.LOAN_FLOOR, bidi, uni, slotMetadata(true, false, multipath), slotMetadata(false, false, multipath),
+                recordSize));
         if (receive == null) throw new SharedMemory.Unavailable();
         // Window growth is optional; opening a local bidirectional stream is not. Growth leaves one local
         // direction funded, and a released one returns to that reserve.
@@ -65,45 +71,89 @@ final class ConnFlow {
         return receive;
     }
 
+    static long receiveSlots(long bidi, long uni, boolean multipath) {
+        return bidi * slotMetadata(true, false, multipath) + uni * slotMetadata(false, false, multipath);
+    }
+
+    void bindCarrier(SharedMemory.Carrier carrier) { carrier.bind(budget); }
+
     long reservedBytes() { return budget == null ? 0 : budget.reservedBytes(); }
 
+    long windowAllowance() {
+        if (budget == null) return Long.MAX_VALUE;
+        settleBeforeGrowth();
+        return Math.max(win, budget.windowAllowance() - Math.max(0, rel - settled));
+    }
+
+    long pressureSequence() { return budget == null ? 0 : budget.pressureSequence(); }
     boolean underPressure() { return budget != null && budget.pressure(); }
 
+    boolean raiseSlots(long bidi, long uni) {
+        return budget == null || budget.raiseSlots(bidi, slotMetadata(true, false, multipath),
+                uni, slotMetadata(false, false, multipath));
+    }
+
     void releaseReservation() {
+        if (tune != null) tune.close();
+        tune = null;
         if (budget != null) budget.close();
     }
 
+    boolean openImpossible(boolean bidi) {
+        long unit = slotMetadata(bidi, true, multipath) + sendFloor;
+        return budget != null && budget.decide(unit, unit) == SharedMemory.Decision.IMPOSSIBLE;
+    }
+
     long reserveStreams(long n, boolean bidi, boolean local) {
-        return budget == null ? n : budget.reserveStreams(n, receiveDirectionCost(bidi, local), sendDirectionCost(bidi, local));
+        return budget == null ? n : budget.reserveStreams(n, slotMetadata(bidi, local, multipath), local ? sendFloor : 0);
     }
 
     void releaseStreams(long n, boolean bidi, boolean local) {
-        if (budget != null) budget.releaseStream(n * receiveDirectionCost(bidi, local), n * sendDirectionCost(bidi, local));
+        if (budget != null) budget.releaseStreams(n, slotMetadata(bidi, local, multipath), local ? sendFloor : 0);
     }
 
-    static long receiveDirectionCost(boolean bidi, boolean local) {
-        return bidi || !local ? ReceiveLayout.STREAM_CHARGE : 0;
+    // One reusable history page lets each reply dispatch independently, even if every
+    // other direction is waiting for credit or ACK. Payload is funded at write time.
+    private static long slotMetadata(boolean bidi, boolean local, boolean multipath) {
+        // A local unidirectional stream also owns a handle, direction and index.
+        if (local) return ReceiveLayout.STREAM_CHARGE;
+        return ReceiveLayout.STREAM_CHARGE + (bidi ? SendBacking.REPLY_METADATA + (multipath ? SendHistory.PAGE_CHARGE : 0) : 0);
     }
 
     static long sendFloor(boolean multipath) {
         return SendBacking.FLOOR + (multipath ? SendHistory.FLOOR : 0);
     }
 
-    private long sendDirectionCost(boolean bidi, boolean local) {
-        return bidi || local ? sendFloor : 0;
+    SendBacking newBacking() { return newBacking(true); }
+
+    SendBacking newBacking(boolean prepaid) {
+        return new SendBacking(this, budget, prepaid || budget == null ? sendFloor : 0);
     }
 
-    SendBacking newBacking() { return new SendBacking(this, budget, sendFloor, nextBacking++); }
+    void materialize(boolean bidi, boolean local, int delta) {
+        if (budget == null) return;
+        long metadata = slotMetadata(bidi, local, multipath);
+        if (!local && bidi && multipath) metadata -= SendHistory.PAGE_CHARGE;
+        budget.materialize(delta * metadata);
+    }
 
-    // Read under the account's lock. Payload pin callbacks can update this wait off the owner.
-    private final java.util.function.LongSupplier backingThreshold = () -> {
-        long first = historyWaiting ? SendHistory.PAGE_CHARGE : Long.MAX_VALUE;
-        for (SendBacking backing : backingWaiters.values()) {
-            long requested = backing.waitingBytes();
-            if (requested != 0) first = Math.min(first, requested);
-        }
-        return first;
-    };
+    io.zmux.internal.buffer.ReadBuf encoderBlock(int capacity) {
+        return pool == null || capacity > Batch.BATCH_ARENA ? null : pool.encoderBlock(capacity, budget);
+    }
+
+    boolean reserveBatch(long bytes) { return budget == null || budget.reserveContinuing(bytes, true); }
+    void releaseBatch(long bytes) { if (budget != null) budget.releaseContinuing(bytes); }
+
+    boolean growOptional(long bytes) { return budget == null || budget.grow(bytes); }
+
+    void waitOpen(boolean bidi, Object request, Runnable wake) {
+        if (budget != null) budget.await(request, slotMetadata(bidi, true, multipath) + sendFloor, wake);
+    }
+    void withdraw(Waiter request) { if (budget != null) request.removeMemoryWait(budget); }
+
+    long reserveOpen(boolean bidi, Waiter request) {
+        return budget == null ? 1 : budget.reserveStreams(request, 1, slotMetadata(bidi, true, multipath), sendFloor);
+    }
 
     boolean reserveOptional(long bytes) { return budget == null || budget.reserveView(bytes); }
 
@@ -112,12 +162,12 @@ final class ConnFlow {
     }
 
     void waitHistory(SendHistory history, boolean waiting) {
-        if (waiting) historyWaiters.add(history.roomLink);
-        else history.roomLink.remove();
-        boolean pending = !historyWaiters.isEmpty();
-        if (pending != historyWaiting) {
-            historyWaiting = pending;
-            updateBackingWait();
+        if (waiting) {
+            historyWaiters.add(history.roomLink);
+            if (roomReady != null) budget.await(history, SendHistory.PAGE_CHARGE, roomReady);
+        } else {
+            history.roomLink.remove();
+            budget.withdraw(history);
         }
     }
 
@@ -126,38 +176,36 @@ final class ConnFlow {
         historyRoom.run();
     }
 
-    void backingWaitChanged(SendBacking backing) {
-        if (budget == null) return;
-        // A physical release can clear the request while the owner publishes its index entry.
-        boolean waiting;
-        do {
-            waiting = backing.waitingBytes() != 0;
-            if (waiting) backingWaiters.put(backing.id(), backing);
-            else backingWaiters.remove(backing.id(), backing);
-        } while (waiting == (backing.waitingBytes() == 0));
-        updateBackingWait();
-    }
-
     void backingRoom() {
-        if (historyWaiting && budget.viewRoom() >= SendHistory.PAGE_CHARGE) {
-            while (!historyWaiters.isEmpty()) historyWaiters.first().value().ready();
-            historyRoom.run();
+        boolean any = false;
+        while (!historyWaiters.isEmpty()) {
+            SendHistory next = historyWaiters.first().value();
+            if (!budget.claim(next, SendHistory.PAGE_CHARGE, SharedMemory.Receive.Use.VIEW)) break;
+            next.extendPaid();
+            any = true;
         }
-        for (SendBacking backing : backingWaiters.values()) backing.ready();
-        if (historyWaiting || !backingWaiters.isEmpty()) updateBackingWait();
+        if (any) historyRoom.run();
     }
 
-    private void updateBackingWait() {
-        if (budget != null) budget.waitForBacking(backingThreshold);
+    void pool(io.zmux.internal.buffer.ReadBuf.SendPool pool) {
+        this.pool = pool;
     }
 
     void onRoom(Runnable ready) {
-        if (budget != null) budget.onRoom(ready);
+        if (budget == null) return;
+        roomReady = ready;
+        budget.onRoom(ready);
+        for (var link = historyWaiters.first(); link != null; ) {
+            var history = link.value();
+            link = link.next();
+            budget.await(history, SendHistory.PAGE_CHARGE, ready);
+        }
     }
 
     /** min(W/4, max(W/16, 256 KiB)). */
     static long updateThreshold(long w) {
-        return Math.clamp(256 << 10, w / 16, w / 4); // w >= 0, so w/16 <= w/4
+        return Num.clamp(256 << 10, (w >>> 4) + ((w & 15) == 0 ? 0 : 1),
+                (w >>> 2) + ((w & 3) == 0 ? 0 : 1));
     }
 
     /** Whether a scope's released credit must be sent now. */
@@ -179,8 +227,8 @@ final class ConnFlow {
     Tuner tuner() { return tune; }
 
     /** The tuner, started once a quarter of the window was received; null before. */
-    Tuner tunerIfDue() {
-        if (tune == null && recv >= win / 4) tune = new Tuner();
+    Tuner tunerIfDue(WindowTuner owner) {
+        if (tune == null && recv >= win / 4) tune = Tuner.create(owner);
         return tune;
     }
 
@@ -194,67 +242,105 @@ final class ConnFlow {
         return true;
     }
 
-    /**
-     * Accounts n bytes stored in a stream buffer; the only function that raises the buffered count. Below the
-     * buffer cap and without memory pressure the session credit of a byte is released as it is buffered (a
-     * MUST of SPEC.md 8.3 rule 4, so that one unread stream cannot hold back the others); a byte at or above the
-     * cap, or under pressure, holds its credit until it is consumed ({@link #unbuffer}), never longer.
-     */
-    void buffer(long n, long cap, boolean pressure) {
-        if (n == 0) return;
-        if (buffered < cap && !pressure) {
-            long r = Math.min(n, cap - buffered);
-            rel += r;
-            held += n - r;
-        } else {
-            held += n;
-        }
-        buffered += n;
-        checkCredit();
+    boolean growthPaused() { return growthPaused; }
+
+    void bufferCap(long cap) {
+        if (cap == bufferCap) return;
+        bufferCap = cap;
+        settle(true);
     }
 
-    /** Accounts n buffered bytes consumed; the only function that lowers the buffered count. */
-    void unbuffer(long n, long cap, boolean pressure) {
+    /** At most the part below the cap earns a replacement on receipt. */
+    void buffer(long n) {
         if (n == 0) return;
-        if (n > buffered) throw new IllegalStateException("buffered bytes below zero");
-        buffered -= n;
-        if (held > 0) {
-            if (buffered < cap && !pressure) {
-                rel += held;
-                held = 0;
-            } else {
-                long r = Math.min(n, held);
-                rel += r;
-                held -= r;
-            }
-        }
-        checkCredit();
+        buffered += n;
+        held += n;
+        settle(false);
+    }
+
+    /**
+     * Retire offset history and remove buffered bytes in one settlement. A held
+     * byte consumed by this read gets its credit before another account can
+     * take the backing. A discard can remove bytes before history retires.
+     */
+    void retire(long offsets, long consumed) {
+        if (offsets == 0 && consumed == 0) return;
+        if (consumed > buffered) throw new IllegalStateException("buffered bytes below zero");
+        settled += offsets;
+        buffered -= consumed;
+        long released = Math.min(consumed, held);
+        held -= released;
+        pendingRelease += released;
+        settle(false);
     }
 
     /** Releases session credit for bytes that are never buffered (discarded on arrival, a reset's gap). */
     void releaseUnbuffered(long n) {
         if (n == 0) return;
-        rel += n;
-        checkCredit();
+        pendingRelease += n;
+        settle(false);
     }
 
-    /** Physically retired offsets cannot require storage again, including arrival history. */
-    void retire(long n) {
-        if (n == 0) return;
-        settled += n;
-        checkCredit();
+    // Reserve the replacement BEFORE releasing an unread byte. Retirement makes
+    // room reusable even at zero budget headroom. Never lower an earned limit.
+    private void settle(boolean retry) {
+        if (buffered >= bufferCap) growthPaused = true;
+        else if (buffered < bufferCap - bufferCap / 2) growthPaused = false;
+        long before = proposedMaxData();
+        long capRoom = Math.max(0, bufferCap - (buffered - held));
+        long eligible = held == 0 || underPressure() ? 0 : Math.min(held, capRoom);
+        long candidate = rel + pendingRelease + eligible;
+        if (memoryPressure) win = Math.max(initialWindow, Math.max(0, before - candidate));
+        if (budget != null) {
+            long needed = Math.max(win, before - settled);
+            long wanted = Math.max(needed, candidate + win - settled);
+            long granted = budget.renew(needed, wanted, capRoom, eligible);
+            candidate = Math.min(candidate, settled + granted - win);
+        }
+        long delta = Math.max(0, candidate - rel);
+        // Mandatory releases take priority over replacing unread positions.
+        long earned = Math.min(delta, pendingRelease);
+        pendingRelease -= earned;
+        held -= delta - earned;
+        rel += delta;
+        if (retry && delta > 0 && proposedMaxData() > adv) {
+            receiveBalances();
+            creditDue.run();
+        } else checkCredit();
+    }
+
+    /** Reduces the target under listener pressure while retaining all outstanding wire credit. */
+    void memoryPressure(boolean active) {
+        if (memoryPressure == active) return;
+        memoryPressure = active;
+        if (active && tune != null) tune.invalidate();
+        settle(true);
     }
 
     void checkCredit() {
+        receiveBalances();
         if (creditDue(proposedMaxData(), adv, win, recv, peerBlock)) creditDue.run();
+    }
+
+    void receiveCreditRoom() {
+        if (pendingRelease != 0 || held != 0) settle(true);
+        else checkCredit();
+    }
+
+    void settleBeforeGrowth() {
+        if (pendingRelease != 0 || held != 0) settle(true);
     }
 
     /** Raises the window to w (auto-tuning or the application's predicate). */
     void grow(long w) {
         w = Math.min(w, io.zmux.internal.wire.VarInt.MAX);
         if (w <= win) return;
-        if (budget != null) w = Math.min(w, budget.commit(Math.max(win, adv - settled), w));
-        if (w == win) return;
+        if (budget != null) {
+            settleBeforeGrowth();
+            long overlap = Math.max(0, rel - settled);
+            if (budget.growWindow(w + overlap) < w + overlap) return;
+        }
+        if (w <= win) return;
         win = w;
         checkCredit();
     }
@@ -263,7 +349,6 @@ final class ConnFlow {
     boolean onDataBlocked(long v) {
         boolean stale = v <= blockSeen && blockSeen > 0;
         blockSeen = Math.max(blockSeen, v);
-        if (tune != null) tune.blockedAt(v);
         if (v == adv) {
             peerBlock = true;
             checkCredit();
@@ -273,16 +358,7 @@ final class ConnFlow {
 
     /** The MAX_DATA value to send now. */
     long maxDataValue() {
-        long proposed = proposedMaxData();
-        if (budget == null) return proposed;
-        // SPEC.md §8.3 rule 4 permits deferring credit under memory pressure. The
-        // account records insufficient backing as the same pressure used by buffer/unbuffer.
-        // Credit includes offsets inside gaps as well as offsets above the highest received.
-        long granted = budget.commit(Math.max(win, adv - settled), proposed - settled);
-        // Previously advertised credit remains valid even if the current proposal is smaller.
-        // Not Math.clamp: adv may exceed the proposal, and then adv stands.
-        long offer = Math.min(proposed, settled + granted);
-        return Math.max(offer, adv);
+        return Math.max(adv, proposedMaxData());
     }
 
     private long proposedMaxData() {
@@ -295,8 +371,15 @@ final class ConnFlow {
     }
 
     /** MAX_DATA v was written. */
-    void maxDataSent(long v, long now) {
-        if (tune != null && v > adv) tune.sent(adv, now, recv == adv);
+    void maxDataSent(long v, RecordWriter writer) {
+        if (tune != null && v > adv) {
+            long old = adv;
+            Tuner scope = tune;
+            long generation = scope.generation();
+            writer.atDispatch(at -> {
+                if (tune != null && generation == tune.generation()) tune.sent(old, recv, blockSeen, at);
+            });
+        }
         adv = v;
         peerBlock = false;
     }
@@ -349,36 +432,52 @@ final class ConnFlow {
 
     // ---- send-buffer sums ----
 
-    long sendHeld() { return sendHeld; }
-    long smallHeld() { return smallHeld; }
-    int bigCount() { return bigCount; }
+    void preamble(long delta) { overhead(delta, 0, 0); }
+    void sentPreamble(long bytes) { overhead(-bytes, multipath ? bytes : 0, 0); }
+    void acknowledged(long preamble) { overhead(0, -preamble, 0); }
 
-    /** Bytes of sendHeld that are leases not yet filled: room, not memory. */
-    private long leased;
-
-    /** The send-side bytes that occupy memory. */
-    long sendMemory() {
-        return sendHeld - Math.min(sendHeld, leased);
+    // Only roots have identity. Counts are never compared by identity. Reuse small
+    // counts on the same range as boxed positive ints, including the one-slice case.
+    private record GapCount(int refs) {
+        private static final GapCount[] SMALL = new GapCount[128];
+        static {
+            for (int i = 1; i < SMALL.length; i++) SMALL[i] = new GapCount(i);
+        }
+        static GapCount of(int n) { return n < SMALL.length ? SMALL[n] : new GapCount(n); }
     }
 
-    void held(long before, long after) {
-        held(before, after, 0);
+    private java.util.IdentityHashMap<io.zmux.internal.buffer.ReadBuf, GapCount> gapRoots;
+    void gap(io.zmux.internal.buffer.ReadBuf owner, boolean held) {
+        var root = owner.root();
+        if (gapRoots == null) gapRoots = new java.util.IdentityHashMap<>();
+        GapCount count = gapRoots.get(root);
+        int refs = count == null ? 0 : count.refs();
+        if (held) {
+            if (refs == 0) overhead(0, 0, root.capacity());
+            gapRoots.put(root, GapCount.of(refs + 1));
+        } else if (refs == 1) {
+            overhead(0, 0, -root.capacity());
+            gapRoots.remove(root);
+            if (gapRoots.isEmpty()) gapRoots = null;
+        } else gapRoots.put(root, GapCount.of(refs - 1));
+    }
+    long netReleasable() { return budget == null ? 0 : budget.netReleasable(); }
+
+    private void receiveBalances() {
+        if (budget != null) budget.received(buffered, Math.max(0, proposedMaxData() - settled - buffered));
     }
 
-    /** Changes the filled and unfilled portions of one send direction together. */
-    void held(long before, long after, long leaseChange) {
-        leased += leaseChange;
-        long bh = before >>> 2, ah = after >>> 2;
-        sendHeld = sendHeld - Math.min(sendHeld, bh) + ah;
-        if ((before & 2) != 0) smallHeld -= Math.min(smallHeld, bh);
-        if ((after & 2) != 0) smallHeld += ah;
-        if ((before & 1) != 0) bigCount--;
-        if ((after & 1) != 0) bigCount++;
+    void flight(long bytes) { if (budget != null) budget.flight(bytes); }
+
+    SharedMemory.Receive receiveAccount() { return budget; }
+
+    void refresh(Stream st) {
+        refresh(st.snd, st.unsent(), st.snd.wwait(), 0, st.discarded || st.snd.cancelled());
     }
 
     /** CLOSED: no buffer remains. */
     void clearBuffers() {
-        buffered = sendHeld = smallHeld = leased = 0;
-        bigCount = 0;
+        buffered = 0;
+        endSends();
     }
 }

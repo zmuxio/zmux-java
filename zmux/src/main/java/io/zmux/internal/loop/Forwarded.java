@@ -6,6 +6,7 @@ import io.zmux.carrier.PipeReader;
 import io.zmux.carrier.PipeWriter;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.util.Bufs;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -191,7 +192,7 @@ final class Forwarded implements Inbound {
             return lim - pos;
         }
         byte[] b = new byte[lim - pos];
-        data.get(pos, b);
+        Bufs.get(data, pos, b);
         push(b);
         return lim - pos;
     }

@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import java.util.ArrayList;
 
 /**
@@ -13,24 +14,14 @@ final class Pipe {
     final long id;
     final FirstRtt firstRtt;
     private InjectionTally injection;
-    private GrantTally grants;
     private long recordSplits, recordSplitRejectedOverheadLimit;
 
     long recordSplits() { return recordSplits; }
     long recordSplitRejectedOverheadLimit() { return recordSplitRejectedOverheadLimit; }
 
     void recordSplits(int count, boolean accepted) {
-        if (accepted) recordSplits = WireMeter.addSat(recordSplits, count);
-        else recordSplitRejectedOverheadLimit = WireMeter.addSat(recordSplitRejectedOverheadLimit, count);
-    }
-
-    GrantTally grantTally() {
-        if (grants == null) grants = new GrantTally();
-        return grants;
-    }
-
-    io.zmux.shaping.GrantStats grantStats() {
-        return grants == null ? io.zmux.shaping.GrantStats.ZERO : grants.snapshot();
+        if (accepted) recordSplits = BalanceMeter.addSat(recordSplits, count);
+        else recordSplitRejectedOverheadLimit = BalanceMeter.addSat(recordSplitRejectedOverheadLimit, count);
     }
 
     void recordInjection(io.zmux.shaping.RuntimeReason reason) {
@@ -77,6 +68,9 @@ final class Pipe {
     /** The carrier connection of lane 0, compared by identity (lanes). */
     private Object conn;
     private Object receiveCarrier, sendCarrier;
+    long carrierMinimum = -1;
+    long observedPriority;
+    int observedClass;
 
     void qualityCarriers(Object receive, Object send) {
         receiveCarrier = receive;
@@ -107,6 +101,9 @@ final class Pipe {
     private OutputObservation wireObservation = new OutputObservation();
     OutputObservation wireObservation() { return wireObservation; }
     void wireObservation(OutputObservation output) { wireObservation = output; }
+
+    /** The account scope of the outbound attachment; null until its first planned unit. */
+    Accounts.Scope accounts() { return wireObservation.accounts(); }
 
     /** When a record carrying a traffic frame last went out or came in completely; MIN_VALUE: never. */
     private long lastTraffic = Long.MIN_VALUE;
@@ -168,7 +165,7 @@ final class Pipe {
         return mp;
     }
 
-    /** MULTIPATH §8.5 liveness includes held attachments. */
+    /** MULTIPATH Section 8.5 liveness includes held attachments. */
     boolean liveOut() {
         return out != null && mp != null && !mp.retired() && mp.liveOut();
     }
@@ -242,7 +239,7 @@ final class Pipe {
         }
 
         /** Lane 0, present from construction on. */
-        InLane first() { return lanes.getFirst(); }
+        InLane first() { return Seq.first(lanes); }
 
         InLane lane(long l) {
             if (l == 0) return first();
@@ -283,8 +280,8 @@ final class Pipe {
 
         ReceiveTiming timing() { return timing; }
 
-        ReceiveTiming ensureTiming() {
-            if (timing == null) timing = new ReceiveTiming();
+        ReceiveTiming ensureTiming(io.zmux.internal.memory.SharedMemory.Receive budget) {
+            if (timing == null) timing = new ReceiveTiming(budget);
             return timing;
         }
 
@@ -305,7 +302,11 @@ final class Pipe {
         final ArrayList<OutLane> lanes = new ArrayList<>(1);
         final AckEngine.Send snd = new AckEngine.Send();
         final Pacer.Slot pace = new Pacer.Slot();
-        final QualityMonitor.PipeQ q = new QualityMonitor.PipeQ();
+        QualityMonitor.PipeQ q;
+        QualityMonitor.PipeQ quality() {
+            if (q == null) q = new QualityMonitor.PipeQ();
+            return q;
+        }
         private long records;
         private boolean failed;
         /** Own lanes of this direction the peer refused. */
@@ -313,7 +314,7 @@ final class Pipe {
         /** Bytes sent and not acknowledged when the pipe failed. */
         private long bytesLost;
         /** The lane each bound stream direction is bound to (see {@link Lanes}). */
-        private final java.util.HashMap<Stream, OutLane> boundTo = new java.util.HashMap<>(0);
+        private java.util.HashMap<Stream, OutLane> boundTo;
         /** The bytes sent over all lanes. */
         long sent() {
             long n = 0;
@@ -335,6 +336,12 @@ final class Pipe {
         }
 
         /** An outbound direction with its confirmed lane 0 on the carrier. */
+        long queuedBytes() {
+            long total = 0;
+            for (var lane : lanes) total = Time.add(total, lane.tx.queued());
+            return total;
+        }
+
         OutDir(CarrierInfo info) {
             lo = new Lanes.Out(info.lanes());
             add(new OutLane(0, info, true));
@@ -357,14 +364,15 @@ final class Pipe {
          * The directions the batch being assembled on {@link #assemblingLane} carries so far, each once; empty
          * outside assembly. Placement counts them as bound to that lane.
          */
-        private final java.util.Set<Stream> assembling = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>(4));
+        private java.util.Set<Stream> assembling;
         private OutLane assemblingLane;
         /** The directions of {@link #assembling} not bound yet, kept by every change of either. */
         private int assemblingUnbound;
 
         /** A batch on ol starts assembling; {@code touched} is what the batch already carries. */
         void beginAssembly(java.util.List<Stream> touched, OutLane ol) {
-            assembling.clear();
+            if (assembling == null) assembling = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>(4));
+            else assembling.clear();
             assemblingUnbound = 0;
             assemblingLane = ol;
             for (Stream stream : touched) assembled(stream);
@@ -376,7 +384,7 @@ final class Pipe {
         }
 
         void endAssembly() {
-            assembling.clear();
+            if (assembling != null) assembling.clear();
             assemblingUnbound = 0;
             assemblingLane = null;
         }
@@ -401,11 +409,12 @@ final class Pipe {
 
         /** The lane st is bound to, or null. */
         OutLane boundLane(Stream st) {
-            return boundTo.isEmpty() ? null : boundTo.get(st);
+            return boundTo == null ? null : boundTo.get(st);
         }
 
         /** Binds st to ol unless it is bound already; returns the lane it is bound to. */
         OutLane bind(Stream st, OutLane ol) {
+            if (boundTo == null) boundTo = new java.util.HashMap<>();
             OutLane on = boundTo.putIfAbsent(st, ol);
             if (on == null && assemblingLane != null && assembling.contains(st)) assemblingUnbound--;
             return on == null ? ol : on;
@@ -413,7 +422,7 @@ final class Pipe {
 
         /** Drops st's binding; returns the lane it was bound to, or null. */
         OutLane unbind(Stream st) {
-            OutLane on = boundTo.isEmpty() ? null : boundTo.remove(st);
+            OutLane on = boundTo == null ? null : boundTo.remove(st);
             if (on != null && assemblingLane != null && assembling.contains(st)) assemblingUnbound++;
             return on;
         }
@@ -432,10 +441,10 @@ final class Pipe {
             failed = true;
             for (var lane : lanes) {
                 lane.tx.discardParked();
-                lane.bound.clear();
+                lane.bound = OutLane.EMPTY;
             }
             if (assemblingLane != null) assemblingUnbound = assembling.size();
-            boundTo.clear();
+            boundTo = null;
             cancelDeadlines();
         }
 
@@ -477,7 +486,9 @@ final class Pipe {
         /** End positions of records with activity frames. */
         final LongList activity = new LongList();
         /** The stream directions bound to this lane (see {@link Lanes}). */
-        final java.util.IdentityHashMap<Stream, Lanes.Bound> bound = new java.util.IdentityHashMap<>(4);
+        // Shared read-only sentinel. Lanes.bind creates the lane's own map before writing.
+        static final java.util.IdentityHashMap<Stream, Lanes.Bound> EMPTY = new java.util.IdentityHashMap<>(0);
+        java.util.IdentityHashMap<Stream, Lanes.Bound> bound = EMPTY;
 
         /** Lane positions sent and not acknowledged. */
         long unacked() {
@@ -503,13 +514,17 @@ final class Pipe {
         }
 
         void rememberPing(long end) {
-            if (pingEnds.size() < FrameHistory.SLOTS && pingTailCount == 0) {
+            if (pingEnds.size() < log.capacity() && pingTailCount == 0) {
                 pingEnds.add(end);
             } else {
                 // Keep a count past the exact sampling window. A covering ACK releases all of it.
                 pingTailEnd = end;
                 pingTailCount++;
             }
+        }
+
+        int historySize() {
+            return Math.max(pingEnds.size(), Math.max(segs.size(), activity.size()));
         }
 
         long drainAcknowledgedPings() {
@@ -538,12 +553,29 @@ final class Pipe {
         }
     }
 
-    /** backlog: the pipe's bytes unacknowledged ahead of it when sent, which a queue-proven range waited behind. */
+    /**
+     * backlog: the pipe's bytes unacknowledged ahead of it when sent, which a queue-proven range waited behind. The
+     * batch spans [end - lead, end + rest) in send order, all sent at sent; the bytes after end elicit nothing. The
+     * latest batch after it that elicits nothing (an acknowledgement alone) was sent at tailSent over
+     * [tailStart, tailEnd); tailEnd 0 when there is none.
+     */
     record Sample(long end, long sent, long delivered, long deliveredAt, long firstSentAt, long epoch,
-                  boolean bubble, long backlog, long queue, boolean probe) {}
+                  boolean bubble, long backlog, long queue, boolean probe,
+                  long lead, long rest, long tailStart, long tailEnd, long tailSent, boolean streamData, long unsentAhead) {
+        Sample(long end, long sent, long delivered, long deliveredAt, long firstSentAt, long epoch,
+               boolean bubble, long backlog, long queue, boolean probe) {
+            this(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe, 0, 0, 0, 0, 0, false, 0);
+        }
+
+        /** This sample followed by a batch over [start, end) sent at sent that elicits nothing. */
+        Sample withTail(long start, long tailEnd, long sent) {
+            return new Sample(end, this.sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe,
+                    lead, rest, start, tailEnd, sent, streamData, unsentAhead);
+        }
+    }
 
     /** Whether the pipe's carrier reports its own failure, as its first outbound lane says (CarrierInfo.ownFailure). */
     boolean ownFailure() {
-        return out() != null && !out().lanes.isEmpty() && out().lanes.getFirst().st.info().ownFailure();
+        return out() != null && !out().lanes.isEmpty() && Seq.first(out().lanes).st.info().ownFailure();
     }
 }

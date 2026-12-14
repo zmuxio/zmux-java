@@ -1,5 +1,7 @@
 package io.zmux.internal.buffer;
 
+import io.zmux.internal.util.Bufs;
+import io.zmux.internal.util.Seq;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 
@@ -45,7 +47,7 @@ public final class ReceiveSpans {
     public void retain(ReadBuf owner, ByteBuffer data, int from, int to) {
         if (from == to) return;
         if (first < ranges.size()) {
-            Span tail = ranges.getLast();
+            Span tail = Seq.last(ranges);
             if (tail.owner == owner && tail.data == data && tail.to == from) {
                 written += to - from;
                 tail.to = to;
@@ -95,7 +97,7 @@ public final class ReceiveSpans {
     }
 
     public static void copy(ByteBuffer data, ReceiveSpans spans, int index, byte[] dst, int offset, int length) {
-        if (spans == null) data.get(index, dst, offset, length);
+        if (spans == null) Bufs.get(data, index, dst, offset, length);
         else spans.copy(index, dst, offset, length);
     }
 
@@ -104,7 +106,7 @@ public final class ReceiveSpans {
             Span span = span(from);
             int pos = position(span, from);
             int count = Math.min(span.to() - pos, length);
-            span.data().get(pos, dst, offset, count);
+            Bufs.get(span.data(), pos, dst, offset, count);
             from += count;
             offset += count;
             length -= count;
@@ -116,7 +118,7 @@ public final class ReceiveSpans {
             Span span = span(from);
             int pos = position(span, from);
             int count = Math.min(span.to() - pos, length);
-            dst.put(dst.position(), span.data(), pos, count);
+            Bufs.put(dst, dst.position(), span.data(), pos, count);
             dst.position(dst.position() + count);
             from += count;
             length -= count;

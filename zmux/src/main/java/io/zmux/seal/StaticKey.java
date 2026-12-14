@@ -1,17 +1,15 @@
 package io.zmux.seal;
 
-import io.zmux.internal.kex.X25519;
-
 import static io.zmux.seal.SecureCarrierException.Kind.INVALID_CONFIG;
 
-import java.security.PrivateKey;
+import io.zmux.internal.kex.X25519;
+import io.zmux.internal.util.Hex;
 
 /**
  * An X25519 key pair: a node's or client's static key, or an ephemeral one inside a handshake.
  *
- * <p>{@link #close()} zeroes the private scalar this object holds and destroys the JDK key built from it where the
- * provider supports that (the JDK's own X25519 keys keep an internal copy that only the garbage collector
- * reclaims). A closed key can no longer take part in a handshake or give its scalar; its public key stays
+ * <p>{@link #close()} zeroes the private scalar this object holds (an implementation's key object built from it
+ * for one agreement, such as the JDK's, is left to the garbage collector). A closed key can no longer take part in a handshake or give its scalar; its public key stays
  * readable. Close a key once no configuration or session that holds it is used any more. {@link #toString()}
  * shows the public key only.
  */
@@ -20,13 +18,11 @@ public final class StaticKey implements AutoCloseable {
     public static final int KEY_LEN = 32;
 
 
-    private final PrivateKey priv;
     private final byte[] scalar;
     private final byte[] pub;
     private volatile boolean closed;
 
-    private StaticKey(PrivateKey priv, byte[] scalar, byte[] pub) {
-        this.priv = priv;
+    private StaticKey(byte[] scalar, byte[] pub) {
         this.scalar = scalar;
         this.pub = pub;
     }
@@ -53,8 +49,7 @@ public final class StaticKey implements AutoCloseable {
     public static StaticKey fromScalar(byte[] scalar) throws SecureCarrierException {
         if (scalar == null || scalar.length != KEY_LEN) throw new IllegalArgumentException("static key scalar must be 32 bytes");
         if (allZero(scalar)) throw new IllegalArgumentException("static key scalar is all zero");
-        PrivateKey priv = X25519.privateKey(scalar);
-        return new StaticKey(priv, scalar.clone(), X25519.publicKey(priv));
+        return new StaticKey(scalar.clone(), X25519.publicKey(scalar));
     }
 
     /** The raw public key. */
@@ -77,23 +72,18 @@ public final class StaticKey implements AutoCloseable {
         return closed;
     }
 
-    /** Zeroes the private scalar and destroys the private key where the provider allows; idempotent. */
+    /** Zeroes the private scalar; idempotent. */
     @Override
     public void close() {
         if (closed) return;
         closed = true;
         java.util.Arrays.fill(scalar, (byte) 0);
-        try {
-            priv.destroy();
-        } catch (javax.security.auth.DestroyFailedException | RuntimeException notSupported) {
-            // The JDK's X25519 keys do not support destroy(): their copy is left to the garbage collector.
-        }
     }
 
     /** The public key only: the scalar never appears in a string. */
     @Override
     public String toString() {
-        return "StaticKey[" + java.util.HexFormat.of().formatHex(pub) + "]";
+        return "StaticKey[" + Hex.format(pub) + "]";
     }
 
     /**
@@ -121,6 +111,6 @@ public final class StaticKey implements AutoCloseable {
     /** X25519 with a peer's raw key. A key that gives an all-zero output is KEX; a closed key is invalid_config. */
     byte[] dh(byte[] peer) throws SecureCarrierException {
         if (closed) throw new SecureCarrierException(INVALID_CONFIG, "static key closed");
-        return X25519.dh(priv, peer);
+        return X25519.dh(scalar, peer);
     }
 }

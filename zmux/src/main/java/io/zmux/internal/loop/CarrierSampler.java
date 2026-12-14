@@ -9,6 +9,7 @@ import io.zmux.Direction;
 import io.zmux.QuicCounters;
 import io.zmux.TcpPacketCounters;
 import io.zmux.TcpSegmentCounters;
+import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.CarrierProvider;
 
 import java.lang.ref.ReferenceQueue;
@@ -25,7 +26,7 @@ public final class CarrierSampler {
 
     private CarrierSampler() {}
 
-    private static volatile Registry shared = new Registry(System::nanoTime, Thread::startVirtualThread);
+    private static volatile Registry shared = new Registry(System::nanoTime, ZmuxThreads.executor("zmux-carrier-sampler"));
 
     /** The native monotonic clock of the shared registry: the time base of every published interval. */
     static long nanoTime() { return shared.clock.getAsLong(); }

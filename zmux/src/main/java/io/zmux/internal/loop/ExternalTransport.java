@@ -6,6 +6,9 @@ import io.zmux.carrier.PipeReader;
 import io.zmux.carrier.PipeWriter;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.util.Bufs;
+import io.zmux.internal.util.Futures;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ConcurrentLinkedDeque;
@@ -71,7 +74,7 @@ final class ExternalTransport extends AbstractTransport {
         return declared > Long.MAX_VALUE - InputCharge.BATCH ? Long.MAX_VALUE : declared + InputCharge.BATCH;
     }
 
-    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return inbox.closed.minimalCompletionStage(); }
+    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return Futures.minimal(inbox.closed); }
     @Override public java.util.concurrent.CompletionStage<Boolean> whenTaken() { return inbox.taken.stage(); }
     @Override public void taken() { inbox.taken.decide(true); }
 
@@ -95,7 +98,7 @@ final class ExternalTransport extends AbstractTransport {
             return !closed && (directions() & io.zmux.internal.core.Action.DIR_OUT) != 0 ? lower.channelDatagramLimit(room) : 0;
         }
 
-        @Override public void send(byte[] bytes, long expiry, java.util.function.Consumer<Outcome> completion) {
+        @Override public void send(byte[] bytes, Expiry expiry, java.util.function.Consumer<Outcome> completion) {
             lower.send(bytes, expiry, completion);
         }
 
@@ -113,7 +116,7 @@ final class ExternalTransport extends AbstractTransport {
                     return;
                 }
                 byte[] copy = new byte[length];
-                bytes.get(from, copy);
+                Bufs.get(bytes, from, copy);
                 if (!loop.tryExecute(() -> {
                     queued.addAndGet(-charge);
                     sink.datagram(ByteBuffer.wrap(copy), 0, copy.length);
@@ -555,7 +558,7 @@ final class ExternalTransport extends AbstractTransport {
     }
 
     /** Creates the thread that ends the writer; tests hold it back to order it against an abort. */
-    java.util.function.Function<Runnable, Thread> closerThread = task -> Thread.ofVirtual().name("zmux-close-writer").unstarted(task);
+    java.util.function.Function<Runnable, Thread> closerThread = task -> ZmuxThreads.unstarted("zmux-close-writer", task);
 
     /** The writer can keep flushing after its graceful close call returns. */
     private final class WriterClose {
@@ -650,7 +653,7 @@ final class ExternalTransport extends AbstractTransport {
     @Override protected java.util.function.Consumer<Throwable> closeEscalation() { return writerClose.arm(); }
 
     @Override public java.util.concurrent.CompletionStage<Void> writesReleased() {
-        return inbox.writesReleased.minimalCompletionStage();
+        return Futures.minimal(inbox.writesReleased);
     }
 
     @Override void closePhysical(CarrierSetup.Bound.Permit permit, Throwable cause) {

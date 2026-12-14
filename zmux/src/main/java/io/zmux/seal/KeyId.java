@@ -2,6 +2,7 @@ package io.zmux.seal;
 
 import io.zmux.internal.join.Kdf;
 import io.zmux.internal.join.Tlv;
+import io.zmux.internal.util.Bytes;
 import java.io.ByteArrayOutputStream;
 import java.util.Objects;
 
@@ -23,9 +24,9 @@ public final class KeyId {
         Objects.requireNonNull(alg);
         if (key.length != alg.keyLength()) throw new IllegalArgumentException(alg + " key of " + key.length + " bytes");
         ByteArrayOutputStream b = new ByteArrayOutputStream(LABEL.length + 1 + key.length);
-        b.writeBytes(LABEL);
+        Bytes.write(b, LABEL);
         Tlv.putVarint(b, alg.id());
-        b.writeBytes(key);
+        Bytes.write(b, key);
         return Kdf.hash(b.toByteArray());
     }
 

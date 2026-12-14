@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Seq;
 import java.util.TreeMap;
 import java.util.concurrent.CompletionStage;
 import java.util.function.Predicate;
@@ -11,6 +12,7 @@ import io.zmux.internal.core.Session.DatagramOptions;
 import io.zmux.SpliceUnit.Origin;
 import io.zmux.SpliceUnit.Shape;
 import io.zmux.helper.Limiter;
+import io.zmux.helper.PacketStream.SendPolicy;
 import io.zmux.helper.Permit;
 import io.zmux.internal.buffer.CarrierCharge;
 import io.zmux.internal.core.CoreException;
@@ -22,9 +24,12 @@ import io.zmux.internal.loop.Operation;
 import io.zmux.internal.loop.RecvLane;
 import io.zmux.internal.loop.SendLane;
 import io.zmux.internal.loop.SerialCallbacks;
+import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.wire.Capsule;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.spi.Spi;
+import io.zmux.internal.util.Bufs;
+import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
@@ -90,9 +95,9 @@ final class Splice {
     private Splice(ZmuxStream a, ZmuxStream b, SpliceOptions options, boolean packets, boolean controlled) {
         this.controlled = controlled;
         this.a = a; this.b = b; this.options = options; this.packets = packets;
-        forward = new Direction(a, b, options.aToB().orElse(null), options.packetsAToB(),
+        forward = new Direction(a, b, options.aToB().orElse(null), options.packetsAToB(), options.aToBPackets(),
                 SpliceUnit.Direction.A_TO_B, options.hooksAToB());
-        reverse = new Direction(b, a, options.bToA().orElse(null), options.packetsBToA(),
+        reverse = new Direction(b, a, options.bToA().orElse(null), options.packetsBToA(), options.bToAPackets(),
                 SpliceUnit.Direction.B_TO_A, options.hooksBToA());
     }
 
@@ -108,6 +113,9 @@ final class Splice {
 
     private static Splice start(ZmuxStream a, ZmuxStream b, SpliceOptions options, boolean packets, SpliceAbort abort, boolean controlled) {
         Objects.requireNonNull(a); Objects.requireNonNull(b); Objects.requireNonNull(options);
+        if (!packets && (options.aToBPackets() != SendPolicy.PREFER_DATAGRAM
+                || options.bToAPackets() != SendPolicy.PREFER_DATAGRAM))
+            throw new IllegalArgumentException("non-default packet send policy requires a packet splice");
         options.hooksAToB().validate(packets);
         options.hooksBToA().validate(packets);
         options.limits().validate(options.chunk(), options.maxPacketPayload(), options.maxOpaqueValue(), packets);
@@ -149,18 +157,10 @@ final class Splice {
         if (wip.getAndIncrement() == 0) context.execute(drainTask);
     }
 
-    /**
-     * Queues action on the stream's loop and completes true once it ran there or the session
-     * ended (a closing loop may not have run its cleanup hook yet; its end releases the stream),
-     * or false after a close's bound (one second): a loop stuck that long must not hold a splice.
-     * The action stays queued and runs if the loop resumes. Never blocks.
-     */
-    static CompletableFuture<Boolean> boundedCleanup(ZmuxStream stream, Runnable action) {
-        var done = new CompletableFuture<Void>();
-        CompletableFuture<?> ran = stream.session.driver.executeCarrier(() -> {
-            try { action.run(); done.complete(null); } catch (Throwable error) { done.completeExceptionally(error); }
-        }) ? done : stream.session.driver.closedFuture();
-        return ran.handle((v, e) -> true).completeOnTimeout(false, io.zmux.internal.core.Session.closeLimit, TimeUnit.NANOSECONDS);
+    /** Timing out a splice leaves the unique owner-loop release queued. */
+    static CompletableFuture<Boolean> boundedCleanup(ZmuxStream stream) {
+        return Futures.completeOnTimeout(stream.releaseCompletion().thenApply(v -> true), false,
+                io.zmux.internal.core.Session.closeLimit, TimeUnit.NANOSECONDS);
     }
 
     private void drain() {
@@ -192,6 +192,16 @@ final class Splice {
         reverse.finalProgress();
     }
 
+    /**
+     * The code a splice ends the other side with when {@code lost}'s session ends (EXTENSIONS.md Section 10.3):
+     * the nonzero CONNECTION_CLOSE code of an application close (local or remote), ZMUX_CARRIER_FAILED for any
+     * other end (a close without error, a transport error, an idle timeout, the carrier's loss).
+     */
+    static long lostCode(IOException cause, ZmuxStream lost) {
+        SessionError error = cause instanceof SessionClosedException closed ? closed.error() : lost.session.error().orElse(null);
+        return error instanceof SessionError.ApplicationClosed app && app.code() != 0 ? app.code() : io.zmux.carrier.PipeIo.CARRIER_FAILED;
+    }
+
     /** A relay bug: the splice fails with it, and both streams are torn down and released. */
     private void fatal(Throwable error) {
         if (!futureDecides) result.publishFailure(error);
@@ -206,13 +216,8 @@ final class Splice {
      * when a loop is stuck; a release still queued then runs if that loop resumes.
      */
     private void release() {
-        a.close(); b.close();
-        CompletableFuture<Boolean> ca = boundedCleanup(a, () -> releaseOnLoop(a)), cb = boundedCleanup(b, () -> releaseOnLoop(b));
+        CompletableFuture<Boolean> ca = boundedCleanup(a), cb = boundedCleanup(b);
         ca.thenCombine(cb, (x, y) -> x && y).whenComplete((cleaned, e) -> context.execute(() -> publish(Boolean.TRUE.equals(cleaned))));
-    }
-
-    private static void releaseOnLoop(ZmuxStream s) {
-        s.session.driver.lanes.watchRecvEnd(s.st, null); s.session.driver.lanes.watchSendEnd(s.st, null); s.session.driver.lanes.releaseStream(s.st);
     }
 
     private void publish(boolean cleaned) {
@@ -304,6 +309,7 @@ final class Splice {
         private final ZmuxStream source, target;
         private final Limiter limiter;
         private final DatagramSendOptions datagramOptions;
+        private final SendPolicy packetSendPolicy;
         private final SpliceUnit.Direction direction;
         private final SplicePolicy policy;
         private final SpliceLimits limits = options.limits();
@@ -362,7 +368,7 @@ final class Splice {
         private IOException callbackFailure;
 
         Direction(ZmuxStream source, ZmuxStream target, Limiter limiter, DatagramSendOptions datagramOptions,
-                  SpliceUnit.Direction direction, SpliceHooks hooks) {
+                  SendPolicy packetSendPolicy, SpliceUnit.Direction direction, SpliceHooks hooks) {
             this.source = source;
             this.target = target;
             clock = options.clock() == null ? SpliceClock.on(source.session.driver) : options.clock();
@@ -370,6 +376,7 @@ final class Splice {
             grants = limiter == null ? null : new SpliceGrants(limiter, limits, context, wakeTask,
                     settlement::unused);
             this.datagramOptions = datagramOptions;
+            this.packetSendPolicy = packetSendPolicy;
             trackSettlement = controlled || limiter != null || !hooks.empty();
             this.direction = direction;
             mirror = (direction == SpliceUnit.Direction.A_TO_B ? options.mirrorAToB() : options.mirrorBToA()).orElse(null);
@@ -561,7 +568,7 @@ final class Splice {
                     policy.rejected(injection, Rejection.CLOSED);
                     return;
                 }
-                measures.payloadCopyBytes += group.output.getFirst().length();
+                measures.payloadCopyBytes += Seq.firstInt(group.output, SplicePayload::length);
                 policy.accepted(group);
                 transform(group, settings.hooks().forShape(shape));
             }
@@ -773,7 +780,7 @@ final class Splice {
             ByteBuffer data = batch.data();
             int need = cursor.headerReady() ? cursor.remaining() : cursor.headerNeed();
             int n = (int) Math.min(room, Math.min(need, data.remaining()));
-            ByteBuffer part = data.slice(data.position(), n);
+            ByteBuffer part = Bufs.slice(data, data.position(), n);
             data.position(data.position() + n);
             ReadBuf owner = batch.buf();
             if (!data.hasRemaining()) batch = null;
@@ -912,7 +919,7 @@ final class Splice {
 
         private void transform(SpliceGroup group, List<SpliceHook> hooks) {
             measures.inputUnits++;
-            measures.inputBytes += group.output.getFirst().length();
+            measures.inputBytes += Seq.firstInt(group.output, SplicePayload::length);
             mirror(group, SpliceMirror.Phase.INPUT, 0);
             var queue = group.datagram() ? datagramHooks : reliableHooks;
             if (hooks.isEmpty() && queue.isEmpty() && (!group.datagram() || immediatelyRoutable(group))) {
@@ -959,7 +966,7 @@ final class Splice {
             }
             int max = policy.maxItem(group.metadata.shape(), group.metadata.capsuleType().orElse(-1));
             hooksRunning++;
-            Thread.ofVirtual().name("zmux-splice-hook").start(() -> {
+            ZmuxThreads.execute("zmux-splice-hook", () -> {
                 SpliceEnd result;
                 try { result = group.transform(work.hooks(), limits, max, wakeTask); }
                 catch (Throwable failure) { result = new SpliceEnd.HookFailed(Optional.of(failure)); }
@@ -1124,7 +1131,7 @@ final class Splice {
                         ReadBuf owner = direct.buf();
                         if (owner != null) owner.ref();
                         ByteBuffer data = direct.data();
-                        ByteBuffer part = data.slice(data.position(), accepted);
+                        ByteBuffer part = Bufs.slice(data, data.position(), accepted);
                         data.position(data.position() + accepted);
                         writePermit = memberPermit;
                         memberPermit = null;
@@ -1201,7 +1208,7 @@ final class Splice {
                 }
                 group.started = true;
                 if (group.datagram() && group.written == 0) {
-                    ByteBuffer first = group.header.slice(group.header.position(), 1);
+                    ByteBuffer first = Bufs.slice(group.header, group.header.position(), 1);
                     group.header.position(group.header.position() + 1);
                     startWrite(new StreamRecv.Chunk(first, null, false), Write.FALLBACK_FIRST);
                 } else startWrite(new StreamRecv.Chunk(group.header, null, false), Write.GROUP_HEADER);
@@ -1283,7 +1290,7 @@ final class Splice {
                 submitWrite(pending, writeKind);
             } else {
                 ByteBuffer data = pending.data();
-                ByteBuffer part = data.slice(data.position(), n);
+                ByteBuffer part = Bufs.slice(data, data.position(), n);
                 data.position(data.position() + n);
                 if (pending.buf() != null) pending.buf().ref();
                 submitWrite(new StreamRecv.Chunk(part, pending.buf(), false), writeKind);
@@ -1546,8 +1553,13 @@ final class Splice {
         }
 
         private DatagramMode datagramMode() {
-            return packets && !fin && !source.in.finKnown() && source.in.reliableCut() == Long.MAX_VALUE
-                    && endStage == End.OPEN ? DatagramMode.DATAGRAM_OR_CAPSULE : DatagramMode.DATAGRAM_ONLY;
+            if (!packets || fin || source.in.finKnown() || source.in.reliableCut() != Long.MAX_VALUE || endStage != End.OPEN)
+                return DatagramMode.DATAGRAM_ONLY;
+            return switch (packetSendPolicy) {
+                case PREFER_DATAGRAM -> DatagramMode.DATAGRAM_OR_CAPSULE;
+                case DATAGRAM_ONLY -> DatagramMode.DATAGRAM_ONLY;
+                case STREAM_ONLY -> DatagramMode.CAPSULE_ONLY;
+            };
         }
 
         private void chooseDatagramRoute(SpliceGroup group) {
@@ -1941,9 +1953,10 @@ final class Splice {
                     downstream = teardownLost == target;
                 else downstream = cause == writeFault.get() || (cause != readFault.get() && writingAtTarget);
                 if (teardown == null) { teardown = cause; teardownLost = downstream ? target : source; }
-                end = downstream ? new SpliceEnd.DownstreamLost() : new SpliceEnd.UpstreamLost();
-                target.reset(io.zmux.carrier.PipeIo.CARRIER_FAILED);
-                source.stop(io.zmux.carrier.PipeIo.CARRIER_FAILED);
+                long code = lostCode(teardown, downstream ? target : source);
+                end = downstream ? new SpliceEnd.DownstreamLost(code) : new SpliceEnd.UpstreamLost(code);
+                target.reset(code);
+                source.stop(code);
                 finished();
             }
         }
@@ -2014,7 +2027,7 @@ final class Splice {
         private CompletionStage<SpliceDirection> snapshot() {
             var reply = new CompletableFuture<SpliceDirection>();
             if (!context.execute(() -> policy.complete(reply, result()))) reply.completeExceptionally(closedContext());
-            return reply.minimalCompletionStage();
+            return Futures.minimal(reply);
         }
 
         private CompletionStage<SpliceProbe> probe() {
@@ -2026,7 +2039,7 @@ final class Splice {
                         grants == null ? 0 : grants.datagramSlotsInUse(), hooksRunning));
             });
             if (!queued) reply.completeExceptionally(closedContext());
-            return reply.minimalCompletionStage();
+            return Futures.minimal(reply);
         }
 
         private static java.util.concurrent.RejectedExecutionException closedContext() {

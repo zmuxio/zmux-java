@@ -8,54 +8,44 @@ import io.zmux.internal.core.SendBacking;
 import io.zmux.internal.core.Stream;
 import io.zmux.internal.core.StreamError;
 import io.zmux.internal.core.StreamRecv;
-import io.zmux.internal.core.Waiter;
+import io.zmux.internal.util.Bufs;
 import java.io.InterruptedIOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
  * The sending direction of one stream between its writers and the session's loop
- * (the send buffer; the bridge's write lease). The core grants a
- * lease of the stream's send-buffer share; the holder of the direction's {@link Turn}
- * copies application bytes into lane-owned blocks within the lease and publishes them on
- * an SPSC ring without involving the loop. The loop moves ring entries into the core's
- * send queue without copying, grants a new lease, and wakes a writer that ran out of it.
+ * (the send buffer). The turn holder reserves a maximal prefix and
+ * publishes prepaid ranges on an SPSC ring. The loop makes those ranges
+ * schedulable without copying or charging a second time.
  *
  * <p>A write returns once its bytes are in the lane. A STOP_SENDING, reset or session end
  * that races it can drop them; the error is reported by the next write or by
  * {@link #finish}, which waits for the loop (as TCP reports an RST).
  *
- * <p>Ownership: {@code lease} is shared (holder decrements, loop grants and reclaims);
- * the ring's tail, the current block and {@code finished} belong to the turn holder; the
+ * <p>Ownership:
+ * the ring's tail and {@code finished} belong to the turn holder. The producer and loop
+ * claim the appendable entry exclusively for extension or retirement. The
  * ring's head and everything the core sees belong to the loop.
  */
-public final class SendLane {
+public final class SendLane extends Turn implements Mailbox.Command {
     private static final int BLOCK = SendBacking.BLOCK_BYTES;
-    private static final long FIRST_LEASE = 64 << 10;
-    private static final VarHandle WAITER, BACKING_NEEDED;
-    static {
-        try {
-            WAITER = MethodHandles.lookup().findVarHandle(SendLane.class, "waiter", Resumable.class);
-            BACKING_NEEDED = MethodHandles.lookup().findVarHandle(SendLane.class, "backingNeeded", BackingNeed.class);
-        } catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
-    }
+    private static final AtomicReferenceFieldUpdater<SendLane, Resumable> WAITER =
+            AtomicReferenceFieldUpdater.newUpdater(SendLane.class, Resumable.class, "waiter");
+    private static final AtomicReferenceFieldUpdater<SendLane, BackingNeed> BACKING_NEEDED =
+            AtomicReferenceFieldUpdater.newUpdater(SendLane.class, BackingNeed.class, "backingNeeded");
 
-    /** Something that waits for the lease: resumed by whoever takes it out of {@link #waiter}. */
+    /** Something that waits for room: resumed by whoever takes it out of {@link #waiter}. */
     interface Resumable {
         void resume();
     }
 
     /** A ring entry: a block range the holder may still extend, a chunk, or FIN. */
     private static final class Entry {
-        private static final VarHandle CHARGE;
-        static {
-            try { CHARGE = MethodHandles.lookup().findVarHandle(Entry.class, "charge", CarrierCharge.Slice.class); }
-            catch (ReflectiveOperationException e) { throw new ExceptionInInitializerError(e); }
-        }
+        private static final AtomicReferenceFieldUpdater<Entry, CarrierCharge.Slice> CHARGE =
+                AtomicReferenceFieldUpdater.newUpdater(Entry.class, CarrierCharge.Slice.class, "charge");
 
         private volatile ReadBuf buf;
         private ByteBuffer view;
@@ -95,7 +85,7 @@ public final class SendLane {
         }
 
         CarrierCharge.Slice takeCharge() {
-            return charge == null ? null : (CarrierCharge.Slice) CHARGE.getAndSet(this, null);
+            return charge == null ? null : CHARGE.getAndSet(this, null);
         }
     }
 
@@ -106,9 +96,10 @@ public final class SendLane {
     private volatile BackingNeed backingNeeded;
     private volatile boolean producerClosed;
     private volatile boolean consumerClosed;
-    private final AtomicBoolean discarded = new AtomicBoolean();
-    final Turn turn = new Turn("write (writeAsync, writeChunkAsync or finishAsync)");
-    private final AtomicLong lease = new AtomicLong();
+    private static final AtomicIntegerFieldUpdater<SendLane> DISCARDED =
+            AtomicIntegerFieldUpdater.newUpdater(SendLane.class, "discarded");
+    private volatile int discarded;
+    @Override String asyncOperations() { return "write (writeAsync, writeChunkAsync or finishAsync)"; }
     /**
      * The core outcome every later write reports: a published copy, never a state of the lane's
      * own. Only {@link #terminate} writes it, on the loop, with an outcome the core produced (its
@@ -120,41 +111,39 @@ public final class SendLane {
     boolean appDone;
     /** Set plainly by the waiting thread; taken out only through {@link #WAITER}. */
     private volatile Resumable waiter;
-    private final AtomicBoolean dirty = new AtomicBoolean();
-    private final Mailbox.Command drain = new Mailbox.Command() {
-        @Override public void run() { drain(); }
+    private volatile int waitingBytes;
+    private static final AtomicIntegerFieldUpdater<SendLane> DIRTY =
+            AtomicIntegerFieldUpdater.newUpdater(SendLane.class, "dirty");
+    private volatile int dirty;
+    @Override public void run() { drain(); }
 
-        @Override public void abandon(Throwable outcome) {
-            sessionEnded(CoreException.session(driver.terminal()));
-        }
-    };
-    // Turn holder only.
+    @Override public void abandon(Throwable outcome) {
+        sessionEnded(CoreException.session(driver.terminal()));
+    }
+
+    // Only the turn holder links entries or finishes. Both sides may claim the idle tail.
     private Entry tail;
-    private ReadBuf block;
-    private int blockPos;
+    private static final AtomicReferenceFieldUpdater<SendLane, Entry> APPENDABLE =
+            AtomicReferenceFieldUpdater.newUpdater(SendLane.class, Entry.class, "appendable");
+    private volatile Entry appendable;
     private boolean finished;
     // Loop only.
+    // The lane publishes the first entry. Subsequent links belong to the
+    // preceding entry, with the same single-producer/single-consumer ordering.
+    private volatile Entry first;
     private Entry head;
     private int headPos;
-    private boolean leaseListed;
-    /** The loop round in which the lane last had something to drain or a writer waiting. */
-    private long activeRound;
+    private volatile boolean limitedTry;
     private boolean hostOwned;
-    /** Whether the writer used a lease yet. */
-    private boolean used;
-    private final Waiter hostWaiter = new Waiter() {
-        @Override public void wake() { drain(); }
-    };
+    @Override public void wake() { drain(); }
     /** Told the lane's outcome once it ends; loop only. */
     private java.util.function.Consumer<CoreException> endWatcher;
-    SendLane nextLeased;
 
     SendLane(SessionRuntime driver, Stream st) {
         this.driver = driver;
         this.core = driver.core;
         this.st = st;
         backing = core.sending().backing(st);
-        tail = head = new Entry(null, null, 0, 0, null);
     }
 
     // ---- writer side (application threads, completion context) ----
@@ -167,116 +156,99 @@ public final class SendLane {
         return null;
     }
 
-    /** Copies as much of src as the lease and its physical backing admit. */
-    private int fill(ByteBuffer src) {
-        int start = src.position();
-        while (src.hasRemaining() && lease.get() > 0) {
-            if (block == null || blockPos == BLOCK) {
-                sealBlock();
-                block = takeBlock();
-                blockPos = 0;
-                if (block == null) break;
-            }
-            int n = takeLease(Math.min(src.remaining(), BLOCK - blockPos));
-            if (n == 0) break;
-            src.get(block.data().array(), blockPos, n);
-            int from = blockPos;
-            blockPos += n;
-            if (tail.buf == block && tail.block()) tail.to = blockPos;
-            else {
-                block.ref();
-                link(new Entry(block, null, from, blockPos, null));
-            }
-        }
-        if (src.position() != start || backingNeeded != null) markDirty();
-        return src.position() - start;
-    }
-
-    private ReadBuf takeBlock() {
-        ReadBuf owner = backing.block();
-        backingNeeded = owner == null ? new BackingNeed(SendBacking.PAYLOAD_BLOCK) : null;
-        return owner;
-    }
+    private int fill(ByteBuffer src) { return fillChunk(src, null); }
 
     private void sealBlock() {
-        if (block == null) return;
-        if (tail.buf == block && tail.block()) tail.sealed = true;
-        block.unref();
-        block = null;
-    }
-
-    private int takeLease(int want) {
-        long available;
-        int n;
-        do {
-            available = lease.get();
-            if (available <= 0) return 0;
-            n = (int) Math.min(want, available);
-        } while (!lease.compareAndSet(available, available - n));
-        return n;
+        Entry current = APPENDABLE.getAndSet(this, null);
+        if (current != null) current.sealed = true;
     }
 
     private int fillChunk(ByteBuffer data, ReadBuf buf) {
         return fillChunk(data, buf, null, 0);
     }
 
-    /** Foreign views use optional backing. When unavailable, the prepaid direction can copy. */
+    /** Claim the tail before pricing it. Nothing in the loop can retire it
+     * between reservation and publication. A receipt carries its own range. */
     private int fillChunk(ByteBuffer data, ReadBuf buf, CarrierCharge charge, long offset) {
         int want = data.remaining();
-        if (want == 0 || lease.get() == 0) return 0;
+        if (want == 0) return 0;
         if (charge != null && !backing.prepareReceipt(charge)) {
             backingNeeded = new BackingNeed(charge.backingBytes());
             return 0;
         }
-        boolean paid = backing.reserveSlice(buf);
-        if (!paid && charge == null) return fill(data);
-        sealBlock();
-        ReadBuf owner;
-        if (paid) {
-            buf.ref();
-            owner = buf;
-        } else {
-            owner = takeBlock();
-            if (owner == null) {
-                markDirty();
+        Entry current = appendable == null ? null : APPENDABLE.getAndSet(this, null);
+        int tailRoom = current == null || charge != null ? 0 : BLOCK - current.to;
+        int left = 0;
+        try {
+            int grant = core.sending().reservePrefix(st, want, 1, tailRoom, buf);
+            left = grant;
+            if (grant == 0) {
+                if (core.sending().logicalRoom(st) > 0)
+                    backingNeeded = new BackingNeed(backing.minimum(buf), charge == null ? 0 : charge.heldBytes());
                 return 0;
             }
-            want = Math.min(want, BLOCK);
+            boolean paid = backing.sliceGranted();
+            if ((paid || charge != null) && current != null) {
+                current.sealed = true;
+                current = null;
+            }
+            while (left > 0) {
+                int from = current == null ? 0 : current.to;
+                int n = paid ? left : Math.min(left, BLOCK - from);
+                ReadBuf owner = paid ? buf : current == null ? backing.grantedBlock() : current.buf;
+                ByteBuffer view = null;
+                if (paid) {
+                    owner.ref();
+                    view = Bufs.slice(data, data.position(), n);
+                    data.position(data.position() + n);
+                } else {
+                    data.get(owner.data().array(), from, n);
+                    if (charge != null) view = Bufs.slice(owner.data(), from, n);
+                }
+                CarrierCharge.Slice receipt = null;
+                if (charge != null) {
+                    charge.retain();
+                    charge.enqueued(n);
+                    receipt = new CarrierCharge.Slice(charge, offset);
+                    offset += n;
+                }
+                core.sending().settle(st, n, 0, false);
+                left -= n;
+                if (view != null) link(new Entry(owner, view, from, from + n, null, receipt, paid));
+                else {
+                    if (current == null) {
+                        current = new Entry(owner, null, from, from + n, null);
+                        link(current);
+                    } else current.to = from + n;
+                    if (current.to == BLOCK) {
+                        current.sealed = true;
+                        current = null;
+                    }
+                }
+            }
+            return grant;
+        } finally {
+            if (left > 0) {
+                core.sending().settle(st, 0, left, false);
+            }
+            if (current != null) appendable = current;
+            if (current != null || data.remaining() != want || backingNeeded != null) markDirty();
         }
-        int n = takeLease(want);
-        if (n == 0) {
-            if (paid) backing.releaseSlice();
-            owner.unref();
-            markDirty();
-            return 0;
-        }
-        ByteBuffer view;
-        if (paid) view = data.slice(data.position(), n);
-        else {
-            owner.data().put(0, data, data.position(), n);
-            view = owner.data().slice(0, n);
-        }
-        if (charge != null) {
-            charge.retain();
-            charge.enqueued(n);
-        }
-        link(new Entry(owner, view, 0, n, null,
-                charge == null ? null : new CarrierCharge.Slice(charge, offset), paid));
-        data.position(data.position() + n);
-        markDirty();
-        return n;
     }
 
     private void link(Entry e) {
-        tail.next = e;
+        if (tail == null) first = e;
+        else tail.next = e;
         tail = e;
     }
 
     /** A queued release belongs to the write that requested it. */
     private final class BackingNeed implements Runnable {
-        private final long bytes;
+        private final long bytes, dependent;
 
-        BackingNeed(long bytes) { this.bytes = bytes; }
+        BackingNeed(long bytes) { this(bytes, 0); }
+
+        BackingNeed(long bytes, long dependent) { this.bytes = bytes; this.dependent = dependent; }
 
         @Override public void run() {
             if (BACKING_NEEDED.compareAndSet(SendLane.this, this, null)) markDirty();
@@ -288,7 +260,14 @@ public final class SendLane {
         backing.cancelWait();
     }
 
-    private boolean writableLease() { return lease.get() > 0 && backingNeeded == null; }
+    private boolean impossible() {
+        BackingNeed need = backingNeeded;
+        if (need == null || !backing.impossible(need.bytes, need.dependent)) return false;
+        cancelBackingWait();
+        return true;
+    }
+
+    private boolean hasRoom() { return backingNeeded == null && core.sending().logicalRoom(st) > 0; }
 
     private void closeProducer() {
         if (producerClosed) return;
@@ -299,8 +278,8 @@ public final class SendLane {
     }
 
     private void discardAbandoned() {
-        if (!consumerClosed || !producerClosed || !discarded.compareAndSet(false, true)) return;
-        for (Entry e = head; e != null; e = e.next) {
+        if (!consumerClosed || !producerClosed || !DISCARDED.compareAndSet(this, 0, 1)) return;
+        for (Entry e = head == null ? first : head; e != null; e = e.next) {
             if (e.paidView && e.buf != null) backing.releaseSlice();
             releaseCharge(e.takeCharge());
             e.release();
@@ -309,54 +288,70 @@ public final class SendLane {
     }
 
     private void closeIdleProducer() {
-        if (!producerClosed && turn.tryEnter()) {
+        if (!producerClosed && tryEnter()) {
             try { closeProducer(); }
-            finally { turn.leave(); }
+            finally { releaseTurn(); }
         }
     }
 
     private void leaveTurn() {
+        cancelBackingWait();
         if (terminal != null) closeProducer();
-        turn.leave();
+        releaseTurn();
         if (terminal != null) closeIdleProducer();
     }
 
+    // Retiring a drained tail must never take the writer's turn between
+    // awaitWritable and tryWrite. An append may have completed since consume.
+    private void retireTail(Entry e) {
+        if (e == null || !e.block() || e.buf == null || !APPENDABLE.compareAndSet(this, e, null)) return;
+        consume(e);
+        e.release();
+    }
+
     private boolean markDirty() {
-        if (dirty.get() || !dirty.compareAndSet(false, true) || driver.mailbox().offer(drain)) return true;
-        dirty.set(false);
+        if (dirty != 0 || !DIRTY.compareAndSet(this, 0, 1) || driver.mailbox().offer(this)) return true;
+        dirty = 0;
         return false;
     }
 
-    /** Asks the loop for more lease and parks r until it is resumed; false when r was resumed already. */
-    private boolean awaitLease(Resumable r) {
+    /** Asks the loop for more room and parks r until it is resumed; false when r was resumed already. */
+    private boolean awaitRoom(Resumable r, int remaining) {
+        waitingBytes = remaining;
         waiter = r;
         if (r instanceof Operation<?> op) op.pause(); // After publishing: a cancel then finds it.
-        if (!dirty.get() && dirty.compareAndSet(false, true) && !driver.mailbox().offer(drain)) dirty.set(false);
+        if (dirty == 0 && DIRTY.compareAndSet(this, 0, 1) && !driver.mailbox().offer(this)) dirty = 0;
         // The loop may have granted (or ended the lane) before seeing the waiter.
-        return !((writableLease() || terminal != null) && WAITER.compareAndSet(this, r, null));
+        return !((hasRoom() || terminal != null) && WAITER.compareAndSet(this, r, null));
     }
 
-    /** Writes without waiting: what the lease admits now; 0 while another write holds the direction. */
+    /** Writes without waiting: what room admits now; 0 while another write holds the direction. */
     public int tryWrite(ByteBuffer src) throws CoreException {
         CoreException e = ended();
         if (e != null) throw e;
-        if (!turn.tryEnter()) return 0;
+        if (!tryEnter()) return 0;
         try {
             e = ended();
             if (e != null) throw e;
-            return fill(src);
+            int n = fill(src);
+            if (n == 0 && impossible()) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
+            if (src.hasRemaining() && backingNeeded == null && core.sending().logicalRoom(st) == 0) {
+                limitedTry = true;
+                markDirty();
+            }
+            return n;
         } finally {
             leaveTurn();
         }
     }
 
-    /** Writes all of src (data is null) or all of chunk's data, waiting until deadline for the turn and lease. */
+    /** Writes all of src (data is null) or all of chunk's data, waiting until deadline for the turn and room. */
     public void write(ByteBuffer src, ByteBuffer data, ReadBuf buf, long deadline) throws CoreException, InterruptedIOException {
         ByteBuffer from = data != null ? data : src;
         int start = from.position();
         CoreException e = ended();
         if (e != null) throw e;
-        if (!turn.tryEnter()) waitTurn(deadline, 0);
+        if (!tryEnter()) waitTurn(deadline, 0);
         try {
             Blocked self = null;
             while (true) {
@@ -364,51 +359,52 @@ public final class SendLane {
                 if (e != null) throw e;
                 if (data != null) fillChunk(data, buf); else fill(src);
                 if (!from.hasRemaining()) return;
+                if (impossible()) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
                 if (self == null) self = new Blocked();
-                parkForLease(self, deadline, from.position() - start);
+                parkForRoom(self, deadline, from.position() - start, from.remaining());
             }
         } finally {
             leaveTurn();
         }
     }
 
-    /**
-     * Waits until a write takes bytes now, or the part ended, and returns the lease a
-     * {@link #tryWrite} takes from: tryWrite's own condition. It holds the turn while it
-     * waits, as a write that waits for lease does (a write in progress finishes first), and
-     * consumes nothing: every other write and finish of the stream queues behind the wait. The lease is not
-     * reserved after the turn is released: {@link #reclaimIdle} may hand an untouched one back to the stream's
-     * share, and then the {@code tryWrite} takes 0 and the caller waits again.
-     */
+    /** Holds the turn while waiting. The quote itself consumes no room. */
     public long awaitWritable(long deadline) throws CoreException, InterruptedIOException {
         CoreException e = ended();
         if (e != null) throw e;
-        if (!turn.tryEnter()) waitTurn(deadline, 0);
+        if (!tryEnter()) waitTurn(deadline, 0);
         try {
             Blocked self = null;
             while (true) {
                 e = ended();
                 if (e != null) throw e;
-                long l = lease.get();
-                if (l > 0 && backingNeeded == null) return l;
+                if (hasRoom()) {
+                    Entry current = appendable;
+                    long room = core.sending().writable(st, current == null ? 0 : BLOCK - current.to);
+                    if (room > 0) return room;
+                    if (core.sending().logicalRoom(st) == 0) continue;
+                    backingNeeded = new BackingNeed(SendBacking.PAYLOAD_BLOCK);
+                }
+                if (impossible()) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
                 if (self == null) self = new Blocked();
-                parkForLease(self, deadline, 0);
+                parkForRoom(self, deadline, 0, 0);
             }
         } finally {
             leaveTurn();
         }
     }
 
-    /** Parks the turn holder until the loop resumes it with lease or an end; bytes is what it wrote so far. */
-    private void parkForLease(Blocked self, long deadline, int bytes) throws InterruptedIOException {
-        if (!awaitLease(self)) return;
+    /** Parks the turn holder until the loop resumes it with room or an end; bytes is what it wrote so far. */
+    private void parkForRoom(Blocked self, long deadline, int bytes, int remaining) throws InterruptedIOException {
+        if (!awaitRoom(self, remaining)) return;
         while (waiter == self) {
             if (Thread.currentThread().isInterrupted() || (deadline != Long.MAX_VALUE && deadline - System.nanoTime() <= 0)) {
                 if (WAITER.compareAndSet(this, self, null)) {
                     cancelBackingWait();
+                    markDirty();
                     throw interrupted(bytes);
                 }
-                return; // Resumed meanwhile: take the lease.
+                return; // Resumed meanwhile: take room.
             }
             self.park(deadline);
         }
@@ -452,7 +448,7 @@ public final class SendLane {
         if (!w.granted() && driver.onCompletionContext() && turn.asyncAhead(w) && w.cancel()) {
             turn.remove(w);
             throw new io.zmux.CompletionThreadBlockedException("a blocking stream call on the session's completion thread would wait"
-                    + " behind this stream's pending asynchronous " + turn.asyncOperations + ", which needs that thread to complete");
+                    + " behind this stream's pending asynchronous " + turn.asyncOperations() + ", which needs that thread to complete");
         }
         while (!w.granted()) {
             if (Thread.currentThread().isInterrupted() || (deadline != Long.MAX_VALUE && deadline - System.nanoTime() <= 0)) {
@@ -464,7 +460,7 @@ public final class SendLane {
     }
 
     private void waitTurn(long deadline, int bytes) throws InterruptedIOException {
-        waitTurn(driver, turn, deadline, bytes);
+        waitTurn(driver, this, deadline, bytes);
     }
 
     /**
@@ -474,7 +470,7 @@ public final class SendLane {
     public Operation<Void> finish(long deadline) throws CoreException, InterruptedIOException {
         CoreException e = terminal;
         if (e != null) throw e;
-        if (!turn.tryEnter()) waitTurn(deadline, 0);
+        if (!tryEnter()) waitTurn(deadline, 0);
         Operation<Void> op = new Operation<>(driver, self -> {}, Long.MAX_VALUE);
         try {
             queueFin(op);
@@ -487,7 +483,7 @@ public final class SendLane {
     /** Like {@link #finish} without waiting for the turn. */
     public Operation<Void> finishAsync(long deadline) {
         final class Fin extends Operation<Void> implements Turn.Waiting {
-            Fin() { super(SendLane.this.driver, self -> turn.remove((Turn.Waiting) self), deadline); }
+            Fin() { super(SendLane.this.driver, self -> SendLane.this.remove((Turn.Waiting) self), deadline); }
             @Override public boolean take() {
                 if (!grant()) return false;
                 driver.completions().execute(() -> { try { queueFin(this); } finally { leaveTurn(); } });
@@ -495,7 +491,7 @@ public final class SendLane {
             }
         }
         Fin op = new Fin();
-        if (turn.tryEnterAsync()) {
+        if (tryEnterAsync()) {
             try {
                 if (op.grant()) queueFin(op);
             } finally {
@@ -503,7 +499,7 @@ public final class SendLane {
             }
         } else {
             op.armDeadline();
-            turn.enqueue(op);
+            enqueue(op);
         }
         return op;
     }
@@ -521,7 +517,7 @@ public final class SendLane {
 
     /** Waits until operations that hold or wait for the direction have ended. */
     public void quiesce() throws InterruptedIOException {
-        if (!turn.tryEnter()) waitTurn(Long.MAX_VALUE, 0);
+        if (!tryEnter()) waitTurn(Long.MAX_VALUE, 0);
         leaveTurn();
     }
 
@@ -555,8 +551,9 @@ public final class SendLane {
         private void withdraw() {
             if (WAITER.compareAndSet(SendLane.this, this, null)) {
                 cancelBackingWait();
+                markDirty();
                 leaveTurn();
-            } else turn.remove(this);
+            } else SendLane.this.remove(this);
             if (isCancelled() && pauseRequested && data != null && data.hasRemaining()) {
                 paused = new StreamRecv.Chunk(data, buf, false);
             } else dropChunk();
@@ -591,7 +588,13 @@ public final class SendLane {
                 }
                 if (data != null) fillChunk(data, buf, charge, chargeOffset + written()); else fill(src);
                 if (!from.hasRemaining()) { dropChunk(); finish(true); leaveTurn(); return; }
-                if (awaitLease(this)) return;
+                if (impossible()) {
+                    dropChunk();
+                    finish(CoreException.of(CoreException.Reason.MEMORY_BUDGET));
+                    leaveTurn();
+                    return;
+                }
+                if (awaitRoom(this, from.remaining())) return;
                 if (!begin()) { leaveTurn(); return; }
             }
         }
@@ -619,11 +622,11 @@ public final class SendLane {
         CoreException e = ended();
         if (e != null) { op.settle(e); return op; }
         op.armDeadline();
-        if (turn.tryEnterAsync()) {
+        if (tryEnterAsync()) {
             if (op.grant()) op.step();
             else leaveTurn();
         } else {
-            turn.enqueue(op);
+            enqueue(op);
         }
         return op;
     }
@@ -645,26 +648,22 @@ public final class SendLane {
 
     // ---- loop side ----
 
-    /** Moves the ring into the core, grants a new lease and resumes a writer that waits for it. */
+    /** Moves the ring into the queue and resumes a writer with room. */
     void drain() {
-        dirty.set(false);
+        dirty = 0;
         Entry e = head;
-        if (e.next != null || waiter != null) used = true;
-        activeRound = driver.lanes.round();
         while (true) {
-            if (e.block() && e.buf != null) {
+            if (e != null && e.block() && e.buf != null) {
                 boolean sealed = e.sealed;
                 consume(e);
                 if (sealed) e.release();
             }
-            Entry n = e.next;
+            Entry n = e == null ? first : e.next;
             if (n == null) break;
-            if (e.block() && e.buf != null) { consume(e); e.release(); }
+            if (e != null && e.block() && e.buf != null) { consume(e); e.release(); }
             e = n;
             headPos = e.from;
             if (e.fin != null) {
-                long unused = lease.getAndSet(0);
-                core.sending().unlease(st, unused);
                 CoreException t = terminal;
                 if (t == null) {
                     try { core.sending().finish(st); } catch (CoreException x) { t = x; terminate(x); }
@@ -683,45 +682,42 @@ public final class SendLane {
                 }
             }
         }
+        if (head == null && e != null) first = null;
         head = e;
+        retireTail(e);
         if (hostOwned) return;
+        if (limitedTry) {
+            limitedTry = false;
+            if (terminal == null && !finished() && backingNeeded == null) core.sending().limited(st);
+        }
         boolean open = terminal == null && !finished();
         if (open) {
             CoreException err = core.sending().writeError(st);
             if (err != null) {
                 terminate(err);
                 open = false;
-            } else {
-                // A fresh lane starts with a small lease, so streams that never write keep the
-                // small class of the send-buffer split; once it writes it gets its full share.
-                long g = core.sending().lease(st, used ? Long.MAX_VALUE : FIRST_LEASE);
-                if (g > 0) {
-                    lease.addAndGet(g);
-                    listLease();
-                }
             }
         }
         Resumable w = waiter;
         BackingNeed needed = backingNeeded;
         if (open && w != null && needed != null) {
-            backing.waitForBacking(needed.bytes, needed);
-            if (waiter != w && backingNeeded != needed) backing.cancelWait();
+            backing.waitForBacking(needed.bytes, needed.dependent, needed);
+            if (waiter != w && backingNeeded == needed) backing.cancelWait();
         }
-        if (w != null && (writableLease() || terminal != null) && WAITER.compareAndSet(this, w, null)) w.resume();
-        else if (open && w != null && backingNeeded == null) driver.lanes.leaseShort(this);
+        if (w != null && (hasRoom() || terminal != null) && WAITER.compareAndSet(this, w, null)) w.resume();
         if (open) {
             if (waiter != null) {
-                core.sending().waitWrite(st, hostWaiter);
+                core.sending().waitWrite(st, this, backingNeeded == null ? waitingBytes : 0);
             } else {
-                core.sending().cancelWriteWait(st, hostWaiter);
-                core.sending().waitWriteState(st, hostWaiter);
+                core.sending().cancelWriteWait(st, this);
+                core.sending().waitWriteState(st, this);
             }
         }
     }
 
     /** Whether FIN was taken by the core (loop view). */
     private boolean finished() {
-        return head.fin != null;
+        return head != null && head.fin != null;
     }
 
     private void consume(Entry e) {
@@ -735,7 +731,6 @@ public final class SendLane {
     private void put(ReadBuf buf, ByteBuffer view, boolean paidView, CarrierCharge.Slice charge) {
         if (terminal != null) {
             if (paidView) backing.releaseSlice();
-            core.sending().unlease(st, view.remaining());
             return;
         }
         try {
@@ -749,7 +744,7 @@ public final class SendLane {
         if (charge != null) charge.charge().release();
     }
 
-    /** Ends the lane with outcome: returns the lease, fails a waiting writer; later writes report it. */
+    /** Ends the lane with outcome: returns room, fails a waiting writer; later writes report it. */
     void terminate(CoreException outcome) { terminate(outcome, true); }
 
     void sessionEnded(CoreException outcome) {
@@ -764,9 +759,9 @@ public final class SendLane {
         terminal = outcome;
         cancelBackingWait();
         closeIdleProducer();
-        core.sending().unlease(st, lease.getAndSet(0));
-        core.sending().cancelWriteWait(st, hostWaiter);
-        Resumable w = (Resumable) WAITER.getAndSet(this, null);
+        core.sending().endAdmission(st);
+        core.sending().cancelWriteWait(st, this);
+        Resumable w = WAITER.getAndSet(this, null);
         if (w != null) w.resume();
         if (notify && endWatcher != null) endWatcher.accept(outcome);
     }
@@ -807,41 +802,10 @@ public final class SendLane {
         if (watcher != null && terminal != null) watcher.accept(terminal);
     }
 
-    /** Hands the direction to a loop-run carrier: the ring is moved into the core and no lease is granted again. */
+    /** Drain published data before transferring ownership to a loop-run carrier. */
     void hostTakeover() {
         drain();
         hostOwned = true;
-        core.sending().unlease(st, lease.getAndSet(0));
-        core.sending().cancelWriteWait(st, hostWaiter);
+        core.sending().cancelWriteWait(st, this);
     }
-
-    /** Whether a writer waits with no lease while the lane is open; on the loop. */
-    boolean starved() {
-        return waiter != null && lease.get() <= 0 && backingNeeded == null && terminal == null && !hostOwned;
-    }
-
-    private void listLease() {
-        if (leaseListed) return;
-        leaseListed = true;
-        driver.lanes.listLease(this);
-    }
-
-    /**
-     * Called while another lane waits for lease: a lease untouched since before the previous
-     * round goes back to the stream's share. Lanes nobody competes with keep their lease, so
-     * a request-response writer never waits for the loop. Returns false when the lane no
-     * longer holds one; reclaimed reports whether bytes went back.
-     */
-    boolean reclaimIdle(long round, boolean[] reclaimed) {
-        long l = lease.get();
-        if (l == 0 || terminal != null) { leaseListed = false; return false; }
-        if (round <= activeRound + 1 || waiter != null || dirty.get()) return true;
-        long u = lease.getAndSet(0);
-        core.sending().unlease(st, u);
-        leaseListed = false;
-        if (u > 0) reclaimed[0] = true;
-        if (u != l) markDirty(); // The holder took some meanwhile: its bytes are in the ring.
-        return false;
-    }
-
 }

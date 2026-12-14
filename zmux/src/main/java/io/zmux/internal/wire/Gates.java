@@ -10,7 +10,7 @@ package io.zmux.internal.wire;
  * @param ackTime PIPE_ACK carries ACK Time: both peers sent zmux_ack_time and acknowledgement is in use
  */
 public record Gates(long maxDatagram, boolean resetStreamAt, boolean goAway, boolean priority,
-                    boolean multipath, boolean pipeAck, boolean lanes, boolean datagramAck, boolean pipeHold,
+                    boolean multipath, boolean pipeAck, boolean lanes, boolean datagramAck,
                     boolean ackTime, boolean peerQuality) {
 
     /** Returns normally when the decoded frame's feature is in use (RFC 9221 Section 3). */
@@ -30,8 +30,7 @@ public record Gates(long maxDatagram, boolean resetStreamAt, boolean goAway, boo
             case GOAWAY -> goAway;
             case DATAGRAM_ACK -> datagramAck;
             case PRIORITY_UPDATE -> priority;
-            case PIPE_PING, PIPE_ABANDON, SESSION_EPOCH -> multipath;
-            case PIPE_STATUS -> multipath && PipeStatus.valid(f.status, pipeHold);
+            case PIPE_PING, PIPE_ABANDON, SESSION_EPOCH, PIPE_STATUS -> multipath;
             case PIPE_ACK -> multipath || pipeAck;
             case PIPE_QUALITY -> peerQuality;
             case PIPE_LANE -> lanes;

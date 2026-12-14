@@ -93,7 +93,7 @@ class HooksTest {
         assertTrue(io.zmux.helper.Permit.tryAcquire(l, 1, -3).isEmpty());
         assertTrue(l.calls.isEmpty());
         assertEquals(5, io.zmux.helper.Permit.acquire(l, 0, 5).toCompletableFuture().get().size());
-        assertArrayEquals(new long[] {1, 5}, l.calls.get(0));
+        assertArrayEquals(new long[] {1, 5}, l.calls.getFirst());
         assertEquals(4, io.zmux.helper.Permit.tryAcquire(l, 9, 4).size());
         assertArrayEquals(new long[] {4, 4}, l.calls.get(1));
         assertEquals(Long.MAX_VALUE, io.zmux.helper.Permit.tryAcquire(l, -1, Long.MAX_VALUE).size());

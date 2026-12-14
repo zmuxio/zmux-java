@@ -1,5 +1,6 @@
 package io.zmux.internal.wire;
 
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 
 /**
@@ -150,7 +151,7 @@ public final class Capsule {
                 remaining -= source.position() - beforeContext;
                 return ready ? remaining <= maxDatagram : context.need <= remaining;
             } finally {
-                if (saved != null) saved.put(source.slice(from, source.position() - from));
+                if (saved != null) saved.put(Bufs.slice(source, from, source.position() - from));
             }
         }
 

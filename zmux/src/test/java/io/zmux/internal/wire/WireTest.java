@@ -14,84 +14,59 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class WireTest {
+    /** The qmux crate's application_protocols hook is an unknown parameter here: any value is ignored, a duplicate is not. */
     @Test
-    void applicationProtocolNamesUseVarintLengths() throws WireException {
-        var p = new TransportParams();
-        p.present = TransportParams.APP_PROTOCOLS;
-        byte[] name = new byte[300];
-        p.appProtocols = List.of(name);
-        var expected = ByteBuffer.allocate(312);
-        VarInt.put(expected, TransportParams.ID_APP_PROTOCOLS);
-        VarInt.put(expected, 302);
-        expected.put((byte) 0x41).put((byte) 0x2c).put(name);
-        expected.flip();
-        assertEquals(expected, ByteBuffer.wrap(p.toBytes()));
-        var decoded = TransportParams.decode(expected, 0, expected.remaining());
-        assertArrayEquals(name, decoded.appProtocols.getFirst());
-    }
-
-    @Test
-    void anUndecodableApplicationProtocolListIsIgnoredButStillCountsAsPresentForDuplicates() throws WireException {
-        var b = ByteBuffer.allocate(24);
-        VarInt.put(b, TransportParams.ID_APP_PROTOCOLS);
+    void applicationProtocolsIsAnUnknownParameter() throws WireException {
+        long id = 0x3d4f9c2a8b1e6075L;
+        var b = ByteBuffer.allocate(32);
+        VarInt.put(b, id);
         VarInt.put(b, 3);
         b.put((byte) 1).put((byte) 'a').put((byte) 0x40);
         var p = TransportParams.decode(b, 0, b.position());
-        assertFalse(p.has(TransportParams.APP_PROTOCOLS));
-        assertTrue(p.appProtocols.isEmpty());
-        VarInt.put(b, TransportParams.ID_APP_PROTOCOLS);
+        assertEquals(0, p.present);
+        assertEquals(0, p.toBytes().length);
+        VarInt.put(b, id);
         VarInt.put(b, 0);
         var err = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, b.position()));
         assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, err.code());
     }
 
-    /** A peer of the retired datagram encoding is the same family without datagrams: neither end uses them. */
+    /** The retired 0x0af391ed (once zmux_datagram_flows) is an unknown parameter: ignored, and no family evidence. */
     @Test
-    void retiredDatagramFlowsIsTheFamilyWithoutDatagrams() throws WireException {
+    void retiredDatagramFlowsIdIsUnknown() throws WireException {
         ByteBuffer b = ByteBuffer.allocate(32);
-        VarInt.put(b, TransportParams.ID_GOAWAY); VarInt.put(b, 0);
-        VarInt.put(b, TransportParams.ID_RETIRED_DATAGRAM_FLOWS); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_FAMILY); VarInt.put(b, 0);
+        VarInt.put(b, 0x0af391edL); VarInt.put(b, 1); b.put((byte) 1);
         VarInt.put(b, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(b, 2); b.put((byte) 0x44).put((byte) 0xb0);
-        int len = b.position();
-        TransportParams p = TransportParams.decode(b, 0, len);
-        assertTrue(p.legacyDatagrams);
-        assertTrue(p.isZmux());
-        assertFalse(p.has(TransportParams.DATAGRAM));
-        assertEquals(0, p.maxDatagramFrameSize);
-
-        VarInt.put(b, TransportParams.ID_RETIRED_DATAGRAM_FLOWS); VarInt.put(b, 0);
-        int twice = b.position();
-        WireException dup = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, twice));
-        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, dup.code());
+        TransportParams p = TransportParams.decode(b, 0, b.position());
+        assertEquals(1200, p.datagramLimit());
 
         ByteBuffer v = ByteBuffer.allocate(8);
-        VarInt.put(v, TransportParams.ID_RETIRED_DATAGRAM_FLOWS); VarInt.put(v, 1); v.put((byte) 0);
-        int vl = v.position();
-        WireException nonEmpty = assertThrows(WireException.class, () -> TransportParams.decode(v, 0, vl));
-        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, nonEmpty.code());
+        VarInt.put(v, 0x0af391edL); VarInt.put(v, 0);
+        assertFalse(TransportParams.decode(v, 0, v.position()).isZmux());
     }
 
-    /** A zmux peer without the family parameter (an earlier endpoint with datagrams off) is the family without datagrams. */
+    /** The retired 0x023f6bbd (once zmux_pipe_hold) is an unknown parameter, whatever its value. */
     @Test
-    void zmuxEvidenceWithoutFamilyIsTheFamilyWithoutDatagrams() throws WireException {
+    void retiredPipeHoldIdIsUnknown() throws WireException {
+        ByteBuffer b = ByteBuffer.allocate(32);
+        VarInt.put(b, TransportParams.ID_FAMILY); VarInt.put(b, 0);
+        VarInt.put(b, 0x023f6bbdL); VarInt.put(b, 1); b.put((byte) 0x78);
+        TransportParams p = TransportParams.decode(b, 0, b.position());
+        assertEquals(TransportParams.FAMILY, p.present);
+    }
+
+    /** Only zmux_family identifies the family: other zmux parameters without it are a plain QMux peer, datagrams as sent. */
+    @Test
+    void zmuxParametersWithoutFamilyArePlainQmux() throws WireException {
         ByteBuffer b = ByteBuffer.allocate(32);
         VarInt.put(b, TransportParams.ID_GOAWAY); VarInt.put(b, 0);
         VarInt.put(b, TransportParams.ID_PIPE_ACK); VarInt.put(b, 0);
         VarInt.put(b, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(b, 2); b.put((byte) 0x44).put((byte) 0xb0);
         TransportParams p = TransportParams.decode(b, 0, b.position());
-        assertTrue(p.legacyDatagrams);
-        assertTrue(p.isZmux());
+        assertFalse(p.isZmux());
         assertTrue(p.has(TransportParams.PIPE_ACK));
-        assertFalse(p.has(TransportParams.DATAGRAM));
-        assertEquals(0, p.maxDatagramFrameSize);
-
-        // Without zmux evidence the block stays a plain QMux peer that keeps its datagrams.
-        ByteBuffer q = ByteBuffer.allocate(8);
-        VarInt.put(q, TransportParams.ID_MAX_DATAGRAM_FRAME_SIZE); VarInt.put(q, 2); q.put((byte) 0x44).put((byte) 0xb0);
-        TransportParams plain = TransportParams.decode(q, 0, q.position());
-        assertFalse(plain.legacyDatagrams);
-        assertFalse(plain.isZmux());
-        assertEquals(1200, plain.maxDatagramFrameSize);
+        assertEquals(1200, p.datagramLimit());
     }
 
     /** Many unknown parameters decode in near-linear time; a duplicate among them, at any distance, is still found. */
@@ -108,23 +83,6 @@ class WireTest {
         int dup = b.position();
         WireException x = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, dup));
         assertTrue(x.getMessage().endsWith("duplicate parameter"), x.getMessage());
-    }
-
-    @Test
-    void pipeHoldMustBeEmptyAndIsIgnoredWithoutMultipath() throws WireException {
-        ByteBuffer b = ByteBuffer.allocate(32);
-        VarInt.put(b, TransportParams.ID_DATAGRAM_FAMILY);
-        VarInt.put(b, 0);
-        VarInt.put(b, TransportParams.ID_PIPE_HOLD);
-        int lengthPos = b.position();
-        VarInt.put(b, 0);
-        assertFalse(TransportParams.decode(b, 0, b.position()).has(TransportParams.PIPE_HOLD));
-
-        b.position(lengthPos);
-        VarInt.put(b, 1);
-        b.put((byte) 0);
-        WireException error = assertThrows(WireException.class, () -> TransportParams.decode(b, 0, b.position()));
-        assertEquals(TransportError.TRANSPORT_PARAMETER_ERROR, error.code());
     }
 
     @Test
@@ -148,7 +106,7 @@ class WireTest {
         TransportParams p = new TransportParams();
         p.present = TransportParams.FAMILY | TransportParams.IDLE | TransportParams.MAX_DATA | TransportParams.BIDI_REMOTE | TransportParams.UNI
                 | TransportParams.RESET_AT | TransportParams.PREAMBLE | TransportParams.PIPE_ACK | TransportParams.LANES
-                | TransportParams.MULTIPATH | TransportParams.PIPE_HOLD | TransportParams.SESSION_CRYPTO | TransportParams.ROLE | TransportParams.RECORD_SIZE;
+                | TransportParams.MULTIPATH | TransportParams.SESSION_CRYPTO | TransportParams.ROLE | TransportParams.RECORD_SIZE;
         p.maxIdleTimeoutMillis = 30000;
         p.initialMaxData = 1 << 20;
         p.maxStreamDataBidiRemote = 262144;
@@ -312,12 +270,12 @@ class WireTest {
     @Test
     void ackTimeParameterIsAnEmptyFlag() throws Exception {
         ByteBuffer b = ByteBuffer.allocate(32);
-        VarInt.put(b, TransportParams.ID_DATAGRAM_FAMILY); VarInt.put(b, 0);
+        VarInt.put(b, TransportParams.ID_FAMILY); VarInt.put(b, 0);
         VarInt.put(b, TransportParams.ID_PIPE_ACK); VarInt.put(b, 0);
         VarInt.put(b, TransportParams.ID_ACK_TIME); VarInt.put(b, 0);
         assertTrue(TransportParams.decode(b, 0, b.position()).has(TransportParams.ACK_TIME));
         ByteBuffer bad = ByteBuffer.allocate(32);
-        VarInt.put(bad, TransportParams.ID_DATAGRAM_FAMILY); VarInt.put(bad, 0);
+        VarInt.put(bad, TransportParams.ID_FAMILY); VarInt.put(bad, 0);
         VarInt.put(bad, TransportParams.ID_PIPE_ACK); VarInt.put(bad, 0);
         VarInt.put(bad, TransportParams.ID_ACK_TIME); VarInt.put(bad, 1); bad.put((byte) 0);
         var e = assertThrows(WireException.class, () -> TransportParams.decode(bad, 0, bad.position()));

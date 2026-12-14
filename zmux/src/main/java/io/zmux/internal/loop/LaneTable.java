@@ -3,12 +3,10 @@ package io.zmux.internal.loop;
 import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Stream;
 import io.zmux.internal.core.StreamError;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.function.Consumer;
 
 /**
- * The loop side of a session's stream lanes: which lanes exist, the write leases they hold,
+ * The loop side of a session's stream lanes: which lanes exist
  * and the stream commands that must order with lane data. On the session's loop only.
  */
 public final class LaneTable {
@@ -22,8 +20,7 @@ public final class LaneTable {
     /** A stream's two lanes; either is null when the stream lacks that part. */
     public record StreamLanes(Stream stream, SendLane send, RecvLane recv) {}
 
-    private final java.util.IdentityHashMap<Stream, StreamLanes> map = new java.util.IdentityHashMap<>();
-    private SendLane leased;
+    private final java.util.IdentityHashMap<Stream, StreamLanes> map = new java.util.IdentityHashMap<>(1);
 
     /** The lanes of st, created on first use; on the loop. */
     public StreamLanes of(Stream st) {
@@ -146,62 +143,11 @@ public final class LaneTable {
         return l.recv();
     }
 
-    void listLease(SendLane lane) {
-        lane.nextLeased = leased;
-        leased = lane;
-    }
-
-    /** Loop rounds that drove this session; lanes date their activity by it. */
-    private long round;
-    /** Lanes whose writer waits while the share is held by other lanes' leases. */
-    private final ArrayList<SendLane> starved = new ArrayList<>();
-    private final boolean[] reclaimed = new boolean[1];
-
-    long round() { return round; }
-
-    /** A waiting writer found no lease; idle leases of other lanes are reclaimed for it. */
-    void leaseShort(SendLane lane) {
-        if (!starved.contains(lane)) starved.add(lane);
-    }
-
-    /**
-     * Only while a writer waits for lease: leases idle since before the previous round go
-     * back to their streams' share, then the waiting lanes ask again. Without competition
-     * nothing is reclaimed, so an idle lane's next write does not wait for the loop.
-     */
-    void reclaimLeases() {
-        round++;
-        if (starved.isEmpty()) return;
-        starved.removeIf(l -> !l.starved());
-        if (starved.isEmpty()) return;
-        reclaimed[0] = false;
-        SendLane prev = null;
-        for (SendLane l = leased; l != null; ) {
-            SendLane next = l.nextLeased;
-            if (l.reclaimIdle(round, reclaimed)) {
-                prev = l;
-            } else {
-                if (prev == null) leased = next; else prev.nextLeased = next;
-                l.nextLeased = null;
-            }
-            l = next;
-        }
-        if (reclaimed[0]) {
-            List<SendLane> s = new ArrayList<>(starved);
-            starved.clear();
-            for (SendLane l : s) l.drain();
-        }
-        if (leased == null) starved.clear();
-        else if (!starved.isEmpty()) driver.markDirty();
-    }
-
     /** The session ended: every lane ends with outcome; on the loop. */
     void sessionEnded(CoreException outcome) {
         for (StreamLanes l : map.values()) {
             if (l.send() != null) l.send().sessionEnded(outcome);
             if (l.recv() != null) l.recv().sessionEnded(outcome);
         }
-        leased = null;
-        starved.clear();
     }
 }

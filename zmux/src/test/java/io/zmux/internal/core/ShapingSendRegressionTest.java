@@ -14,9 +14,7 @@ import io.zmux.shaping.Event;
 import io.zmux.shaping.EventKind;
 import io.zmux.shaping.RecordPlan;
 import io.zmux.shaping.Shaper;
-import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.UnitPlan;
-import io.zmux.shaping.WireAccount;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -166,14 +164,16 @@ class ShapingSendRegressionTest {
             }
             assertEquals(limit, tickets.size());
             assertFalse(session.datagrams().sendQueueFull());
-            // In-flight tickets fill the stream's budget and are never evicted; with nothing
-            // evictable left the next datagram is admitted anyway.
+            // Only PacketStream originals may exceed the logical limit beside protected tickets.
             long dropped = session.statsSnapshot().datagramsDroppedSend();
+            var overflow = assertThrows(CoreException.class, () -> session.sendDatagram(stream, 0, payload));
+            assertEquals(CoreException.DatagramDrop.QUEUE_OVERFLOW, overflow.datagramDrop());
+            assertEquals(dropped + 1, session.statsSnapshot().datagramsDroppedSend());
+            session.channelDone(tickets.getFirst(), Outcome.ACCEPTED, 0);
             session.sendDatagram(stream, 0, payload);
-            assertEquals(dropped, session.statsSnapshot().datagramsDroppedSend());
             session.pollChannel(0, wire, tickets, 0);
             assertEquals(limit + 1, tickets.size());
-            for (var ticket : tickets) session.channelDone(ticket, Outcome.ACCEPTED, 0);
+            for (int i = 1; i < tickets.size(); i++) session.channelDone(tickets.get(i), Outcome.ACCEPTED, 0);
         }
     }
 
@@ -218,6 +218,27 @@ class ShapingSendRegressionTest {
         assertEquals(Duration.ofNanos(500 * US), session.shapingMeters().maxAddedDelay());
     }
 
+    @Test void aGateHoldsWhileAWindowHoldsAnUnresolvedEstimate() throws Exception {
+        var pair = new ChannelDatagramTest.Pair(null, null);
+        pair.pump();
+        var session = pair.a;
+        session.setPipeShaper(0, new Policy() {
+            @Override public void onEvent(Event event, Effects effects) {
+                if (event.kind() == EventKind.START) effects.gate(BUDGET, 0, 0);
+            }
+        });
+        // Padding with an unknown result stays in the window as an estimate; precision is only a reading.
+        var shaping = session.pipes().shaping();
+        shaping.accounts().settle(shaping.submit(5, session.pipes().get(0)), 0, 0, true);
+        assertEquals(io.zmux.shaping.ShapingStats.Precision.UNAVAILABLE, session.shapingStats().precision());
+        Stream stream = session.streams().openStream(true);
+        session.sending().write(stream, ByteBuffer.wrap(new byte[] {1}), false);
+        Batch batch = new Batch();
+        assertFalse(session.pollTransmit(0, 0, batch, 900, BUDGET - US));
+        assertTrue(session.pollTransmit(0, 0, batch, 900, BUDGET));
+        session.writeDone(batch, null, BUDGET);
+    }
+
     @Test void nativeBatchDispatchesTheLastLegalSequenceOnlyOnce() throws Exception {
         var session = nativePair().a;
         var cursor = Datagrams.class.getDeclaredField("nextSequence");
@@ -242,7 +263,7 @@ class ShapingSendRegressionTest {
         pair.b.localParams().present |= TransportParams.PIPE_ACK;
         pair.pump();
         var session = pair.a;
-        session.setShaper(null, new ShapingBudget(new WireAccount(100, 0, 1_000_000, 0), null, true));
+        session.setShaper(null, io.zmux.TestBudgets.cover(100, 0, 1_000_000, 0));
         var outbound = new ArrayList<Event>();
         session.setPipeShaper(0, new Policy() {
             @Override public Set<Capability> capabilities() { return Set.of(Capability.OUTBOUND, Capability.INCLUDE_CONTROL); }
@@ -256,7 +277,7 @@ class ShapingSendRegressionTest {
         assertNotNull(ack);
         var batch = new Batch();
         byte[] first = null;
-        long baseline = session.shapingMeters().overhead().policy().baselineBytes();
+        long baseline = io.zmux.TestBudgets.account(session.shapingStats(), "ongoing").baselineBytes().orElseThrow();
         for (int i = 0; i < 2; i++) {
             ack.ackNow();
             assertTrue(session.pollTransmit(0, 0, batch, 900, 0));
@@ -265,9 +286,9 @@ class ShapingSendRegressionTest {
             else assertArrayEquals(first, encoded);
             session.writeDone(batch, null, 0);
         }
-        assertEquals(0, session.shapingMeters().wireLeft());
+        assertEquals(0, io.zmux.TestBudgets.left(session.shapingStats(), "cover"));
         assertTrue(outbound.isEmpty());
-        assertEquals(baseline + 2L * first.length, session.shapingMeters().overhead().policy().baselineBytes());
+        assertEquals(baseline + 2L * first.length, io.zmux.TestBudgets.account(session.shapingStats(), "ongoing").baselineBytes().orElseThrow());
     }
 
     @Test void changingOnlyDefaultAdapterRoomToZeroNeverFallsBack() throws Exception {

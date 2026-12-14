@@ -2,7 +2,6 @@ package io.zmux.seal;
 
 import io.zmux.RecordMode;
 import io.zmux.carrier.HandshakeShaper;
-import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.ShapingLimits;
 import java.time.Duration;
@@ -34,7 +33,7 @@ public final class ClientConfig {
     private final HandshakeShaper shaper;
     private final Duration handshakeTimeout; // null: none
     private final ShapingLimits shapingLimits;
-    private final ProfileLimits shapingProfile;
+    private final ShapingBudget shapingBudget;
 
     private ClientConfig(Builder b) {
         anchor = b.anchor;
@@ -57,7 +56,7 @@ public final class ClientConfig {
         shaper = b.shaper;
         handshakeTimeout = b.handshakeTimeout;
         shapingLimits = b.shapingLimits;
-        shapingProfile = b.shapingProfile;
+        shapingBudget = b.shapingBudget;
     }
 
     public static Builder builder() { return new Builder(); }
@@ -116,12 +115,8 @@ public final class ClientConfig {
     /** The limits on the shaper's plans. */
     public ShapingLimits shapingLimits() { return shapingLimits; }
 
-    /** The selected Establish profile. Defaults to Lightweight. */
-    public ProfileLimits shapingProfile() { return shapingProfile; }
-
-    ShapingLimits.Effective establishLimits() {
-        return shapingLimits.under(new ShapingBudget(null, shapingProfile, false));
-    }
+    /** The direction budget Establish writes under. Defaults to Lightweight. */
+    public ShapingBudget shapingBudget() { return shapingBudget; }
 
     /** The stored bound on the application data of a received message: bytes, or {@link #NO_BOUND}. */
     int maxAppDataBound() { return maxAppData; }
@@ -151,7 +146,7 @@ public final class ClientConfig {
         private HandshakeShaper shaper;
         private Duration handshakeTimeout = DEFAULT_HANDSHAKE_TIMEOUT;
         private ShapingLimits shapingLimits = ShapingLimits.defaults();
-        private ProfileLimits shapingProfile = ProfileLimits.LIGHTWEIGHT;
+        private ShapingBudget shapingBudget = ShapingBudget.LIGHTWEIGHT;
 
         private Builder() {}
 
@@ -223,7 +218,7 @@ public final class ClientConfig {
          * @throws IllegalArgumentException unless positive
          */
         public Builder handshakeTimeout(Duration t) {
-            if (!Objects.requireNonNull(t, "handshakeTimeout").isPositive()) {
+            if (Objects.requireNonNull(t, "handshakeTimeout").compareTo(java.time.Duration.ZERO) <= 0) {
                 throw new IllegalArgumentException("handshakeTimeout must be positive; noHandshakeTimeout() sets none");
             }
             handshakeTimeout = t;
@@ -236,9 +231,9 @@ public final class ClientConfig {
         /** The limits on the shaper's plans; the defaults unless set. */
         public Builder shapingLimits(ShapingLimits l) { shapingLimits = Objects.requireNonNull(l, "shapingLimits"); return this; }
 
-        /** Supplies the session's selected profile before Establish writes its first message. */
-        public Builder shapingProfile(ProfileLimits profile) {
-            shapingProfile = Objects.requireNonNull(profile, "shapingProfile");
+        /** Supplies the session's direction budget before Establish writes its first message. */
+        public Builder shapingBudget(ShapingBudget budget) {
+            shapingBudget = Objects.requireNonNull(budget, "shapingBudget");
             return this;
         }
 

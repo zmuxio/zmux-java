@@ -1,6 +1,7 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.OffsetPageBits;
+import io.zmux.internal.util.Num;
 
 import java.util.TreeMap;
 
@@ -9,14 +10,14 @@ import static io.zmux.internal.buffer.OffsetPageBits.base;
 
 /** The owner-only multipath scoreboard. Only first transmission may extend its paid span. */
 final class SendHistory {
-    // Three 512 B maps, with 512 B for wrappers, a tree node, the offset key and the index.
-    static final long PAGE_CHARGE = 3L * OffsetPageBits.BITMAP_BYTES + 512;
+    // Two fixed 512 B maps, with 512 B for wrappers, a tree node, the offset key and the index.
+    static final long PAGE_CHARGE = 2L * OffsetPageBits.BITMAP_BYTES + 512;
     // 64 KiB plus the largest preamble, with both ends potentially unaligned.
     static final int FLOOR_PAGES = (int) ((Stream.SMALL_HELD + StreamTable.MAX_PREAMBLE - 1) / SIZE + 2);
     static final long FLOOR = FLOOR_PAGES * PAGE_CHARGE;
 
     private static final class Page {
-        private OffsetPageBits acked, resend, copied;
+        private OffsetPageBits acked, resend;
     }
 
     final OwnerQueue.Link<SendHistory> roomLink = new OwnerQueue.Link<>(this);
@@ -25,12 +26,23 @@ final class SendHistory {
     private TreeMap<Long, Page> pages;
     private long paidUntil;
     private long prefix;
+    // Repairs can only extend the oldest missing prefix, unlike selective
+    // ACKs and losses. Bytes below prefix have already retired.
+    private long repairedThrough;
     private long applicationAcked;
+    private long acknowledged;
+
+    long acknowledged() { return acknowledged; }
     private long resendBytes;
     private long firstResend = Long.MAX_VALUE;
     private boolean waiting, closed;
 
-    SendHistory(ConnFlow conn) {
+    private final int prepaidPages;
+
+    SendHistory(ConnFlow conn) { this(conn, true); }
+
+    SendHistory(ConnFlow conn, boolean fullFloor) {
+        prepaidPages = fullFloor ? FLOOR_PAGES : 1;
         this.conn = conn;
     }
 
@@ -43,14 +55,14 @@ final class SendHistory {
     /** Pure scheduling check after an actual failed extension. Existing pages remain writable. */
     long allowed(long off, long length) {
         if (!waiting) return length;
-        return Math.clamp(paidUntil - off, 0, length);
+        return Num.clamp(paidUntil - off, 0, length);
     }
 
     /** Takes every affordable page before the first frame can publish any byte in it. */
     long reserve(long off, long length) {
         long end = off + length;
         if (end <= paidUntil) return length;
-        long prepaid = Math.max(0, FLOOR_PAGES - pageCount());
+        long prepaid = Math.max(0, prepaidPages - pageCount());
         long wanted = base(end - 1) + SIZE;
         paidUntil = Math.min(wanted, paidUntil + prepaid * SIZE);
         while (paidUntil < wanted && !waiting) {
@@ -61,7 +73,7 @@ final class SendHistory {
             }
             paidUntil += SIZE;
         }
-        return Math.clamp(paidUntil - off, 0, length);
+        return Num.clamp(paidUntil - off, 0, length);
     }
 
     /** A shorter frame or failed build returns any tail pages it did not commit. */
@@ -76,6 +88,11 @@ final class SendHistory {
         released(previous);
     }
 
+    void extendPaid() {
+        paidUntil += SIZE;
+        ready();
+    }
+
     void ready() {
         if (!waiting) return;
         waiting = false;
@@ -86,6 +103,8 @@ final class SendHistory {
     void acknowledge(long from, long to, long preamble) {
         from = Math.max(from, prefix);
         if (closed || from >= to) return;
+        if (pages == null || pages.isEmpty()) acknowledged += to - from;
+        else acknowledged += unacknowledged(from, to);
         boolean ordered = from == prefix;
         long newlyAcked = Math.max(0, to - Math.max(from, preamble));
         if (!ordered) {
@@ -102,7 +121,10 @@ final class SendHistory {
             long previous = pageCount();
             prefix = nextClear(to, paidUntil, false);
             if (pages != null) {
+                int before = pages.size();
                 while (!pages.isEmpty() && pages.firstKey() < base(prefix)) pages.pollFirstEntry();
+                if (pages.isEmpty()) pages = null;
+                materialize(before, markedPages());
             }
             released(previous);
         }
@@ -112,10 +134,10 @@ final class SendHistory {
     /** Applies an ACK and returns application bytes it had already counted. */
     private int acknowledgePage(Page p, long at, long from, long to, long preamble, boolean selective) {
         int lo = (int) Math.max(0, from - at), hi = (int) Math.min(SIZE, to - at);
-        int app = Math.clamp(preamble - at, lo, hi);
+        int app = Num.clamp(preamble - at, lo, hi);
         int duplicate = p.acked == null || app == hi ? 0 : p.acked.covered(app, hi);
         if (selective) {
-            if (p.acked == null) p.acked = new OffsetPageBits();
+            if (p.acked == null) p.acked = OffsetPageBits.fixedPage();
             p.acked.add(lo, hi);
         }
         if (p.resend != null) resendBytes -= p.resend.remove(lo, hi);
@@ -130,7 +152,7 @@ final class SendHistory {
             Page p = mark(at);
             int lo = (int) Math.max(0, from - at), hi = (int) Math.min(SIZE, to - at);
             if (p.acked != null && p.acked.covered(lo, hi) == hi - lo) continue;
-            if (p.resend == null) p.resend = new OffsetPageBits();
+            if (p.resend == null) p.resend = OffsetPageBits.fixedPage();
             resendBytes += p.resend.addMissing(lo, hi, p.acked);
         }
         if (earlier < firstResend) firstResend = scanResend(earlier);
@@ -157,15 +179,12 @@ final class SendHistory {
         if (firstResend < to) firstResend = scanResend(Math.max(firstResend, prefix));
     }
 
-    long nextUncopied(long from, long to) {
-        if (closed || from >= to) return to;
-        for (long at = base(from); at < to; at += SIZE) {
-            Page p = page(at);
-            int lo = (int) Math.max(0, from - at);
-            int end = p == null || p.copied == null ? lo : p.copied.next(lo, false);
-            if (end < SIZE) return Math.min(to, at + end);
-        }
-        return to;
+    long nextRepair() { return Math.max(prefix, repairedThrough); }
+
+    void repaired(long from, long to) {
+        if (from != nextRepair() || to <= from || to > paidUntil)
+            throw new IllegalStateException("repair must extend the outstanding prefix");
+        repairedThrough = to;
     }
 
     long unacknowledged(long from, long to) {
@@ -189,29 +208,19 @@ final class SendHistory {
             Page p = page(at);
             if (p == null) continue;
             int lo = (int) Math.max(0, from - at);
-            int acked = p.acked == null ? SIZE : p.acked.next(lo, true);
-            int copied = p.copied == null ? SIZE : p.copied.next(lo, true);
-            int end = Math.min(acked, copied);
+            int end = p.acked == null ? SIZE : p.acked.next(lo, true);
             if (end < SIZE) return Math.min(to, at + end);
         }
         return to;
-    }
-
-    void copied(long from, long to) {
-        from = Math.max(from, prefix);
-        if (closed || from >= to) return;
-        for (long at = base(from); at < to; at += SIZE) {
-            Page p = mark(at);
-            if (p.copied == null) p.copied = new OffsetPageBits();
-            p.copied.add((int) Math.max(0, from - at), (int) Math.min(SIZE, to - at));
-        }
     }
 
     void close() {
         if (closed) return;
         closed = true;
         long previous = pageCount();
+        int marked = markedPages();
         pages = null;
+        materialize(marked, 0);
         paidUntil = base(prefix);
         resendBytes = 0;
         firstResend = Long.MAX_VALUE;
@@ -221,9 +230,9 @@ final class SendHistory {
 
     private void released(long previous) {
         if (conn == null || previous == pageCount()) return;
-        long returned = Math.max(0, previous - FLOOR_PAGES) - Math.max(0, pageCount() - FLOOR_PAGES);
+        long returned = Math.max(0, previous - prepaidPages) - Math.max(0, pageCount() - prepaidPages);
         if (returned != 0) conn.releaseOptional(returned * PAGE_CHARGE);
-        if (waiting && pageCount() < FLOOR_PAGES) conn.historyFloorFreed(this);
+        if (waiting && pageCount() < prepaidPages) conn.historyFloorFreed(this);
     }
 
     private Page page(long at) { return pages == null ? null : pages.get(at); }
@@ -231,7 +240,19 @@ final class SendHistory {
     private Page mark(long at) {
         if (at < base(prefix) || at >= paidUntil) throw new IllegalStateException("send history offsets must be prepaid");
         if (pages == null) pages = new TreeMap<>();
-        return pages.computeIfAbsent(at, _ -> new Page());
+        return pages.computeIfAbsent(at, key -> {
+            materialize(pages.size(), pages.size() + 1);
+            return new Page();
+        });
+    }
+
+    // Optional span extensions are live already. Convert only the prepaid
+    // part, regardless of which offsets happen to carry selective marks.
+    private void materialize(int before, int after) {
+        int delta = Math.min(after, prepaidPages) - Math.min(before, prepaidPages);
+        if (delta == 0 || conn == null || conn.receiveAccount() == null) return;
+        if (prepaidPages == FLOOR_PAGES) conn.receiveAccount().workspace(delta * PAGE_CHARGE);
+        else conn.receiveAccount().materialize(delta * PAGE_CHARGE);
     }
 
     private long scanResend(long from) {

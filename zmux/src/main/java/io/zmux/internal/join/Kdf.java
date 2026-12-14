@@ -1,5 +1,6 @@
 package io.zmux.internal.join;
 
+import io.zmux.internal.util.Bytes;
 import io.zmux.seal.SecureCarrierException;
 import static io.zmux.seal.SecureCarrierException.Kind.INVALID_CONFIG;
 import static java.nio.charset.StandardCharsets.US_ASCII;
@@ -94,8 +95,8 @@ public final class Kdf {
             throw new SecureCarrierException(INVALID_CONFIG, "epoch secret or session crypto");
         }
         ByteArrayOutputStream info = new ByteArrayOutputStream();
-        info.writeBytes((joinerInitiator ? "zmux join i" : "zmux join r").getBytes(US_ASCII));
-        info.writeBytes(hash(sessionCrypto));
+        Bytes.write(info, (joinerInitiator ? "zmux join i" : "zmux join r").getBytes(US_ASCII));
+        Bytes.write(info, hash(sessionCrypto));
         Tlv.putVarint(info, suite);
         return expand(epochSecret, info.toByteArray(), hashLen);
     }
@@ -117,10 +118,10 @@ public final class Kdf {
      */
     public static byte[] nextEpochSecret(byte[] secret, long next, byte[] sessionCrypto, byte[] offerBody, byte[] answerBody, byte[]... ss) {
         ByteArrayOutputStream info = new ByteArrayOutputStream();
-        info.writeBytes("zmux epoch".getBytes(US_ASCII));
+        Bytes.write(info, "zmux epoch".getBytes(US_ASCII));
         Tlv.putVarint(info, next);
-        info.writeBytes(hash(sessionCrypto));
-        info.writeBytes(hash(offerBody, answerBody));
+        Bytes.write(info, hash(sessionCrypto));
+        Bytes.write(info, hash(offerBody, answerBody));
         byte[] prk = expand(secret, info.toByteArray(), HASH_LEN);
         byte[] out = combine(prk, ss);
         Arrays.fill(prk, (byte) 0);
@@ -158,10 +159,10 @@ public final class Kdf {
         }
         ByteArrayOutputStream info = new ByteArrayOutputStream(l.length + ctx + 5);
         info.write(l.length);
-        info.writeBytes(l);
+        Bytes.write(info, l);
         info.write(ctx >>> 8);
         info.write(ctx);
-        if (context != null) info.writeBytes(context);
+        if (context != null) Bytes.write(info, context);
         info.write(n >>> 8);
         info.write(n);
         return expand(exporterSecret, info.toByteArray(), n);

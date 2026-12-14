@@ -15,7 +15,9 @@ class CloseFormsTest {
             var client = pair.client();
             var server = pair.server();
             var st = client.openStream();
-            st.write(new byte[2 * NonBlockingCallsTest.WINDOW]);
+            st.write(new byte[NonBlockingCallsTest.WINDOW]);
+            st.flush(); // Fill the peer's window before queueing the suffix.
+            st.write(new byte[NonBlockingCallsTest.WINDOW]);
             try (var incoming = server.acceptStream()) {
                 assertEquals(st.id(), incoming.id());
                 client.run(op -> {
@@ -26,7 +28,7 @@ class CloseFormsTest {
                 });
                 assertEquals(new SessionError.ApplicationClosed(0x2a, "first", true), server.closed().get(20, TimeUnit.SECONDS));
                 assertEquals(new SessionError.ApplicationClosed(0x2a, "first", false), client.closed().get(20, TimeUnit.SECONDS));
-                assertTrue(server.stats().bytesReceived() <= NonBlockingCallsTest.WINDOW);
+                assertEquals(NonBlockingCallsTest.WINDOW, incoming.stats().bytesReceived());
             }
         }
     }
@@ -96,7 +98,7 @@ class CloseFormsTest {
      */
     @Test void aCloseStillWritingWhenThePeerEndedClosesGracefully() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
             var gate = new NonBlockingCallsTest.Gate();
             var pipes = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -122,7 +124,7 @@ class CloseFormsTest {
                     gate.writeHeld.get(20, TimeUnit.SECONDS);
                     pair.client().close(9, "client");
                     end.get(20, TimeUnit.SECONDS);
-                    server.run(op -> null); // The EOF was posted before signalling.
+                    SessionTestSupport.awaitOwners(server); // The EOF was posted before signalling.
                     assertFalse(gate.writerTerminated.isDone(), "the local CONNECTION_CLOSE still owns the writer");
                 } finally { gate.open(); }
                 gate.writerTerminated.get(20, TimeUnit.SECONDS);

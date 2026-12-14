@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Futures;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -56,7 +57,7 @@ public final class MemoryPrefixStore implements PrefixStore {
 
     @Override public CompletionStage<Long> floor(Attempt attempt) {
         Schedule current = schedule;
-        return current == null ? CompletableFuture.failedFuture(new IllegalStateException("prefix authority closed"))
+        return current == null ? Futures.failed(new IllegalStateException("prefix authority closed"))
                 : CompletableFuture.completedFuture(current.floorHint());
     }
 

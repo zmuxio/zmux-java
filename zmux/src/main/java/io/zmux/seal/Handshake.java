@@ -15,6 +15,7 @@ import io.zmux.internal.join.Result;
 import io.zmux.internal.join.Sealer;
 import io.zmux.internal.join.Suite;
 import io.zmux.internal.join.Tlv;
+import io.zmux.internal.util.Bytes;
 import java.io.ByteArrayOutputStream;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -55,7 +56,7 @@ final class Handshake {
     };
     // Application data goes in message 1 of a Profile with a pre-shared key, and in messages 2 and 3; the msg2 of XX
     // does not authenticate the client, so it takes no first bytes of a carrier.
-    private static final int KNOWN_MSG1_PSK = EstablishPayload.KNOWN_APP_DATA | EstablishPayload.KNOWN_ACCEPT_FIRST_BYTES;
+    private static final int KNOWN_MSG1_PSK = EstablishPayload.KNOWN_APP_DATA;
     private static final int KNOWN_MSG2 = EstablishPayload.KNOWN_CREDENTIAL | EstablishPayload.KNOWN_APP_DATA | EstablishPayload.KNOWN_PROOF;
     private static final int KNOWN_MSG2_PSK = KNOWN_MSG2 | EstablishPayload.KNOWN_FIRST_BYTES;
     private static final int KNOWN_MSG3 = KNOWN_MSG2 | EstablishPayload.KNOWN_FIRST_BYTES;
@@ -143,11 +144,11 @@ final class Handshake {
 
     static byte[] prologue(Profile p, Mode m, byte[] handle, byte[] binding) {
         ByteArrayOutputStream b = new ByteArrayOutputStream();
-        b.writeBytes("zmux-seal".getBytes(US_ASCII));
+        Bytes.write(b, "zmux-seal".getBytes(US_ASCII));
         Tlv.putVarint(b, p.value());
         b.write(m.wire());
-        if (handle != null) b.writeBytes(handle);
-        if (binding != null) b.writeBytes(binding);
+        if (handle != null) Bytes.write(b, handle);
+        if (binding != null) Bytes.write(b, binding);
         return b.toByteArray();
     }
 
@@ -245,23 +246,23 @@ final class Handshake {
                     case E -> {
                         e = source.next();
                         byte[] pub = e.publicRaw();
-                        out.writeBytes(pub);
+                        Bytes.write(out, pub);
                         ss.mixHash(pub);
                         if (profile.isPskBased()) ss.mixKey(pub);
                     }
-                    case S -> out.writeBytes(ss.encryptAndHash(s.publicRaw()));
+                    case S -> Bytes.write(out, ss.encryptAndHash(s.publicRaw()));
                     case PSK -> ss.mixKeyAndHash(psk);
                     case E1 -> {
                         // New for every handshake, a retry included; never cached.
                         e1 = MlKem768.generate(kemRandom);
-                        out.writeBytes(ss.encryptAndHash(e1.encapsulationKey()));
+                        Bytes.write(out, ss.encryptAndHash(e1.encapsulationKey()));
                     }
                     case EKEM1 -> {
                         // The received key is judged here, before this end sends anything.
                         byte[] ek = re1;
                         re1 = null;
                         MlKem768.Encapsulation enc = MlKem768.encapsulate(ek, kemRandom);
-                        out.writeBytes(ss.encryptAndHash(enc.ciphertext()));
+                        Bytes.write(out, ss.encryptAndHash(enc.ciphertext()));
                         ss.mixKey(enc.secret());
                         Arrays.fill(enc.secret(), (byte) 0);
                     }
@@ -269,7 +270,7 @@ final class Handshake {
                 }
             }
             hp = ss.h.clone();
-            out.writeBytes(ss.encryptAndHash(payload.of(hp)));
+            Bytes.write(out, ss.encryptAndHash(payload.of(hp)));
         } catch (SecureCarrierException x) {
             throw fail(x);
         }

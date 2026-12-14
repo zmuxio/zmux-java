@@ -10,8 +10,23 @@ public final class WriteWorkspace {
     private static final int CLOSED = Integer.MIN_VALUE;
     private static final int RETURNING = 1 << 30;
     private final AtomicInteger holds = new AtomicInteger();
-    private final CompletableFuture<Void> drained = new CompletableFuture<>();
+    // Published before setting CLOSED. A final return observes it through holds.
+    private CompletableFuture<Void> drained;
     private volatile Runnable writable;
+
+    // A wrapper or loop move may change the session view. Keep history
+    // attributed to the exact physical lease that funded this workspace.
+    private io.zmux.internal.memory.SharedMemory.Carrier lease;
+
+    public void fundHistory(io.zmux.internal.memory.SharedMemory.Carrier carrier) {
+        lease = carrier;
+    }
+
+    public boolean history(long bytes) {
+        if (lease == null) return false;
+        lease.history(bytes);
+        return true;
+    }
 
     public boolean available() { return holds.get() == 0; }
 
@@ -44,7 +59,7 @@ public final class WriteWorkspace {
                 if (cleanup != null) cleanup.run();
             } finally {
                 int before = holds.getAndUpdate(current -> current & CLOSED);
-                if ((before & CLOSED) != 0) drained.complete(null);
+                if ((before & CLOSED) != 0) completion().complete(null);
                 else if (external) {
                     Runnable ready = writable;
                     if (ready != null) ready.run();
@@ -54,10 +69,21 @@ public final class WriteWorkspace {
         }
     }
 
-    public CompletionStage<Void> closeAfter(CompletionStage<Void> physicalClose) {
-        physicalClose.whenComplete((v, error) -> {
-            if ((holds.getAndUpdate(current -> current | CLOSED) & ~CLOSED) == 0) drained.complete(null);
-        });
+    private synchronized CompletableFuture<Void> completion() {
+        if (drained == null) drained = new CompletableFuture<>();
         return drained;
+    }
+
+    /** Stops new owners after physical close. Already retained views still own their pins. */
+    public CompletionStage<Void> drain() {
+        var done = completion();
+        if ((holds.getAndUpdate(current -> current | CLOSED) & ~CLOSED) == 0) done.complete(null);
+        return done;
+    }
+
+    public CompletionStage<Void> closeAfter(CompletionStage<Void> physicalClose) {
+        var done = completion();
+        physicalClose.whenComplete((v, error) -> drain());
+        return done;
     }
 }

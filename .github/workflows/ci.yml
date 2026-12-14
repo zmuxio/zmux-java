@@ -50,6 +50,37 @@ jobs:
         if: runner.os == 'Linux'
         run: $MVNW -B -Prelease -Dgpg.skip=true -DskipTests verify
 
+  android:
+    name: Android (D8/R8 --min-api 26, Android paths on JDK 25)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_BUILD_TOOLS: 37.0.0
+      ANDROID_PLATFORM: android-36
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 25
+          check-latest: true
+          cache: maven
+
+      # The runner's preinstalled SDK (ANDROID_HOME), with the pinned build tools and platform.
+      - name: Install Android build tools
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;$ANDROID_BUILD_TOOLS" "platforms;$ANDROID_PLATFORM" > /dev/null
+
+      # D8 and R8 read the jar for API 26, and nothing it references is missing there (tools/android-api-check.py).
+      - name: Android API check
+        run: sh tools/android-check.sh
+
+      # The whole suite on the paths Android takes: platform threads and BouncyCastle.
+      - name: Test the Android paths
+        run: ./mvnw -B -Pandroid-paths -pl zmux -am verify
+
   static-checks:
     name: Static checks (Error Prone, SpotBugs)
     runs-on: ubuntu-latest
@@ -107,7 +138,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.27.4'
+          go-version: stable
+          check-latest: true
           cache-dependency-path: zmux-java/interop/qmux-go-peer/go.sum
 
       - name: Set up Java

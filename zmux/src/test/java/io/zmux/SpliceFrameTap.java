@@ -2,6 +2,7 @@ package io.zmux;
 
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeWriter;
+import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameDecoder;
 import io.zmux.internal.wire.FrameKind;
@@ -19,8 +20,9 @@ import java.util.function.Consumer;
 /**
  * Records the stream frames a session hands to its carrier: the carrier-side view of fixture targets
  * {@code destination} (data, FIN, resets) and {@code source} (STOP_SENDING). A batch counts once its write completed.
+ * It reports the wrapped half's release, so that a close does not wait out the linger for a flush it cannot see end.
  */
-final class SpliceFrameTap implements PipeWriter {
+final class SpliceFrameTap implements PipeWriter, AdapterPorts.ReleasingHalf {
     /** What one stream's frames carried, in carrier order. */
     static final class Seen {
         /** Stream data by wire offset. */
@@ -152,4 +154,6 @@ final class SpliceFrameTap implements PipeWriter {
     @Override public void close() { delegate.close(); }
 
     @Override public void abort(Throwable cause) { delegate.abort(cause); }
+
+    @Override public java.util.concurrent.CompletionStage<Void> released() { return AdapterPorts.releasedHalf(delegate); }
 }

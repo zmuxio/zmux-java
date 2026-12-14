@@ -6,6 +6,23 @@ abstract sealed class PhysicalTransport implements Transport permits AbstractTra
     private io.zmux.internal.buffer.WriteWorkspace encoder;
     private io.zmux.internal.buffer.WriteWorkspace history;
 
+    private io.zmux.internal.memory.SharedMemory.Carrier grant;
+    io.zmux.internal.memory.SharedMemory.Carrier[] recordGrants;
+
+    final void reserved(io.zmux.internal.memory.SharedMemory.Carrier grant) { this.grant = grant; }
+
+    void attribute(io.zmux.internal.core.Session session) {
+        if (grant != null) session.bindCarrier(grant);
+        if (recordGrants != null) for (var record : recordGrants) session.bindCarrier(record);
+    }
+
+    BufferPool.Domain cache;
+
+    void cache(BufferPool.Domain domain) {
+        cache = domain;
+        if (this instanceof AbstractTransport t && t.reader != null) t.reader.cache = domain;
+    }
+
     /** The space reserved for adding a layer, before a Join publishes the new carrier. */
     final io.zmux.internal.buffer.WriteWorkspace nextSeal() {
         if (nextSeal == null) nextSeal = new io.zmux.internal.buffer.WriteWorkspace();

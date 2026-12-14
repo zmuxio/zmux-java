@@ -93,16 +93,16 @@ class NextBatchE3Test {
         datagrams.budget.copy(0, 1);
         var primary = new DatagramFeedback.Path(first.id, false);
         var alternate = new DatagramFeedback.Path(second.id, false);
-        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, 0, 1, 100, 5, 0));
-        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(alternate, 0, 1, 100, 0, 0));
+        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(primary, 0, 1, 100, 5, 0));
+        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(alternate, 0, 1, 100, 0, 0));
         var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, false, false);
         datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         assertTrue(datagrams.write(writer, first, 7));
         assertEquals(0, session.stats().datagramCopyBudgetDropped(), "a nonurgent Adaptive copy is not counted against the budget");
-        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, 1, 1, 100, 2, 1));
-        assertFalse(datagrams.feedback.impairment(primary, alternate, 1));
+        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(primary, 1, 1, 100, 2, 1));
+        assertFalse(datagrams.feedback().impairment(primary, alternate, 1));
     }
 
     @Test void evaluatingWithNoUsableAlternativeClearsTheAdaptiveLatch() throws Exception {
@@ -115,8 +115,8 @@ class NextBatchE3Test {
         datagrams.peer(65535, 65535, true);
         var primary = new DatagramFeedback.Path(first.id, false);
         var alternate = new DatagramFeedback.Path(second.id, false);
-        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, 0, 1, 100, 5, 0));
-        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(alternate, 0, 1, 100, 0, 0));
+        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(primary, 0, 1, 100, 5, 0));
+        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(alternate, 0, 1, 100, 0, 0));
         var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, false, false);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
@@ -133,7 +133,7 @@ class NextBatchE3Test {
 
         session.setWritable(second.id, 0, true, 2 * Time.MILLISECOND);
         long now = 2 * Time.MILLISECOND;
-        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback.reportLoss(primary, now, 1, 100, 3, now));
+        assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(primary, now, 1, 100, 3, now));
         datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         assertTrue(datagrams.write(writer, first, 7));
         assertFalse(datagrams.write(writer, second, 7), "recovery requires the entry threshold again");

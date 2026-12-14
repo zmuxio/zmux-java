@@ -137,26 +137,6 @@ class SealTest {
         }
     }
 
-    @Test void firstBytesAreNotSentToLegacyClient() throws Exception {
-        try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = sessions(loops).allowRecordMode((carrier, mode, profile) -> true).build();
-            var serverConfig = ServerConfig.builder(gate(null), NODE)
-                    .allowRecordMode((carrier, mode, profile) -> true).build();
-            var listenerConfig = ListenerConfig.builder().session(cfg)
-                    .inboundTransform(Seal.server(serverConfig)).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), listenerConfig);
-                 var channel = SocketChannel.open(listener.localAddress())) {
-                var pipe = SealTestAccess.handshakeUpToFinish(channel, false);
-                assertNull(SealTestAccess.heldFirstBytes());
-                SealTestAccess.finishWith(channel, null);
-                try (var client = Zmux.open(SealTestAccess.established(pipe), Role.CLIENT, cfg);
-                     var server = listener.accept(WAIT)) {
-                    echo(client, server);
-                }
-            }
-        }
-    }
-
     @Test void commitRefusalClosesTheSessionWhoseParametersWereCarried() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = sessions(loops).build();
@@ -197,6 +177,52 @@ class SealTest {
                     assertEquals("commit", info.reason());
                     assertSame(failure, info.error().getCause());
                     assertEquals(0, listener.stats().sessions());
+                }
+            }
+        }
+    }
+
+    /** A listener whose message 2 carries len bytes of application data; a refused handshake closes the carrier. */
+    private static ListenerConfig withAppData(ZmuxConfig cfg, int len) {
+        var server = ServerConfig.builder(gate(null), NODE).noMaxAppData()
+                .appData((m, peer) -> java.util.concurrent.CompletableFuture.completedFuture(java.util.Optional.of(new byte[len]))).build();
+        return ListenerConfig.builder().session(cfg).rejection(RejectInfo.Action.CLOSE).inboundTransform(Seal.server(server)).build();
+    }
+
+    /** The largest application data of message 2 the handshake accepts, measured: message 2 is then at the floor, and no first bytes fit beside it. */
+    private static int largestAppData(ZmuxConfig cfg, Profile profile) throws Exception {
+        int fits = 0;
+        int over = 8192 + 1; // the handshake message floor
+        while (over - fits > 1) {
+            int mid = (fits + over) >>> 1;
+            try (var listener = Zmux.listener(withAppData(cfg, mid))) {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                try {
+                    establish(pair[0], client().allowedProfiles(profile).noMaxAppData().build());
+                    fits = mid;
+                } catch (Exception refused) {
+                    over = mid;
+                }
+            }
+        }
+        return fits;
+    }
+
+    /** Profiles 1 and 3 where the first bytes do not fit in message 2: they follow the handshake as the carrier's first record. */
+    @Test void parametersThatDoNotFitInMessage2FollowTheHandshake() throws Exception {
+        for (Profile profile : List.of(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES)) {
+            try (EventLoops loops = EventLoops.create(2)) {
+                var cfg = sessions(loops).build();
+                try (var listener = Zmux.listener(withAppData(cfg, largestAppData(cfg, profile)))) {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                    var pipe = establish(pair[0], client().allowedProfiles(profile).noMaxAppData().build());
+                    assertNull(io.zmux.internal.loop.PipeIoAccess.get().records(pipe).firstBytes());
+                    try (var client = Zmux.open(pipe, Role.CLIENT, cfg); var peer = listener.accept(WAIT)) {
+                        assertNotNull(peer);
+                        echo(client, peer);
+                    }
                 }
             }
         }
@@ -335,13 +361,8 @@ class SealTest {
         assertEquals(List.of(), session);
     }
 
-    static System.Logger recorder(Consumer<String> into) {
-        return new System.Logger() {
-            @Override public String getName() { return "test"; }
-            @Override public boolean isLoggable(Level level) { return true; }
-            @Override public void log(Level level, java.util.ResourceBundle b, String msg, Throwable t) { into.accept(msg); }
-            @Override public void log(Level level, java.util.ResourceBundle b, String format, Object... params) { into.accept(format); }
-        };
+    static LogSink recorder(Consumer<String> into) {
+        return (level, message, error) -> into.accept(message);
     }
 
     @Test void establishThenJoinOverTcpWithTheHostValue() throws Exception {
@@ -612,7 +633,7 @@ class SealTest {
                     echo(c, s);
                 }
                 assertEquals(1, peerKeys.size());
-                assertArrayEquals(expected, peerKeys.get(0));
+                assertArrayEquals(expected, peerKeys.getFirst());
                 assertTrue(credentialKeys.stream().allMatch(k -> Arrays.equals(expected, k)));
                 // The client pinning the default key does not match this Handle's key.
                 var wrong = client().handshakeTimeout(Duration.ofSeconds(5)).build();
@@ -754,7 +775,7 @@ class SealTest {
                 var reasons = new ArrayList<String>();
                 for (RejectInfo i : rejected) reasons.add(i.reason());
                 assertEquals(List.of("auth", "unknown_profile", "unknown_profile", "record_mode"), reasons);
-                assertEquals(1, rejected.get(0).profile() == 0 ? 0 : 1, "the Hello's profile");
+                assertEquals(1, rejected.getFirst().profile() == 0 ? 0 : 1, "the Hello's profile");
                 assertEquals(RecordMode.TRUSTED, rejected.get(3).recordMode());
                 assertEquals(0, l.stats().sessions());
             }
@@ -904,7 +925,7 @@ class SealTest {
             ZmuxConfig cfg = sessions(loops).handshakeTimeout(Duration.ofSeconds(5)).build();
             List<RejectInfo> rejected = new CopyOnWriteArrayList<>();
             var steps = negativeSteps("encapsulation-key-coefficient-3328-valid");
-            byte[] hello = io.zmux.testutil.SpecFixtures.hex(steps.get(0).get("wire"));
+            byte[] hello = io.zmux.testutil.SpecFixtures.hex(steps.getFirst().get("wire"));
             byte[] finish = io.zmux.testutil.SpecFixtures.hex(steps.get(2).get("wire"));
             var refused = new CountDownLatch(1);
             try (var l = Zmux.listen(NetworkTest.any(), profile4(cfg, i -> {

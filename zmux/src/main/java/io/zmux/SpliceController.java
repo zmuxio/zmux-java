@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Futures;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletionStage;
 
@@ -90,5 +91,5 @@ public final class SpliceController {
     public Direction aToB() { return new Direction(aToB); }
     public Direction bToA() { return new Direction(bToA); }
     public boolean abort(long code) { return abort.abort(code); }
-    public CompletionStage<SpliceResult> result() { return result.minimalCompletionStage(); }
+    public CompletionStage<SpliceResult> result() { return Futures.minimal(result); }
 }

@@ -23,13 +23,13 @@ class OpenerEntryOrderTest {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
     /** What blocks the held start once its key is reserved. */
-    private interface Block { void apply(ZmuxSession session, long[] degradedUntil, SpliceHooksTest.ManualClock clock) throws Exception; }
+    private interface Block { void apply(ZmuxSession session, long[] degradedUntil, ManualClock clock) throws Exception; }
 
     private record Outcome(Attempt.Disposition disposition, Map<SessionControl.Blocking, Long> counted) {}
 
     private static Outcome start(Block block) throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).build())) {
             CarrierOpener opener = (setup, request) -> { throw new AssertionError("a refused start opens nothing"); };
@@ -65,7 +65,7 @@ class OpenerEntryOrderTest {
         }
     }
 
-    private static void degrade(long[] until, SpliceHooksTest.ManualClock clock) {
+    private static void degrade(long[] until, ManualClock clock) {
         until[0] = clock.now() + Duration.ofHours(1).toNanos();
     }
 

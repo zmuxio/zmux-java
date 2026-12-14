@@ -34,7 +34,7 @@ final class CacheHostSupport {
      * Moves the clock to target and waits for the work that depends on it. A timer armed concurrently with the
      * move, after its reading of the clock, is due without having fired; moving to the same target again fires it.
      */
-    static void advanceUntil(HostClock clock, long target, CompletableFuture<?> done) throws Exception {
+    static void advanceUntil(ManualClock clock, long target, CompletableFuture<?> done) throws Exception {
         long guard = System.nanoTime() + GUARD.toNanos();
         while (!done.isDone()) {
             clock.advance(target);
@@ -51,10 +51,10 @@ final class CacheHostSupport {
      * Waits for the future while the clock moves to each delay deadline that a session arms after the script's last
      * move: an acknowledgement whose delay began then would otherwise wait for an advance that never comes.
      */
-    static <T> T awaitPumped(HostClock clock, CompletableFuture<T> future) throws Exception {
+    static <T> T awaitPumped(ManualClock clock, CompletableFuture<T> future) throws Exception {
         long guard = System.nanoTime() + GUARD.toNanos();
         while (!future.isDone()) {
-            clock.advanceWithin(HostClock.ACK_DELAY_NANOS);
+            clock.advanceWithin(ManualClock.ACK_DELAY_NANOS);
             try {
                 future.get(5, TimeUnit.MILLISECONDS);
             } catch (java.util.concurrent.TimeoutException pending) {
@@ -62,11 +62,6 @@ final class CacheHostSupport {
             }
         }
         return get(future);
-    }
-
-    /** Returns after every owner turn queued before the call has run. */
-    static void quiesce(ZmuxSession... sessions) throws Exception {
-        for (var session : sessions) session.run(op -> null);
     }
 
     /** A host opener that records its request and returns only when the script releases it. */

@@ -1,6 +1,6 @@
 package io.zmux.internal.loop;
 
-import java.util.HexFormat;
+import io.zmux.internal.util.Hex;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -15,16 +15,16 @@ final class LaneRoutes {
     /** Routes the lanes naming driver's Lane Key to it until {@link #remove}; nothing for a session without lanes. */
     static void add(SessionRuntime driver) {
         byte[] key = driver.core().lanes().key();
-        if (key != null) SESSIONS.putIfAbsent(HexFormat.of().formatHex(key), driver);
+        if (key != null) SESSIONS.putIfAbsent(Hex.format(key), driver);
     }
 
     static void remove(SessionRuntime driver) {
         byte[] key = driver.core().lanes().key();
-        if (key != null) SESSIONS.remove(HexFormat.of().formatHex(key), driver);
+        if (key != null) SESSIONS.remove(Hex.format(key), driver);
     }
 
     /** The session whose Lane Key is key, or null. */
     static SessionRuntime of(byte[] key) {
-        return SESSIONS.get(HexFormat.of().formatHex(key)); // the session checks that it is live on its loop
+        return SESSIONS.get(Hex.format(key)); // the session checks that it is live on its loop
     }
 }

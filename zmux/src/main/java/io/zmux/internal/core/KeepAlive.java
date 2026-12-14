@@ -37,7 +37,7 @@ public final class KeepAlive {
     /** The configured keep-alive period, {@link CoreConfig#OFF}: off. */
     private long keepAlive;
     private double jitter;
-    private final java.util.random.RandomGenerator random;
+    private final java.util.Random random;
     /** The period in effect: the configured one, capped at half the effective idle timeout. */
     private long period;
     /** The current keep-alive wait and the timer start it was drawn for. */
@@ -182,7 +182,9 @@ public final class KeepAlive {
         waiters.wakeAll(outbox);
     }
 
-    /** The latest QX_PING RTT, 0 before the first. */
+    boolean hasRtt() { return completed != 0; }
+
+    /** The latest QX_PING RTT, available after the first completion. */
     long lastRtt() {
         return lastRtt;
     }

@@ -9,13 +9,14 @@ public final class SerialCallbacks {
     public SerialCallbacks() { this.owner = this; }
     public SerialCallbacks(Object owner) { this.owner = owner; }
     public static boolean onContext(Object owner) { return CURRENT.get() == owner; }
-    private final ArrayDeque<Runnable> queue = new ArrayDeque<>();
+    private ArrayDeque<Runnable> queue;
     private boolean running;
     private boolean closed;
 
     /** Queues task; false, and task never runs, once the context is closed. */
     public synchronized boolean execute(Runnable task) {
         if (closed) return false;
+        if (queue == null) queue = new ArrayDeque<>();
         queue.add(task);
         if (!running) { running = true; Callbacks.EXECUTOR.execute(this::drain); }
         return true;

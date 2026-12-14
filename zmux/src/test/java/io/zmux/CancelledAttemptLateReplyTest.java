@@ -38,8 +38,8 @@ final class CancelledAttemptLateReplyTest {
     private static final CarrierCache.Key CACHE_KEY = new CarrierCache.Key(KEY, CarrierKind.STREAMING, "");
 
     /** Every recovery draw takes the full nominal wait. */
-    private static java.util.Random fullDraw() {
-        return new java.util.Random(0) { @Override public double nextDouble() { return 1; } };
+    private static java.util.function.DoubleSupplier fullDraw() {
+        return () -> 1;
     }
 
     /** A recovery of controller A whose carrier is handed to the Join owner with its Reply held, then taken over by B. */
@@ -108,7 +108,7 @@ final class CancelledAttemptLateReplyTest {
         void maintain() throws Exception {
             control = a.manage(session(), SessionTarget.empty());
             get(hook.entered);
-            quiesce(session());
+            awaitOwners(session());
         }
 
         /** The host's opener returns the carrier; the peer has answered its Hello, and the Reply is held. */
@@ -116,20 +116,20 @@ final class CancelledAttemptLateReplyTest {
             split.fixture.listener.adapter().handle(peer, JoinHint.inBand(null));
             hook.release(carrier);
             get(reply.arrived());
-            quiesce(session());
+            awaitOwners(session());
         }
 
         /** B takes the binding over: the attempt of A is cancelled. */
         void revoke(long revision) throws Exception {
             next = b.takeOver(control, new SessionTarget(revision, List.of(), List.of()));
-            quiesce(session());
+            awaitOwners(session());
         }
 
         /** The held Reply reaches the session, and the carrier's end is awaited. */
         void deliver() throws Exception {
             reply.release();
             get(writer.ended());
-            quiesce(session());
+            awaitOwners(session());
             awaitDomain(a, domain -> occupancy(domain).domainCleanup() == 0 && occupancy(domain).domainOpeners() == 0);
         }
 
@@ -226,7 +226,7 @@ final class CancelledAttemptLateReplyTest {
                     }
                     case "barrier" -> {
                         require("quiesce".equals(step.get("action")), "unexpected barrier");
-                        quiesce(scenario.session());
+                        awaitOwners(scenario.session());
                     }
                     case "expect" -> {
                         var actual = switch (target) {
@@ -299,7 +299,7 @@ final class CancelledAttemptLateReplyTest {
 
             long due = scenario.split.clock.domain().now() + ZmuxConfig.DEFAULT_JOIN_TIMEOUT.toNanos();
             advanceUntil(scenario.split.clock, due, scenario.writer.ended());
-            quiesce(scenario.session());
+            awaitOwners(scenario.session());
             awaitDomain(scenario.a, domain -> occupancy(domain).domainCleanup() == 0);
 
             assertEquals(Map.of("successful_handshakes", 0L, "candidate_failures", 0L, "recovery_resets", 0L), scenario.cacheView());

@@ -4,13 +4,14 @@ import io.zmux.adapter.ListenerAdapter;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.core.CoreConfig;
 import io.zmux.internal.core.Event;
-import io.zmux.internal.memory.MemoryBudget;
 import io.zmux.internal.loop.Bootstrap;
 import io.zmux.internal.loop.ListenerHub;
 import io.zmux.internal.loop.CarrierSetup;
 import io.zmux.internal.loop.SessionRuntime;
 import io.zmux.internal.loop.SessionHost;
+import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.util.Atomics;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.InetSocketAddress;
@@ -55,7 +56,7 @@ public final class ZmuxListener implements AutoCloseable {
     private final ConcurrentLinkedQueue<ZmuxSession> ready = new ConcurrentLinkedQueue<>();
     final AtomicInteger queued = new AtomicInteger();
     private final Semaphore available = new Semaphore(0);
-    private final MemoryBudget budget;
+    private final io.zmux.internal.memory.MemoryBudget.Listener budget;
     final ListenerHub hub;
     private final Admission admission;
     /** The limits in effect; written only under {@link #limitsLock}, which orders each write with the hub's copy. */
@@ -69,18 +70,6 @@ public final class ZmuxListener implements AutoCloseable {
     /** The running shutdown's bound, run at most once whichever caller's future triggers it; null: none started. */
     private final java.util.concurrent.atomic.AtomicReference<Runnable> shutdownBound = new java.util.concurrent.atomic.AtomicReference<>();
     private final CompletableFuture<Void> terminated = new CompletableFuture<>();
-    private final io.zmux.internal.loop.SerialCallbacks pressureCallbacks = new io.zmux.internal.loop.SerialCallbacks();
-    private final BiConsumer<Long, Long> pressureListener;
-
-    private void memoryChanged() {
-        ListenerHub h = hub;
-        if (h != null) h.memoryChanged();
-        if (pressureListener != null) {
-            long used = budget.used(), limit = budget.limit();
-            pressureCallbacks.execute(() -> pressureListener.accept(used, limit));
-        }
-    }
-
 
     private ZmuxListener(ServerSocketChannel server, ListenerConfig o) {
         this.server = server;
@@ -93,19 +82,21 @@ public final class ZmuxListener implements AutoCloseable {
         }
         this.localAddress = local;
         TlsOptions t = o.tls();
-        String[] protos = ZmuxConfig.withAliases(cfg.alpn()).toArray(String[]::new);
+        if (t != null) io.zmux.internal.platform.Alpn.require();
+        String[] protos = ZmuxConfig.serverAlpn(cfg.alpn()).toArray(new String[0]);
         this.tls = t == null ? null : () -> t.serverEngine(protos);
         tlsSecure = t != null && t.secure();
         this.backlog = o.backlog();
         this.onPipeAttached = o.onPipeAttached();
-        this.pressureListener = o.memoryPressureListener();
-        this.budget = new MemoryBudget(o.memoryBudget().orElse(io.zmux.internal.core.CoreConfig.UNLIMITED), this::memoryChanged);
+        MemoryBudget configured = o.memoryBudget();
+        MemoryBudget memory = configured != null ? configured : MemoryBudget.create(ZmuxConfig.DEFAULT_MEMORY_BUDGET);
+        this.budget = memory.ledger.register(o.limits().sessionReceiveGrowthLimit());
         this.hub = new ListenerHub(new ListenerHub.Owner() {
             @Override
             public io.zmux.internal.loop.DriverHooks hooks() { return cfg.hooks; }
 
             @Override
-            public void log(System.Logger.Level level, String message, Throwable error) {
+            public void log(LogSink.Level level, String message, Throwable error) {
                 if (o.logger() != null) io.zmux.internal.loop.DriverHooks.log(o.logger(), level, message, error);
                 else cfg.hooks.log(level, message, error);
             }
@@ -148,7 +139,7 @@ public final class ZmuxListener implements AutoCloseable {
         hub.inbound(o.inboundTransform());
         hub.rejection(o.rejection(), o.onReject());
         limits = o.limits().withDefaultPrefixes();
-        this.acceptor = server == null ? null : Thread.ofVirtual().name("zmux-acceptor").start(this::acceptLoop);
+        this.acceptor = server == null ? null : ZmuxThreads.start("zmux-acceptor", this::acceptLoop);
     }
 
     /** A listener without a socket ({@link Zmux#listener}). */
@@ -262,17 +253,14 @@ public final class ZmuxListener implements AutoCloseable {
      * already held. A lowered {@link ListenerLimits#maxSuspended()} closes the
      * longest-suspended sessions beyond it with ZMUX_RESUME_TIMEOUT: their close is queued on
      * each one's loop before this returns; a changed {@link ListenerLimits#firstRecordTimeout()} applies to carriers that
-     * arrive after the call. A changed {@link ListenerLimits#memoryBudget()} updates memory
-     * pressure at once. Changed source prefixes count new carriers at once; a carrier already
+     * arrive after the call. A changed {@link ListenerLimits#sessionReceiveGrowthLimit()} applies to the
+     * next receive-window reservations of all sessions. Changed source prefixes count new carriers at once; a carrier already
      * held keeps the source it was counted under until it leaves. Any thread.
-     *
-     * @throws IllegalArgumentException if the new memory budget is below committed backing
-     *         capacity. All limits stay in effect in that case.
      */
     public void setLimits(ListenerLimits l) {
         java.util.Objects.requireNonNull(l, "limits");
         synchronized (limitsLock) {
-            budget.limit(l.memoryBudget().orElse(io.zmux.internal.core.CoreConfig.UNLIMITED));
+            budget.growth(l.sessionReceiveGrowthLimit());
             limits = l.withDefaultPrefixes();
             hub.limits(l);
         }
@@ -417,7 +405,7 @@ public final class ZmuxListener implements AutoCloseable {
             try {
                 onPipeAttached.accept(session, pipe);
             } catch (RuntimeException | Error failure) {
-                session.driver.hooks().log(System.Logger.Level.WARNING, "pipe attachment callback failed", failure);
+                session.driver.hooks().log(LogSink.Level.WARNING, "pipe attachment callback failed", failure);
             }
         });
     }
@@ -556,7 +544,7 @@ public final class ZmuxListener implements AutoCloseable {
         byte[] r = ZmuxSession.reasonBytes(reason);
         if (stopped.get()) return ZmuxFuture.of(terminated, null);
         Runnable bound = boundOf(code, r);
-        Runnable running = shutdownBound.compareAndExchange(null, bound);
+        Runnable running = Atomics.setIfNull(shutdownBound, bound);
         if (running != null) return ZmuxFuture.of(terminated, running); // a later call: the running shutdown, bounded by it too
         hub.beginShutdown(reason);
         closeAccept();
@@ -572,9 +560,9 @@ public final class ZmuxListener implements AutoCloseable {
     private Runnable boundOf(long code, byte[] r) {
         AtomicBoolean once = new AtomicBoolean();
         return () -> {
-            if (once.compareAndSet(false, true)) Thread.ofVirtual().name("zmux-shutdown").start(() -> {
+            if (once.compareAndSet(false, true)) ZmuxThreads.start("zmux-shutdown", () -> {
                 for (SessionRuntime d : hub.registered()) d.post(() -> d.core().closeBounded(code, r, io.zmux.internal.core.Session.closeLimit,
-                        io.zmux.internal.loop.Clock.now()));
+                        d.now()));
                 close();
             });
         };
@@ -641,7 +629,7 @@ public final class ZmuxListener implements AutoCloseable {
         try {
             closeAccept();
             hub.close();
-            pressureCallbacks.close();
+            budget.close();
             if (server != null) {
                 try { server.close(); } catch (IOException ignored) { /* The listener is closed all the same. */ }
             }

@@ -36,7 +36,7 @@ class ReceiveWindowSetTest {
         assertDoesNotThrow(() -> StreamRecv.checkReceiveWindow(1 << 20, 1 << 20));
         assertDoesNotThrow(() -> StreamRecv.checkReceiveWindow(4096, 4096));
         assertThrows(IllegalArgumentException.class, () -> StreamRecv.checkReceiveWindow(0, 0));
-        assertThrows(IllegalArgumentException.class, () -> StreamRecv.checkReceiveWindow(4095, 0));
+        assertDoesNotThrow(() -> StreamRecv.checkReceiveWindow(1, 0));
         assertThrows(IllegalArgumentException.class, () -> StreamRecv.checkReceiveWindow(0, 1));
         assertThrows(IllegalArgumentException.class, () -> StreamRecv.checkReceiveWindow(2 << 20, 1 << 20));
         assertThrows(IllegalArgumentException.class, () -> StreamRecv.checkReceiveWindow(-1, 0));

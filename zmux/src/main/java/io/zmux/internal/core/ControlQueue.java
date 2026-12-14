@@ -87,23 +87,24 @@ final class ControlQueue {
 
     /** Whether st's frames wait for its identifier. */
     static boolean held(Stream st) {
-        return st.local && !st.tab.idSet();
+        return st.local && !st.idSet;
     }
 
     /** Whether st has a frame it may write now. */
     private static boolean writable(Stream st) {
-        return st.cq.bits != 0 && !held(st);
+        return bits(st) != 0 && !held(st);
     }
 
     /** Marks a pending stream-level frame of st and asks for a write; held frames only mark. */
     void stream(Stream st, int bit) {
+        if (st.cq == null) st.cq = new Entry(st);
         st.cq.bits |= bit;
         if (writable(st)) link(st);
     }
 
     /** st got its identifier: its held frames are queued. */
     void allocated(Stream st) {
-        if (st.cq.bits != 0) link(st);
+        if (bits(st) != 0) link(st);
     }
 
     private void link(Stream st) {
@@ -121,17 +122,17 @@ final class ControlQueue {
 
     /** Whether st has the frame bit pending. */
     static boolean has(Stream st, int bit) {
-        return (st.cq.bits & bit) != 0;
+        return (bits(st) & bit) != 0;
     }
 
     /** The pending frame bits of st. */
     static int bits(Stream st) {
-        return st.cq.bits;
+        return st.cq == null ? 0 : st.cq.bits;
     }
 
     /** Clears bit of st; the stream stays queued until {@link #settle}. */
     static void done(Stream st, int bit) {
-        st.cq.bits &= ~bit;
+        if (st.cq != null) st.cq.bits &= ~bit;
     }
 
     /** Removes st from the queue once it has nothing it may write; held bits stay. */
@@ -141,12 +142,13 @@ final class ControlQueue {
 
     /** Drops every pending frame of st. */
     void remove(Stream st) {
+        if (st.cq == null) return;
         st.cq.bits = 0;
         unlink(st.cq);
     }
 
     private void unlink(Entry e) {
-        if (!e.linked) return;
+        if (e == null || !e.linked) return;
         e.linked = false;
         if (e.prev == null) head = e.next;
         else e.prev.next = e.next;

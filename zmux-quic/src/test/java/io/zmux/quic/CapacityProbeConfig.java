@@ -76,7 +76,7 @@ record CapacityProbeConfig(UdpBottleneck.Config link, int repetitions, int bytes
     }
 
     ListenerConfig listenerConfig(ZmuxConfig session) {
-        return ListenerConfig.builder().session(session).memoryBudget(listenerBudget).build();
+        return ListenerConfig.builder().session(session).memoryBudget(io.zmux.MemoryBudget.create(listenerBudget)).build();
     }
 
     void checkBudget(int peakConnections, int independentLinks) {

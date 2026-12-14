@@ -6,6 +6,7 @@ import io.zmux.internal.loop.Bootstrap;
 import io.zmux.internal.loop.EventLoop;
 import io.zmux.internal.loop.SessionHost;
 import io.zmux.internal.loop.SessionRuntime;
+import io.zmux.internal.util.Num;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.InetSocketAddress;
@@ -44,6 +45,8 @@ public final class Zmux {
      * ({@code tryAcquire} throwing or granting outside {@code 0..max}) only drops that datagram, counted as limited; the splice goes on. The ownership cleanup waits
      * for each stream's event loop at most one second; a loop that does not answer by then completes the stage
      * exceptionally with an {@link java.io.IOException} saying so (the cleanup still runs if the loop resumes).
+     *
+     * @throws IllegalArgumentException if either direction has a non-default packet send policy
      */
     public static ZmuxFuture<SpliceResult> splice(ZmuxStream a, ZmuxStream b, SpliceOptions options) {
         return Splice.start(a, b, options, false);
@@ -77,9 +80,13 @@ public final class Zmux {
      * (EXTENSIONS.md Section 12, {@link io.zmux.helper.PacketStream}): the stream bytes are
      * capsules, including opaque types. With a capsule hook, the relay validates and assembles
      * each capsule before passing it to the chain. Otherwise it streams the value to the next hop.
-     * A datagram for a next hop without flow support can be written as a DATAGRAM capsule at
-     * a reliable boundary when the send policy allows it. Malformed or truncated capsule input
-     * ends the direction with {@link SpliceEnd.PacketError} and propagates ZMUX_PACKET_ERROR.
+     * {@link SpliceOptions#aToBPackets()} and {@link SpliceOptions#bToAPackets()} select how each
+     * direction forwards datagrams. By default, datagrams that fit the next hop are forwarded as
+     * datagrams and those that do not fit become DATAGRAM capsules at a capsule boundary.
+     * {@code DATAGRAM_ONLY} drops oversized datagrams and {@code STREAM_ONLY} sends datagrams
+     * as capsules. After the source FIN, a direction uses {@code DATAGRAM_ONLY}.
+     * Malformed or truncated capsule input ends the direction with {@link SpliceEnd.PacketError}
+     * and propagates ZMUX_PACKET_ERROR.
      */
     public static ZmuxFuture<SpliceResult> splicePackets(ZmuxStream a, ZmuxStream b, SpliceOptions options) {
         return Splice.start(a, b, options, true);
@@ -111,7 +118,7 @@ public final class Zmux {
     static SocketChannel dial(InetSocketAddress address, long timeoutNanos) throws IOException {
         if (SessionHost.onHostThread()) throw new IllegalStateException("dial on a zmux event-loop thread");
         int millis = timeoutNanos >= io.zmux.internal.core.Time.NEVER / 2 ? 0
-                : Math.clamp(Math.ceilDiv(Math.max(timeoutNanos, 1), 1_000_000L), 1, Integer.MAX_VALUE);
+                : Num.clamp(Math.ceilDiv(Math.max(timeoutNanos, 1), 1_000_000L), 1, Integer.MAX_VALUE);
         SocketChannel ch = SocketChannel.open();
         try {
             ch.setOption(java.net.StandardSocketOptions.TCP_NODELAY, true);
@@ -197,7 +204,7 @@ public final class Zmux {
             var core = cfg.toCore(CoreConfig.Role.INITIATOR, CoreConfig.Role.INITIATOR);
             SSLEngine engine = tls.clientEngine(address.getPort(), cfg.alpn());
             SocketChannel ch = dial(address, cfg.handshakeNanos());
-            Bootstrap.tlsPipe(cfg.nextLoop(), core, ch, engine, tls.secure(), f);
+            Bootstrap.tlsPipe(cfg.nextLoop(), core, cfg.clockDomain(), ch, engine, tls.secure(), f);
         } catch (IOException | RuntimeException e) {
             f.completeExceptionally(e);
         }

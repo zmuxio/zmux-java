@@ -3,7 +3,7 @@ package io.zmux.internal.join;
 import io.zmux.seal.SecureCarrierException;
 import io.zmux.internal.kex.MlKem768;
 import io.zmux.internal.kex.X25519;
-import java.security.PrivateKey;
+import io.zmux.internal.util.Bytes;
 import java.security.SecureRandom;
 import java.util.Arrays;
 
@@ -16,11 +16,11 @@ public record KeyShare(Group group, byte[] share) {
     /** The initiator's private values and its share. Not thread-safe; used once. */
     public static final class Initiator {
         private final Group group;
-        private PrivateKey x;
+        private byte[] x;
         private MlKem768.DecapsulationKey dk;
         private final byte[] share;
 
-        private Initiator(Group group, PrivateKey x, MlKem768.DecapsulationKey dk, byte[] share) {
+        private Initiator(Group group, byte[] x, MlKem768.DecapsulationKey dk, byte[] share) {
             this.group = group;
             this.x = x;
             this.dk = dk;
@@ -43,6 +43,7 @@ public record KeyShare(Group group, byte[] share) {
                 byte[] ct = Arrays.copyOfRange(responder, X25519.LEN, responder.length);
                 return new byte[][] {dh, MlKem768.decapsulate(dk.key(), ct)};
             } finally {
+                Arrays.fill(x, (byte) 0);
                 x = null;
                 dk = null;
             }
@@ -54,7 +55,7 @@ public record KeyShare(Group group, byte[] share) {
      * random one, and {@code kem} the source of the ML-KEM seed, null for the operating system's.
      */
     public static Initiator initiate(Group group, byte[] x, SecureRandom kem) throws SecureCarrierException {
-        PrivateKey priv = X25519.privateKey(x != null ? x : X25519.generate(null));
+        byte[] priv = x != null ? x.clone() : X25519.generate(null);
         byte[] e = X25519.publicKey(priv);
         if (group == Group.X25519) return new Initiator(group, priv, null, e);
         MlKem768.DecapsulationKey dk = MlKem768.generate(kem);
@@ -72,7 +73,7 @@ public record KeyShare(Group group, byte[] share) {
     public static Response respond(KeyShare initiator, byte[] x, SecureRandom kem) throws SecureCarrierException {
         Group g = initiator.group();
         byte[] in = initiator.share();
-        PrivateKey priv = X25519.privateKey(x != null ? x : X25519.generate(null));
+        byte[] priv = x != null ? x : X25519.generate(null);
         byte[] e = X25519.publicKey(priv);
         if (g == Group.X25519_MLKEM768) MlKem768.check(Arrays.copyOfRange(in, X25519.LEN, in.length));
         byte[] dh = X25519.dh(priv, Arrays.copyOf(in, X25519.LEN));
@@ -85,7 +86,7 @@ public record KeyShare(Group group, byte[] share) {
     byte[] encode() {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         Tlv.putVarint(out, group.id());
-        out.writeBytes(share);
+        Bytes.write(out, share);
         return out.toByteArray();
     }
 }

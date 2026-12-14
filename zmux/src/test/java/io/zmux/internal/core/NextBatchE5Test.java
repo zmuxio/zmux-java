@@ -45,7 +45,7 @@ class NextBatchE5Test {
         var session = PipeTargetTest.session(CoreConfig.builder().datagrams(true));
         var backup = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
         var primary = session.pipes().get(0);
-        session.datagrams().feedback.arrived(backup.id, false, 0, 0);
+        session.datagrams().feedback().arrived(backup.id, false, 0, 0);
 
         var backupBatch = new Batch();
         var writer = new RecordWriter();

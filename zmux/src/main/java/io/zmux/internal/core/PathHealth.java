@@ -1,10 +1,12 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportError;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
+import java.util.OptionalLong;
 
 /**
  * Failure detection of the attachments: PTO, SUSPECT, failure and dead timeouts, PIPE_PING pacing, drains,
@@ -547,7 +549,7 @@ final class PathHealth {
         } else if (slot.rttKey != null) {
             outboundRtt.remove(slot.rttKey);
         }
-        long nextRttDelay = Math.max(2 * Time.SECOND, Time.mul(srttMax(), 2));
+        long nextRttDelay = Math.max(2 * Time.SECOND, Time.mul(srttMax().orElse(0), 2));
         SilenceDeadline check = slot.silence;
         boolean eligible = in && p.out() == null && slot.in == Attach.IN_OPEN && !a.handshaking();
         if (!eligible && check != null) {
@@ -625,10 +627,10 @@ final class PathHealth {
         return m == 0 ? 333 * Time.MILLISECOND + 4 * 166 * Time.MILLISECOND + 25 * Time.MILLISECOND : m;
     }
 
-    /** The largest smoothed RTT of the live outbound pipes, 0 when none. */
-    long srttMax() {
+    /** The largest smoothed RTT of the live outbound pipes. */
+    OptionalLong srttMax() {
         long best = outboundRtt.earliest();
-        return best == Time.NEVER ? 0 : -best;
+        return best == Time.NEVER ? OptionalLong.empty() : OptionalLong.of(-best);
     }
 
     /** Fails an attachment: reinjection, carrier closed, PIPE_ABANDON unless one was sent, then the last-pipe rule. */
@@ -702,6 +704,7 @@ final class PathHealth {
         a.health.out = Attach.OUT_SUSPECT;
         a.health.suspects++;
         a.health.recoveryProbeEnd = 0;
+        a.health.recoveryAcked = false;
         a.health.suspectAt = port.now();
         a.health.noSampleAt = port.now();
         a.health.noSample = true;
@@ -906,12 +909,26 @@ final class PathHealth {
 
     /** A batch that holds a PIPE_PING went out on lane 0, ending at lane position end. */
     void pingRecorded(Pipe p, long end) {
-        p.out().lanes.getFirst().rememberPing(end);
+        Seq.first(p.out().lanes).rememberPing(end);
         if (p.mp().health.out == Attach.OUT_ACTIVE && !p.mp().prob.reval()) p.mp().projection.ping(end);
     }
 
     void recoveryProbeRecorded(Pipe p) {
         p.mp().health.recoveryProbeEnd = p.out().snd.so();
+    }
+
+    /** Only a cumulative advance in this suspicion can satisfy recovery. */
+    void cumulativeAckAdvanced(Pipe p) {
+        Slot h = p.mp().health;
+        if (h.out == Attach.OUT_SUSPECT) h.recoveryAcked = true;
+    }
+
+    /** A refused control lane may have no bytes waiting and thus no write stall. */
+    boolean readyToRecover(Pipe p) {
+        Slot h = p.mp().health;
+        if (h.out != Attach.OUT_SUSPECT || !h.recoveryAcked) return false;
+        var tx = Seq.first(p.out().lanes).tx;
+        return !tx.writing() && !tx.notWritable() && writeStall(p) == NO_STALL;
     }
 
     boolean recoveryProbeAcknowledged(Pipe p) {
@@ -985,6 +1002,7 @@ final class PathHealth {
         private boolean lingering;
         private long lingerUntil;
         private long suspectAt, recoveryProbeEnd;
+        private boolean recoveryAcked;
         private long deliveryGeneration = -1;
         private long deliveredAt;
         private long deliveredCost;

@@ -21,8 +21,8 @@ class UpgradeCandidatesTest {
     }
 
     @Test void onlyNonStandbyCandidatesOfNoWorseTierUpgrade() {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(
                         candidate("current", 1, false), candidate("better", 0, false), candidate("same", 1, false),

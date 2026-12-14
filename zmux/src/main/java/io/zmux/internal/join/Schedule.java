@@ -128,7 +128,7 @@ final class Schedule {
                 || outOfRange(pipe.id())
                 || outOfRange(pipe.fateGroup())
                 || outOfRange(pipe.priority())
-                || !PipeStatus.valid(pipe.status(), true)
+                || !PipeStatus.valid(pipe.status())
                 || (pipe.status() == PipeStatus.HELD && p.firstBatch() != null && p.firstBatch().length != 0)) {
             throw new SecureCarrierException(INVALID_CONFIG, "pipe fields");
         }
@@ -164,7 +164,7 @@ final class Schedule {
         if (padding != 0) Tlv.putItem(out, T_PADDING, new byte[Math.max(padding, 0)]);
     }
 
-    private static JoinPipe decodePipe(byte[] v, boolean pipeHold) throws SecureCarrierException {
+    private static JoinPipe decodePipe(byte[] v) throws SecureCarrierException {
         int i = 0;
         long id = Tlv.minimalVarint(v, i, v.length);
         i += VarInt.length(id);
@@ -177,7 +177,7 @@ final class Schedule {
         i += VarInt.length(priority);
         if (v.length - i != 1) throw new SecureCarrierException(TLV_TRUNCATED);
         int status = v[i] & 0xff;
-        if (!PipeStatus.valid(status, pipeHold)) throw new SecureCarrierException(BAD_FIELD, "status");
+        if (!PipeStatus.valid(status)) throw new SecureCarrierException(BAD_FIELD, "status");
         return new JoinPipe(id, direction, fate, priority, status);
     }
 
@@ -199,7 +199,7 @@ final class Schedule {
         return new KeyShare(g, java.util.Arrays.copyOfRange(v, at, v.length));
     }
 
-    static ParsedHello parseHello(byte[] plain, long[] usable, boolean pipeHold) throws SecureCarrierException {
+    static ParsedHello parseHello(byte[] plain, long[] usable) throws SecureCarrierException {
         KeyShare[] share = new KeyShare[1];
         JoinPipe[] pipe = new JoinPipe[1];
         byte[][] batch = new byte[1][];
@@ -207,7 +207,7 @@ final class Schedule {
         Tlv.parse(plain, (type, val) -> {
             switch ((int) Math.min(type, Integer.MAX_VALUE)) {
                 case T_PADDING -> padding[0] = val.length;
-                case T_PIPE -> pipe[0] = decodePipe(val, pipeHold);
+                case T_PIPE -> pipe[0] = decodePipe(val);
                 case T_FRAMES -> {
                     if (val.length != 0 && pipe[0] != null && pipe[0].status() == PipeStatus.HELD) {
                         throw new SecureCarrierException(BAD_FIELD, "first batch on a held pipe");

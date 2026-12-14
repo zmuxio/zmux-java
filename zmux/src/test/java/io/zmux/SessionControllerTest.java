@@ -28,8 +28,8 @@ class SessionControllerTest {
     }
 
     @Test void qualityDecisionRequiresTheObservedGeneration() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).build());
              var controller = new SessionController(SessionController.Options.of("quality-input", List.of()).withClockDomain(domain));
@@ -69,8 +69,8 @@ class SessionControllerTest {
     }
 
     @Test void stableMemberRegistrationAndSubsequentSharedFaultRearmHealthReset() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var defaults = CarrierCache.Config.DEFAULT;
         var cache = new CarrierCache(defaults.withHealthReset(Duration.ofMillis(10)), domain);
         String key = "stable";
@@ -130,8 +130,8 @@ class SessionControllerTest {
 
     /** A live member keeps the key it was attributed under: its feedback is charged there after a rekey. */
     @Test void rekeyedMemberFeedbackStaysOnItsOwnKey() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var kind = CarrierKind.STREAMING;
         var candidate = new SessionController.Candidate("route", "old", kind, "", 0, false, false, List.of(DUPLEX),
@@ -496,21 +496,13 @@ class SessionControllerTest {
         }
     }
 
-    static ClockDomain domain(SpliceHooksTest.ManualClock clock) {
-        return domain(clock, ignored -> {});
-    }
-
-    static ClockDomain domain(SpliceHooksTest.ManualClock clock, java.util.function.LongConsumer scheduled) {
-        return clock.domain(scheduled);
-    }
-
     /**
      * One recovery opportunity counts only the blocked candidates ranked before the one it starts: x (tier 0, held by
      * the host's dial-after) counts, z (tier 2, the same) ranked after the started y does not.
      */
     @Test void aRecoveryCountsOnlyTheBlockedCandidatesRankedBeforeItsStart() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var started = new java.util.concurrent.CompletableFuture<Void>();
         var release = new java.util.concurrent.CompletableFuture<Void>();
@@ -546,8 +538,8 @@ class SessionControllerTest {
     }
 
     @Test void aRoundOfHookFailuresRetriesOnTheCadence() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var calls = new java.util.concurrent.LinkedBlockingQueue<String>();
         var layout = List.of(DUPLEX);
@@ -566,6 +558,22 @@ class SessionControllerTest {
             try (var control = controller.manage(fixture.client, new SessionTarget(1, List.of(group), List.of()))) {
                 assertEquals("p", calls.poll(5, TimeUnit.SECONDS));
                 assertEquals("q", calls.poll(5, TimeUnit.SECONDS));
+                // One key can already report RECOVERY_WAIT while the other
+                // key's jitter draw is still pending on the cache sampler.
+                var settled = new CompletableFuture<Void>();
+                Runnable observeRetries = () -> {
+                    for (var path : paths) {
+                        if (cache.retryMetrics(path.cacheKey(), path.kind(), "").recoveryRetryAt() == null) return;
+                    }
+                    settled.complete(null);
+                };
+                var unsubscribe = cache.observeChanges(observeRetries);
+                try {
+                    observeRetries.run();
+                    settled.get(5, TimeUnit.SECONDS);
+                } finally {
+                    unsubscribe.run();
+                }
                 // Both wait for their recovery retry: the reason is recovery_wait, not a missing candidate.
                 SessionTestSupport.observe(control, view -> view.blocked() == SessionControl.Blocking.RECOVERY_WAIT
                         && view.attempts().isEmpty());
@@ -586,10 +594,10 @@ class SessionControllerTest {
     }
 
     @Test void singleCandidateRecoveryRunsAtTheSampledDeadline() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain,
-                new java.util.Random(0) { @Override public double nextDouble() { return 1; } });
+                () -> 1);
         var calls = new java.util.concurrent.LinkedBlockingQueue<Long>();
         var hold = new CompletableFuture<Void>();
         var first = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -621,8 +629,8 @@ class SessionControllerTest {
     }
 
     @Test void aSingleCoolingStandbyCanRecoverImmediately() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var kind = CarrierKind.STREAMING;
         var called = new CompletableFuture<Long>();
@@ -653,8 +661,8 @@ class SessionControllerTest {
     }
 
     @Test void enteringSuspensionShortensAnAlreadyStartedAttempt() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var entered = new CompletableFuture<CarrierOpener.Request>();
         var release = new CompletableFuture<Void>();
         var grace = Duration.ofSeconds(2);
@@ -700,29 +708,19 @@ class SessionControllerTest {
         long initial = Duration.ofSeconds(70).toNanos();
         long updated = Duration.ofSeconds(75).toNanos();
         var retryArmed = new CompletableFuture<Void>();
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock, at -> {
+        var clock = new ManualClock();
+        var domain = clock.domain(at -> {
             if (at == updated) retryArmed.complete(null);
         });
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var kind = CarrierKind.STREAMING;
         var called = new CompletableFuture<Long>();
         var settled = new CompletableFuture<CarrierCache.CooldownStarted>();
-        var subscribed = new CompletableFuture<Void>();
         cache.report(id, kind, "", CarrierCache.Outcome.FAILED);
-        cache.cooldownEvents().subscribe(new java.util.concurrent.Flow.Subscriber<>() {
-            @Override public void onSubscribe(java.util.concurrent.Flow.Subscription subscription) {
-                subscription.request(1);
-                subscribed.complete(null);
-            }
-            @Override public void onNext(CarrierCache.CooldownEvent event) {
-                if (event instanceof CarrierCache.CooldownStarted started) settled.complete(started);
-                else settled.completeExceptionally(new AssertionError("unexpected cooldown event: " + event));
-            }
-            @Override public void onError(Throwable failure) { settled.completeExceptionally(failure); }
-            @Override public void onComplete() { }
+        cache.onCooldownEvent(event -> {
+            if (event instanceof CarrierCache.CooldownStarted started) settled.complete(started);
+            else settled.completeExceptionally(new AssertionError("unexpected cooldown event: " + event));
         });
-        subscribed.get(5, TimeUnit.SECONDS);
         var candidate = new SessionController.Candidate(id, id, kind, "", 0, false, false,
                 member(id, Directions.SEND).attachments(), (setup, request) -> {
                     called.complete(clock.now());
@@ -788,7 +786,7 @@ class SessionControllerTest {
     }
 
     @Test void runtimeStabilityHoldStillRequiresRoundTrip() throws Exception {
-        var domain = domain(new SpliceHooksTest.ManualClock());
+        var domain = new ManualClock().domain();
         var policy = SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3));
         assertEquals(Duration.ofSeconds(5), policy.stabilityHold());
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
@@ -819,8 +817,8 @@ class SessionControllerTest {
     }
 
     private static void assertReplacementBatch(int batch, int headroom, int expected, int steady) throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var limits = CapacityLimits.defaults().withSteadyAttachments(steady).withJoinHeadroom(headroom);
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, steady).clockDomain(domain)
@@ -909,8 +907,8 @@ class SessionControllerTest {
     }
 
     @Test void replacementWaitsForAvoidanceExpiryAndSettlesOnceTheOldMemberRetires() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var opens = new java.util.concurrent.atomic.AtomicInteger();
         var settle = Duration.ofSeconds(5);
         var policy = SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)).withStabilityHold(settle);

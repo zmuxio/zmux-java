@@ -6,6 +6,7 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeIo;
 import io.zmux.helper.PacketStream;
+import io.zmux.helper.PacketStream.SendPolicy;
 import io.zmux.internal.core.CoreConfig;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -17,11 +18,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/**
- * A packet relay turns a datagram into a DATAGRAM capsule only
- * when the next hop has no datagrams or the datagram exceeds the next hop's negotiated
- * structural limit; one above only the path or record limit is dropped as too large.
- */
+/** Packet relay representation and capsule ordering. */
 @Timeout(60)
 class PacketSpliceConversionTest {
     private static final long GUARD = 30;
@@ -50,20 +47,29 @@ class PacketSpliceConversionTest {
     record Relay(PacketStream endpoint, PacketStream destination, CompletableFuture<SpliceResult> splice) {}
 
     static Relay relay(Pair left, Pair right) throws Exception {
+        return relay(left, right, SpliceOptions.DEFAULT);
+    }
+
+    private static Relay relay(Pair left, Pair right, SpliceOptions options) throws Exception {
         var endpoint = PacketStream.open(left.client(), PacketStreamTest.HELLO, PacketStream.Options.defaults());
         ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
         ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO);
         b.flush();
-        var splice = Zmux.splicePackets(a, b).toCompletableFuture();
+        var splice = Zmux.splicePackets(a, b, options).toCompletableFuture();
         var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(GUARD)));
         return new Relay(endpoint, destination, splice);
     }
 
-    static SpliceDirection end(Relay r) throws Exception {
-        r.endpoint().close();
+    static SpliceResult end(Relay r) throws Exception {
+        // close() stops an unfinished reader. A STOP can reach the relay
+        // after delivery but before it accounts for the reverse capsule.
+        r.endpoint().finishAsync().get(GUARD, TimeUnit.SECONDS);
         assertNull(r.destination().receive(Duration.ofSeconds(GUARD)));
+        r.destination().finishAsync().get(GUARD, TimeUnit.SECONDS);
+        assertNull(r.endpoint().receive(Duration.ofSeconds(GUARD)));
+        r.endpoint().close();
         r.destination().close();
-        return r.splice().get(GUARD, TimeUnit.SECONDS).aToB();
+        return r.splice().get(GUARD, TimeUnit.SECONDS);
     }
 
     /** L9-off: without datagrams at the next hop every datagram becomes a capsule. */
@@ -73,7 +79,7 @@ class PacketSpliceConversionTest {
             for (int i = 0; i < 3; i++) r.endpoint().send(i, ByteBuffer.wrap(new byte[] {(byte) i}));
             for (int i = 0; i < 3; i++) assertNotNull(r.destination().receive(Duration.ofSeconds(GUARD)));
             assertEquals(3, r.destination().stats().receivedAsCapsules());
-            var result = end(r);
+            var result = end(r).aToB();
             assertEquals(3, result.datagramsAsCapsules());
             assertEquals(0, result.datagramsDropped());
         }
@@ -89,28 +95,62 @@ class PacketSpliceConversionTest {
             assertEquals(7, got.context());
             assertEquals(2000, got.payload().length);
             assertEquals(1, r.destination().stats().receivedAsCapsules());
-            var result = end(r);
+            var result = end(r).aToB();
             assertEquals(1, result.datagramsAsCapsules());
             assertEquals(0, result.datagramsDropped());
             assertTrue(result.dropCounts().values().stream().allMatch(n -> n == 0), result.dropCounts().toString());
         }
     }
 
-    /** L9-record-only: above only the next hop's record limit a datagram is dropped as too large. */
-    @Test void aboveOnlyTheRecordLimitADatagramIsDroppedAsTooLarge() throws Exception {
+    /** L9-record-only (Z17): above only the next hop's record limit a datagram cannot be sent as one, so it becomes a capsule. */
+    @Test void aboveOnlyTheRecordLimitADatagramBecomesACapsule() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true));
              var right = nextHop(loops, io.zmux.internal.wire.TransportParams.DEFAULT_DATAGRAM_FRAME_CAP, PipeIo.MIN_RECORD)) {
             var r = relay(left, right);
             r.endpoint().send(1, ByteBuffer.wrap(new byte[10_000]));
-            r.endpoint().send(2, ByteBuffer.wrap(new byte[] {2}));
             var got = r.destination().receive(Duration.ofSeconds(GUARD));
-            assertEquals(2, got.context(), "the oversized one never arrives");
-            var result = end(r);
+            assertEquals(1, got.context(), "the oversized one arrives");
+            r.endpoint().send(2, ByteBuffer.wrap(new byte[] {2}));
+            assertEquals(2, r.destination().receive(Duration.ofSeconds(GUARD)).context());
+            var result = end(r).aToB();
+            assertEquals(0, result.datagramsTooLarge());
+            assertEquals(0, result.datagramsDropped());
+            assertEquals(1, result.datagramsAsCapsules());
+            assertEquals(10_001, result.datagramBytes());
+            assertEquals(1, r.destination().stats().receivedAsCapsules());
+        }
+    }
+
+    @Test void datagramOnlyDropsAboveTheRecordLimitAndForwardsAFittingDatagram() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true));
+             var right = nextHop(loops, io.zmux.internal.wire.TransportParams.DEFAULT_DATAGRAM_FRAME_CAP, PipeIo.MIN_RECORD)) {
+            var r = relay(left, right, SpliceOptions.builder().aToBPackets(SendPolicy.DATAGRAM_ONLY).build());
+            r.endpoint().send(1, ByteBuffer.wrap(new byte[10_000]));
+            r.endpoint().send(2, ByteBuffer.wrap(new byte[] {2}));
+            assertEquals(2, r.endpoint().stats().sentAsDatagrams());
+            assertPacket(r.destination(), 2, new byte[] {2});
+            assertEquals(1, r.destination().stats().receivedAsDatagrams());
+            var result = end(r).aToB();
             assertEquals(1, result.datagramsTooLarge());
             assertEquals(1, result.datagramsDropped());
             assertEquals(0, result.datagramsAsCapsules());
-            assertEquals(1, result.datagramBytes(), "a drop is not progress");
-            assertEquals(0, r.destination().stats().receivedAsCapsules());
+        }
+    }
+
+    @Test void streamOnlyConvertsAFittingDatagramInItsDirection() throws Exception {
+        try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true));
+             var right = Pair.memory(config(loops, true))) {
+            var r = relay(left, right, SpliceOptions.builder().bToAPackets(SendPolicy.STREAM_ONLY).build());
+            r.endpoint().send(1, ByteBuffer.wrap(new byte[] {1}));
+            assertPacket(r.destination(), 1, new byte[] {1});
+            assertEquals(1, r.destination().stats().receivedAsDatagrams());
+            r.destination().send(2, ByteBuffer.wrap(new byte[] {2}));
+            assertEquals(1, r.destination().stats().sentAsDatagrams());
+            assertPacket(r.endpoint(), 2, new byte[] {2});
+            assertEquals(1, r.endpoint().stats().receivedAsCapsules());
+            var result = end(r).bToA();
+            assertEquals(1, result.datagramsAsCapsules());
+            assertEquals(0, result.datagramsDropped());
         }
     }
 

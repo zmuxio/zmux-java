@@ -2,6 +2,7 @@ package io.zmux;
 
 import io.zmux.internal.core.Time;
 import io.zmux.internal.loop.Clock;
+import io.zmux.internal.platform.ZmuxThreads;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -50,7 +51,7 @@ public final class ClockDomain {
         long delay = Math.max(0, Time.sub(deadline, now()));
         if (source != null) return source.schedule(delay, task);
         var resolved = new AtomicBoolean();
-        var worker = Thread.ofVirtual().name("zmux-clock").start(() -> {
+        var worker = ZmuxThreads.start("zmux-clock", () -> {
             while (!resolved.get()) {
                 long left = Time.sub(deadline, now());
                 if (left <= 0) {

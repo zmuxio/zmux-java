@@ -8,7 +8,6 @@ import io.zmux.internal.spi.AdapterPorts.ReleasingHalf;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -18,7 +17,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.random.RandomGenerator;
 
 /**
  * A multipath session with its controller domains on one controllable clock, for the takeover host contract cases:
@@ -32,9 +30,8 @@ final class TakeoverRig implements AutoCloseable {
     private static final long MARKER = Long.MAX_VALUE - 1_000_000;
     private static final int STABLE_PASSES = 4;
 
-    final HostClock clock = new HostClock();
-    private final Wakes wakes = new Wakes(clock);
-    final ClockDomain domain = new ClockDomain(wakes);
+    final ManualClock clock = ManualClock.host();
+    final ClockDomain domain = clock.domain();
     final Trace trace = new Trace();
     final Samples samples;
     final CarrierCache cache;
@@ -63,54 +60,8 @@ final class TakeoverRig implements AutoCloseable {
         session = fixture.client;
     }
 
-    /**
-     * The host clock with a view of its armed deadlines, so that time can be advanced to each one in turn and the work
-     * it starts settled before the next: a deadline armed by that work is then measured from the right reading.
-     */
-    private static final class Wakes implements ClockDomain.Source {
-        private static final ThreadLocal<long[]> READ = ThreadLocal.withInitial(() -> new long[1]);
-        private final HostClock host;
-        private final java.util.TreeMap<Long, Integer> armed = new java.util.TreeMap<>();
-
-        Wakes(HostClock host) { this.host = host; }
-
-        @Override public long nanoTime() {
-            long now = host.nanoTime();
-            READ.get()[0] = now;
-            return now;
-        }
-
-        @Override public Instant wallTime() { return host.wallTime(); }
-
-        @Override public Runnable schedule(long delay, Runnable task) {
-            long at = Math.addExact(READ.get()[0], delay);
-            if (delay != 0) arm(at);
-            var cancel = host.schedule(delay, () -> {
-                if (delay != 0) disarm(at);
-                task.run();
-            });
-            return () -> {
-                cancel.run();
-                if (delay != 0) disarm(at);
-            };
-        }
-
-        private synchronized void arm(long at) { armed.merge(at, 1, Integer::sum); }
-
-        private synchronized void disarm(long at) {
-            armed.computeIfPresent(at, (key, count) -> count == 1 ? null : count - 1);
-        }
-
-        /** The earliest armed deadline before {@code target}, or null. */
-        synchronized Long before(long target) {
-            if (armed.isEmpty()) return null;
-            long first = armed.firstKey();
-            return first < target ? first : null;
-        }
-    }
-
     /** The draws of the recovery sampler, in order; a draw beyond the script is a failure. */
-    static final class Samples implements RandomGenerator {
+    static final class Samples implements java.util.function.DoubleSupplier {
         private final List<Double> values;
         private final AtomicInteger draws = new AtomicInteger();
 
@@ -118,13 +69,12 @@ final class TakeoverRig implements AutoCloseable {
 
         int draws() { return draws.get(); }
 
-        @Override public double nextDouble() {
+        @Override public double getAsDouble() {
             int index = draws.getAndIncrement();
             if (index >= values.size()) throw new AssertionError("recovery draw " + (index + 1) + " is not in the script");
             return values.get(index);
         }
 
-        @Override public long nextLong() { throw new AssertionError("expected a double sample"); }
     }
 
     /** The committed events of the session as the tracer saw them, in commit order. */
@@ -368,12 +318,12 @@ final class TakeoverRig implements AutoCloseable {
         return h * 31 + (session.isClosed() ? 1 : 0);
     }
 
-    /** One round trip through every owner and the trace; false while the owner is held. */
+    /** One round trip through every owner and the trace unless the owner is held. */
     private void pass() throws Exception {
         if (held()) return;
         flush();
         try {
-            fixture.server.run(op -> null);
+            SessionTestSupport.awaitOwners(fixture.server);
         } catch (SessionClosedException closed) {
             // The peer ended too; its owner has nothing more to settle.
         }
@@ -384,26 +334,18 @@ final class TakeoverRig implements AutoCloseable {
      * through the owners of both sessions the committed events, the openers and the controller snapshot stay unchanged.
      */
     void quiesce() throws Exception {
-        long end = System.nanoTime() + GUARD.toNanos();
-        int stable = 0, last = fingerprint();
-        while (stable < STABLE_PASSES) {
-            if (System.nanoTime() - end > 0) throw new AssertionError("no quiescence: " + diagnostics());
+        SessionTestSupport.quiesce(fingerprint(), STABLE_PASSES, () -> {
             pass();
             Thread.ofVirtual().start(() -> {}).join();
             boolean settled = domains.values().stream().allMatch(Domain::settled);
-            int now = fingerprint();
-            if (settled && now == last) stable++;
-            else {
-                stable = 0;
-                last = now;
-            }
-        }
+            return new SessionTestSupport.Pass<>(fingerprint(), settled);
+        }, ignored -> diagnostics());
     }
 
     /** Moves the clock to {@code target}, settling the work each earlier deadline starts before the next. */
     void advance(long target) throws Exception {
         int steps = 0;
-        for (Long next; (next = wakes.before(target)) != null; ) {
+        for (Long next; (next = clock.before(target)) != null; ) {
             if (++steps > 10_000) throw new AssertionError("deadlines keep arming before " + target);
             quiesce();
             clock.advance(Math.max(next, domain.now()));

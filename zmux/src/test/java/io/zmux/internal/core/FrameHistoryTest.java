@@ -6,6 +6,55 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class FrameHistoryTest {
+    @Test void exhaustedBudgetStillEncodesOneMaximumRecordAndExpansionFollowsTheLastPin() {
+        var ledger = new io.zmux.internal.memory.MemoryBudget(16L << 20, null);
+        var account = ConnFlow.reserveInitial(ledger, 16384, 1, 1, false, 65535);
+        var conn = new ConnFlow(16384, () -> {}, account, false, () -> {});
+        var batch = new Batch();
+        batch.workspace(new WriteWorkspace());
+        long initial = ledger.used();
+        ledger.limit(initial);
+        conn.refresh(new Stream(true, true).snd, Session.DEFAULT_BATCH, false, 0, false);
+        for (boolean expanded : new boolean[] {false, true}) {
+            if (expanded) ledger.limit(16L << 20);
+            assertTrue(batch.beginEncoding(0, 0));
+            var writer = new RecordWriter();
+            int max = batch.fund(conn, Session.DEFAULT_BATCH, 0, false);
+            assertEquals(expanded, batch.expanded());
+            assertEquals(expanded ? Session.DEFAULT_BATCH : 65543, max);
+            writer.init(batch, Framing.BYTES, 65535, max);
+            assertTrue(writer.frame(65535, true, bb -> bb.put(new byte[65535])));
+            writer.end();
+            assertEquals(65539, batch.bytes());
+            var held = batch.retain();
+            batch.discard();
+            assertEquals(expanded, ledger.used() > initial);
+            held.close();
+            assertEquals(initial, ledger.used());
+        }
+        account.close();
+        assertEquals(0, ledger.used());
+    }
+
+    @Test void paidHistoryGrowsAndRefundsOnAckOrRetirement() {
+        var budget = new io.zmux.internal.memory.MemoryBudget(24L << 20, null);
+        Session s = PipeTargetTest.session(CoreConfig.builder().budget(budget));
+        var lane = s.pipes.get(0).out().lane(0);
+        long idle = budget.used();
+        budget.limit(idle);
+        lane.log.extend(s.conn, lane, FrameHistory.SLOTS - 1);
+        assertEquals(FrameHistory.SLOTS, lane.log.capacity());
+        budget.limit(24L << 20);
+        lane.log.extend(s.conn, lane, FrameHistory.SLOTS - 1);
+        assertTrue(lane.log.capacity() > FrameHistory.SLOTS);
+        assertTrue(budget.used() > idle);
+        lane.log.trim(lane, 0);
+        assertEquals(FrameHistory.SLOTS, lane.log.capacity());
+        lane.log.extend(s.conn, lane, FrameHistory.SLOTS - 1);
+        s.finishClose();
+        assertEquals(0, budget.used());
+    }
+
     @Test void tinyFramesCannotSpendUnboundedEncoderDescriptors() {
         var batch = new Batch();
         batch.workspace(new WriteWorkspace());

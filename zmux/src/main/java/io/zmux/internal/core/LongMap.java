@@ -25,8 +25,10 @@ public final class LongMap<V> {
 
     public LongMap(IntFunction<V[]> table, int expected) {
         this.table = Objects.requireNonNull(table, "null table");
-        int cap = Integer.highestOneBit(Math.max(4, expected * 2 - 1)) << 1;
-        floor = cap;
+        floor = Integer.highestOneBit(Math.max(4, expected * 2 - 1)) << 1;
+    }
+
+    private void allocate(int cap) {
         keys = new long[cap];
         vals = table.apply(cap);
         mask = cap - 1;
@@ -42,6 +44,7 @@ public final class LongMap<V> {
     public boolean isEmpty() { return size == 0; }
 
     public V get(long key) {
+        if (size == 0) return null;
         for (int i = slot(key, mask);; i = (i + 1) & mask) {
             V v = vals[i];
             if (v == null) return null;
@@ -54,6 +57,7 @@ public final class LongMap<V> {
     /** Associates value with key; returns the previous value or null. */
     public V put(long key, V value) {
         Objects.requireNonNull(value, "null value");
+        if (vals == null) allocate(floor);
         int i = slot(key, mask);
         for (;; i = (i + 1) & mask) {
             V v = vals[i];
@@ -67,6 +71,7 @@ public final class LongMap<V> {
 
     /** Removes key; returns its value or null. */
     public V remove(long key) {
+        if (size == 0) return null;
         int i = slot(key, mask);
         for (;; i = (i + 1) & mask) {
             V v = vals[i];
@@ -83,11 +88,15 @@ public final class LongMap<V> {
             }
         }
         size--;
-        if (keys.length > floor && size <= keys.length / 8) resize(keys.length / 2);
+        if (size == 0) {
+            keys = null;
+            vals = null;
+        } else if (keys.length > floor && size <= keys.length / 8) resize(keys.length / 2);
         return old;
     }
 
     public void clear() {
+        if (vals == null) return;
         if (keys.length > floor) {
             keys = new long[floor];
             vals = table.apply(floor);
@@ -98,7 +107,7 @@ public final class LongMap<V> {
 
     private void resize(int capacity) {
         long[] oldKeys = keys; V[] oldVals = vals;
-        keys = new long[capacity]; vals = table.apply(capacity); mask = capacity - 1;
+        allocate(capacity);
         for (int i = 0; i < oldKeys.length; i++) {
             if (oldVals[i] == null) continue;
             int j = slot(oldKeys[i], mask);
@@ -109,7 +118,7 @@ public final class LongMap<V> {
 
     /** A live view for iteration; the map must not change during it. */
     public Iterable<V> values() {
-        return () -> new Iterator<>() {
+        return () -> size == 0 ? java.util.Collections.emptyIterator() : new Iterator<>() {
             private int next = advance(0);
             private int advance(int from) { while (from < vals.length && vals[from] == null) from++; return from; }
             @Override public boolean hasNext() { return next < vals.length; }

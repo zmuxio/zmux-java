@@ -1,11 +1,14 @@
 package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.CarrierCharge;
+import io.zmux.internal.util.Bufs;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.FrameType;
 import io.zmux.shaping.RuntimeReason;
+import io.zmux.shaping.UnitClass;
 import io.zmux.shaping.CoverIntent;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
@@ -23,6 +26,19 @@ final class RecordWriter {
 
     private Batch b;
     Batch b() { return b; }
+
+    /** Parked writes belong to the lane. Never retain the driver's last batch. */
+    void detach() {
+        b = null;
+        pipe = null;
+        handoff = firstWrite;
+        firstWrite.clear();
+        group = null;
+        shape = stopShape = null;
+        if (touched != NO_STREAMS) touched.clear();
+        clearPayload();
+    }
+
     private Framing framing;
     Framing framing() { return framing; }
     private int recMax;
@@ -52,10 +68,14 @@ final class RecordWriter {
     private int stagedHistory;
     boolean writeStart() {
         if (recs == 0 || b.startsWrite(recs)) return true;
-        return pendingFlush && shape != null && shape.carrierInfo(this).writeOverhead() <= extraRoom(shape);
+        return pendingFlush && shape != null && shape.carrierInfo(this).writeOverhead() <= shape.owner().room(pipe, flushChains);
     }
     boolean mayDelay() { return !noHold; }
-    private long added, reservedAdded;
+    private long added;
+    /** The payment of the cover the record being built carries, until the record ends. */
+    private long coverPayment = Accounts.NONE;
+    /** The chains of the record group being emitted (its first plan's) and of the write boundary a plan's Flush asked for. */
+    private Accounts.Chains groupChains, flushChains;
     private int coverStart, coverLength, coverSegment;
     private int bareFrames, lengthStart, lengthBytes, paddingStart, paddingBytes;
     private PeerQuality peerQuality;
@@ -64,19 +84,20 @@ final class RecordWriter {
     private boolean firstAttachmentRecord, qualityOpportunity;
     private int qualityStart, qualityBytes;
 
+    /** shaping: the session's; a report in a record without a plan pays under it unless it is absent or disabled. */
     void peerQuality(PeerQuality reports, long now, boolean first, Shaping shaping) {
         peerQuality = reports;
-        qualityBudget = shaping;
+        qualityBudget = shaping == null || shaping.disabled() ? null : shaping;
         qualityAt = now;
         firstAttachmentRecord = first;
     }
 
-    private final java.util.ArrayList<CoverResult> coverResults = new java.util.ArrayList<>();
+    private ArrayList<CoverResult> coverResults;
 
     record CoverResult(Shaping.PipeShape shape, CoverIntent request, int bytes, int cost, boolean standalone, RuntimeReason rejection) {}
 
     long added() { return added; }
-    java.util.List<CoverResult> coverResults() { return coverResults; }
+    java.util.List<CoverResult> coverResults() { return coverResults == null ? java.util.List.of() : coverResults; }
     boolean canStandaloneCover() {
         return !closed && !held && !noHold && FrameClass.maySend(pipe, FrameKind.PADDING, -1);
     }
@@ -100,9 +121,15 @@ final class RecordWriter {
     private boolean noHold;
     private boolean laneOnly;
     boolean laneOnly() { return laneOnly; }
-    final ArrayList<Stream> touched = new ArrayList<>(0);
+    private static final java.util.List<Stream> NO_STREAMS = java.util.Collections.emptyList();
+    java.util.List<Stream> touched = NO_STREAMS;
+
+    void touch(Stream stream) {
+        if (touched == NO_STREAMS) touched = new ArrayList<>();
+        touched.add(stream);
+    }
     void constrainDelivery() {
-        if (group != null) group.frames.getLast().constrainDelivery();
+        if (group != null) Seq.last(group.frames).constrainDelivery();
         else handoff.constrainDelivery();
     }
     private boolean newData;
@@ -119,10 +146,11 @@ final class RecordWriter {
 
     private void onHandoff(java.util.function.Consumer<WriteHandoff> event) {
         if (group == null) event.accept(handoff);
-        else group.frames.getLast().onHandoff(event);
+        else Seq.last(group.frames).onHandoff(event);
     }
 
-    void abandonSent(Pipe p) { onHandoff(sent -> sent.abandons.add(p)); }
+    void atDispatch(java.util.function.LongConsumer event) { onHandoff(sent -> sent.observe(event)); }
+    void abandonSent(Pipe p) { onHandoff(sent -> sent.abandon(p)); }
     void epochAnswer(long n) { onHandoff(sent -> sent.answerEpoch(n)); }
 
     // The pending STREAM or DATAGRAM frame.
@@ -132,8 +160,23 @@ final class RecordWriter {
     private long pendOff;
     private boolean pendFin, pendFinOnly;
     private int pendN;
-    private final ArrayList<ByteBuffer> pendData = new ArrayList<>(2);
-    private final ArrayList<Pin> pendPins = new ArrayList<>(2);
+    private ArrayList<ByteBuffer> pendData;
+    private ArrayList<Pin> pendPins;
+
+    private void appendPayload(ByteBuffer data, Pin pin) {
+        if (pendData == null) {
+            pendData = new ArrayList<>(2);
+            pendPins = new ArrayList<>(2);
+        }
+        pendData.add(data);
+        pendPins.add(pin);
+    }
+
+    private void clearPayload() {
+        if (pendData == null) return;
+        pendData.clear();
+        pendPins.clear();
+    }
 
     void init(Batch b, Framing framing, int recMax, int budget) {
         init(b, framing, recMax, budget, null);
@@ -153,16 +196,18 @@ final class RecordWriter {
         elicit = closed = laneOnly = newData = held = noHold = false;
         handoff = firstWrite;
         firstWrite.clear();
-        touched.clear();
+        if (touched != NO_STREAMS) touched.clear();
         dataSpent = 0;
-        added = reservedAdded = 0;
+        added = 0;
+        coverPayment = Accounts.NONE;
+        groupChains = flushChains = null;
         coverLength = splitTail = 0;
         group = null;
         earlyStreams = emittingGroup = pendingFlush = false;
         pendingSplitHeader = stagedHistory = splitDataHeader = splitSizeBytes = 0;
         peerQuality = null;
         qualityBudget = null;
-        coverResults.clear();
+        if (coverResults != null) coverResults.clear();
         dataRoom = -1;
         shape = stopShape = null;
         retain = false;
@@ -170,8 +215,7 @@ final class RecordWriter {
         pipe = destination;
         pingRequests = 0;
         pendOn = pendFinOnly = false;
-        pendData.clear();
-        pendPins.clear();
+        clearPayload();
     }
 
     private int sizeCost() {
@@ -249,11 +293,11 @@ final class RecordWriter {
             var info = shape.carrierInfo(this);
             if (!info.writesEachRecord() && recs != 0) {
                 int fixed = info.writeOverhead();
-                boolean accepted = fixed <= extraRoom(shape);
+                boolean accepted = fixed <= shape.owner().room(pipe, flushChains);
                 shape.countBoundaries(1, accepted);
                 if (accepted) {
                     b.startWrite(recs, 0, fixed);
-                    reserveBoundary(recs, fixed);
+                    reserveBoundary(recs, fixed, flushChains);
                     shape.refit(this);
                 }
             }
@@ -270,8 +314,8 @@ final class RecordWriter {
         return fits(n);
     }
 
-    private void reserveBoundary(int record, long extra) {
-        if (extra > 0) b.reserve(record, shape.owner().reserve(extra, pipe));
+    private void reserveBoundary(int record, long extra, Accounts.Chains chains) {
+        if (extra > 0) b.reserve(shape.owner(), pipe, record, chains, extra, 0);
     }
 
     private boolean newRecordFits(int n) {
@@ -293,7 +337,7 @@ final class RecordWriter {
 
     boolean pathFrame(FrameKind kind, int bytes, boolean elicits, boolean repeated, Consumer<ByteBuffer> encode) {
         if (!FrameClass.maySend(pipe, kind, -1) || !frame(bytes, elicits, encode, false, !repeated)) return false;
-        if (group != null) group.frames.getLast().qualityOpportunity(kind == FrameKind.PIPE_ACK);
+        if (group != null) Seq.last(group.frames).qualityOpportunity(kind == FrameKind.PIPE_ACK);
         else qualityOpportunity |= kind == FrameKind.PIPE_ACK;
         return true;
     }
@@ -345,7 +389,7 @@ final class RecordWriter {
         int p0 = a.position();
         f.accept(a);
         int l = a.position() - p0;
-        b.arenaSeg(-1, p0);
+        b.arenaSeg(p0);
         recBytes += l;
         budget -= l;
         if (elicits) elicit = true;
@@ -359,7 +403,7 @@ final class RecordWriter {
 
     /** Adds STREAM data; a contiguous continuation of the pending frame joins it. */
     boolean stream(Stream stream, long off, SendQueue.Peek fragment, boolean fin, boolean original) {
-        return stream(stream.tab.id(), off, fragment, fin, original, Math.toIntExact(stream.snd.preLen()));
+        return stream(stream.id, off, fragment, fin, original, Math.toIntExact(stream.snd.preLen()));
     }
 
     boolean stream(long id, long off, ByteBuffer data, Pin pn, boolean fin, boolean original) {
@@ -378,8 +422,7 @@ final class RecordWriter {
             int grown = recBytes + pendLen(true) + grow;
             if (grown <= recMax && pendLen(true) + grow <= budget) {
                 codecEntries--;
-                pendData.add(data);
-                pendPins.add(pn);
+                appendPayload(data, pn);
                 pendN += len;
                 pendFin = fin;
                 if (fragment != null) fragment.attachReceipt(b);
@@ -388,7 +431,7 @@ final class RecordWriter {
                 return true;
             }
         }
-        RecordGroup.Frame tail = group == null ? null : group.frames.getLast();
+        RecordGroup.Frame tail = group == null ? null : Seq.last(group.frames);
         boolean joins = tail != null && tail.stream() && !tail.fin() && tail.id == id
                 && tail.offset + tail.length() == off && tail.original == original && len > 0;
         if (joins && len + tail.header(0, tail.length() + len, true) - tail.header(0, tail.length(), true) > roomWithoutPlan()) joins = false;
@@ -420,8 +463,7 @@ final class RecordWriter {
         pendFin = fin;
         pendN = len;
         if (original) ownsStream(len, fin);
-        pendData.add(data == null ? ByteBuffer.allocate(0) : data);
-        pendPins.add(pn);
+        appendPayload(data == null ? ByteBuffer.allocate(0) : data, pn);
         if (!pn.none()) b.pin(pn);
         elicit = true;
         qualityOpportunity = true;
@@ -440,9 +482,10 @@ final class RecordWriter {
 
     /** Adds a DATAGRAM frame (LEN omitted when it ends its record). */
     boolean datagram(byte[] data, int ownPayload, Datagrams.NativeWork item, Datagrams.SendFlow flow,
-                     java.util.function.Predicate<Datagrams.NativeWork> eligible) {
+                     java.util.function.Predicate<Datagrams.NativeWork> eligible, Datagrams.Out separate) {
         if (!FrameClass.DATA.maySend(pipe)) return false;
-        int n = 1 + VarInt.length(data.length) + data.length;
+        int length = (data == null ? 0 : data.length) + (separate == null ? 0 : separate.length);
+        int n = 1 + VarInt.length(length) + length;
 
         if (item != null && !open && group == null && shape != null && newRecordFits(n)) shape.recordDatagram(this, item, flow, eligible);
         if (!fits(n)) {
@@ -468,9 +511,13 @@ final class RecordWriter {
             own += ownPayload;
             this.data = true;
         }
-        pendN = data.length;
-        pendData.add(ByteBuffer.wrap(data));
-        pendPins.add(Pin.NONE);
+        pendN = length;
+        if (data != null) appendPayload(ByteBuffer.wrap(data), Pin.NONE);
+        if (separate != null && separate.length != 0) {
+            Pin pin = separate.owner == null ? Pin.NONE : new Pin(separate.owner);
+            if (!pin.none()) b.pin(pin);
+            appendPayload(ByteBuffer.wrap(separate.payload, separate.offset, separate.length), pin);
+        }
         elicit = true;
         qualityOpportunity = true;
         handoff.wroteData();
@@ -480,10 +527,15 @@ final class RecordWriter {
     void chargeDatagram(CarrierCharge charge, int payloadLength) {
         if (group == null) b.charge(charge, 0, payloadLength);
         else if (charge != null) {
-            var f = group.frames.getLast();
+            var f = Seq.last(group.frames);
             f.chargeDatagram(charge, payloadLength);
             b.holdCharge(charge);
         }
+    }
+
+    private boolean inline(int index) {
+        return (!pendDatagram && pendData.get(index).remaining() < INLINE_PAYLOAD_LIMIT)
+                || pendPins.get(index).none();
     }
 
     private void flushPend(boolean withLen) {
@@ -498,26 +550,32 @@ final class RecordWriter {
         }
         if (pendFinOnly) own += hl - (withLen && bareFrames >= 0 ? lengthBytes : 0);
         pendFinOnly = false;
-        ByteBuffer a = b.arena(hl);
+        // Reserve the header and every inline run together so that no
+        // later fragment has to copy an earlier one during arena growth.
+        int count = pendData == null ? 0 : pendData.size();
+        int bytes = hl;
+        for (int i = 0; i < count; i++) {
+            if (inline(i)) bytes += pendData.get(i).remaining();
+        }
+        ByteBuffer a = b.arena(bytes);
         int p0 = a.position();
         if (pendDatagram) FrameEncoder.datagramHeader(a, pendN, withLen);
         else FrameEncoder.streamHeader(a, pendId, pendOff, pendN, pendFin, withLen);
-        int lastArenaSeg = b.arenaSeg(-1, p0);
-        for (int i = 0; i < pendData.size(); i++) {
+        for (int i = 0; i < count; i++) {
             ByteBuffer d = pendData.get(i);
-            Pin pn = pendPins.get(i);
-            if (d.remaining() < INLINE_PAYLOAD_LIMIT || pn.none()) {
-                // Small or owned pieces are copied: they extend the arena segment.
-                a = b.arena(d.remaining());
-                int q0 = a.position();
-                a.put(d.duplicate());
-                lastArenaSeg = b.arenaSeg(lastArenaSeg, q0);
-                continue;
+            if (inline(i)) {
+                int at = a.position();
+                int length = d.remaining();
+                Bufs.get(d, d.position(), a.array(), a.arrayOffset() + at, length);
+                a.position(at + length);
+            } else {
+                if (p0 != a.position()) b.arenaSeg(p0);
+                b.refSeg(d);
+                p0 = a.position();
             }
-            b.refSeg(d);
         }
-        pendData.clear();
-        pendPins.clear();
+        if (p0 != a.position()) b.arenaSeg(p0);
+        clearPayload();
         int l = hl + pendN;
         recBytes += l;
         budget -= l;
@@ -554,10 +612,11 @@ final class RecordWriter {
         }
         int head = sizeBytes(recBytes);
         int start = b.bytes() - recBytes;
-        boolean standalone = coverLength > 0 && coverResults.getLast().standalone();
+        boolean standalone = coverLength > 0 && Seq.last(coverResults).standalone();
         if (standalone) b.standalone(recs);
         int baselineHead = standalone ? 0 : sizeBytes(bareFrames < 0 ? recBytes : bareFrames);
         baselineHead -= splitSizeBytes;
+        // Size growth follows the ordinary Size bytes and precedes the frames.
         b.extraSpan(start + baselineHead, head - baselineHead);
         b.extraSpan(head + splitDataStart, splitDataHeader);
         splitDataHeader = splitSizeBytes = 0;
@@ -567,21 +626,18 @@ final class RecordWriter {
         b.extraSpan(head + coverStart, coverLength);
         int first = sizeSeg;
         if (framing == Framing.BYTES) {
-            ByteBuffer a = b.arena(8);
+            ByteBuffer a = b.arena(head);
             int p0 = a.position();
             VarInt.put(a, recBytes);
             b.fillSeg(sizeSeg, p0);
             budget -= a.position() - p0;
         }
         if (coverLength > 0) {
-            var cover = coverResults.getLast();
-            b.cover(recs, coverSegment, coverStart + head, cover, pipe);
-            reservedAdded += cover.cost();
+            var cover = Seq.last(coverResults);
+            int growth = head - (standalone ? 0 : sizeBytes(recBytes - coverLength));
+            b.cover(recs, coverSegment, coverStart + head, head - growth, growth, cover, coverPayment);
+            coverPayment = Accounts.NONE;
             coverLength = 0;
-        }
-        if (ps != null && added > reservedAdded) {
-            b.reserve(recs, ps.owner().reserve(added - reservedAdded, pipe));
-            reservedAdded = added;
         }
         b.addRecord(first, b.segmentCount(), recBytes);
         b.recordReceipt(own, data && !prefix, control && !prefix);
@@ -612,7 +668,9 @@ final class RecordWriter {
         int boundaries = records.size() - 1;
         boolean fits = (long) bytes + (long) recordWorkspace * records.size() <= budget
                 && pieces <= codecEntries && history - stagedHistory <= historySlots;
-        boolean accept = ps.active() && fits && increment <= extraRoom(ps);
+        // The first plan exists in both layouts: the whole group pays under its charge.
+        var chains = ps.owner().chains(ps.recordPlan().charge(), UnitClass.RECORD);
+        boolean accept = ps.active() && fits && increment <= ps.owner().room(pipe, chains);
         if (boundaries != 0 && fits) ps.countBoundaries(boundaries, accept);
         if (!accept) {
             records = java.util.List.of(selected.ordinary(ps.recordPlan(), writeStart()));
@@ -635,7 +693,7 @@ final class RecordWriter {
             var r = records.get(i);
             int fixed = i == 0 ? 0 : (int) Math.min(fixedLeft, info.overhead(r.writeStart));
             fixedLeft -= fixed;
-            reserveBoundary(recs + i, (long) r.sizeExtra() + r.headerExtra() + fixed);
+            reserveBoundary(recs + i, (long) r.sizeExtra() + r.headerExtra() + fixed, chains);
             if (i != 0) {
                 boolean waits = r.wait > records.get(i - 1).wait;
                 if (waits || (r.writeStart && !info.writesEachRecord()))
@@ -648,6 +706,7 @@ final class RecordWriter {
         }
 
         emittingGroup = true;
+        groupChains = chains;
         int recordsLeft = records.size();
         for (var r : records) {
             pendingFlush = false;
@@ -660,6 +719,8 @@ final class RecordWriter {
             for (var part : r.parts) emit(part, ps);
             end(allowQuality && recordsLeft == 0);
             pendingFlush = r.plan.isFlush();
+            // A write boundary this record's Flush adds pays under the plan that asked for it.
+            flushChains = ps.owner().chains(r.plan.charge(), UnitClass.RECORD);
         }
         emittingGroup = false;
         splitTail = 0;
@@ -687,8 +748,7 @@ final class RecordWriter {
             pendDatagram = f.datagram != null;
             pendN = part.length();
             if (pendDatagram) {
-                pendData.add(ByteBuffer.wrap(f.datagram));
-                pendPins.add(Pin.NONE);
+                appendPayload(ByteBuffer.wrap(f.datagram), Pin.NONE);
                 own += f.own();
                 data |= f.original;
                 f.attachCharge(b);
@@ -706,8 +766,7 @@ final class RecordWriter {
                     int length = fragment.data().remaining();
                     int lo = Math.max(0, part.from() - at), hi = Math.min(length, end - at);
                     if (hi > lo) {
-                        pendData.add(fragment.data().slice(fragment.data().position() + lo, hi - lo));
-                        pendPins.add(fragment.pin());
+                        appendPayload(Bufs.slice(fragment.data(), fragment.data().position() + lo, hi - lo), fragment.pin());
                         int charged = Math.min(fragment.receiptBytes(), hi);
                         if (charged > lo) {
                             var receipt = fragment.receipt();
@@ -729,7 +788,8 @@ final class RecordWriter {
         int full = recBytes + pendLen(true);
         bareFrames = bare;
         int target = ps.target(bare);
-        long room = extraRoom(ps);
+        var chains = emittingGroup ? groupChains : ps.owner().chains(ps.recordPlan().charge(), UnitClass.RECORD);
+        long room = ps.owner().room(pipe, chains);
         int available = Math.min(maxFrames(), bare + (int) Math.min(recMax, room));
         if (ps.owner().noPadding() || !FrameClass.maySend(pipe, FrameKind.PADDING, -1)) available = bare;
         // Keep the existing record intact if the remaining budget has shrunk below its size.
@@ -737,17 +797,20 @@ final class RecordWriter {
         int capped = Math.min(target, available);
         int padded = Math.max(capped, bare);
         while (padded > bare && cost(bare, padded) > room) padded--;
+        long clipped = 0;
         if (padded < target) {
-            var reason = ps.owner().noPadding() ? RuntimeReason.DISABLED
-                    : cost(bare, Math.min(maxFrames(), target)) > room ? RuntimeReason.OVERHEAD_LIMIT : RuntimeReason.CLIPPED_ROOM;
-            ps.owner().clip(reason);
+            long wanted = cost(bare, Math.min(maxFrames(), target));
+            RuntimeReason unpaid = ps.owner().noPadding() || wanted <= room ? null : ps.owner().shortfall(pipe, chains, wanted);
+            ps.owner().clip(ps.owner().noPadding() ? RuntimeReason.DISABLED : unpaid != null ? unpaid : RuntimeReason.CLIPPED_ROOM);
+            // Both are complete layout differences, the size field's growth included.
+            if (unpaid != null) clipped = wanted - cost(bare, padded);
         }
         if (report && writeQuality(bare, room, true)) {
             padded = Math.max(padded, recBytes);
             paddingStart = b.bytes();
             paddingBytes = padded - recBytes;
             pad(paddingBytes);
-            added += cost(bare, padded);
+            pay(ps, chains, cost(bare, padded), clipped);
             if (merge) merge(ps);
         } else if (padded > full) {
             lengthBytes = full - bare;
@@ -756,13 +819,13 @@ final class RecordWriter {
             paddingStart = b.bytes();
             paddingBytes = padded - full;
             pad(paddingBytes);
-            added += cost(bare, padded);
+            pay(ps, chains, cost(bare, padded), clipped);
             if (merge) merge(ps);
         } else {
             paddingStart = b.bytes();
             paddingBytes = padded - bare;
             pad(paddingBytes);
-            added += cost(bare, padded);
+            pay(ps, chains, cost(bare, padded), clipped);
             if (merge) merge(ps);
             flushPend(false);
         }
@@ -771,7 +834,8 @@ final class RecordWriter {
 
     private boolean writeQuality(int bare, long room, boolean shaped) {
         int full = recBytes + pendLen(true);
-        long allowance = qualityBudget != null ? Math.min(room, extraRoom(qualityBudget)) : room;
+        long allowance = !shaped && qualityBudget != null
+                ? qualityBudget.room(pipe, qualityBudget.chains(null, UnitClass.RECORD)) : room;
         int limit = Math.min(maxFrames(), bare + (int) Math.min(recMax, allowance));
         while (limit > full && cost(bare, limit) > allowance) limit--;
         var batch = peerQuality.plan(qualityAt, limit - full);
@@ -788,7 +852,7 @@ final class RecordWriter {
         ByteBuffer out = b.arena(bytes);
         int pos = out.position();
         batch.encode(out);
-        b.arenaSeg(-1, pos);
+        b.arenaSeg(pos);
         recBytes += bytes;
         budget -= bytes;
         codecEntries--;
@@ -800,10 +864,11 @@ final class RecordWriter {
 
     private int cost(int before, int after) { return after + sizeBytes(after) - before - sizeBytes(before); }
 
-    private long extraRoom(Shaping.PipeShape ps) { return extraRoom(ps.owner()); }
-
-    private long extraRoom(Shaping owner) {
-        return Math.max(0, owner.profileRoom() - (added - reservedAdded));
+    /** Reserves the increment of the record being built under its chains, and notes the padding they did not admit. */
+    private void pay(Shaping.PipeShape ps, Accounts.Chains chains, long cost, long clipped) {
+        added += cost;
+        if (cost == 0 && clipped == 0) return;
+        b.reserve(ps.owner(), pipe, recs, chains, cost, clipped);
     }
 
     /** Exact record capacity with the remaining batch budget, including a length-width transition. */
@@ -816,7 +881,7 @@ final class RecordWriter {
 
     private void pad(int n) {
         if (n <= 0) return;
-        b.refSeg(ZERO_PAD.slice(0, n));
+        b.refSeg(Bufs.slice(ZERO_PAD, 0, n));
         recBytes += n;
         budget -= n;
     }
@@ -836,10 +901,6 @@ final class RecordWriter {
         coverPad(bytes);
         end();
         shape = ps;
-        if (added > reservedAdded) {
-            b.reserve(recs - 1, ps.owner().reserve(added - reservedAdded, pipe));
-            reservedAdded = added;
-        }
     }
 
     private long priorWire(Shaping.PipeShape ps) {
@@ -860,7 +921,7 @@ final class RecordWriter {
     private int admit(Shaping.PipeShape ps, int capacity, java.util.function.IntUnaryOperator cost,
                       long candidate, boolean standalone) {
         CoverIntent request = ps.intent();
-        var result = ps.owner().admit(ps, request, capacity, cost, candidate, extraRoom(ps),
+        var result = ps.owner().admit(ps, request, capacity, cost, candidate,
                 standalone && !ps.owner().peerZmux(), pingRequests);
         if (!standalone && capacity == 0 && result.reason() == RuntimeReason.CLIPPED_ROOM
                 && request.placement() == CoverIntent.Placement.MERGE_OPPORTUNISTIC) {
@@ -868,9 +929,11 @@ final class RecordWriter {
             return 0;
         }
         ps.clearInjection();
+        if (coverResults == null) coverResults = new ArrayList<>(1);
         coverResults.add(new CoverResult(ps, request, result.bytes(), result.cost(), standalone, result.reason()));
         if (!request.target() && result.bytes() > 0 && result.bytes() < request.amount()) ps.owner().clamp();
         added += result.cost();
+        if (result.cost() != 0) coverPayment = ps.owner().reserveCover(Seq.last(coverResults), pipe);
         return result.bytes();
     }
 
@@ -912,7 +975,7 @@ final class RecordWriter {
         if (!historyRoom()) throw new IllegalStateException("missing history slot");
         historySlots--;
         if (group != null) {
-            group.frames.getLast().history.add(d);
+            Seq.last(group.frames).history.add(d);
             stagedHistory++;
             return;
         }

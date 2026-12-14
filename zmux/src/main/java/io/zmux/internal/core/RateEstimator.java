@@ -1,23 +1,47 @@
 package io.zmux.internal.core;
 
-import java.util.Arrays;
-
 /**
  * R_p of one outbound pipe: delivery-rate samples, a
  * windowed maximum over the last 10 round trips within 10 s, and the
  * application-limited rules (the bottleneck observation and the bubble).
  */
 final class RateEstimator {
+    private static final long[] NO_TIMES = new long[0];
+    private static final double[] NO_VALUES = new double[0];
     static final int ROUNDS = 10;
     static final long WINDOW = 10 * Time.SECOND;
     static final double INITIAL = 1e6;
 
+    // One maximum per inclusive round, in three parallel arrays.
+    private static final int LENGTH = ROUNDS + 1;
+    static final long CHARGE = 3L * (24 + LENGTH * Long.BYTES);
+    private PeerQuality history;
+
+    void bind(PeerQuality owner) { history = owner; }
+
+    private boolean ensureWindow(long now) {
+        if (sr.length != 0) return true;
+        if (history != null && !history.reserveRate(now)) return false;
+        sr = new double[LENGTH];
+        sRound = new long[LENGTH];
+        sAt = new long[LENGTH];
+        return true;
+    }
+
+    void clearWindow() {
+        if (sr.length == 0) return;
+        sn = 0;
+        sr = NO_VALUES;
+        sRound = sAt = NO_TIMES;
+        if (history != null) history.releaseRate();
+    }
+
     private double r;
     /** R_lo, the limiter's rate bound; 0: none. */
     private double lo;
-    private double[] sr = new double[0];
-    private long[] sRound = new long[0];
-    private long[] sAt = new long[0];
+    private double[] sr = NO_VALUES;
+    private long[] sRound = NO_TIMES;
+    private long[] sAt = NO_TIMES;
     private int sn;
     private long round;
     long round() { return round; }
@@ -56,7 +80,7 @@ final class RateEstimator {
     /** Opportunistic penalization: R_p halves and its samples are discarded. */
     void penalize() {
         double v = value();
-        sn = 0;
+        clearWindow();
         r = v / 2;
         measured = false;
     }
@@ -81,8 +105,29 @@ final class RateEstimator {
      * sample (proven) is a bottleneck sample whatever the writability and bubbles said.
      */
     double sample(double rate, boolean bubbleFlag, long epoch, boolean proven, long now) {
-        boolean bottleneck = proven || (!bubbleFlag && (epoch != blockEpoch || blockedNow));
+        expire(now);
+        return record(rate, proven || (!bubbleFlag && (epoch != blockEpoch || blockedNow)), now);
+    }
+
+    double acknowledge(double rate, Pipe.Sample range, boolean proven, RttEstimator rtt,
+                       long adjusted, boolean allowedDelay, long now) {
+        expire(now);
+        boolean bottleneck = proven || (!range.bubble() && (range.epoch() != blockEpoch || blockedNow));
+        if (!bottleneck && rtt.inflated()) {
+            double previous = value();
+            double visible = range.unsentAhead() * 1e9 / previous;
+            if (range.streamData() && allowedDelay && adjusted - visible - rtt.min() >= 4.0 * rtt.min()) {
+                clearWindow();
+                r = Math.min(previous, rate);
+            }
+            return 0;
+        }
+        return record(rate, bottleneck, now);
+    }
+
+    private double record(double rate, boolean bottleneck, long now) {
         if (!bottleneck && rate <= value()) return 0;
+        if (!ensureWindow(now)) return 0;
         hasSample = true;
         if (bottleneck) measured = true;
         // One entry per round trip, its largest sample: R_p is a maximum, so the smaller samples of a round never
@@ -93,28 +138,30 @@ final class RateEstimator {
                 sAt[sn - 1] = now;
             }
         } else {
-            if (sn == sr.length) {
-                int c = Math.max(4, sn * 2);
-                sr = Arrays.copyOf(sr, c);
-                sRound = Arrays.copyOf(sRound, c);
-                sAt = Arrays.copyOf(sAt, c);
-            }
             sr[sn] = rate;
             sRound[sn] = round;
             sAt[sn] = now;
             sn++;
         }
+        r = sn == 1 ? sr[0] : Math.max(r, sr[sn - 1]);
+        return bottleneck ? rate : 0;
+    }
+
+    long nextExpiry() {
+        return sn == 0 ? Time.NEVER : Time.add(sAt[0], WINDOW + 1);
+    }
+
+    void expire(long now) {
         int cut = 0;
         while (cut < sn && !(sRound[cut] + ROUNDS >= round && Time.sub(now, sAt[cut]) <= WINDOW)) cut++;
-        if (cut > 0) {
-            System.arraycopy(sr, cut, sr, 0, sn - cut);
-            System.arraycopy(sRound, cut, sRound, 0, sn - cut);
-            System.arraycopy(sAt, cut, sAt, 0, sn - cut);
-            sn -= cut;
-        }
+        if (cut == 0) return;
+        System.arraycopy(sr, cut, sr, 0, sn - cut);
+        System.arraycopy(sRound, cut, sRound, 0, sn - cut);
+        System.arraycopy(sAt, cut, sAt, 0, sn - cut);
+        sn -= cut;
+        if (sn == 0) clearWindow();
         double m = 0;
         for (int i = 0; i < sn; i++) m = Math.max(m, sr[i]);
         if (m > 0) r = m;
-        return bottleneck ? rate : 0;
     }
 }

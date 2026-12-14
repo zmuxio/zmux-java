@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Seq;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -78,7 +79,7 @@ public final class SpliceUnit {
         check();
         if (capacity < length) throw new IllegalArgumentException("capacity below output length");
         reserve(length);
-        SplicePayload.Budget budget = current.getFirst().budget();
+        SplicePayload.Budget budget = Seq.first(current, SplicePayload::budget);
         if (!budget.fits(null, capacity)) throw breach();
         byte[] data = budget.allocate(capacity);
         return register(SplicePayload.of(budget, data, length), data);

@@ -2,8 +2,11 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -127,14 +130,67 @@ class StartSuppressionTest {
         }
     }
 
+    /** Failure publication may wake the planner before the sampler commits the next recovery deadline. */
+    @Test void theFailingOwnerWaitsForItsDrawBeforeCountingTheNextStart() throws Exception {
+        var clock = ManualClock.host();
+        var entered = new CompletableFuture<Void>();
+        var draw = new CompletableFuture<Double>();
+        var cache = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain(), () -> {
+            entered.complete(null);
+            return draw.join();
+        });
+        var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(X))
+                .withClockDomain(clock.domain()).withCache(cache);
+        try (var controller = new SessionController(options)) {
+            var owner = controller.new Owner();
+            var other = controller.new Owner();
+            owner.recoveryDemand(java.util.Set.of(X));
+            other.recoveryDemand(java.util.Set.of(X));
+            long cutoff = clock.now() + Duration.ofMillis(400).toNanos();
+            var released = new CompletableFuture<Void>();
+            var unwatch = cache.observeChanges(() -> {
+                if (!cache.keyState("x", CarrierKind.QUIC, "").inFlight()) released.complete(null);
+            });
+            try (var lease = owner.acquire(X, true, 1, false, () -> 0, cutoff).lease()) {
+                assertTrue(lease.start());
+                lease.hostReturned();
+                var failed = new Attempt.Result(1, 1, 1, Attempt.Disposition.DIAL_FAILED, null, List.of(), new java.io.IOException());
+                lease.settle(failed, false, false, clock.now(), null);
+                entered.get(5, TimeUnit.SECONDS);
+                owner.suppressDue(X, SessionControl.Blocking.DIAL_AFTER, 0, cutoff);
+                assertEquals(0, count(controller, CarrierCache.Suppression.DIAL_AFTER));
+                other.suppressDue(X, SessionControl.Blocking.IN_FLIGHT, 0, cutoff);
+                assertEquals(1, count(controller, CarrierCache.Suppression.ALREADY_IN_FLIGHT));
+                draw.complete(1.0);
+                released.get(5, TimeUnit.SECONDS);
+                assertEquals(Duration.ofSeconds(1), cache.retryMetrics("x", CarrierKind.QUIC, "").recoverySampled());
+                clock.advance(cutoff - 1);
+                owner.suppressDue(X, SessionControl.Blocking.DIAL_AFTER, 0, cutoff);
+                assertEquals(0, count(controller, CarrierCache.Suppression.DIAL_AFTER));
+                var before = controller.gate(X, true, cutoff, cutoff * 2);
+                assertEquals(CarrierCache.Suppression.RECOVERY_WAIT, before.reason());
+                clock.advance(cutoff);
+                // A rescan that crossed the cutoff cannot turn a scheduled wait into a suppression.
+                owner.suppressDue(X, SessionControl.Blocking.of(before.reason()), 0, cutoff);
+                assertEquals(0, count(controller, CarrierCache.Suppression.RECOVERY_WAIT));
+                owner.suppressDue(X, SessionControl.Blocking.DIAL_AFTER, 0, cutoff);
+                owner.suppressDue(X, SessionControl.Blocking.DIAL_AFTER, 0, cutoff);
+                assertEquals(1, count(controller, CarrierCache.Suppression.DIAL_AFTER));
+            } finally {
+                draw.complete(1.0);
+                unwatch.run();
+            }
+        }
+    }
+
     /**
      * A race stagger is a scheduled delay like the recovery wait: a recovery start held only by it is not due and
      * counts nothing; once the stagger passes, its blocked start counts.
      */
     @Test void aRecoveryStartHeldByItsStaggerIsNotSuppressed() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(X))
-                .withClockDomain(SessionControllerTest.domain(clock));
+                .withClockDomain(clock.domain());
         try (var controller = new SessionController(options)) {
             var a = controller.new Owner();
             a.recoveryDemand(java.util.Set.of(X));
@@ -152,9 +208,9 @@ class StartSuppressionTest {
      * both reports peer_retry and counts under it, and its next start is the later of the two times.
      */
     @Test void aStartBlockedByTwoGatesReportsTheFirstAndWaitsForTheLatest() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(X))
-                .withClockDomain(SessionControllerTest.domain(clock));
+                .withClockDomain(clock.domain());
         try (var controller = new SessionController(options)) {
             controller.retryAfter(X, java.time.Duration.ofSeconds(10));
             long dialAfter = clock.now() + java.time.Duration.ofSeconds(20).toNanos();

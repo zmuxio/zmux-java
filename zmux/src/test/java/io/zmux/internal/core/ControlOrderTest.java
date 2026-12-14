@@ -33,15 +33,15 @@ class ControlOrderTest {
         assertSame(joining, s.mp().primary()); assertNull(s.mp().second());
         Poke.set(joining, "out", null); assertNull(s.mp().primary()); assertNull(s.mp().second());
     }
-    @Test void unknownRttAndNonCandidateRttKeepTheOriginalDelaySemantics() {
+    @Test void onlyLiveOutboundSamplesSetTheDelayBaseline() {
         Session s = session();
         Pipe measured = pipe(s, Attach.OUT_ACTIVE, 0, 100);
         Pipe unknown = pipe(s, Attach.OUT_ACTIVE, 0, 0);
         Poke.set(unknown.mp().rtt(), "has", false); Poke.set(unknown.mp().rtt(), "smoothed", 120);
         assertSame(measured, s.mp().primary()); // OWD 50 vs 60.
-        Pipe retired = pipe(s, Attach.OUT_ACTIVE, 0, 10); Poke.set(retired.mp().health, "retired", true);
-        assertSame(unknown, s.mp().primary()); // Retired live-out sample still enters OWD: 95 vs 60.
-        Poke.set(retired.mp().health, "out", Attach.OUT_FAILED);
+        Pipe other = pipe(s, Attach.OUT_ACTIVE, 1, 10);
+        assertSame(unknown, s.mp().primary()); // A lower-priority live pipe still enters OWD: 95 vs 60.
+        Poke.set(other.mp().health, "retired", true);
         assertSame(measured, s.mp().primary());
         assertEquals(50, s.mp().metrics.owd(measured)); assertEquals(60, s.mp().metrics.owd(unknown));
     }
@@ -49,7 +49,7 @@ class ControlOrderTest {
     private static long oldOwd(Session s, Pipe p) {
         Attach a = p.mp(); if (!a.rtt().has()) return a.rtt().smoothed() / 2;
         long m = a.rtt().min();
-        for (Pipe q : s.pipes.all()) if (q.mp() != null && q.out() != null && q.mp().liveOut() && q.mp().rtt().has())
+        for (Pipe q : s.pipes.all()) if (q.mp() != null && q.out() != null && q.mp().liveOut() && !q.mp().health.retired() && q.mp().rtt().has())
             m = Math.min(m, q.mp().rtt().min());
         return a.rtt().min() - m / 2;
     }
@@ -93,7 +93,7 @@ class ControlOrderTest {
                     Poke.set(p.out(), "failed", random.nextInt(8) == 0);
                 }
                 var expected = oldOrder(s);
-                assertSame(expected.isEmpty() ? null : expected.get(0), s.mp().primary());
+                assertSame(expected.isEmpty() ? null : expected.getFirst(), s.mp().primary());
                 assertSame(expected.size() < 2 ? null : expected.get(1), s.mp().second());
                 for (Pipe p : s.pipes.all()) assertEquals(oldOwd(s,p), s.mp().metrics.owd(p));
                 assertEquals(original, s.pipes.all(), "query must not reorder the authoritative pipe list");

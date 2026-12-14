@@ -11,11 +11,14 @@ public sealed interface SpliceEnd {
     /** The downstream stream was stopped with code; the upstream stream was stopped with it. */
     record Stopped(long code) implements SpliceEnd {}
 
-    /** The upstream stream's session closed or was lost. */
-    record UpstreamLost() implements SpliceEnd {}
+    /**
+     * The upstream stream's session closed or was lost; the downstream stream was reset with code: the session's
+     * nonzero application close code (CONNECTION_CLOSE 0x1d from either end), else ZMUX_CARRIER_FAILED (0x5a4d0003).
+     */
+    record UpstreamLost(long code) implements SpliceEnd {}
 
-    /** The downstream stream's session closed or was lost. */
-    record DownstreamLost() implements SpliceEnd {}
+    /** The downstream stream's session closed or was lost; the upstream stream was stopped with code, as for {@link UpstreamLost}. */
+    record DownstreamLost(long code) implements SpliceEnd {}
 
     /** The splice was aborted through a {@link SpliceAbort}: both streams were reset and stopped with code. */
     record Cancelled(long code) implements SpliceEnd {}

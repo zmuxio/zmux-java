@@ -148,7 +148,7 @@ final class DatagramHostPaths {
         var independent = new HashSet<IndependentPair>();
         for (var value : setup.containsKey("positive_independence") ? list(setup.get("positive_independence")) : List.of()) {
             var pair = list(value);
-            independent.add(new IndependentPair(PipeId.of(path(pair.get(0)).pipe), PipeId.of(path(pair.get(1)).pipe)));
+            independent.add(new IndependentPair(PipeId.of(path(pair.getFirst()).pipe), PipeId.of(path(pair.get(1)).pipe)));
         }
         session.datagramIndependence(independent);
         for (var entry : setup.containsKey("timing_originals_at_origin")

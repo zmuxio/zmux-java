@@ -6,10 +6,11 @@ import io.zmux.PipeId;
 import io.zmux.carrier.CarrierHalfSource;
 import io.zmux.internal.core.Action;
 import io.zmux.internal.core.Time;
+import io.zmux.internal.util.Futures;
+import io.zmux.internal.util.Lists;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -64,7 +65,7 @@ final class PipeLedger implements PipeAccounting.Ticket {
     private final PipeId pipe;
     private final AccountingPolicy policy;
     private final Set<CarrierHalfSource> sources;
-    private final SequencedMap<CarrierHalfSource, Totals> send = new LinkedHashMap<>(), receive = new LinkedHashMap<>();
+    private final LinkedHashMap<CarrierHalfSource, Totals> send = new LinkedHashMap<>(), receive = new LinkedHashMap<>();
     private final CompletableFuture<PipeAccounting> done = new CompletableFuture<>();
 
     PipeLedger(long pipe, AccountingPolicy policy) {
@@ -104,9 +105,9 @@ final class PipeLedger implements PipeAccounting.Ticket {
         }
     }
 
-    private static List<PipeAccounting.Half> snapshot(SequencedMap<CarrierHalfSource, Totals> halves) {
-        return halves.entrySet().stream().map(e -> e.getValue().snapshot(e.getKey())).toList();
+    private static List<PipeAccounting.Half> snapshot(LinkedHashMap<CarrierHalfSource, Totals> halves) {
+        return halves.entrySet().stream().map(e -> e.getValue().snapshot(e.getKey())).collect(Lists.toList());
     }
 
-    @Override public CompletableFuture<PipeAccounting> completion() { return done.copy(); }
+    @Override public CompletableFuture<PipeAccounting> completion() { return Futures.copy(done); }
 }

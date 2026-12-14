@@ -2,11 +2,12 @@ package io.zmux.shaping.machine;
 
 import static io.zmux.shaping.machine.DefinitionException.Category.*;
 
+import io.zmux.internal.util.Seq;
+import io.zmux.shaping.Account;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.CoverIntent.Placement;
-import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.ShapingLimits;
-import io.zmux.shaping.WireAccount;
+import io.zmux.shaping.UnitClass;
 import io.zmux.shaping.machine.Definition.*;
 import io.zmux.internal.json.JsonReader;
 import java.math.BigInteger;
@@ -17,6 +18,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Reads the JSON forms strictly: unknown and duplicate members are errors, names and enumerated values are
@@ -98,6 +100,8 @@ final class DefinitionJson {
         private final Map<String, Object> raw;
         private final SizeLimits limits;
         private final Map<String, Segments> parsed = new java.util.HashMap<>();
+        /** The charges and accounts the candidate names. */
+        final Names names = new Names();
         private long slots;
 
         Tables(Map<String, Object> raw, SizeLimits limits) {
@@ -140,10 +144,10 @@ final class DefinitionJson {
         long[] out = new long[3 * l.size()];
         long total = 0;
         for (int i = 0; i < l.size(); i++) {
-            if (!(l.get(i) instanceof List<?> s) || s.size() != 3 || !isInteger(s.get(0)) || !isInteger(s.get(1)) || !isInteger(s.get(2))) {
+            if (!(l.get(i) instanceof List<?> s) || s.size() != 3 || !isInteger(Seq.first(s)) || !isInteger(s.get(1)) || !isInteger(s.get(2))) {
                 throw err(TYPE, what + ": segment");
             }
-            long w = integer(s.get(0), what), lo = integer(s.get(1), what), hi = integer(s.get(2), what);
+            long w = integer(Seq.first(s), what), lo = integer(s.get(1), what), hi = integer(s.get(2), what);
             if (w < 0 || w > 0xFFFFFFFFL || lo < 0 || lo > hi || hi > P53) throw err(RANGE, what + ": segment " + s);
             out[3 * i] = w;
             out[3 * i + 1] = lo;
@@ -203,7 +207,7 @@ final class DefinitionJson {
         List<Machine> ms = new ArrayList<>();
         for (Object m : l) ms.add(machine(m, tables));
         Structure.validate(ms, coverLayoutEntries);
-        return new Definition(ms, includeControl);
+        return new Definition(ms, includeControl, tables.names);
     }
 
     private static int count(Object x, String what) throws DefinitionException {
@@ -240,17 +244,35 @@ final class DefinitionJson {
     }
 
     private static RecordRule unit(Object x, Tables tables, boolean reliable) throws DefinitionException {
-        Map<String, Object> r = members(x, reliable ? Set.of("target", "max_len", "pad_to", "pad_multiple", "pad", "delay", "flush")
-                : Set.of("target", "pad_to", "pad_multiple", "pad", "delay"), reliable ? "record" : "datagram");
+        Map<String, Object> r = members(x, reliable ? Set.of("target", "max_len", "pad_to", "pad_multiple", "pad", "delay", "flush", "charge")
+                : Set.of("target", "pad_to", "pad_multiple", "pad", "delay", "charge"), reliable ? "record" : "datagram");
         if (r.containsKey("target") && (r.containsKey("max_len") || r.containsKey("pad_to"))) throw err(CONFLICT, "target with max_len or pad_to");
-        boolean flush = false;
-        if (r.containsKey("flush")) {
-            if (!(r.get("flush") instanceof Boolean b)) throw err(TYPE, "flush");
-            flush = b;
-        }
         return new RecordRule(optional(r, "target", Family.LENGTH, tables), optional(r, "max_len", Family.LENGTH, tables),
                 optional(r, "pad_to", Family.LENGTH, tables), optional(r, "pad_multiple", Family.LENGTH, tables),
-                optional(r, "pad", Family.LENGTH, tables), optional(r, "delay", Family.TIME, tables), flush);
+                optional(r, "pad", Family.LENGTH, tables), optional(r, "delay", Family.TIME, tables),
+                mark(r, "flush"), charge(r, tables));
+    }
+
+    /** A name of an account or a charge. */
+    static String name(Object x, String what) throws DefinitionException {
+        if (x instanceof String s && ShapingBudget.validName(s)) return s;
+        throw err(TYPE, what);
+    }
+
+    /** The index of the charge a plan or an inject names; -1 without one. */
+    static int charge(Map<String, Object> d, Tables tables) throws DefinitionException {
+        return d.containsKey("charge") ? tables.names.charge(name(d.get("charge"), "charge")) : -1;
+    }
+
+    private static int account(Map<String, Object> d, Tables tables, int use, String what) throws DefinitionException {
+        return tables.names.account(name(required(d, "account", what), what + ".account"), use);
+    }
+
+    /** A boolean member of a plan; absent: false. */
+    private static boolean mark(Map<String, Object> plan, String key) throws DefinitionException {
+        if (!plan.containsKey(key)) return false;
+        if (!(plan.get(key) instanceof Boolean b)) throw err(TYPE, key);
+        return b;
     }
 
     private static int slot(Map<String, Object> d, int limit, String what) throws DefinitionException {
@@ -277,7 +299,7 @@ final class DefinitionJson {
         String id = op.name().toLowerCase(Locale.ROOT);
         return switch (op) {
             case INJECT -> {
-                Map<String, Object> d = members(x, Set.of("op", "cancel", "after", "len", "to", "place"), id);
+                Map<String, Object> d = members(x, Set.of("op", "cancel", "after", "len", "to", "place", "charge"), id);
                 if (cancel(d)) {
                     if (d.size() != 2) throw err(UNKNOWN_MEMBER, "inject cancel");
                     yield new Action(op, true, -1, null, null, null, null, null);
@@ -287,7 +309,7 @@ final class DefinitionJson {
                 Placement place = d.containsKey("place") ? named(Placement.class, d.get("place"), "place")
                         : Placement.MERGE_OPPORTUNISTIC;
                 yield new Action(op, false, -1, after, optional(d, "len", Family.LENGTH, tables), null, null, null,
-                        optional(d, "to", Family.COUNTER, tables), place);
+                        optional(d, "to", Family.COUNTER, tables), place, charge(d, tables), null);
             }
             case PAUSE -> {
                 Map<String, Object> d = members(x, Set.of("op", "after"), id);
@@ -314,9 +336,19 @@ final class DefinitionJson {
                 Map<String, Object> d = members(x, Set.of("op", "value"), id);
                 yield new Action(op, false, -1, null, null, null, null, req(d, "value", Family.WEIGHT, tables, id));
             }
-            case GRANT -> {
-                Map<String, Object> d = members(x, Set.of("op", "len"), id);
-                yield new Action(op, false, -1, null, req(d, "len", Family.LENGTH, tables, id), null, null, null);
+            case RELEASE -> {
+                Map<String, Object> d = members(x, Set.of("op", "account", "len", "for"), id);
+                int account = account(d, tables, Names.RELEASED, id);
+                Value len = req(d, "len", Family.COUNTER, tables, id);
+                yield new Action(op, false, -1, null, len, null, null, null, null, Placement.MERGE_OPPORTUNISTIC, account,
+                        req(d, "for", Family.TIME, tables, id));
+            }
+            case CREDIT -> {
+                Map<String, Object> d = members(x, Set.of("op", "account", "len", "to"), id);
+                int account = account(d, tables, Names.CREDITED, id);
+                if (d.containsKey("len") == d.containsKey("to")) throw err(CONFLICT, "credit len or to");
+                yield new Action(op, false, -1, null, optional(d, "len", Family.COUNTER, tables), null, null, null,
+                        optional(d, "to", Family.COUNTER, tables), Placement.MERGE_OPPORTUNISTIC, account, null);
             }
             default -> {
                 members(x, Set.of("op"), id);
@@ -337,13 +369,15 @@ final class DefinitionJson {
         else if (d.containsKey("slot")) throw err(UNKNOWN_MEMBER, "slot");
         Cond cond = null;
         if (d.containsKey("if")) {
-            Map<String, Object> c = members(d.get("if"), Set.of("what", "slot", "cmp", "value"), "if");
+            Map<String, Object> c = members(d.get("if"), Set.of("what", "slot", "account", "cmp", "value"), "if");
             Quantity what = named(Quantity.class, required(c, "what", "if"), "if.what");
-            int s = -1;
+            int s = -1, account = -1;
             if (what == Quantity.COUNTER) s = slot(c, nc, "if");
             else if (c.containsKey("slot")) throw err(UNKNOWN_MEMBER, "if.slot");
+            if (what.ofAccount()) account = account(c, tables, Names.READ, "if");
+            else if (c.containsKey("account")) throw err(UNKNOWN_MEMBER, "if.account");
             Comparison cmp = named(Comparison.class, required(c, "cmp", "if"), "if.cmp");
-            cond = new Cond(what, s, cmp, req(c, "value", Family.COUNTER, tables, "if"));
+            cond = new Cond(what, s, account, cmp, req(c, "value", Family.COUNTER, tables, "if"));
         }
         return new Transition(on, slot, (int) to, cond, optional(d, "prob", Family.PPM, tables));
     }
@@ -366,67 +400,182 @@ final class DefinitionJson {
     }
 
     private static final Set<Scope> SESSION_SCOPE = Set.of(Scope.SESSION);
-    private static final List<String> ACCOUNT_FIELDS = List.of("ceiling", "initial", "per_mb", "per_sec");
-    private static final Set<String> WIRE = Set.copyOf(ACCOUNT_FIELDS);
+    private static final List<String> BALANCE_FIELDS = List.of("ceiling", "initial", "per_mb", "per_sec");
+    private static final Set<String> BALANCE = Set.of("scope", "kind", "ceiling", "initial", "per_mb", "per_sec", "gated"),
+            LOCAL_BALANCE = Set.of("scope", "kind", "ceiling", "initial", "per_mb", "per_sec"),
+            WINDOW = Set.of("scope", "kind", "window_seconds", "extra_bytes_ppm", "floor_bytes"), OPEN = Set.of("scope", "kind");
 
-    private static Value[] account(Object x, Tables tables) throws DefinitionException {
-        Map<String, Object> wire = members(x, WIRE, "wire");
-        required(wire, "ceiling", "wire");
-        Value[] values = new Value[ACCOUNT_FIELDS.size()];
-        for (int i = 0; i < values.length; i++) {
-            String key = ACCOUNT_FIELDS.get(i);
-            Family family = i < 2 ? Family.COUNTER : Family.RATE;
-            if (!wire.containsKey(key)) continue;
-            if (tables == null) {
-                long n = bounded(wire, key, family);
-                values[i] = new Value(new long[] {1, n, n}, Scope.SESSION, n);
-            } else {
-                values[i] = value(wire.get(key), family, tables, SESSION_SCOPE, key);
-            }
+    /**
+     * An account before a session draws it: a window or an open account is fixed, and a balance holds the values of
+     * ceiling, initial, per_mb and per_sec, in the order a session draws them.
+     */
+    record AccountSpec(Account.Scope scope, Account.Kind kind, boolean gated, Value[] balance, Account fixed) {
+        Account draw(Sampler sampler) {
+            if (fixed != null) return fixed;
+            long ceiling = value(sampler, balance[0]), initial = value(sampler, balance[1]);
+            long perMb = value(sampler, balance[2]), perSec = value(sampler, balance[3]);
+            return Account.balance(scope, ceiling, initial, perSec, perMb).withGated(gated);
         }
-        if (values[1] != null && values[1].reachableUpper() > values[0].reachableLower()) throw err(RANGE, "initial exceeds ceiling");
-        return values;
+
+        /** Without a sampler, the least value: enough to read an account's scope and kind. */
+        private static long value(Sampler sampler, Value value) {
+            if (value == null) return 0;
+            return sampler == null ? value.lower() : sampler.draw(value.segments);
+        }
     }
 
-    private static WireAccount drawAccount(Value[] wire, Sampler sampler) {
-        return wire == null ? null : new WireAccount(draw(sampler, wire[0]), draw(sampler, wire[1]),
-                draw(sampler, wire[2]), draw(sampler, wire[3]));
+    /** The members of an object whose names are those of accounts or charges; null members are absent. */
+    private static Map<String, Object> byName(Object x, String what) throws DefinitionException {
+        if (!(x instanceof Map<?, ?> raw)) throw err(TYPE, what);
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (var e : raw.entrySet()) {
+            String name = name(e.getKey(), what);
+            if (e.getValue() != null) out.put(name, e.getValue());
+        }
+        if (out.size() > ShapingBudget.MAX_NAMES) throw err(LIMIT, what + ": more than " + ShapingBudget.MAX_NAMES);
+        return out;
     }
 
-    private static long draw(Sampler sampler, Value value) {
-        if (value == null) return 0;
-        return sampler == null ? value.lower() : sampler.draw(value.segments);
+    /** One account; tables is null for a local account, whose numbers are constants and which is never open or gated. */
+    private static AccountSpec account(Object x, Tables tables) throws DefinitionException {
+        if (!(x instanceof Map<?, ?> raw)) throw err(TYPE, "account");
+        Account.Scope scope = named(Account.Scope.class, raw.get("scope"), "account.scope");
+        Account.Kind kind = named(Account.Kind.class, raw.get("kind"), "account.kind");
+        boolean local = tables == null;
+        return switch (kind) {
+            case OPEN -> {
+                if (local) throw err(TYPE, "local account is open");
+                members(x, OPEN, "account");
+                yield new AccountSpec(scope, kind, false, null, Account.open(scope));
+            }
+            case WINDOW -> {
+                Map<String, Object> d = members(x, WINDOW, "account");
+                long seconds = constant(d, "window_seconds", 1, 0xffff_ffffL);
+                long ppm = constant(d, "extra_bytes_ppm", 0, 1_000_000);
+                long floor = constant(d, "floor_bytes", 0, Account.MAX_BYTES);
+                yield new AccountSpec(scope, kind, false, null, Account.window(scope, seconds, (int) ppm, floor));
+            }
+            case BALANCE -> {
+                Map<String, Object> d = members(x, local ? LOCAL_BALANCE : BALANCE, "account");
+                required(d, "ceiling", "account");
+                Value[] values = new Value[BALANCE_FIELDS.size()];
+                for (int i = 0; i < values.length; i++) {
+                    String key = BALANCE_FIELDS.get(i);
+                    Family family = i < 2 ? Family.COUNTER : Family.RATE;
+                    if (!d.containsKey(key)) continue;
+                    if (local) {
+                        long n = constant(d, key, family.lo, family.hi);
+                        values[i] = new Value(new long[] {1, n, n}, Scope.SESSION, n);
+                    } else {
+                        values[i] = value(d.get(key), family, tables, SESSION_SCOPE, key);
+                    }
+                }
+                if (values[1] != null && values[1].reachableUpper() > values[0].reachableLower()) throw err(RANGE, "initial exceeds ceiling");
+                yield new AccountSpec(scope, kind, flag(d, "gated"), values, null);
+            }
+        };
     }
 
-    private static ProfileLimits profile(Object x) throws DefinitionException {
-        if (x == null) return null;
-        Map<String, Object> profile = members(x, Set.of("extra_bytes_ppm", "window_seconds", "floor_bytes", "max_added_delay"), "profile");
-        int ppm = (int) bounded(profile, "extra_bytes_ppm", Family.PPM);
-        long window = integer(required(profile, "window_seconds", "profile"), "window_seconds");
-        if (window < 1 || window > 0xffff_ffffL) throw err(RANGE, "window_seconds");
-        long floor = integer(required(profile, "floor_bytes", "profile"), "floor_bytes");
-        if (floor < 0 || floor > WireAccount.MAX_CEILING) throw err(RANGE, "floor_bytes");
-        return new ProfileLimits(window, ppm, floor, Duration.ofNanos(bounded(profile, "max_added_delay", Family.TIME) * 1000));
+    private static TreeMap<String, AccountSpec> accounts(Object x, Tables tables) throws DefinitionException {
+        // A session draws the accounts in the byte order of their names, which are ASCII.
+        var out = new TreeMap<String, AccountSpec>();
+        for (var e : byName(x, "accounts").entrySet()) out.put(e.getKey(), account(e.getValue(), tables));
+        return out;
     }
+
+    private static Map<String, List<List<String>>> charges(Object x, Map<String, AccountSpec> accounts) throws DefinitionException {
+        var out = new LinkedHashMap<String, List<List<String>>>();
+        for (var e : byName(x, "charges").entrySet()) {
+            out.put(e.getKey(), charge(e.getValue(), accounts));
+        }
+        return out;
+    }
+
+    private static List<List<String>> charge(Object value, Map<String, AccountSpec> accounts) throws DefinitionException {
+        List<?> raw = list(value, "charge");
+        if (raw.isEmpty()) throw err(TYPE, "charge without a chain");
+        var chains = new ArrayList<List<String>>();
+        var seen = new java.util.HashSet<String>();
+        for (Object c : raw) {
+            List<?> chain = list(c, "chain");
+            if (chain.isEmpty()) throw err(TYPE, "empty chain");
+            var names = new ArrayList<String>();
+            for (Object n : chain) names.add(name(n, "chain"));
+            for (String n : names) {
+                AccountSpec account = accounts.get(n);
+                if (account == null) throw err(REFERENCE, "undefined account: " + n);
+                if (!seen.add(n)) throw err(CONFLICT, "account twice in a charge: " + n);
+                if (account.kind() == Account.Kind.OPEN && names.size() != 1) throw err(CONFLICT, "open account shares a chain: " + n);
+            }
+            chains.add(List.copyOf(names));
+        }
+        return List.copyOf(chains);
+    }
+
+    private static final Set<String> CLASSES = Set.of("record", "datagram", "cover", "handshake");
 
     static Budget budget(Object x, Tables tables) throws DefinitionException {
-        Map<String, Object> d = members(x, Set.of("wire", "profile", "no_injection", "grant"), "budget");
-        Value[] wire = d.containsKey("wire") ? account(d.get("wire"), tables) : null;
-        Value[] grant = d.get("grant") == null ? null : account(d.get("grant"), tables);
-        return new Budget(wire, profile(d.get("profile")), !flag(d, "no_injection"), grant);
+        Map<String, Object> d = members(x, Set.of("max_added_delay", "accounts", "charges", "defaults", "no_injection"), "budget");
+        long delay = bounded(d, "max_added_delay", Family.TIME);
+        var accounts = accounts(required(d, "accounts", "budget"), tables);
+        var charges = charges(required(d, "charges", "budget"), accounts);
+        var defaults = new java.util.EnumMap<UnitClass, String>(UnitClass.class);
+        for (var e : members(required(d, "defaults", "budget"), CLASSES, "defaults").entrySet()) {
+            String charge = name(e.getValue(), "defaults." + e.getKey());
+            if (!charges.containsKey(charge)) throw err(REFERENCE, "undefined charge: " + charge);
+            defaults.put(named(UnitClass.class, e.getKey(), "defaults"), charge);
+        }
+        return new Budget(delay, !flag(d, "no_injection"), accounts, charges, defaults);
     }
 
-    record Budget(Value[] wire, ProfileLimits profile, boolean injection, Value[] grant) {
+    /** A direction budget before a session draws it. */
+    record Budget(long delayMicros, boolean injection, TreeMap<String, AccountSpec> accounts,
+                  Map<String, List<List<String>>> charges, Map<UnitClass, String> defaults) {
+        /** One session's budget; without a sampler every balance takes its least values. */
         ShapingBudget draw(Sampler s) {
-            return new ShapingBudget(drawAccount(wire, s), profile, injection, drawAccount(grant, s));
+            var drawn = new LinkedHashMap<String, Account>();
+            accounts.forEach((name, account) -> drawn.put(name, account.draw(s)));
+            return new ShapingBudget(Duration.ofNanos(delayMicros * 1000), injection, drawn, charges, defaults);
         }
     }
 
     static ShapingLimits limits(Object x) throws DefinitionException {
-        Map<String, Object> d = members(x, Set.of("wire", "profile", "no_padding", "no_pause", "no_injection"), "limits");
-        WireAccount a = d.containsKey("wire") ? drawAccount(account(d.get("wire"), null), null) : null;
-        return new ShapingLimits(a, profile(d.get("profile")), !flag(d, "no_padding"),
-                !flag(d, "no_pause"), !flag(d, "no_injection"));
+        Map<String, Object> d = members(x, Set.of("accounts", "require", "max_added_delay", "no_padding", "no_pause", "no_injection"), "limits");
+        var accounts = new LinkedHashMap<String, Account>();
+        if (d.containsKey("accounts")) accounts(d.get("accounts"), null).forEach((name, account) -> accounts.put(name, account.draw(null)));
+        var require = new ArrayList<ShapingLimits.Require>();
+        if (d.containsKey("require")) {
+            for (Object entry : list(d.get("require"), "require")) {
+                Map<String, Object> r = members(entry, Set.of("account", "classes"), "require");
+                String account = name(required(r, "account", "require"), "require.account");
+                if (!accounts.containsKey(account)) throw err(REFERENCE, "undefined local account: " + account);
+                var classes = java.util.EnumSet.noneOf(UnitClass.class);
+                if (r.containsKey("classes")) {
+                    List<?> raw = list(r.get("classes"), "classes");
+                    if (raw.isEmpty()) throw err(TYPE, "classes");
+                    for (Object c : raw) {
+                        var unit = named(UnitClass.class, c, "classes");
+                        if (!classes.add(unit)) throw err(CONFLICT, "local account required twice for " + unit + ": " + account);
+                    }
+                }
+                require.add(new ShapingLimits.Require(account, classes));
+            }
+        }
+        Duration delay = d.containsKey("max_added_delay") ? Duration.ofNanos(bounded(d, "max_added_delay", Family.TIME) * 1000) : null;
+        boolean padding = !flag(d, "no_padding"), pause = !flag(d, "no_pause"), injection = !flag(d, "no_injection");
+        try {
+            return new ShapingLimits(padding, pause, injection, delay, accounts, require);
+        } catch (IllegalArgumentException duplicate) {
+            // The parsed fields are valid individually; overlapping requirements are checked by ShapingLimits.
+            throw err(CONFLICT, duplicate.getMessage());
+        }
+    }
+
+    /** A required integer constant within [lo, hi]. */
+    private static long constant(Map<String, Object> d, String key, long lo, long hi) throws DefinitionException {
+        long n = integer(required(d, key, "account"), key);
+        if (n < lo || n > hi) throw err(RANGE, key);
+        return n;
     }
 
     private static long bounded(Map<String, Object> d, String key, Family family) throws DefinitionException {

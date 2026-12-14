@@ -141,6 +141,11 @@ final class TraceRunner {
     }
 
     TraceRunner(Map<String, Object> header, Map<String, Object> profiles) {
+        this(header, profiles, false);
+    }
+
+    /** sealFirstPipe: the bootstrap pipe is a secure carrier (a pipe_up with handshake seal), so the session knows it from the start. */
+    TraceRunner(Map<String, Object> header, Map<String, Object> profiles, boolean sealFirstPipe) {
         this.header = header;
         Map<String, Object> p = map(profiles.get((String) header.get("profile")));
         Map<String, Object> ov = header.get("overrides") == null ? Map.of() : map(header.get("overrides"));
@@ -231,6 +236,7 @@ final class TraceRunner {
         cfg.test(new CoreConfig.TestHooks(true, greaseTlv, pingSeqStart, testRtt, pipeRtt, pipeCap,
                 th.containsKey("epoch_locator_prefix") ? hex(th.get("epoch_locator_prefix")) : null));
         cfg.joinEarlyHello(8 << 10);
+        if (sealFirstPipe) cfg.secureFirstPipe(io.zmux.internal.join.Mode.TRUSTED);
         Map<String, Object> datagram = th.get("datagram") instanceof Map<?, ?> ? map(th.get("datagram")) : Map.of();
         if (datagram.containsKey("window")) cfg.datagramWindow((int) num(datagram.get("window")));
         cfg.datagramHold((int) num(datagram.getOrDefault("hold_packets", (long) Integer.MAX_VALUE)),
@@ -453,7 +459,8 @@ final class TraceRunner {
         else chunks.add(data.length);
         RLane l = p.lane(0);
         int at = 0;
-        boolean early = Boolean.TRUE.equals(st.get("carrier_early"));
+        CarrierEarly early = !Boolean.TRUE.equals(st.get("carrier_early")) ? CarrierEarly.NONE
+                : "plain_qmux".equals(st.get("early_context")) ? CarrierEarly.PLAIN_QMUX : CarrierEarly.UNKNOWN_CONTEXT;
         for (int c : chunks) {
             c = Math.min(c, data.length - at);
             feed(id, l, java.util.Arrays.copyOfRange(data, at, at + c), early);
@@ -463,10 +470,10 @@ final class TraceRunner {
     }
 
     private void feed(long id, RLane l, byte[] more) {
-        feed(id, l, more, false);
+        feed(id, l, more, CarrierEarly.NONE);
     }
 
-    private void feed(long id, RLane l, byte[] more, boolean early) {
+    private void feed(long id, RLane l, byte[] more, CarrierEarly early) {
         byte[] in = new byte[l.in.length + more.length];
         System.arraycopy(l.in, 0, in, 0, l.in.length);
         System.arraycopy(more, 0, in, l.in.length, more.length);
@@ -1026,7 +1033,7 @@ final class TraceRunner {
         try {
             Hello h = Hello.parseExact(p.hello, 0, p.hello.length, joinFraming(p.framing));
             helloRead = h;
-            p.acc = Acceptor.accept(h, joinFraming(p.framing), joinPsk(localInitiator(), latestEpoch(h.phase())), new byte[0], null, s.features().pipeHold());
+            p.acc = Acceptor.accept(h, joinFraming(p.framing), joinPsk(localInitiator(), latestEpoch(h.phase())), new byte[0], null);
             return p.acc.payload();
         } catch (SecureCarrierException e) {
             throw fail("pipe " + p.id + ": Hello does not verify: " + e);

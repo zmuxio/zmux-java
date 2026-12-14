@@ -4,6 +4,7 @@ import static io.zmux.shaping.machine.DefinitionException.Category.*;
 import static io.zmux.shaping.machine.DefinitionJson.err;
 
 import io.zmux.PipeId;
+import io.zmux.internal.util.Num;
 import io.zmux.PipeLiveness;
 import io.zmux.PoolDecision;
 import io.zmux.PoolMember;
@@ -230,7 +231,7 @@ public final class MachinePoolPolicy implements PoolPolicy {
         Long c = spec.count == null ? null : val(spec.count);
         Long after = null;
         if (!spec.dialAfter.isEmpty()) {
-            long a = val(spec.dialAfter.get(Math.clamp(failures, 0, spec.dialAfter.size() - 1)));
+            long a = val(spec.dialAfter.get(Num.clamp(failures, 0, spec.dialAfter.size() - 1)));
             if (spec.dialJitter != 0) {
                 boolean fresh = !waiting || failures != waitFailures || (sinceDial != null && (waitSince == null || sinceDial < waitSince));
                 if (fresh) {
@@ -275,7 +276,7 @@ public final class MachinePoolPolicy implements PoolPolicy {
                     break;
                 }
                 // until starts at Long.MAX_VALUE and only ever takes values of at least 1, so the bounds are ordered.
-                if (rule.metric.timed()) until = Math.clamp(t - x, 1, until);
+                if (rule.metric.timed()) until = Num.clamp(t - x, 1, until);
             }
             if (!retired && !retire.contains(m.id())) recheck = Math.min(recheck, until);
         }

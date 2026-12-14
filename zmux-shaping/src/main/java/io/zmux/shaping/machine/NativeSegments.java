@@ -13,10 +13,10 @@ public final class NativeSegments implements ShaperFactory {
     public record Range(int lo, int hi, int padTo, int padMultiple, int pad, Duration delay) {}
 
     private final List<Range> ranges;
-    private final ProfileLimits limits;
+    private final ShapingBudget budget;
 
-    public NativeSegments(ProfileLimits limits, List<Range> ranges) {
-        this.limits = java.util.Objects.requireNonNull(limits);
+    public NativeSegments(ShapingBudget budget, List<Range> ranges) {
+        this.budget = java.util.Objects.requireNonNull(budget);
         this.ranges = List.copyOf(ranges);
         int previous = 0;
         for (Range range : this.ranges) {
@@ -31,7 +31,8 @@ public final class NativeSegments implements ShaperFactory {
 
     private static boolean invalid(int length) { return length < 0 || length > MAX_UNIT; }
 
-    public ShapingBudget budget() { return new ShapingBudget(null, limits, false); }
+    /** The budget the table is installed under. */
+    public ShapingBudget budget() { return budget; }
 
     private Range lookup(int length) {
         int low = 0, high = ranges.size();

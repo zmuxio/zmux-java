@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameType;
 import io.zmux.internal.wire.TransportError;
@@ -94,7 +95,7 @@ public final class Lanes {
         Pipe.OutDir d = p.out();
         Pipe.OutLane bound = placedLane(d, st);
         if (bound != null) return bound;
-        Pipe.OutLane lane0 = d.lanes.getFirst();
+        Pipe.OutLane lane0 = Seq.first(d.lanes);
         if (!d.lo.offered || port.urgentLane(st) || limit() <= 1) return lane0;
         Pipe.OutLane best = null;
         int bestN = 0;
@@ -139,7 +140,7 @@ public final class Lanes {
      */
     boolean lane0Held(Pipe p, Stream st) {
         Pipe.OutDir d = p.out();
-        Pipe.OutLane lane0 = d.lanes.getFirst();
+        Pipe.OutLane lane0 = Seq.first(d.lanes);
         if (d.boundLane(st) != lane0 || port.urgentLane(st)) return false;
         for (int i = 1; i < d.lanes.size(); i++) if (dataLane(p, d.lanes.get(i))) return true;
         return false;
@@ -167,6 +168,7 @@ public final class Lanes {
     private static void bind(Pipe.OutDir d, Stream st, Pipe.OutLane ol, long end) {
         Pipe.OutLane on = d.bind(st, ol);
         if (on != ol) throw new IllegalStateException("a bound direction moved from lane " + on.lane + " to " + ol.lane);
+        if (ol.bound == Pipe.OutLane.EMPTY) ol.bound = new java.util.IdentityHashMap<>(4);
         Bound b = ol.bound.get(st);
         if (b != null) b.end = Math.max(b.end, end);
         else ol.bound.put(st, new Bound(st, end));
@@ -177,7 +179,7 @@ public final class Lanes {
         for (Pipe p : pipes.all()) {
             if (p.out() == null) continue;
             Pipe.OutLane l = p.out().unbind(st);
-            if (l != null) l.bound.remove(st);
+            if (l != null && l.bound != Pipe.OutLane.EMPTY) l.bound.remove(st);
         }
     }
 
@@ -207,7 +209,7 @@ public final class Lanes {
     void want(Pipe p) {
         Lanes.Out lo = p.out().lo;
         if (!FrameClass.CONTROL.maySend(p) || lo.refused || lo.requested || lo.pending != null || !lo.offered) return;
-        if (p.out().lanes.getFirst().ack.acked() == 0 || p.out().lanes.size() >= limit() || port.closing()) return;
+        if (Seq.first(p.out().lanes).ack.acked() == 0 || p.out().lanes.size() >= limit() || port.closing()) return;
         lo.requested = true;
         outbox.action(new Action(Action.Kind.OPEN_LANE, p.id, 0, Action.DIR_OUT));
     }
@@ -221,7 +223,7 @@ public final class Lanes {
         if (!FrameClass.CONTROL.maySend(p) || lo.refused || lo.pending != null) return -1;
         if (lo.next == 0) lo.next = 1;
         // Lanes are streams of the pipe's carrier connection: the pipe's record limit holds on each.
-        int cap = CarrierInfo.minRecord(info.maxRecord(), p.out().lanes.getFirst().st.info().maxRecord());
+        int cap = CarrierInfo.minRecord(info.maxRecord(), Seq.first(p.out().lanes).st.info().maxRecord());
         Pipe.OutLane l = new Pipe.OutLane(lo.next++, cap == info.maxRecord() ? info : info.withMaxRecord(cap), false);
         l.st.laneFirst = true;
         lo.pending = new LaneDeadline(p, l);
@@ -261,8 +263,10 @@ public final class Lanes {
         ol.st.refused = true;
         ol.retire();
         // The pipe lives on: what was bound to the dead lane is placed again on the lanes that remain.
-        for (Bound b : ol.bound.values()) p.out().unbind(b.st);
-        ol.bound.clear();
+        if (ol.bound != Pipe.OutLane.EMPTY) {
+            for (Bound b : ol.bound.values()) p.out().unbind(b.st);
+            ol.bound.clear();
+        }
         p.out().lo.refused = true;
         p.out().laneRefused();
         p.out().lo.cancel(ol);
@@ -273,7 +277,7 @@ public final class Lanes {
     void acked(Pipe p, Pipe.OutLane ol) {
         if (ol.ack.acked() > 0) confirmed(p, ol);
         long acked = ol.ack.acked();
-        ol.bound.values().removeIf(b -> {
+        if (ol.bound != Pipe.OutLane.EMPTY) ol.bound.values().removeIf(b -> {
             if (b.end > acked) return false;
             p.out().unbind(b.st);
             return true;

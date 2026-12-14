@@ -438,7 +438,7 @@ class AdmissionTest {
 
     @Test void sealLocatorIsPublishedOnlyAfterFinish() throws Exception {
         try (var loops = EventLoops.create(1)) {
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             var cfg = SealTest.sessions(loops).clockDomain(clock.domain())
                     .pipeAuth(PipeAuth.none().withEndToEnd()).build();
             var listenerConfig = ListenerConfig.builder().session(cfg)

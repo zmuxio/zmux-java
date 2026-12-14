@@ -155,7 +155,7 @@ class BodyCarrierLeakTest {
             @Override public void onError(Throwable t) { errors.add(t); }
         });
         assertEquals(1, errors.size());
-        assertTrue(errors.get(0) instanceof ClosedChannelException);
+        assertTrue(errors.getFirst() instanceof ClosedChannelException);
         r.close();
         ch.finishAndReleaseAll();
     }

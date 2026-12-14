@@ -9,7 +9,8 @@ public record CoverAdmission(int bytes, int cost, RuntimeReason reason) {
     private CoverAdmission(RuntimeReason reason) { this(0, 0, reason); }
 
     public static CoverAdmission decide(CoverIntent request, int capacity, int quantum, IntUnaryOperator cost,
-                                        long measured, long pending, long candidate, long credit, long room,
+                                        long measured, long pending, long candidate, long room,
+                                        java.util.function.LongFunction<RuntimeReason> shortfall,
                                         boolean disabled, boolean rateLimited) {
         if (request.target() && Long.compareUnsigned(measured, request.amount()) >= 0) {
             return new CoverAdmission(RuntimeReason.TARGET_MET);
@@ -19,21 +20,24 @@ public record CoverAdmission(int bytes, int cost, RuntimeReason reason) {
 
         int bytes;
         if (request.target()) {
-            long used = WireMeter.addSat(WireMeter.addSat(measured, pending), candidate);
+            long used = BalanceMeter.addSat(BalanceMeter.addSat(measured, pending), candidate);
             long gap = Long.compareUnsigned(used, request.amount()) >= 0 ? 0 : request.amount() - used;
             bytes = within(capacity, quantum, gap, cost);
             if (bytes == 0) return new CoverAdmission(RuntimeReason.CLIPPED_ROOM);
-            bytes = within(bytes, quantum, credit, cost);
-            if (bytes == 0) return new CoverAdmission(RuntimeReason.INSUFFICIENT_COVER_CREDIT);
             bytes = within(bytes, quantum, room, cost);
-            if (bytes == 0) return new CoverAdmission(RuntimeReason.OVERHEAD_LIMIT);
+            if (bytes == 0) return new CoverAdmission(why(shortfall, cost.applyAsInt(quantum)));
         } else {
             bytes = (int) Math.min(capacity, request.amount()) / quantum * quantum;
             if (bytes <= 0) return new CoverAdmission(RuntimeReason.CLIPPED_ROOM);
-            if (cost.applyAsInt(bytes) > credit) return new CoverAdmission(RuntimeReason.INSUFFICIENT_COVER_CREDIT);
-            if (cost.applyAsInt(bytes) > room) return new CoverAdmission(RuntimeReason.OVERHEAD_LIMIT);
+            if (cost.applyAsInt(bytes) > room) return new CoverAdmission(why(shortfall, cost.applyAsInt(bytes)));
         }
         return new CoverAdmission(bytes, cost.applyAsInt(bytes), null);
+    }
+
+    /** The reason the charge gives for not paying want: the kind of the account that ends its first short chain. */
+    private static RuntimeReason why(java.util.function.LongFunction<RuntimeReason> shortfall, long want) {
+        RuntimeReason reason = shortfall.apply(want);
+        return reason == null ? RuntimeReason.OVERHEAD_LIMIT : reason;
     }
 
     private static int within(int maximum, int quantum, long room, IntUnaryOperator cost) {

@@ -1,6 +1,6 @@
 package io.zmux.internal.spi;
 
-import java.util.random.RandomGenerator;
+import java.util.function.DoubleSupplier;
 
 /** Shared backoff arithmetic for session and adapter retry owners. */
 public final class RetryTiming {
@@ -10,9 +10,9 @@ public final class RetryTiming {
         return nominal > ceiling / 2 ? ceiling : 2 * nominal;
     }
 
-    public static long sample(long nominal, double down, double up, RandomGenerator random) {
+    public static long sample(long nominal, double down, double up, DoubleSupplier random) {
         if (down == 0 && up == 0) return nominal;
-        return sample(nominal, down, up, random.nextDouble());
+        return sample(nominal, down, up, random.getAsDouble());
     }
 
     public static long sample(long nominal, double down, double up, double u) {

@@ -2,6 +2,9 @@ package io.zmux.carrier;
 
 import io.zmux.Chunk;
 import io.zmux.internal.loop.ChunkAccess;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.util.Bufs;
+import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
@@ -99,7 +102,7 @@ public final class PipeChannel implements ByteChannel {
             }
             if (!dst.hasRemaining()) return 0;
             int n = Math.min(dst.remaining(), current.remaining());
-            ByteBuffer part = current.slice(current.position(), n);
+            ByteBuffer part = Bufs.slice(current, current.position(), n);
             dst.put(part);
             current.position(current.position() + n);
             if (!current.hasRemaining()) { current = null; Runnable r = currentRelease; currentRelease = null; r.run(); }
@@ -107,7 +110,11 @@ public final class PipeChannel implements ByteChannel {
         }
     }
 
-    /** Writes src's remaining bytes as one write on the pipe input (one message), and waits until it took them. */
+    /**
+     * Writes src's remaining bytes as one write on the pipe input (one message), and waits until it took them.
+     * One write at a time. An interrupted wait does not withdraw the write: the bytes are still sent in order,
+     * so the caller must not send them again.
+     */
     @Override
     public int write(ByteBuffer src) throws IOException {
         if (closed.get() || outputShut.get()) throw new ClosedChannelException();
@@ -182,12 +189,12 @@ public final class PipeChannel implements ByteChannel {
             private boolean claimed;
             private final ReadableByteChannel source;
             Reader(ReadableByteChannel source) { this.source = source; }
-            @Override public java.util.concurrent.CompletionStage<Void> released() { return released.minimalCompletionStage(); }
+            @Override public java.util.concurrent.CompletionStage<Void> released() { return Futures.minimal(released); }
             // The read thread ends on any failure, an interrupt included, and reports it to the sink.
             @Override public synchronized void start(Sink sink) {
                 if (claimed) throw new IllegalStateException("reader already started");
                 claimed = true;
-                threads(source).name("zmux-pipe-channel-read").start(() -> {
+                threads(source).apply("zmux-pipe-channel-read", () -> {
                     try {
                         while (true) {
                             ByteBuffer b = ByteBuffer.allocate(readSize);
@@ -204,7 +211,7 @@ public final class PipeChannel implements ByteChannel {
                     } catch (Throwable e) {
                         ended(sink, e);
                     } finally { released.complete(null); }
-                });
+                }).start();
             }
             private void ended(Sink sink, Throwable e) {
                 if (source.isOpen()) sink.onError(e); else sink.onEnd();
@@ -219,7 +226,7 @@ public final class PipeChannel implements ByteChannel {
         class Writer implements PipeWriter, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {
             private final WriteThread run = new WriteThread(threads(out));
             @Override public java.util.concurrent.CompletionStage<Void> released() {
-                return run.released.minimalCompletionStage();
+                return Futures.minimal(run.released);
             }
             @Override public void write(OutboundBatch batch, Completion done) {
                 if (!run.offer(() -> {
@@ -280,9 +287,9 @@ public final class PipeChannel implements ByteChannel {
         }
     }
 
-    /** Virtual threads, or a platform thread for a selectable channel (see {@link #pipe}). */
-    private static Thread.Builder threads(java.nio.channels.Channel c) {
-        return c instanceof SelectableChannel ? Thread.ofPlatform().daemon(true) : Thread.ofVirtual();
+    /** zmux's threads, or a platform thread for a selectable channel (see {@link #pipe}). */
+    private static java.util.function.BiFunction<String, Runnable, Thread> threads(java.nio.channels.Channel c) {
+        return c instanceof SelectableChannel ? (name, task) -> ZmuxThreads.platform(name, true, task) : ZmuxThreads::unstarted;
     }
 
     /** At most one write is submitted at a time. The same lazy worker drains it through close. */
@@ -294,8 +301,8 @@ public final class PipeChannel implements ByteChannel {
         private final Thread worker;
         private volatile boolean closing;
 
-        WriteThread(Thread.Builder threads) {
-            worker = threads.name("zmux-pipe-channel-write").unstarted(this::run);
+        WriteThread(java.util.function.BiFunction<String, Runnable, Thread> threads) {
+            worker = threads.apply("zmux-pipe-channel-write", this::run);
         }
 
         boolean offer(Runnable write) {

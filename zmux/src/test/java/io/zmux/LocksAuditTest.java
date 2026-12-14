@@ -37,7 +37,7 @@ class LocksAuditTest {
     /** Lock 3: a failed takeover leaves the previous binding working; a committed one makes it stale. */
     @Test void takeOverFailureLeavesTheBindingUntouched() throws Exception {
         var target = SessionTarget.empty();
-        var otherClock = SessionControllerTest.domain(new SpliceHooksTest.ManualClock());
+        var otherClock = new ManualClock().domain();
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 4));
              var first = controller("first", List.of(), SessionController.Limits.DEFAULT, null, null);
@@ -225,6 +225,30 @@ class LocksAuditTest {
     }
 
     /** Lock 7: the first-record timeout, driven by the loop's test timers, closes the silent carrier once. */
+    @Test void firstRecordClockStartsAfterInboundTransform() throws Exception {
+        var started = new CompletableFuture<PipeIo>();
+        var established = new CompletableFuture<PipeIo>();
+        Duration interval = Duration.ofMillis(500);
+        try (var loops = EventLoops.create(1);
+             var listener = Zmux.listener(ListenerConfig.builder().session(SessionTestSupport.config(loops, 4))
+                     .firstRecordTimeout(interval).inboundTransform((io, context) -> {
+                         started.complete(io);
+                         return established;
+                     }).build())) {
+            var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+            var handled = handle(listener, pair[1], "transform pending");
+            assertNotNull(handled);
+            var carrier = started.get(20, TimeUnit.SECONDS);
+            loops.next().advanceTimersForTests(interval.toNanos()).get(20, TimeUnit.SECONDS);
+            assertFalse(handled.closed().isDone());
+            assertEquals(0, listener.stats().timedOut());
+            established.complete(carrier);
+            loops.next().advanceTimersForTests(0).get(20, TimeUnit.SECONDS);
+            ListenerStatsTest.expire(loops, interval, handled);
+            assertEquals(1, listener.stats().timedOut());
+        }
+    }
+
     @Test void firstRecordTimeoutClosesTheCarrierOnce() throws Exception {
         try (var loops = EventLoops.create(1);
              var listener = Zmux.listener(ListenerConfig.of(SessionTestSupport.config(loops, 4)))) {
@@ -290,10 +314,10 @@ class LocksAuditTest {
     /** Every recovery draw takes the full nominal wait. */
     private static CarrierCache fullDrawCache(ClockDomain domain) {
         return new CarrierCache(CarrierCache.Config.DEFAULT, domain,
-                new java.util.Random(0) { @Override public double nextDouble() { return 1; } });
+                () -> 1);
     }
 
-    private static void failRecovery(CarrierCache cache, SpliceHooksTest.ManualClock clock) {
+    private static void failRecovery(CarrierCache cache, ManualClock clock) {
         try (var permit = cache.acquire("node", CarrierKind.QUIC, "", true, () -> 0, Long.MAX_VALUE).attempt()) {
             assertNotNull(permit);
             assertTrue(permit.start());
@@ -307,7 +331,7 @@ class LocksAuditTest {
      * {@code ControllerLifecycleTest.recoveryCadenceAdvancesAtEqualityAndDiscardsTheLastDemand}.
      */
     @Test void recoveryCadenceIsIndependentOfCoolingAndNotExported() {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var cache = fullDrawCache(clock.domain());
         var key = new CarrierCache.Key("node", CarrierKind.QUIC, "");
         cache.recoveryDemand(key, this, true);
@@ -355,8 +379,8 @@ class LocksAuditTest {
 
     /** The first recovery opener's timeout, or with {@code staggered} the alternate's that joins its batch later. */
     private static Duration recoveryTimeout(Duration attempt, Duration grace, boolean staggered) throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var requests = new java.util.concurrent.LinkedBlockingQueue<CarrierOpener.Request>();
         var hold = new CompletableFuture<Void>();
         CarrierOpener opener = (setup, request) -> {
@@ -415,8 +439,8 @@ class LocksAuditTest {
      * base waiting for stability) drop together.
      */
     private static void confirmedBatchOutage(boolean growth) throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var dials = new java.util.concurrent.LinkedBlockingQueue<Long>();
         var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM);
         bootstrap[0] = bootstrap[0].withCarrier(CarrierKind.STREAMING);
@@ -514,17 +538,13 @@ class LocksAuditTest {
      * Waits until the controller converges with {@code blocked}, letting the clock pass only the peer's delayed
      * ACKs a Join's confirmation waits for, then checks its counts.
      */
-    private static void converged(SessionControl control, SpliceHooksTest.ManualClock clock, SessionControl.Blocking blocked,
+    private static void converged(SessionControl control, ManualClock clock, SessionControl.Blocking blocked,
                                   int members, int local) throws Exception {
-        Duration ackDelay = Duration.ofMillis(25);
         var view = control.snapshot();
         while (view.blocked() != blocked || (!view.attempts().isEmpty() && blocked == SessionControl.Blocking.NONE)
                 || view.capacity().members().size() != members
                 || !view.capacity().members().stream().allMatch(CapacitySnapshot.Member::complete)) {
-            var armed = clock.whenDueBy(clock.now() + ackDelay.toNanos());
-            var changed = control.awaitSnapshotChange(view);
-            CompletableFuture.anyOf(armed, changed).get(30, TimeUnit.SECONDS);
-            if (!changed.isDone()) clock.advance(ackDelay);
+            SessionTestSupport.awaitSnapshotOrAck(clock, control, view);
             view = control.snapshot();
         }
         var capacity = view.capacity();
@@ -554,8 +574,8 @@ class LocksAuditTest {
 
     /** A growth whose Join is still unconfirmed when its carrier drops with every other one. */
     private static void unconfirmedGrowthOutage() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         var dials = new java.util.concurrent.LinkedBlockingQueue<Attempt.Cause>();
         var held = new CompletableFuture<PipeIo>();
         try (var loops = EventLoops.create(2);
@@ -628,7 +648,7 @@ class LocksAuditTest {
      * Joins a member while the session clock stands still but for the peer's delayed ACKs: each round advances
      * the clock by the ACK delay once the peer armed that timer.
      */
-    private static void join(SessionTestSupport.Fixture fixture, SpliceHooksTest.ManualClock clock, String name) throws Exception {
+    private static void join(SessionTestSupport.Fixture fixture, ManualClock clock, String name) throws Exception {
         var adding = CompletableFuture.runAsync(() -> {
             try {
                 SessionTestSupport.add(fixture, new MemberSpec(name, List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()))));
@@ -636,26 +656,24 @@ class LocksAuditTest {
                 throw new CompletionException(e);
             }
         });
-        Duration ackDelay = Duration.ofMillis(25);
+        Duration ackDelay = Duration.ofNanos(ManualClock.ACK_DELAY_NANOS);
         long deadline = Watchdog.deadline();
-        while (!adding.isDone()) {
-            var armed = clock.whenDueBy(clock.now() + ackDelay.toNanos());
-            CompletableFuture.anyOf(adding, armed).get(Watchdog.remaining(deadline, "adding the member", () -> clock), TimeUnit.NANOSECONDS);
-            if (armed.isDone()) clock.advance(ackDelay);
-        }
+        SessionTestSupport.awaitWithAcks(clock, ackDelay, adding, ready ->
+                ready.get(Watchdog.remaining(deadline, "adding the member", () -> clock), TimeUnit.NANOSECONDS));
         adding.get(Watchdog.DURATION.toNanos(), TimeUnit.NANOSECONDS);
     }
 
     /**
      * Lock 1: the cover account is the session's, not a pipe's. A Join, losing the bootstrap pipe, suspension and
      * Resume, and re-installing the policy with a larger initial never re-grant it, and two different machines draw
-     * on one balance: with no per-MB refill, wireLeft + wireSpent stays initial + perSec * t through every step.
+     * on one balance: with no per-MB refill, what it credited stays initial + perSec * t through every step, and
+     * all of it is left, reserved or consumed.
      * Cover injections are what spend.
      */
     @Test void theShapingBudgetIsContinuousAcrossThePipeLifecycle() throws Exception {
         long initial = 100_000, perSec = 1_000;
-        var clock = new SpliceHooksTest.ManualClock();
-        var domain = SessionControllerTest.domain(clock);
+        var clock = new ManualClock();
+        var domain = clock.domain();
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 4).clockDomain(domain)
                      .noMaxIdleTimeout().liveness(Liveness.builder().noKeepAlivePeriod()
@@ -664,20 +682,28 @@ class LocksAuditTest {
                      .resumeTimeout(Duration.ofMinutes(1)).build())) {
             var client = fixture.client;
             java.util.function.LongFunction<java.util.function.Supplier<io.zmux.shaping.ShapingBudget>> budget = start ->
-                    () -> new io.zmux.shaping.ShapingBudget(new io.zmux.shaping.WireAccount(1L << 40, start, 0, perSec), null, true);
+                    () -> io.zmux.TestBudgets.cover(1L << 40, start, 0, perSec);
             long origin = clock.now();
             long[] spent = {0};
             java.util.function.BiConsumer<String, Boolean> check = (step, spends) -> {
                 try {
                     if (spends) {
                         clock.advance(Duration.ofSeconds(1));
-                        SessionTestSupport.await(client, () -> client.shapingMeters().wireSpent() > spent[0]);
+                        SessionTestSupport.await(client, () -> io.zmux.TestBudgets.account(client.shapingStats(), "cover").consumedBytes() > spent[0]);
                     }
-                    var m = client.shapingMeters();
                     // Every reading lies on a whole millisecond: perSec * t has no fraction.
                     long earned = (clock.now() - origin) * perSec / 1_000_000_000L;
-                    assertEquals(initial + earned, m.wireLeft() + m.wireSpent(), step + ": " + m);
-                    spent[0] = m.wireSpent();
+                    // The readings are the loop's last round: a turn of the owner publishes the current clock's.
+                    SessionTestSupport.await(client, () -> {
+                        client.shapingMeters();
+                        return io.zmux.TestBudgets.account(client.shapingStats(), "cover").creditedBytes() >= initial + earned;
+                    });
+                    var m = io.zmux.TestBudgets.account(client.shapingStats(), "cover");
+                    assertEquals(initial + earned, m.creditedBytes(), step + ": " + m);
+                    // Cover in flight holds its bytes as a reservation until the carrier proves them.
+                    assertEquals(m.creditedBytes(), m.left().orElseThrow() + m.reservedBytes() + m.consumedBytes()
+                            + m.unresolvedBytes() + m.voidBytes(), step + ": " + m);
+                    spent[0] = m.consumedBytes();
                 } catch (Exception e) {
                     throw new AssertionError(step, e);
                 }
@@ -707,9 +733,9 @@ class LocksAuditTest {
             client.ping(WAIT);
             check.accept("resumed", false);
             check.accept("cover after resume", true);
-            long before = client.shapingMeters().wireLeft();
+            long before = io.zmux.TestBudgets.left(client.shapingStats(), "cover");
             client.setShaper(coverEverySecond(), budget.apply(4 * initial));
-            assertTrue(client.shapingMeters().wireLeft() <= before, "setShaper re-granted the budget");
+            assertTrue(io.zmux.TestBudgets.left(client.shapingStats(), "cover") <= before, "setShaper re-granted the budget");
             check.accept("policy re-installed", false);
         }
     }

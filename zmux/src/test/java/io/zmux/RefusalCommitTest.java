@@ -3,9 +3,9 @@ package io.zmux;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -24,7 +24,7 @@ class RefusalCommitTest {
             assertNotNull(lease);
             assertTrue(lease.start());
             // Each commit as observers see it: whether the peer retry gates the key, and the charged attempts.
-            var seen = new ArrayList<String>();
+            var seen = new CopyOnWriteArrayList<String>();
             var unsubscribe = cache.observeChanges(() -> seen.add(
                     cache.gate(candidate.cacheKey(), CarrierKind.STREAMING, "", false, io.zmux.internal.core.Time.NEVER, 0, 0, false).reason()
                             + "/" + cache.score(candidate.cacheKey(), CarrierKind.STREAMING, "").attempts()));

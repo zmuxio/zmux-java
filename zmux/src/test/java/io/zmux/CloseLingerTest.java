@@ -2,7 +2,6 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.SpliceHooksTest.ManualClock;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeChannel;
@@ -172,13 +171,6 @@ class CloseLingerTest {
                 session.core::cancelCloseHandOffWait, null, Long.MAX_VALUE, ignored -> null));
     }
 
-    static void afterRound(ZmuxSession session) throws Exception {
-        var loop = session.driver.loop();
-        var done = new CompletableFuture<Void>();
-        loop.execute(() -> loop.execute(() -> done.complete(null)));
-        await(done);
-    }
-
     @Test void aCloseExchangeEndsTheLingerAtOnce() throws Exception {
         try (var loops = EventLoops.create(2)) {
             var cfg = config(loops, new ManualClock());
@@ -209,7 +201,7 @@ class CloseLingerTest {
                         await(writer[0].held);
                         long linger = (Long) link.client.run(op -> link.client.core.lingerTimeout());
                         clock.advance(Duration.ofNanos(linger - 1));
-                        afterRound(link.client);
+                        SessionTestSupport.afterRound(link.client);
                         assertFalse(link.clientRelease.toCompletableFuture().isDone());
                         assertTrue(link.a.isOpen());
 

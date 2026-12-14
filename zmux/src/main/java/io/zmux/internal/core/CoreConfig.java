@@ -6,7 +6,7 @@ import io.zmux.internal.wire.Preamble;
 import io.zmux.internal.wire.TransportParams;
 import java.security.SecureRandom;
 import java.util.Map;
-import java.util.random.RandomGenerator;
+import java.util.Random;
 
 /**
  * The resolved, immutable configuration of a session. The public layer builds it from the
@@ -18,59 +18,100 @@ public record CoreConfig(
         Role role,
         Role transportRole,
         TransportParams local,
-        RandomGenerator random,
+        Random random,
         long localIdleTimeout,
-        long handshakeTimeout,
-        long joinTimeout,
-        boolean stagedUni,
-        long uniTarget,
-        long streamWindowCap,
-        long connWindowCap,
-        long latencyBudget,
-        long memoryBudget,
         SharedMemory budget,
-        boolean noAutotune,
-        boolean windowPredicate,
-        long sendBuffer,
-        long sendBufferMax,
-        boolean datagrams,
-        int datagramSendQueue,
-        int datagramReceiveQueue,
-        int datagramStreamQueue,
-        long datagramReceiveBytes,
-        long datagramSendBytes,
-        long datagramStreamBytes,
-        long datagramQueueDelay,
-        boolean datagramReceiveLimited,
-        int datagramWindow,
-        int datagramHoldPackets,
-        long datagramHoldNanos,
-        io.zmux.DatagramSendOptions datagramDefaults,
-        io.zmux.DatagramCopyPolicy copyPolicy,
-        CoreSessionPolicy sessionPolicy,
-        long resume,
-        Policy policy,
-        int spreadChunk,
-        long probation,
-        long rttEvidenceValidity,
-        long minRttEvidenceValidity,
-        long queueDelayWindow,
-        long peerQualityMaxAge,
-        long overflowDelay,
-        boolean redundancy,
         byte[] psk,
         java.util.function.Supplier<byte[]> exporter,
         boolean deferredPsk,
         boolean declaredEndToEnd,
         boolean secureFirstPipe,
         io.zmux.internal.join.Mode firstPipeMode,
-        int joinEarlyHello,
         Live live,
         io.zmux.shaping.ShapingLimits shapingLimits,
         io.zmux.shaping.ShapingBudget shapingBudget,
         io.zmux.shaping.ShaperFactory shaper,
         Epochs epochs,
-        TestHooks test) {
+        TestHooks test,
+        Settings settings) {
+
+    /** Invariant for sessions of one host configuration. No secret, per-session provider,
+     * mutable liveness settings, random source or wire parameters belong here. */
+    public record Settings(
+            long handshakeTimeout,
+            long joinTimeout,
+            boolean stagedUni,
+            long uniTarget,
+            long streamWindowCap,
+            long connWindowCap,
+            long latencyBudget,
+            boolean noAutotune,
+            boolean windowPredicate,
+            long sendBuffer,
+            boolean datagrams,
+            int datagramSendQueue,
+            int datagramReceiveQueue,
+            int datagramStreamQueue,
+            long datagramReceiveBytes,
+            long datagramSendBytes,
+            long datagramStreamBytes,
+            long datagramQueueDelay,
+            boolean datagramReceiveLimited,
+            int datagramWindow,
+            int datagramHoldPackets,
+            long datagramHoldNanos,
+            io.zmux.DatagramSendOptions datagramDefaults,
+            io.zmux.DatagramCopyPolicy copyPolicy,
+            CoreSessionPolicy sessionPolicy,
+            long resume,
+            Policy policy,
+            int spreadChunk,
+            long probation,
+            long rttEvidenceValidity,
+            long minRttEvidenceValidity,
+            long queueDelayWindow,
+            long peerQualityMaxAge,
+            long overflowDelay,
+            boolean redundancy,
+            int joinEarlyHello) {}
+
+    public long handshakeTimeout() { return settings.handshakeTimeout; }
+    public long joinTimeout() { return settings.joinTimeout; }
+    public boolean stagedUni() { return settings.stagedUni; }
+    public long uniTarget() { return settings.uniTarget; }
+    public long streamWindowCap() { return settings.streamWindowCap; }
+    public long connWindowCap() { return settings.connWindowCap; }
+    public long latencyBudget() { return settings.latencyBudget; }
+    public boolean noAutotune() { return settings.noAutotune; }
+    public boolean windowPredicate() { return settings.windowPredicate; }
+    public long sendBuffer() { return settings.sendBuffer; }
+    public boolean datagrams() { return settings.datagrams; }
+    public int datagramSendQueue() { return settings.datagramSendQueue; }
+    public int datagramReceiveQueue() { return settings.datagramReceiveQueue; }
+    public int datagramStreamQueue() { return settings.datagramStreamQueue; }
+    public long datagramReceiveBytes() { return settings.datagramReceiveBytes; }
+    public long datagramSendBytes() { return settings.datagramSendBytes; }
+    public long datagramStreamBytes() { return settings.datagramStreamBytes; }
+    public long datagramQueueDelay() { return settings.datagramQueueDelay; }
+    public boolean datagramReceiveLimited() { return settings.datagramReceiveLimited; }
+    public int datagramWindow() { return settings.datagramWindow; }
+    public int datagramHoldPackets() { return settings.datagramHoldPackets; }
+    public long datagramHoldNanos() { return settings.datagramHoldNanos; }
+    public io.zmux.DatagramSendOptions datagramDefaults() { return settings.datagramDefaults; }
+    public io.zmux.DatagramCopyPolicy copyPolicy() { return settings.copyPolicy; }
+    public CoreSessionPolicy sessionPolicy() { return settings.sessionPolicy; }
+    public long resume() { return settings.resume; }
+    public Policy policy() { return settings.policy; }
+    public int spreadChunk() { return settings.spreadChunk; }
+    public long probation() { return settings.probation; }
+    public long rttEvidenceValidity() { return settings.rttEvidenceValidity; }
+    public long minRttEvidenceValidity() { return settings.minRttEvidenceValidity; }
+    public long queueDelayWindow() { return settings.queueDelayWindow; }
+    public long peerQualityMaxAge() { return settings.peerQualityMaxAge; }
+    public long overflowDelay() { return settings.overflowDelay; }
+    public boolean redundancy() { return settings.redundancy; }
+    public int joinEarlyHello() { return settings.joinEarlyHello; }
+
     public static final long DEFAULT_HANDSHAKE_TIMEOUT = 10 * Time.SECOND;
     public static final long DEFAULT_IDLE_TIMEOUT_MILLIS = 30000;
     public static final long DEFAULT_STREAM_WINDOW = 256 << 10;
@@ -124,7 +165,7 @@ public record CoreConfig(
      * The deadline of a join, of a lane's confirmation and of a held or stalled join carrier: the
      * join timeout, which is independent of the handshake timeout.
      */
-    public long joinDeadline() { return joinTimeout; }
+    public long joinDeadline() { return settings.joinTimeout; }
 
     /** The role argument of session creation. */
     public enum Role { INITIATOR, RESPONDER, AUTO }
@@ -174,13 +215,16 @@ public record CoreConfig(
 
     /** {@link #keepAlive()} turned off; 0 is a period of zero. */
     public static final long OFF = -1;
-    /** An unlimited {@link #memoryBudget()}; 0 is a budget of no byte. */
+    /** An unlimited memory budget; 0 is a budget of no byte. */
     public static final long UNLIMITED = SharedMemory.UNLIMITED;
 
-    /** Ensures a bounded standalone session and its carriers use the same ledger. */
-    public CoreConfig withMemoryLedger() {
-        if (budget != null || memoryBudget == UNLIMITED) return this;
-        return toBuilder().budget(new io.zmux.internal.memory.MemoryBudget(memoryBudget, null)).build();
+    /** Physical backing for the first receive-credit batch of a listener's session. */
+    public long minimumReceiveAdmission() {
+        boolean multipath = local.has(TransportParams.MULTIPATH);
+        long bidi = Math.min(1, local.maxStreamsBidi);
+        long uni = Math.min(1, local.maxStreamsUni);
+        return ReceiveLayout.WORKING + Math.min(local.initialMaxData, ConnFlow.MIN_INITIAL_WINDOW) * ConnFlow.RECEIVE_COST
+                + ConnFlow.receiveSlots(bidi, uni, multipath);
     }
 
     /** The trace runner's deterministic values. epochLocatorPrefix: when set, the local Locator of epoch e is this prefix and e in decimal ASCII. */
@@ -211,60 +255,59 @@ public record CoreConfig(
     /** A builder holding this configuration's values. */
     public Builder toBuilder() {
         Builder b = new Builder();
+        b.inherited = settings;
         b.role = role;
         b.transportRole = transportRole;
         b.local = local;
         b.random = random;
         b.localIdleTimeout = localIdleTimeout;
-        b.handshakeTimeout = handshakeTimeout;
-        b.joinTimeout = joinTimeout;
+        b.handshakeTimeout = settings.handshakeTimeout;
+        b.joinTimeout = settings.joinTimeout;
         b.epochs = epochs;
         b.declaredEndToEnd = declaredEndToEnd;
         b.secureFirstPipe = secureFirstPipe;
         b.firstPipeMode = firstPipeMode;
-        b.joinEarlyHello = joinEarlyHello;
+        b.joinEarlyHello = settings.joinEarlyHello;
         b.keepAlive = live.keepAlive();
-        b.stagedUni = stagedUni;
-        b.uniTarget = uniTarget;
-        b.streamWindowCap = streamWindowCap;
-        b.connWindowCap = connWindowCap;
-        b.latencyBudget = latencyBudget;
-        b.memoryBudget = memoryBudget;
+        b.stagedUni = settings.stagedUni;
+        b.uniTarget = settings.uniTarget;
+        b.streamWindowCap = settings.streamWindowCap;
+        b.connWindowCap = settings.connWindowCap;
+        b.latencyBudget = settings.latencyBudget;
         b.budget = budget;
-        b.noAutotune = noAutotune;
-        b.windowPredicate = windowPredicate;
-        b.sendBuffer = sendBuffer;
-        b.sendBufferMax = sendBufferMax;
-        b.datagrams = datagrams;
-        b.datagramSendQueue = datagramSendQueue;
-        b.datagramReceiveQueue = datagramReceiveQueue;
-        b.datagramStreamQueue = datagramStreamQueue;
-        b.datagramReceiveBytes = datagramReceiveBytes;
-        b.datagramSendBytes = datagramSendBytes;
-        b.datagramStreamBytes = datagramStreamBytes;
-        b.datagramQueueDelay = datagramQueueDelay;
-        b.datagramReceiveLimited = datagramReceiveLimited;
-        b.datagramWindow = datagramWindow;
-        b.datagramHoldPackets = datagramHoldPackets;
-        b.datagramHoldNanos = datagramHoldNanos;
-        b.datagramDefaults = datagramDefaults;
-        b.copyPolicy = copyPolicy;
-        b.sessionPolicy = sessionPolicy;
-        b.resume = resume;
-        b.policy = policy;
-        b.spreadChunk = spreadChunk;
+        b.noAutotune = settings.noAutotune;
+        b.windowPredicate = settings.windowPredicate;
+        b.sendBuffer = settings.sendBuffer;
+        b.datagrams = settings.datagrams;
+        b.datagramSendQueue = settings.datagramSendQueue;
+        b.datagramReceiveQueue = settings.datagramReceiveQueue;
+        b.datagramStreamQueue = settings.datagramStreamQueue;
+        b.datagramReceiveBytes = settings.datagramReceiveBytes;
+        b.datagramSendBytes = settings.datagramSendBytes;
+        b.datagramStreamBytes = settings.datagramStreamBytes;
+        b.datagramQueueDelay = settings.datagramQueueDelay;
+        b.datagramReceiveLimited = settings.datagramReceiveLimited;
+        b.datagramWindow = settings.datagramWindow;
+        b.datagramHoldPackets = settings.datagramHoldPackets;
+        b.datagramHoldNanos = settings.datagramHoldNanos;
+        b.datagramDefaults = settings.datagramDefaults;
+        b.copyPolicy = settings.copyPolicy;
+        b.sessionPolicy = settings.sessionPolicy;
+        b.resume = settings.resume;
+        b.policy = settings.policy;
+        b.spreadChunk = settings.spreadChunk;
         b.suspectFloor = live.suspectFloor();
         b.deadTimeout = live.deadTimeout();
-        b.probation = probation;
-        b.rttEvidenceValidity = rttEvidenceValidity;
-        b.minRttEvidenceValidity = minRttEvidenceValidity;
-        b.queueDelayWindow = queueDelayWindow;
-        b.peerQualityMaxAge = peerQualityMaxAge;
-        b.overflowDelay = overflowDelay;
+        b.probation = settings.probation;
+        b.rttEvidenceValidity = settings.rttEvidenceValidity;
+        b.minRttEvidenceValidity = settings.minRttEvidenceValidity;
+        b.queueDelayWindow = settings.queueDelayWindow;
+        b.peerQualityMaxAge = settings.peerQualityMaxAge;
+        b.overflowDelay = settings.overflowDelay;
         b.standbyProbe = live.standbyProbe();
         b.probeInterval = live.probeInterval();
         b.probeJitter = live.probeJitter();
-        b.redundancy = redundancy;
+        b.redundancy = settings.redundancy;
         b.psk = psk;
         b.exporter = exporter;
         b.deferredPsk = deferredPsk;
@@ -301,7 +344,7 @@ public record CoreConfig(
         private Role role = Role.INITIATOR;
         private Role transportRole = Role.INITIATOR;
         private TransportParams local = endpointParams();
-        private RandomGenerator random = new SecureRandom();
+        private Random random = new SecureRandom();
         private long handshakeTimeout = DEFAULT_HANDSHAKE_TIMEOUT;
         private long joinTimeout = DEFAULT_JOIN_TIMEOUT;
         private long keepAlive = io.zmux.Liveness.DEFAULT_KEEP_ALIVE_PERIOD.toNanos();
@@ -314,12 +357,10 @@ public record CoreConfig(
         private long latencyBudget = DEFAULT_LATENCY_BUDGET;
         // Public endpoints supply their configured budget. A standalone sans-I/O core
         // has no host allocations unless its caller sets a bound.
-        private long memoryBudget = UNLIMITED;
         private SharedMemory budget;
         private boolean noAutotune;
         private boolean windowPredicate;
         private long sendBuffer = DEFAULT_SEND_BUFFER;
-        private long sendBufferMax;
         private boolean datagrams;
         private int datagramSendQueue = DEFAULT_SEND_DATAGRAMS;
         private int datagramReceiveQueue = DEFAULT_RECEIVE_DATAGRAMS;
@@ -360,13 +401,29 @@ public record CoreConfig(
         private TestHooks test = TestHooks.NONE;
         private Epochs epochs = Epochs.DEFAULT;
         private io.zmux.shaping.ShapingLimits shapingLimits = io.zmux.shaping.ShapingLimits.defaults();
-        private io.zmux.shaping.ShapingBudget shapingBudget = io.zmux.shaping.ShapingBudget.NONE;
+        private io.zmux.shaping.ShapingBudget shapingBudget = io.zmux.shaping.ShapingBudget.LIGHTWEIGHT;
         private io.zmux.shaping.ShaperFactory shaper;
 
         private Builder() { }
 
-        public CoreConfig build() {
-            return new CoreConfig(role, transportRole, local, random, localIdleTimeout, handshakeTimeout, joinTimeout, stagedUni, uniTarget, streamWindowCap, connWindowCap, latencyBudget, memoryBudget, budget, noAutotune, windowPredicate, sendBuffer, sendBufferMax, datagrams, datagramSendQueue, datagramReceiveQueue, datagramStreamQueue, datagramReceiveBytes, datagramSendBytes, datagramStreamBytes, datagramQueueDelay, datagramReceiveLimited, datagramWindow, datagramHoldPackets, datagramHoldNanos, datagramDefaults, copyPolicy, sessionPolicy, resume, policy, spreadChunk, probation, rttEvidenceValidity, minRttEvidenceValidity, queueDelayWindow, peerQualityMaxAge, overflowDelay, redundancy, psk, exporter, deferredPsk, declaredEndToEnd, secureFirstPipe, firstPipeMode, joinEarlyHello, new Live(keepAlive, suspectFloor, deadTimeout, standbyProbe, probeInterval, probeJitter), shapingLimits, shapingBudget, shaper, epochs, test);
+        private Settings inherited;
+
+        public CoreConfig build() { return build(inherited); }
+
+        /** A derived configuration keeps the original immutable settings unless an option changed. */
+        public CoreConfig build(Settings shared) {
+            Settings settings = new Settings(handshakeTimeout, joinTimeout, stagedUni, uniTarget, streamWindowCap, connWindowCap,
+                    latencyBudget, noAutotune, windowPredicate, sendBuffer, datagrams, datagramSendQueue,
+                    datagramReceiveQueue, datagramStreamQueue, datagramReceiveBytes, datagramSendBytes,
+                    datagramStreamBytes, datagramQueueDelay, datagramReceiveLimited, datagramWindow,
+                    datagramHoldPackets, datagramHoldNanos, datagramDefaults, copyPolicy, sessionPolicy,
+                    resume, policy, spreadChunk, probation, rttEvidenceValidity, minRttEvidenceValidity,
+                    queueDelayWindow, peerQualityMaxAge, overflowDelay, redundancy, joinEarlyHello);
+            if (settings.equals(shared)) settings = shared;
+            return new CoreConfig(role, transportRole, local, random, localIdleTimeout, budget, psk, exporter,
+                    deferredPsk, declaredEndToEnd, secureFirstPipe, firstPipeMode,
+                    new Live(keepAlive, suspectFloor, deadTimeout, standbyProbe, probeInterval, probeJitter),
+                    shapingLimits, shapingBudget, shaper, epochs, test, settings);
         }
 
         public Builder localIdleTimeout(long v) { localIdleTimeout = v; return this; }
@@ -390,7 +447,7 @@ public record CoreConfig(
         public Builder local(TransportParams v) { local = v; return this; }
 
         /** The session's random source (GREASE choices); tests inject a seeded one. */
-        public Builder random(RandomGenerator v) { random = v; return this; }
+        public Builder random(Random v) { random = v; return this; }
 
         public Builder handshakeTimeout(long v) { handshakeTimeout = v; return this; }
         public Builder joinTimeout(long v) { joinTimeout = v; return this; }
@@ -410,10 +467,7 @@ public record CoreConfig(
 
         public Builder latencyBudget(long v) { latencyBudget = v; return this; }
 
-        /** 0 = unlimited. */
-        public Builder memoryBudget(long v) { memoryBudget = v; return this; }
-
-        /** A shared listener budget, replacing memoryBudget; null when none. */
+        /** Ledger used by this session and its carriers. */
         public Builder budget(SharedMemory v) { budget = v; return this; }
 
         /** Fixed windows (tests). */
@@ -423,9 +477,6 @@ public record CoreConfig(
         public Builder windowPredicate(boolean v) { windowPredicate = v; return this; }
 
         public Builder sendBuffer(long v) { sendBuffer = v; return this; }
-
-        /** 0 = auto. */
-        public Builder sendBufferMax(long v) { sendBufferMax = v; return this; }
 
         public Builder datagramCopyPolicy(io.zmux.DatagramCopyPolicy value) {
             copyPolicy = java.util.Objects.requireNonNull(value);

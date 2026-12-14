@@ -35,33 +35,40 @@ public final class HandshakePlans {
 
     /** p under limits: no padding clears the lengths, no pause the delay, and the bound on one wait bounds the delay. */
     public static UnitPlan limited(UnitPlan p, ShapingLimits limits) {
-        return limited(p, limits.under(io.zmux.shaping.ShapingBudget.NONE));
+        return limited(p, limits, io.zmux.shaping.ShapingBudget.LIGHTWEIGHT);
     }
 
-    public static UnitPlan limited(UnitPlan p, ShapingLimits.Effective limits) {
+    /** The same under budget, whose bound on one wait applies with the limits' own; null budget: shaping is disabled. */
+    public static UnitPlan limited(UnitPlan p, ShapingLimits limits, io.zmux.shaping.ShapingBudget budget) {
+        if (budget == null) return UnitPlan.NONE;
+        Duration bound = limits.maxAddedDelay(budget);
         int to = p.padTo(), multiple = p.padMultiple(), add = p.pad();
         Duration d = p.delay();
         if (!limits.padding()) to = multiple = add = 0;
         if (!limits.pause()) {
             d = null;
         } else if (d != null) {
-            if (d.compareTo(limits.maxAddedDelay()) > 0) d = limits.maxAddedDelay();
+            if (d.compareTo(bound) > 0) d = bound;
         }
-        return new UnitPlan(to, multiple, add, d);
+        return new UnitPlan(to, multiple, add, d, p.charge());
     }
 
     /** p's delay in nanoseconds; 0: none. */
     public static long delayNanos(UnitPlan p) {
         Duration d = p.delay();
-        if (d == null || !d.isPositive()) return 0;
+        if (d == null || d.compareTo(java.time.Duration.ZERO) <= 0) return 0;
         return Time.nanos(d);
     }
 
-    /** Structural padding occupies one contiguous span in the encoded handshake. */
-    public record Padding(int offset, int length) {
-        public static final Padding NONE = new Padding(0, 0);
+    /**
+     * Structural padding occupies one contiguous span in the encoded handshake; payment holds its reservation from the
+     * encoding until the message is submitted or dropped, {@link Accounts#NONE} for a message without padding.
+     */
+    public record Padding(int offset, int length, long payment) {
+        public static final Padding NONE = new Padding(0, 0, Accounts.NONE);
         public Padding {
             if (offset < 0 || length < 0) throw new IllegalArgumentException("negative handshake span");
+            if ((length == 0) != (payment == Accounts.NONE)) throw new IllegalArgumentException("handshake padding without its reservation");
         }
     }
 

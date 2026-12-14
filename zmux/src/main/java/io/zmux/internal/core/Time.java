@@ -18,7 +18,7 @@ public final class Time {
     /** Converts an absolute reading of System.nanoTime to the protocol clock's origin. */
     public static long fromNanoTime(long reading) { return reading - ORIGIN; }
 
-    /** Monotonic deadline for a timeout, or NEVER beyond the clock's supported range. */
+    /** Caller-time bound for a blocking API call, or NEVER beyond the clock's supported range. */
     public static long deadline(java.time.Duration timeout) {
         java.util.Objects.requireNonNull(timeout, "timeout");
         long now = System.nanoTime();

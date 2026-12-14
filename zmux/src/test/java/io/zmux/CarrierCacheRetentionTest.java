@@ -8,8 +8,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Flow;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -20,11 +18,8 @@ class CarrierCacheRetentionTest {
     private static final CarrierKind KIND = CarrierKind.QUIC;
     private static final Instant ORIGIN = Instant.parse("2026-11-26T00:00:00Z");
 
-    private Duration elapsed = Duration.ZERO;
+    private final ManualClock clock = ManualClock.cacheOnly(ORIGIN);
     private final List<CarrierCache> opened = new ArrayList<>();
-
-    private Instant wall() { return ORIGIN.plus(elapsed); }
-    private void advance(Duration d) { elapsed = elapsed.plus(d); }
 
     private static CarrierCache.Config base() {
         var d = CarrierCache.Config.DEFAULT;
@@ -32,7 +27,7 @@ class CarrierCacheRetentionTest {
     }
 
     private CarrierCache open(CarrierCache.Config config) {
-        var cache = new CarrierCache(config, this::wall, () -> elapsed.toNanos(), new java.util.Random(1));
+        var cache = new CarrierCache(config, clock::wallTime, clock::now, new java.util.Random(1)::nextDouble);
         opened.add(cache);
         return cache;
     }
@@ -43,7 +38,7 @@ class CarrierCacheRetentionTest {
         java.util.function.BiFunction<java.util.function.UnaryOperator<Duration>, Duration, CarrierCache.Score> score = (q, rtt) -> {
             var cache = open(base().withQuantizeRtt(q));
             cache.report("key", KIND, "", USABLE);
-            cache.report("key", KIND, "", PERFORMANCE, CarrierCache.Observation.NOW.withAt(wall()).withRtt(rtt).withValidFor(Duration.ofMinutes(1)));
+            cache.report("key", KIND, "", PERFORMANCE, CarrierCache.Observation.NOW.withAt(clock.wallTime()).withRtt(rtt).withValidFor(Duration.ofMinutes(1)));
             return cache.score("key", KIND, "");
         };
         assertEquals(score.apply(bucket, Duration.ofMillis(61)).score(), score.apply(bucket, Duration.ofMillis(59)).score());
@@ -65,14 +60,7 @@ class CarrierCacheRetentionTest {
 
     private static LinkedBlockingQueue<CarrierCache.CooldownEvent> events(CarrierCache cache) throws Exception {
         var events = new LinkedBlockingQueue<CarrierCache.CooldownEvent>();
-        var subscribed = new CompletableFuture<Void>();
-        cache.cooldownEvents().subscribe(new Flow.Subscriber<>() {
-            @Override public void onSubscribe(Flow.Subscription s) { s.request(Long.MAX_VALUE); subscribed.complete(null); }
-            @Override public void onNext(CarrierCache.CooldownEvent event) { events.add(event); }
-            @Override public void onError(Throwable failure) {}
-            @Override public void onComplete() {}
-        });
-        subscribed.get(20, TimeUnit.SECONDS);
+        cache.onCooldownEvent(events::add);
         return events;
     }
 
@@ -80,7 +68,7 @@ class CarrierCacheRetentionTest {
         var cache = open(base().withMaxAge(Duration.ofSeconds(60)));
         var events = events(cache);
         report(cache, "a");
-        advance(Duration.ofSeconds(61));
+        clock.advance(Duration.ofSeconds(61));
         report(cache, "b");
         assertEquals(new CarrierCache.Stats(1, 0, 1, 0), cache.stats());
         assertTrue(resident(cache, "b"));
@@ -92,7 +80,7 @@ class CarrierCacheRetentionTest {
     @Test void entryBelowMinWeightIsEvicted() {
         var cache = open(base().withMinWeight(0.75));
         report(cache, "a");
-        advance(base().halfLife()); // a decays to weight 0.5
+        clock.advance(base().halfLife()); // a decays to weight 0.5
         report(cache, "b");
         assertEquals(new CarrierCache.Stats(1, 0, 1, 0), cache.stats());
         assertTrue(resident(cache, "b"));
@@ -102,14 +90,14 @@ class CarrierCacheRetentionTest {
         var config = base().withMaxAge(Duration.ofSeconds(30)).withMinWeight(10);
         var cooling = open(config);
         cooling.report("a", KIND, "", FAILED); // cools for one minute
-        advance(Duration.ofSeconds(45));
+        clock.advance(Duration.ofSeconds(45));
         report(cooling, "b");
         assertTrue(resident(cooling, "a"));
 
         var inFlight = open(config);
         report(inFlight, "a");
         var attempt = inFlight.acquire("a", KIND, "", false, () -> Long.MIN_VALUE, Long.MAX_VALUE).attempt();
-        advance(Duration.ofMinutes(2));
+        clock.advance(Duration.ofMinutes(2));
         report(inFlight, "b");
         assertEquals(2, inFlight.stats().entries());
         attempt.close();
@@ -119,7 +107,7 @@ class CarrierCacheRetentionTest {
         Object owner = new Object();
         report(demand, "a");
         demand.recoveryDemand(key, owner, true);
-        advance(Duration.ofMinutes(2));
+        clock.advance(Duration.ofMinutes(2));
         report(demand, "b");
         assertEquals(2, demand.stats().entries());
         demand.recoveryDemand(key, owner, false);
@@ -130,7 +118,7 @@ class CarrierCacheRetentionTest {
         assertEquals(0, CarrierCache.Config.DEFAULT.minWeight());
         var cache = open(base());
         report(cache, "a");
-        advance(Duration.ofDays(1000));
+        clock.advance(Duration.ofDays(1000));
         report(cache, "b");
         assertEquals(new CarrierCache.Stats(2, 0, 0, 0), cache.stats());
     }
@@ -138,7 +126,7 @@ class CarrierCacheRetentionTest {
     @Test void importAppliesRetention() {
         var source = open(base());
         report(source, "old");
-        advance(Duration.ofHours(2));
+        clock.advance(Duration.ofHours(2));
         report(source, "new");
         var cache = open(base().withMaxAge(Duration.ofHours(1)));
         cache.importSnapshot(source.export());

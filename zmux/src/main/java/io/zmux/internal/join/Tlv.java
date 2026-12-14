@@ -1,5 +1,6 @@
 package io.zmux.internal.join;
 
+import io.zmux.internal.util.Bytes;
 import io.zmux.seal.SecureCarrierException;
 import static io.zmux.seal.SecureCarrierException.Kind.TLV_NON_MINIMAL;
 import static io.zmux.seal.SecureCarrierException.Kind.TLV_ORDER;
@@ -69,14 +70,14 @@ public final class Tlv {
     public static void putVarint(ByteArrayOutputStream out, long v) {
         byte[] a = new byte[VarInt.length(v)];
         VarInt.put(a, 0, v);
-        out.writeBytes(a);
+        Bytes.write(out, a);
     }
 
     /** Appends a whole item. */
     public static void putItem(ByteArrayOutputStream out, long type, byte[] value) {
         putVarint(out, type);
         putVarint(out, value.length);
-        out.writeBytes(value);
+        Bytes.write(out, value);
     }
 
     /** A payload's padding field for an item of value length v, as a plan gives it: none, an empty item, or v bytes. */

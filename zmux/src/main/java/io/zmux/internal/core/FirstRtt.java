@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Futures;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
@@ -26,7 +27,7 @@ public final class FirstRtt {
     public CompletableFuture<Void> waitFor(Executor executor, Function<Throwable, Throwable> map) {
         Outcome settled = outcome.get();
         if (settled != null) return settled.failure == null ? CompletableFuture.completedFuture(null)
-                : CompletableFuture.failedFuture(map.apply(settled.failure));
+                : Futures.failed(map.apply(settled.failure));
         var wait = new Wait(executor, map);
         waiting.add(wait);
         // If settlement already drained the queue, this registration owns publication.

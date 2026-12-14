@@ -3,6 +3,7 @@ package io.zmux;
 import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Tiers;
 import io.zmux.internal.core.Session;
+import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.time.Duration;
@@ -189,7 +190,7 @@ public final class ZmuxPipe {
      * already suspect keeps the suspicion floor and dead timeout it turned suspect under. Changes
      * apply from the next scheduling decision. Holding the last serving direction suspends a
      * resumable session or closes it with NO_VIABLE_PATH. Setting or clearing hold requires
-     * negotiated pipe hold and otherwise throws {@link NotNegotiatedException}. After the call, the settings in force are in {@link #stats()}.
+     * multipath in use and otherwise throws {@link NotNegotiatedException}. After the call, the settings in force are in {@link #stats()}.
      */
     public void update(PipeUpdate u) throws IOException {
         java.util.Objects.requireNonNull(u, "u");
@@ -227,7 +228,8 @@ public final class ZmuxPipe {
      * {@link ZmuxSession#setShaper}; null: the pipe is not shaped. <b>Advanced:</b> most hosts set
      * one factory with {@link ZmuxSession#setShaper}.
      *
-     * @throws IllegalStateException when the pipe has no outbound direction
+     * @throws IllegalStateException when the pipe has no outbound direction, or when shaping is disabled
+     *         ({@link ZmuxSession#disableShaping}) and shaper is not null
      * @throws PipeGoneException once the pipe is retired
      */
     public void setShaper(io.zmux.shaping.Shaper shaper) throws IOException {
@@ -331,7 +333,7 @@ public final class ZmuxPipe {
      * Cancelling or timing out the stage leaves the attachment and its other waits alone.
      */
     public java.util.concurrent.CompletionStage<Void> waitFirstRtt() {
-        if (firstRtt == null) return CompletableFuture.failedFuture(gone());
+        if (firstRtt == null) return Futures.failed(gone());
         return firstRtt.waitFor(io.zmux.internal.loop.SessionRuntime::publishIndependently, cause -> cause instanceof CoreException core ? Errors.io(core) : cause);
     }
 

@@ -140,7 +140,7 @@ final class StreamPipe {
             while (index < pending.size()) {
                 StreamRecv.Chunk chunk = pending.get(index);
                 stream.session.core.sending().writeChunk(stream.st, chunk.data(), chunk.buf(), false);
-                if (chunk.data().hasRemaining()) { stream.session.core.sending().waitWrite(stream.st, writable); return; }
+                if (chunk.data().hasRemaining()) { stream.session.core.sending().waitWrite(stream.st, writable, chunk.data().remaining(), chunk.buf()); return; }
                 chunk.buf().unref(); index++;
             }
             PipeWriter.Completion done = completion; pending = null; completion = null;

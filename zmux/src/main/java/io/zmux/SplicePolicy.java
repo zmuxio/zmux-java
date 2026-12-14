@@ -10,6 +10,7 @@ import io.zmux.SpliceController.Rejection;
 import io.zmux.SpliceController.Accepted;
 import io.zmux.SpliceUnit.Shape;
 import io.zmux.internal.loop.SerialCallbacks;
+import io.zmux.internal.util.Futures;
 import io.zmux.internal.wire.Capsule;
 import io.zmux.internal.wire.VarInt;
 import java.nio.ByteBuffer;
@@ -93,23 +94,23 @@ final class SplicePolicy {
         Objects.requireNonNull(newHooks).validate(packets);
         CompletableFuture<Long> result = new CompletableFuture<>();
         if (offer(new Install(newHooks, result), result)) wake.run();
-        return result.minimalCompletionStage();
+        return Futures.minimal(result);
     }
 
     CompletionStage<Long> pause() {
         CompletableFuture<Long> result = new CompletableFuture<>();
         if (offer(new Pause(result), result)) wake.run();
-        return result.minimalCompletionStage();
+        return Futures.minimal(result);
     }
 
     CompletionStage<Boolean> resume(long pause) {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         synchronized (this) {
-            if (closed) return CompletableFuture.completedStage(false);
-            if (!offer(new Resume(pause, result), result)) return result.minimalCompletionStage();
+            if (closed) return CompletableFuture.completedFuture(false);
+            if (!offer(new Resume(pause, result), result)) return Futures.minimal(result);
         }
         wake.run();
-        return result.minimalCompletionStage();
+        return Futures.minimal(result);
     }
 
     private synchronized boolean offer(Command command, CompletableFuture<?> result) {
@@ -121,7 +122,7 @@ final class SplicePolicy {
         return true;
     }
 
-    CompletionStage<SpliceEnd> finished() { return finished.minimalCompletionStage(); }
+    CompletionStage<SpliceEnd> finished() { return Futures.minimal(finished); }
 
     void event(SpliceController.Event event) {
         if (events != null) completions.execute(() -> {
@@ -154,7 +155,7 @@ final class SplicePolicy {
         Objects.requireNonNull(input);
         CompletableFuture<Receipt> admission = new CompletableFuture<>();
         CompletableFuture<Receipt> disposition = new CompletableFuture<>();
-        var ticket = new SpliceController.Injection(admission.minimalCompletionStage(), disposition.minimalCompletionStage());
+        var ticket = new SpliceController.Injection(Futures.minimal(admission), Futures.minimal(disposition));
         int n = input.remaining();
         if (!valid(shape, type, context, n)) {
             var rejected = new SpliceController.Rejected(Rejection.INVALID_PARAMETER);

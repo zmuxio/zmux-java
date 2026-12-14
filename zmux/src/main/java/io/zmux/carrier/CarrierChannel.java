@@ -32,13 +32,14 @@ public interface CarrierChannel {
      */
     default int channelDatagramLimit(int room) { return -1; }
 
-    /** Submits a datagram before expiry and reports its outcome once. Expiry uses the monotonic session clock. */
-    void send(byte[] datagram, long expiry, java.util.function.Consumer<Outcome> completed);
-
-    /** Tests a submission's expiry immediately before giving it to the underlying carrier. */
-    static boolean expired(long expiry) {
-        return expiry != Long.MAX_VALUE && io.zmux.internal.loop.Clock.now() >= expiry;
+    /** A submission's expiry on the sending session's clock, readable on the carrier thread. */
+    @FunctionalInterface
+    interface Expiry {
+        boolean expired();
     }
+
+    /** Checks expiry immediately before handoff to the underlying carrier and reports the outcome once. */
+    void send(byte[] datagram, Expiry expiry, java.util.function.Consumer<Outcome> completed);
 
     /** Watches capacity or writability until the returned stop runs. Null when the carrier has no such signal. */
     default Runnable watch(Runnable changed) { return null; }

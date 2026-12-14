@@ -48,7 +48,7 @@ class ProxyModeTest {
         try (var f = ModeHttpTest.fixture(false); var c = f.client(b -> b); var px = new TestProxy(f.base, TestProxy.Profile.webSocketFront())) {
             List<Candidate> all = ModeHttpTest.candidates(c, px.base);
             // WebSocket last; the other carriers are redirected to a host they refuse.
-            List<Candidate> order = List.of(all.get(1), all.get(2), all.get(3), all.get(0));
+            List<Candidate> order = List.of(all.get(1), all.get(2), all.get(3), all.getFirst());
             try (var s = ModeHttpTest.open(f.config, order)) {
                 assertChoice(s, order, CarrierKind.WEBSOCKET, "WebSocket-only front");
                 f.echo(s);
@@ -98,7 +98,7 @@ class ProxyModeTest {
              var ws = new TestProxy(f.base, TestProxy.Profile.webSocketFront())) {
             var nc = ModeHttpTest.candidates(c, nginx.base);
             var wc = ModeHttpTest.candidates(c, ws.base);
-            for (Candidate k : List.of(nc.get(0), nc.get(1), nc.get(2), wc.get(3))) {
+            for (Candidate k : List.of(nc.getFirst(), nc.get(1), nc.get(2), wc.get(3))) {
                 var e = assertThrows(CarrierChoiceException.class, () -> ModeHttpTest.open(f.config, List.of(k)), k.kind().toString());
                 assertEquals(1, e.results().size(), k.kind() + ": " + e.results());
                 assertEquals(k.kind(), e.results().getFirst().kind());

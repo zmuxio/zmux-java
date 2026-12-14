@@ -13,6 +13,7 @@ import io.zmux.internal.join.Kdf;
 import io.zmux.internal.join.Mode;
 import io.zmux.internal.join.Sealer;
 import io.zmux.internal.join.Tlv;
+import io.zmux.internal.util.Bytes;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 
@@ -123,7 +124,7 @@ final class EstablishHello {
             head.write((int) p.value());
         }
         head.write(m.wire());
-        if (p.isPskBased()) head.writeBytes(handle);
+        if (p.isPskBased()) Bytes.write(head, handle);
         return Kdf.concat(head.toByteArray(), Frames.frame(f, msg1));
     }
 }

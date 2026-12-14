@@ -16,6 +16,7 @@ class PathLossTest {
     private static final class Blackhole implements AutoCloseable {
         final ServerSocket acceptor = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
         final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+        final CompletableFuture<Void> dropped = new CompletableFuture<>();
         volatile Socket client, upstream;
         volatile boolean armed;
         Blackhole(InetSocketAddress target) throws IOException {
@@ -23,9 +24,10 @@ class PathLossTest {
                 try {
                     client = acceptor.accept(); upstream = new Socket(); upstream.connect(target);
                     workers.submit(() -> { try { upstream.getInputStream().transferTo(client.getOutputStream()); } catch (IOException ignored) {} });
-                    byte[] b = new byte[8192]; long bytes = 0;
+                    byte[] b = new byte[8192];
                     for (int n; (n = client.getInputStream().read(b)) >= 0;) {
-                        if (!armed || bytes < 65536) { upstream.getOutputStream().write(b, 0, n); if (armed) bytes += n; }
+                        if (armed) dropped.complete(null);
+                        else upstream.getOutputStream().write(b, 0, n);
                     }
                 } catch (IOException ignored) { }
             });
@@ -40,34 +42,60 @@ class PathLossTest {
     @ParameterizedTest
     @EnumSource(value = Scheduler.Builtin.class, names = {"AFFINITY", "SPREAD_ETA", "SPREAD_ROUND_ROBIN", "SPREAD_RATE_WEIGHTED"})
     void aSilentFailedPreferredPipeReinjectsOnTheRemainingCarrier(Scheduler policy) throws Exception {
-        try (EventLoops loops = EventLoops.create(3); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).scheduler(policy).noProbation().liveness(Liveness.builder().suspectFloor(Duration.ofMillis(50)).deadTimeout(Duration.ofSeconds(1)).build()).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var proxy = new Blackhole(listener.localAddress())) {
-                var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c = Zmux.connect(proxy.address(), cfg); var s = accepted.get();
-                var backup = c.addPipe(listener.localAddress(), PipeOptions.builder().sendPriority(1).receivePriority(1).build());
-                var incoming = ex.submit(() -> {
-                    var stream = s.acceptStream(); byte[] bytes = SessionTest.readAll(stream);
-                    stream.write(MessageDigest.getInstance("SHA-256").digest(bytes)); stream.finish();
-                    return bytes;
-                });
-                proxy.armed = true;
-                byte[] data = new byte[4 << 20]; new java.util.Random(11).nextBytes(data);
-                var stream = c.openStream(); stream.setRedundant(false);
-                stream.write(data); stream.finish();
-                assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(data), SessionTest.readAll(stream));
-                assertArrayEquals(data, incoming.get());
-                assertTrue(backup.stats().orElseThrow().bytesSent() > 65536);
-                boolean suspect = false;
-                while (!suspect) {
-                    SessionEvent event = c.nextEvent();
-                    suspect = (event instanceof SessionEvent.PipeSuspect p && p.pipe().value() == 0)
-                            || (event instanceof SessionEvent.PipeFailed f && f.pipe().value() == 0);
+        var clock = new ManualClock();
+        try (EventLoops loops = EventLoops.create(3)) {
+            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
+                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)))
+                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).scheduler(policy).noProbation()
+                    .liveness(Liveness.builder().suspectFloor(Duration.ofMillis(50)).deadTimeout(Duration.ofSeconds(1)).build())
+                    .build();
+            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
+                 var proxy = new Blackhole(listener.localAddress())) {
+                var c = Zmux.connect(proxy.address(), cfg);
+                var s = listener.accept();
+                try (var stream = c.openStream()) {
+                    stream.setRedundant(false);
+                    var preferred = c.pipes().getFirst();
+                    byte[] data = new byte[4096];
+                    new java.util.Random(11).nextBytes(data);
+
+                    // Put a known payload in flight on the preferred carrier before another carrier can take it.
+                    proxy.armed = true;
+                    stream.write(data);
+                    stream.flush();
+                    proxy.dropped.get();
+                    var backup = c.addPipe(listener.localAddress(),
+                            PipeOptions.builder().sendPriority(1).receivePriority(1).build());
+                    long backupBefore = backup.stats().orElseThrow().bytesSent();
+
+                    SessionTestSupport.afterRound(c);
+                    while (preferred.state().orElseThrow().outbound() == PipeState.Outbound.ACTIVE) {
+                        long next = clock.pending().getFirst();
+                        assertTrue(next <= Duration.ofSeconds(5).toNanos(), "preferred carrier never became suspect");
+                        clock.advance(Duration.ofNanos(next - clock.now()));
+                        SessionTestSupport.afterRound(s);
+                        SessionTestSupport.afterRound(c);
+                    }
+                    assertEquals(PipeState.Outbound.SUSPECT, preferred.state().orElseThrow().outbound());
+
+                    try (var peer = s.acceptStream()) {
+                        byte[] received = peer.inputStream().readNBytes(data.length);
+                        assertArrayEquals(data, received);
+                        peer.write(MessageDigest.getInstance("SHA-256").digest(received));
+                        peer.flush();
+                        byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
+                        assertArrayEquals(digest, stream.inputStream().readNBytes(digest.length));
+                    }
+                    assertTrue(backup.stats().orElseThrow().bytesSent() - backupBefore >= data.length);
+                    var st = c.stats();
+                    assertTrue(st.bytesReinjected() >= data.length && st.bytesReinjected() >= st.bytesOpportunistic(), st.toString());
+                } finally {
+                    // Close the carriers directly so cleanup can run while protocol time is stopped.
+                    c.pipes().forEach(ZmuxPipe::abortQueued);
+                    s.pipes().forEach(ZmuxPipe::abortQueued);
                 }
-                SessionTestSupport.await(c, () -> c.stats().reinjections() >= 1);
-                var st = c.stats();
-                assertTrue(st.bytesReinjected() > 0 && st.bytesReinjected() >= st.bytesOpportunistic(), st.toString());
-                stream.close(); c.close(); s.close(); c.awaitClosed(); s.awaitClosed();
+                c.awaitClosed();
+                s.awaitClosed();
             }
             Leaks.none(loops);
         }

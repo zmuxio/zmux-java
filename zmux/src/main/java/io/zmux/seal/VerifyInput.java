@@ -1,5 +1,7 @@
 package io.zmux.seal;
 
+import io.zmux.internal.util.Hex;
+
 /**
  * What an {@link Anchor} judges.
  *
@@ -38,7 +40,7 @@ public record VerifyInput(io.zmux.Role role, Profile profile, byte[] peerStatic,
 
     @Override
     public String toString() {
-        return "VerifyInput[role=" + role + ", profile=" + profile + ", peerStatic=" + (peerStatic == null ? "none" : java.util.HexFormat.of().formatHex(peerStatic))
+        return "VerifyInput[role=" + role + ", profile=" + profile + ", peerStatic=" + (peerStatic == null ? "none" : Hex.format(peerStatic))
                 + ", pskIdentity=" + (pskIdentity == null ? "none" : pskIdentity.length + " bytes") + ", credential=" + credential
                 + ", peerAppData=" + peerAppData + ", localContext=" + localContext + "]";
     }

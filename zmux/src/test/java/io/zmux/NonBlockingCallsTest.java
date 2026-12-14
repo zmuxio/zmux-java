@@ -42,11 +42,11 @@ class NonBlockingCallsTest {
     }
 
     @Test void timedOutWriteAsyncReportsItsPrefix() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var loops = EventLoops.create(1);
              var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
                      .initialStreamReceiveWindow(WINDOW).maxStreamReceiveWindow(WINDOW)
-                     .sendBuffer(WINDOW).sendBufferMax(WINDOW).build())) {
+                     .sendBuffer(WINDOW).build())) {
             var s = pair.client().openStream();
             Duration bound = Duration.ofMinutes(1);
             s.setWriteTimeout(bound);
@@ -62,10 +62,10 @@ class NonBlockingCallsTest {
     }
 
     @Test void aWriteDeadlineFiringDuringTheAttemptSettlesItsPrefixWhenItWaits() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var loops = EventLoops.create(1);
              var pair = Pair.memory(smallBuilder(loops).clockDomain(clock.domain())
-                     .sendBuffer(WINDOW).sendBufferMax(WINDOW).build())) {
+                     .sendBuffer(WINDOW).build())) {
             var stream = pair.client().openStream();
             var entered = new CompletableFuture<Void>();
             var resume = new CompletableFuture<Void>();
@@ -104,7 +104,7 @@ class NonBlockingCallsTest {
 
     private static void expireWrite(ZmuxSession session, Duration bound) throws Exception {
         // The deadline is registered through the session mailbox. Order the timer turn after it.
-        session.run(op -> null);
+        SessionTestSupport.awaitOwners(session);
         session.driver.loop().advanceTimersForTests(bound.toNanos()).get(20, TimeUnit.SECONDS);
     }
 
@@ -178,7 +178,7 @@ class NonBlockingCallsTest {
     }
 
     @Test void sendWaitWaitsForQueueSpaceWhereSendDrops() throws Exception {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         Duration lifetime = Duration.ofMillis(1);
         var waitOptions = new DatagramSendOptions(new DatagramSendOptions.Deadline.After(lifetime), null, null, null, null);
         var noDeadline = new DatagramSendOptions(DatagramSendOptions.Deadline.None.INSTANCE, null, null, null, null);

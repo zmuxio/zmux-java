@@ -3,6 +3,7 @@ package io.zmux.internal.loop;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.core.WriteReadiness;
 import io.zmux.internal.core.Action;
 import io.zmux.internal.join.Mode;
 import io.zmux.internal.join.Opener;
@@ -237,11 +238,11 @@ class SealedInputPoolTest {
         // Join reserves the lower carrier before the Sealed layer is created.
         assertTrue(CarrierCapacity.reserve(lower, budget, true));
         var sealed = receiver(lower, Suite.AES, new byte[Suite.AES.keyLen()]);
-        var outcomes = new java.util.ArrayList<Boolean>();
+        var outcomes = new java.util.ArrayList<WriteReadiness>();
         sealed.start(new Inbound() {
             @Override public int bytes(Transport t, ReadBuf b, ByteBuffer data, int from, int end) { return end - from; }
             @Override public void ended(Transport t, boolean graceful, boolean partial) {}
-            @Override public void writable(Transport t, boolean on) { outcomes.add(on); }
+            @Override public void writable(Transport t, WriteReadiness state) { outcomes.add(state); }
             @Override public void written(Transport t, io.zmux.internal.core.Batch batch, int confirmed, Throwable cause) {
                 assertNull(cause);
                 assertEquals(batch.bytes(), confirmed);
@@ -251,10 +252,10 @@ class SealedInputPoolTest {
         var batch = new io.zmux.internal.core.Batch();
         batch.wrap(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[] {42})));
         sealed.write(batch);
-        assertEquals(java.util.List.of(false), outcomes);
+        assertEquals(java.util.List.of(WriteReadiness.HELD), outcomes);
         assertFalse(sealed.writable());
         held.get().close();
-        assertEquals(java.util.List.of(false, true), outcomes);
+        assertEquals(java.util.List.of(WriteReadiness.HELD, WriteReadiness.READY), outcomes);
         assertTrue(sealed.writable());
 
         batch.wrap(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[] {43})));

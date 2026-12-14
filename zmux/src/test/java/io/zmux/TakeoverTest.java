@@ -327,7 +327,7 @@ class TakeoverTest {
                         .exporter((label, context, length) -> Arrays.copyOf(key, length)).receiveMemory(1 << 20).applicationProtocol(protocol)
                         .serverName("example.test").fateGroup(5).writeOverhead(9).maxRecord(1 << 15).terminatedTls(true)
                         .outerSecurity(Admission.OuterSecurity.TLS_1_3).carrierSecure(true).reportsFailure(true).handshakeCost(new io.zmux.carrier.HandshakeCost(java.util.List.of(
-                                new io.zmux.carrier.HandshakeCost.Unit(0, 32, 16, 13, 0))))
+                                new io.zmux.carrier.HandshakeCost.Unit(0, 32, 13, null, 0))))
                         .accountingSources(receiveSource, sendSource).laneOpener(() -> new CompletableFuture<>()).build())
                 .withLabel("label").withCarrier(CarrierKind.WEBSOCKET).withVariant("v");
         PipeIo source = full.apply(MemoryPipe.pair(Framing.BYTE_STREAM)[1]);

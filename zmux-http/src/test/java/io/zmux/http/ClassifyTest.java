@@ -3,6 +3,8 @@ package io.zmux.http;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.LastHttpContent;
 import io.zmux.RequestHead;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -19,6 +21,19 @@ class ClassifyTest {
         Map<String, List<String>> m = new HashMap<>();
         for (int i = 0; i < fields.length; i += 2) m.computeIfAbsent(fields[i], k -> new java.util.ArrayList<>()).add(fields[i + 1]);
         return new HttpClass.Head(method, version, protocol, cl, RequestHead.of(m));
+    }
+
+    @Test void streamingPostAlwaysHasAnOpenBodyOfUnknownLength() {
+        var fields = Map.of("content-Length", List.of("128", "0"), "Transfer-Encoding", List.of("gzip"));
+        for (int version : new int[] {1, 2, 3}) {
+            var request = StreamingRequest.openingHead(java.net.URI.create("https://example.org/path"),
+                    fields, null, false, version == 1);
+            assertFalse(request instanceof LastHttpContent);
+            assertFalse(HttpUtil.isContentLengthSet(request));
+            assertEquals(version == 1 ? "chunked" : null, request.headers().get("Transfer-Encoding"));
+            assertEquals(HttpClass.BIDIRECTIONAL, HttpClass.classify(head(request.method().name(),
+                    version, "", HttpUtil.getContentLength(request, -1))));
+        }
     }
 
     /** The classification rules of HTTP requests, each case with the first rule that matches. */

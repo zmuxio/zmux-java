@@ -26,6 +26,32 @@ class ListenerStatsTest {
         return s.sessions() + s.joins() + s.rejected() + s.refused() + s.timedOut();
     }
 
+    @Test void pendingCarrierTimersFollowTheirClockDomains() throws Exception {
+        var clock = new ManualClock();
+        var domain = clock.domain();
+        var initial = Duration.ofHours(1);
+        clock.advance(initial);
+        var delay = Duration.ofMillis(1);
+        var firstRecord = ListenerConfig.DEFAULT_FIRST_RECORD_TIMEOUT;
+        try (var loops = EventLoops.create(1)) {
+            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(domain)
+                    .shaper(ShapingTest.firstDelay(delay.toNanos(), false)).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg))) {
+                var carrier = GlobalBoundTest.handle(listener, "unclassified");
+                carrier.sink.get();
+                var loop = loops.next();
+                loop.advanceTimersForTests(firstRecord.plusSeconds(1).toNanos()).get();
+                assertEquals(0, listener.stats().timedOut(), "elapsed host time does not expire the first record");
+                assertEquals(0, carrier.written.get(), "the parameters are held until the shaping deadline");
+                assertTrue(clock.pending().contains(initial.plus(delay).toNanos()), "the shaping wake is armed on the session clock");
+                clock.advance(delay);
+                SessionTestSupport.await(loops, () -> carrier.written.get() > 0);
+                clock.advance(firstRecord.minus(delay));
+                SessionTestSupport.await(loops, () -> listener.stats().timedOut() == 1);
+            }
+        }
+    }
+
     static PipeIo bytes(byte[] b) {
         PipeIo[] p = MemoryPipe.pair(Framing.BYTE_STREAM);
         p[0].writer().write(OutboundBatch.of(ByteBuffer.wrap(b)), new PipeWriter.Completion() {

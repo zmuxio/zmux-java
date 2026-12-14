@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.PipeStatus;
@@ -102,8 +103,7 @@ public final class Tiers {
 
     /** The tier gate at one decision; reused scratch storage. */
     static final class Gate {
-        private boolean standby;
-        private boolean probOk;
+        private int usable;
         final ArrayList<Pipe> pipes = new ArrayList<>(4);
         final ArrayList<TierInfo> tiers = new ArrayList<>(2);
         private final ArrayList<TierInfo> spare = new ArrayList<>(2);
@@ -112,7 +112,7 @@ public final class Tiers {
         private int fed;
 
         TierInfo newTier() {
-            TierInfo t = spare.isEmpty() ? new TierInfo() : spare.removeLast();
+            TierInfo t = spare.isEmpty() ? new TierInfo() : Seq.removeLast(spare);
             tiers.add(t);
             return t;
         }
@@ -136,7 +136,7 @@ public final class Tiers {
     }
 
     boolean gateUsable(Gate g, Pipe p) {
-        return classUsable(g.standby, g.probOk, p);
+        return classUsable(g.usable, p);
     }
 
     /** Eligible: usable, in an eligible tier. */
@@ -146,23 +146,36 @@ public final class Tiers {
         return i >= 0 && i <= g.last;
     }
 
-    boolean classUsable(boolean standby, boolean probOk, Pipe p) {
-        return FrameClass.DATA.maySend(p) && p.mp() != null && !p.activeHeld() && p.mp().effStandby() == standby && (probOk || !p.mp().projection.outboundHeld())
-                && metrics.pipeUsable(p, probOk);
+    private static final int HOLD_RETURNING = 8;
+
+    boolean classUsable(int usable, Pipe p) {
+        return FrameClass.DATA.maySend(p) && p.mp() != null && !p.activeHeld()
+                && p.mp().effStandby() == ((usable & 1) != 0)
+                && ((usable & HOLD_RETURNING) == 0 || !p.mp().projection.outboundHeld())
+                && metrics.pipeUsable(p, (usable & 2) != 0);
     }
 
-    private boolean hasClass(boolean standby, boolean probOk) {
-        for (Pipe p : pipes.all()) if (classUsable(standby, probOk, p)) return true;
-        return false;
-    }
-
-    /** The usable class of this moment as [standby, probOk, ok] bits: 1, 2, 4. */
+    /** Class bits: standby 1, allow probation/revalidation 2, usable 4, defer failback 8. */
     int usableClass() {
-        boolean settled = hasClass(false, false) || hasClass(true, false);
-        boolean probOk = !settled;
-        boolean standby = !hasClass(false, probOk);
-        boolean ok = hasClass(standby, probOk);
-        return (standby ? 1 : 0) | (probOk ? 2 : 0) | (ok ? 4 : 0);
+        // Each set has one bit for regular paths and one for standby paths. A returning
+        // path waits for stability only while a settled alternative can carry the data.
+        int active = 0, confirmed = 0, ready = 0;
+        boolean settled = false;
+        for (Pipe p : pipes.all()) {
+            if (!FrameClass.DATA.maySend(p) || p.activeHeld() || !metrics.pipeUsable(p, true)) continue;
+            Attach a = p.mp();
+            int bit = a.effStandby() ? 2 : 1;
+            active |= bit;
+            if (a.prob.probOn() || a.prob.reval()) continue;
+            confirmed |= bit;
+            if (!a.projection.outboundHeld()) ready |= bit;
+            var health = a.projection.snapshot();
+            if (health != null && health.send().settled()) settled = true;
+        }
+        if (active == 0) return 0;
+        int preferred = settled ? ready : confirmed;
+        if (preferred == 0) return 4 | 2 | (active == 2 ? 1 : 0);
+        return 4 | (settled ? HOLD_RETURNING : 0) | (preferred == 2 ? 1 : 0);
     }
 
     /** Works out the gate now; null when no pipe is usable. */
@@ -173,9 +186,8 @@ public final class Tiers {
         int c = usableClass();
         if ((c & 4) == 0) return null;
         g.clear();
-        g.standby = (c & 1) != 0;
-        g.probOk = (c & 2) != 0;
-        for (Pipe p : pipes.all()) if (classUsable(g.standby, g.probOk, p)) g.pipes.add(p);
+        g.usable = c;
+        for (Pipe p : pipes.all()) if (classUsable(g.usable, p)) g.pipes.add(p);
         g.pipes.sort((a, b) -> Long.compareUnsigned(a.mp().effPrio(), b.mp().effPrio()));
         boolean sa = port.policy() == CoreConfig.Policy.SESSION_AFFINITY;
         for (int lo = 0; lo < g.pipes.size(); ) {
@@ -509,7 +521,7 @@ public final class Tiers {
         if (p.in() == null) return;
         a.tier.statusSeq++;
         a.tier.statusHeld |= a.handshaking();
-        if (a.tier.statusQ.size() >= STATUS_OWED_MAX) a.tier.statusQ.removeFirst();
+        if (a.tier.statusQ.size() >= STATUS_OWED_MAX) Seq.removeFirst(a.tier.statusQ);
         a.tier.statusQ.add(new long[] {a.tier.statusSeq, requestedStatus(p), a.tier.recvPrio});
         pipes.wakeWriters();
     }
@@ -569,13 +581,13 @@ public final class Tiers {
     boolean writeStatus(RecordWriter w, Pipe q) {
         Attach qa = q.mp();
         while (!qa.tier.statusQ.isEmpty()) {
-            long[] r = qa.tier.statusQ.getFirst();
+            long[] r = Seq.first(qa.tier.statusQ);
             long id = q.id, seq = r[0], st = r[1], prio = r[2];
             int n = 4 + VarInt.length(id) + VarInt.length(seq) + VarInt.length(st) + VarInt.length(prio);
             if (!w.trackedFrame(n, seq <= qa.tier.statusWritten, bb -> FrameEncoder.pipeStatus(bb, id, seq, st, prio),
                     new FrameDesc(FrameDesc.Kind.STATUS, false, false, id, 0, 0, seq))) return false;
             qa.tier.statusWritten = Math.max(qa.tier.statusWritten, seq);
-            qa.tier.statusQ.removeFirst();
+            Seq.removeFirst(qa.tier.statusQ);
         }
         qa.tier.statusHeld = false;
         return true;
@@ -590,7 +602,7 @@ public final class Tiers {
         boolean ownOutbound = q.out() != null && qa.liveOut() && FrameClass.maySend(q, FrameKind.PIPE_STATUS, q.id);
         if (qa.tier.statusHeld && ownOutbound) return q == p;
         int usable = usableClass();
-        if ((usable & 4) != 0) return classUsable(p.mp().effStandby(), (usable & 2) != 0, p);
+        if ((usable & 4) != 0) return classUsable((usable & ~1) | (p.mp().effStandby() ? 1 : 0), p);
         // Without a usable path send on the subject itself, if it has a surviving outbound direction.
         return !ownOutbound || q == p;
     }

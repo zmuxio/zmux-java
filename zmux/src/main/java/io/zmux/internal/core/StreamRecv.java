@@ -55,7 +55,7 @@ public final class StreamRecv {
     private final RecvBuffer.Storage storage;
     private final ReceiveLoans loans;
     private final SharedMemory.Receive budget;
-    private final java.util.LinkedHashSet<Runnable> loanW = new java.util.LinkedHashSet<>();
+    private java.util.LinkedHashSet<Runnable> loanW;
     private volatile boolean loanWaiting;
 
     StreamRecv(CoreConfig cfg, SessionStats stats, Outbox outbox, ConnFlow conn, WindowTuner tuner, ControlQueue ctl,
@@ -79,16 +79,23 @@ public final class StreamRecv {
 
     public void waitLoan(Runnable waiter) {
         loanWaiting = true;
+        if (loanW == null) loanW = new java.util.LinkedHashSet<>();
         loanW.add(waiter);
     }
 
+    public ReadBuf hostLoan(ReadBuf root, boolean whole, Runnable reader) {
+        return loans.take(root, whole, reader, () -> port.memoryCommand(reader));
+    }
+
     public void cancelLoanWait(Runnable waiter) {
+        if (budget != null && waiter != null) budget.withdraw(waiter);
+        if (loanW == null) return;
         loanW.remove(waiter);
         loanWaiting = !loanW.isEmpty();
     }
 
     void loanRoom() {
-        if (loanW.isEmpty()) return;
+        if (loanW == null || loanW.isEmpty()) return;
         var ready = java.util.List.copyOf(loanW);
         loanW.clear();
         loanWaiting = false;
@@ -97,7 +104,7 @@ public final class StreamRecv {
 
     void closeLoanWaits() {
         loanWaiting = false;
-        loanW.clear();
+        loanW = null;
         loans.stopNotifications();
     }
 
@@ -115,33 +122,35 @@ public final class StreamRecv {
     boolean onStream(Frame f, ReadBuf buf) throws WireException {
         Stream st = table.lookup(f.streamId, true);
         if (st == null) return true;
-        if (!st.hasRecv) throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "STREAM on a send-only stream", "stream", st.tab.id());
+        if (!st.hasRecv) throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "STREAM on a send-only stream", "stream", st.id);
         Features feat = port.features();
         StreamRecv.RecvPart r = st.rcv;
         long off = f.offset;
         long end = off + f.dataLen;
         if (r.finKnown && (end > r.finalSize || (f.fin && end != r.finalSize))) {
-            throw WireException.withDetails(TransportError.FINAL_SIZE_ERROR, "data beyond the final size", "stream", st.tab.id(),
+            throw WireException.withDetails(TransportError.FINAL_SIZE_ERROR, "data beyond the final size", "stream", st.id,
                     "offset", off, "length", f.dataLen, "limit", r.finalSize);
         }
         if (f.fin && end < r.highest) {
-            throw WireException.withDetails(TransportError.FINAL_SIZE_ERROR, "final size below received data", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.FINAL_SIZE_ERROR, "final size below received data", "stream", st.id);
         }
         if (end > r.adv) {
-            throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "stream data beyond the limit", "stream", st.tab.id(),
+            throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "stream data beyond the limit", "stream", st.id,
                     "offset", off, "length", f.dataLen, "limit", r.adv);
         }
         if (!feat.multipath() && off != r.highest && (!r.reset || off < r.highest)) {
-            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "out-of-order stream data", "stream", st.tab.id(),
+            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "out-of-order stream data", "stream", st.id,
                     "offset", off, "length", f.dataLen);
         }
         long top = r.finKnown ? Math.max(r.highest, r.finalSize) : r.highest;
         if (end > top) {
             if (!conn.received(end - top)) {
                 throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "session data beyond the limit",
-                        "stream", st.tab.id(), "limit", conn.advertised());
+                        "stream", st.id, "limit", conn.advertised());
             }
         }
+        long previous = r.highest, sessionPrevious = conn.received() - Math.max(0, end - top);
+        long covered = 0;
         boolean effect = end > r.highest || (f.fin && !r.finKnown);
         r.highest = Math.max(r.highest, end);
         if (f.fin && !r.finKnown) {
@@ -149,7 +158,6 @@ public final class StreamRecv {
             r.finalSize = end;
             if (r.state == Stream.RECV_RECV) r.state = Stream.RECV_SIZE_KNOWN;
         }
-        tuner.data(st, end, port.now());
         int dataPos = f.dataPos;
         int dataLen = f.dataLen;
         if (!st.local && feat.preamble() && !r.preDone && off == 0) {
@@ -163,14 +171,15 @@ public final class StreamRecv {
                 table.preamblePriority(st, pre.urgency(), pre.incremental());
             }
             checkPreambleReset(st, feat);
-            long d = r.buf.discard(r.preSize);
+            long d = r.buf == null ? 0 : r.buf.discard(r.preSize);
             if (d > 0) table.bufSub(d);
-            long newPre = pre.size() - r.arrived.covered(0, pre.size());
-            r.arrived.add(0, pre.size());
+            long newPre = pre.size() - r.arrived().covered(0, pre.size());
+            r.arrived().add(0, pre.size());
+            covered += newPre;
             conn.releaseUnbuffered(newPre);
             r.readOff = Math.max(r.readOff, r.preSize);
             r.pushOff = Math.max(r.pushOff, r.preSize);
-            if (!r.stopped) r.retireThrough(conn, r.readOff);
+            if (!r.stopped) r.retireThrough(conn, r.readOff, 0);
             dataPos += pre.size();
             dataLen -= pre.size();
             off = pre.size();
@@ -182,26 +191,28 @@ public final class StreamRecv {
             if (r.reset) hi = Math.min(hi, r.resetRel);
             long dup = Math.max(0, Math.min(end, r.pushOff) - off);
             if (lo < hi) {
-                long nb = r.arrived.add(lo, hi);
+                long nb = r.arrived().add(lo, hi);
+                covered += nb;
                 dup += hi - lo - nb;
                 if (nb > 0) effect = true;
-                if (r.stopped || st.tab.stackReject()) {
+                if (r.stopped || st.stackReject) {
                     conn.releaseUnbuffered(nb);
                 } else if (nb > 0) {
-                    long stored = insert(r.buf, f, buf, lo, dataPos + (int) (lo - off), (int) (hi - lo));
+                    long stored = insert(r.buf(), f, buf, lo, dataPos + (int) (lo - off), (int) (hi - lo));
                     table.bufAdd(stored);
                     if (stored < nb) conn.releaseUnbuffered(nb - stored);
                 }
             }
-            if (end > hi && r.reset) r.arrived.add(Math.max(hi, off), end);
+            if (end > hi && r.reset) r.arrived().add(Math.max(hi, off), end);
             if (dup > 0 && feat.multipath()) port.duplicateReceived(dup);
         }
+        if (covered > 0) tuner.data(st, previous, r.highest, sessionPrevious, covered, port.now());
         if (f.fin && !r.preDone && feat.preamble() && !st.local && end == 0 && !r.stopped) {
-            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "opener's sending part has final size 0", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "opener's sending part has final size 0", "stream", st.id);
         }
         progress(st);
         if (!effect && (f.dataLen > 0 || !f.fin) && !feat.multipath()) return false;
-        return effect || st.tab.opened();
+        return effect || st.opened;
     }
 
     private long insert(RecvBuffer queue, Frame frame, ReadBuf owner, long off, int pos, int length) {
@@ -225,17 +236,17 @@ public final class StreamRecv {
         StreamRecv.RecvPart r = st.rcv;
         if (st.local || !feat.preamble() || r.stopSent || r.stopped || !r.reset) return;
         if (r.preDone && r.resetRel < r.preSize) {
-            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "reset below the preamble", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "reset below the preamble", "stream", st.id);
         }
     }
 
     /** Updates the receiving state after input and wakes the reader. */
     private void progress(Stream st) {
         StreamRecv.RecvPart r = st.rcv;
-        if (r.finKnown && r.state == Stream.RECV_SIZE_KNOWN && r.arrived.prefix() >= r.finalSize) {
+        if (r.finKnown && r.state == Stream.RECV_SIZE_KNOWN && (r.finalSize == 0 || r.arrived().prefix() >= r.finalSize)) {
             r.state = Stream.RECV_DATA_RECVD;
         }
-        if ((r.stopped || st.tab.releasedRecv()) && (r.state == Stream.RECV_DATA_RECVD || r.state == Stream.RECV_RESET_RECVD)) {
+        if ((r.stopped || st.releasedRecv) && (r.state == Stream.RECV_DATA_RECVD || r.state == Stream.RECV_RESET_RECVD)) {
             r.state = r.state == Stream.RECV_DATA_RECVD ? Stream.RECV_DATA_READ : Stream.RECV_RESET_READ;
             table.maybeDiscard(st);
         }
@@ -248,27 +259,27 @@ public final class StreamRecv {
     boolean onReset(Frame f, boolean at) throws WireException {
         Stream st = table.lookup(f.streamId, true);
         if (st == null) return true;
-        if (!st.hasRecv) throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "reset of a send-only stream", "stream", st.tab.id());
+        if (!st.hasRecv) throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "reset of a send-only stream", "stream", st.id);
         Features feat = port.features();
         StreamRecv.RecvPart r = st.rcv;
         long rel = at ? f.reliableSize : 0;
         if ((r.finKnown && f.finalSize != r.finalSize) || f.finalSize < r.highest) {
-            throw WireException.withDetails(TransportError.FINAL_SIZE_ERROR, "final size changed", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.FINAL_SIZE_ERROR, "final size changed", "stream", st.id);
         }
         if (f.finalSize > r.adv) {
-            throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "final size beyond the limit", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "final size beyond the limit", "stream", st.id);
         }
         if (r.reset && f.code != r.resetCode) {
-            throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "reset changes the error code", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "reset changes the error code", "stream", st.id);
         }
         long top = r.finKnown ? r.finalSize : r.highest; // a known final size is at least highest (checked above)
         if (f.finalSize > top) {
             if (!conn.received(f.finalSize - top)) {
-                throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "session data beyond the limit", "stream", st.tab.id());
+                throw WireException.withDetails(TransportError.FLOW_CONTROL_ERROR, "session data beyond the limit", "stream", st.id);
             }
         }
         if (!st.local && feat.preamble() && !r.stopSent && !r.stopped && (!at || f.finalSize == 0)) {
-            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "opener reset without the preamble", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "opener reset without the preamble", "stream", st.id);
         }
         boolean effect = !r.reset || rel < r.resetRel;
         if (!effect) return false;
@@ -284,16 +295,16 @@ public final class StreamRecv {
         checkPreambleReset(st, feat);
         long lo = r.resetRel, hi = Math.min(r.relLo, r.finalSize);
         if (lo < hi) {
-            long gap = (hi - lo) - r.arrived.covered(lo, hi);
+            long gap = (hi - lo) - r.arrived().covered(lo, hi);
             r.relLo = lo;
             conn.releaseUnbuffered(gap);
         }
-        long d = r.buf.discardFrom(Math.max(r.resetRel, r.pushOff));
+        long d = r.buf == null ? 0 : r.buf.discardFrom(Math.max(r.resetRel, r.pushOff));
         if (d > 0) table.bufSub(d);
         if (r.state != Stream.RECV_DATA_READ) {
             r.state = Stream.RECV_RESET_RECVD;
             boolean rejected = r.resetCode == TransportError.REJECTED && st.local;
-            r.errState = new StreamError(rejected ? StreamError.Kind.REJECTED : StreamError.Kind.RESET, st.tab.id(),
+            r.errState = new StreamError(rejected ? StreamError.Kind.REJECTED : StreamError.Kind.RESET, st.id,
                     r.resetCode, r.resetRel, true);
         }
         progress(st);
@@ -305,16 +316,15 @@ public final class StreamRecv {
         Stream st = table.lookup(f.streamId, true);
         if (st == null) return true;
         if (!st.hasRecv) {
-            throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "STREAM_DATA_BLOCKED for a send-only stream", "stream", st.tab.id());
+            throw WireException.withDetails(TransportError.STREAM_STATE_ERROR, "STREAM_DATA_BLOCKED for a send-only stream", "stream", st.id);
         }
         StreamRecv.RecvPart r = st.rcv;
         if (f.value > r.adv) {
             throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "STREAM_DATA_BLOCKED above the advertised limit",
-                    "stream", st.tab.id(), "value", f.value);
+                    "stream", st.id, "value", f.value);
         }
         boolean repeat = f.value <= r.blockSeen && r.blockSeen > 0 && r.state == Stream.RECV_RECV;
         r.blockSeen = Math.max(r.blockSeen, f.value);
-        if (r.tune != null) r.tune.blockedAt(f.value);
         creditChanged(st);
         return !repeat;
     }
@@ -328,7 +338,7 @@ public final class StreamRecv {
     public ReadResult read(Stream st, ByteBuffer dst) throws CoreException {
         RecvPart r = readPart(st);
         if (r.state == Stream.RECV_DATA_READ) return new ReadResult(0, true);
-        int n = r.buf.read(r.pushOff, dst, readLimit(r, dst.remaining()));
+        int n = r.buf == null ? 0 : r.buf.read(r.pushOff, dst, readLimit(r, dst.remaining()));
         boolean fin = finishRead(st, n);
         return n == 0 && !fin ? ReadResult.WAIT : new ReadResult(n, fin);
     }
@@ -336,7 +346,7 @@ public final class StreamRecv {
     private static RecvPart readPart(Stream st) throws CoreException {
         if (!st.hasRecv) throw CoreException.of(CoreException.Reason.INVALID);
         RecvPart r = st.rcv;
-        if (r.stopped) throw CoreException.stream(new StreamError(StreamError.Kind.CLOSED_LOCALLY, st.tab.id(), r.stopCode, 0, false));
+        if (r.stopped) throw CoreException.stream(new StreamError(StreamError.Kind.CLOSED_LOCALLY, st.id, r.stopCode, 0, false));
         return r;
     }
 
@@ -354,7 +364,7 @@ public final class StreamRecv {
     private boolean finishRead(Stream st, int n) throws CoreException {
         readBytes(st, n);
         RecvPart r = st.rcv;
-        if (r.reset && r.readOff >= r.resetRel && r.buf.contiguous(r.pushOff) == r.pushOff) {
+        if (r.reset && r.readOff >= r.resetRel && r.contiguous() == r.pushOff) {
             if (n > 0) return false;
             r.state = Stream.RECV_RESET_READ;
             table.maybeDiscard(st);
@@ -374,12 +384,10 @@ public final class StreamRecv {
 
     private void consumed(Stream st, long n) {
         st.rcv.readOff += n;
-        st.rcv.retireThrough(conn, st.rcv.readOff);
+        st.rcv.retireThrough(conn, st.rcv.readOff, n);
         stats.appRead(n);
-        st.counters.read(n);
-        table.bufSub(n);
+        st.read(n);
         creditChanged(st);
-        tuner.consumed();
         table.drainUpdate(st);
     }
 
@@ -391,7 +399,7 @@ public final class StreamRecv {
     Chunk readChunk(Stream st, int max, ReceiveLoans budget) throws CoreException {
         RecvPart r = readPart(st);
         if (r.state == Stream.RECV_DATA_READ) return new Chunk(ByteBuffer.allocate(0), null, true);
-        Chunk c = r.buf.borrow(r.pushOff, readLimit(r, max), budget);
+        Chunk c = r.buf == null ? null : r.buf.borrow(r.pushOff, readLimit(r, max), budget);
         if (c != null) {
             readBytes(st, c.data().remaining());
             return c;
@@ -410,7 +418,7 @@ public final class StreamRecv {
         if (!st.hasRecv) return null;
         StreamRecv.RecvPart r = st.rcv;
         if (r.stopped || r.state == Stream.RECV_DATA_READ || r.state == Stream.RECV_RESET_READ) return null;
-        Chunk c = r.buf.take(r.pushOff, readLimit(r, max));
+        Chunk c = r.buf == null ? null : r.buf.take(r.pushOff, readLimit(r, max));
         if (c == null) return null;
         r.pushOff += c.data().remaining();
         return c;
@@ -423,7 +431,7 @@ public final class StreamRecv {
     public Object pushEnd(Stream st) {
         if (!st.hasRecv) return CoreException.of(CoreException.Reason.INVALID);
         StreamRecv.RecvPart r = st.rcv;
-        if (r.stopped) return CoreException.stream(new StreamError(StreamError.Kind.CLOSED_LOCALLY, st.tab.id(), r.stopCode, 0, false));
+        if (r.stopped) return CoreException.stream(new StreamError(StreamError.Kind.CLOSED_LOCALLY, st.id, r.stopCode, 0, false));
         if (r.state == Stream.RECV_DATA_READ) return FIN;
         if (r.reset && r.pushOff >= r.resetRel) return CoreException.stream(r.errState);
         if (r.finKnown && r.pushOff == r.finalSize && !r.reset) return FIN;
@@ -436,14 +444,14 @@ public final class StreamRecv {
         return st.rcv.pushOff;
     }
 
-    public boolean packed(Stream st) { return st.rcv.buf.packed(); }
+    public boolean packed(Stream st) { return st.rcv.buf != null && st.rcv.buf.packed(); }
 
-    public boolean hasQueued(Stream st) { return !st.rcv.buf.isEmpty(); }
+    public boolean hasQueued(Stream st) { return st.rcv.buf != null && !st.rcv.buf.isEmpty(); }
 
     public boolean pushOutstanding(Stream st) { return st.rcv.pushOff > st.rcv.readOff; }
 
     /** A descriptor crossing into a receive lane stays paid until that lane consumes it. */
-    public boolean reserveLaneView() { return budget == null || budget.reserveView(ReceiveLayout.VIEW_PIECE); }
+    public boolean reserveLaneView() { return budget == null || budget.reserveReceiveView(ReceiveLayout.VIEW_PIECE); }
 
     public void releaseLaneView() { if (budget != null) budget.releaseView(ReceiveLayout.VIEW_PIECE); }
 
@@ -470,12 +478,10 @@ public final class StreamRecv {
         long counted = Math.min(read, n);
         if (counted > 0) {
             stats.appRead(counted);
-            st.counters.read(counted);
-            tuner.consumed();
+            st.read(counted);
         }
         r.readOff += n;
-        r.retireThrough(conn, r.readOff);
-        table.bufSub(n);
+        r.retireThrough(conn, r.readOff, n);
         creditChanged(st);
         table.drainUpdate(st);
     }
@@ -500,7 +506,7 @@ public final class StreamRecv {
     public long readable(Stream st) {
         if (!st.hasRecv) return 0;
         StreamRecv.RecvPart r = st.rcv;
-        long n = r.buf.contiguous(r.pushOff) - r.pushOff;
+        long n = r.contiguous() - r.pushOff;
         if (r.reset) n = Math.min(n, r.resetRel - Math.min(r.resetRel, r.pushOff));
         return n;
     }
@@ -524,7 +530,7 @@ public final class StreamRecv {
         r.stopCode = code;
         // Pushed bytes the application did not consume leave the buffer count with the rest;
         // the lane was closed first, so it never reports them.
-        long d = r.buf.clear() + (r.pushOff - r.readOff);
+        long d = r.clearBuffer() + (r.pushOff - r.readOff);
         if (d > 0) table.bufSub(d);
         r.readOff = r.finKnown ? r.finalSize : r.highest;
         r.pushOff = r.readOff;
@@ -533,9 +539,6 @@ public final class StreamRecv {
     }
 
     // ---- stream credit ----
-
-    /** The smallest initial stream receive window: the floor of the configured one, and of what {@link #setReceiveWindow} takes. */
-    public static final long MIN_INITIAL_WINDOW = 4096;
 
     /** The cap an application set explicitly as automatic: {@code maxWin} holds it, the session's cap does not apply. */
     public static final long AUTOMATIC = Long.MAX_VALUE;
@@ -546,12 +549,12 @@ public final class StreamRecv {
     /**
      * Checks the arguments of {@link #setReceiveWindow}.
      *
-     * @throws IllegalArgumentException a negative value, an initial below {@link #MIN_INITIAL_WINDOW}, or a nonzero max
+     * @throws IllegalArgumentException a negative value, an initial of 0, or a nonzero max
      *     below initial
      */
     public static void checkReceiveWindow(long initial, long max) {
         if (initial < 0 || max < 0) throw new IllegalArgumentException("negative receive window");
-        if (initial < MIN_INITIAL_WINDOW) throw new IllegalArgumentException("receive window initial " + initial + " below " + MIN_INITIAL_WINDOW);
+        if (initial == 0) throw new IllegalArgumentException("receive window initial 0");
         if (max != 0 && max < initial) throw new IllegalArgumentException("receive window max " + max + " below initial " + initial);
     }
 
@@ -563,6 +566,7 @@ public final class StreamRecv {
     public void setReceiveWindow(Stream st, long initial, long max) {
         StreamRecv.RecvPart r = st.rcv;
         long w = initial;
+        if (r.tune != null) r.tune.resetScope();
         r.maxWin = StreamRecv.windowCap(max);
         if (w > r.window) {
             r.window = w;
@@ -586,12 +590,20 @@ public final class StreamRecv {
         tuner.streamUpdate(st);
         long v = r.readOff + r.window;
         if (r.finKnown || r.stopped || !(v > r.adv || st.rcv.forceMaxStreamData)) return true;
-        long id = st.tab.id();
+        long id = st.id;
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(v), v <= r.adv,
                 bb -> io.zmux.internal.wire.FrameEncoder.maxStreamData(bb, id, v),
                 FrameDesc.id(FrameDesc.Kind.MAX_STREAM_DATA, id))) return false;
         path.maxStreamDataSent(st, r.highest >= r.adv || (r.blockSeen == r.adv && r.blockSeen > 0));
-        if (r.tune != null && v > r.adv) r.tune.sent(r.adv, now, r.highest == r.adv);
+        if (r.tune != null && v > r.adv) {
+            long old = r.adv;
+            Tuner scope = r.tune;
+            long generation = scope.generation();
+            w.atDispatch(at -> {
+                if (r.tune != null && generation == r.tune.generation() && !r.finKnown && !r.stopped)
+                    r.tune.sent(old, r.highest, r.blockSeen, at);
+            });
+        }
         r.adv = Math.max(r.adv, v);
         st.rcv.forceMaxStreamData = false;
         return true;
@@ -599,7 +611,7 @@ public final class StreamRecv {
 
     /** Writes STOP_SENDING for st; false when the batch is full. */
     boolean writeStop(RecordWriter w, Stream st) {
-        long id = st.tab.id(), c = st.rcv.stopCode;
+        long id = st.id, c = st.rcv.stopCode;
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(c), st.rcv.stopSent,
                 bb -> io.zmux.internal.wire.FrameEncoder.stopSending(bb, id, c), FrameDesc.id(FrameDesc.Kind.STOP, id))) return false;
         st.rcv.stopSent = true;
@@ -619,8 +631,13 @@ public final class StreamRecv {
     }
 
     /** Window auto-tuning starts for st. */
-    static void startTuning(Stream st) {
-        st.rcv.tune = new Tuner();
+    static void startTuning(Stream st, WindowTuner owner) {
+        st.rcv.tune = Tuner.create(owner);
+    }
+
+    static void stopTuning(Stream st) {
+        if (st.rcv.tune != null) st.rcv.tune.close();
+        st.rcv.tune = null;
     }
 
     /** Auto-tuning grew st's receive window. */
@@ -648,8 +665,9 @@ public final class StreamRecv {
 
     /** CLOSED: the buffer is dropped and pushed bytes no longer count (the session's count is cleared). */
     static void releaseBuffer(Stream st) {
-        st.rcv.buf.clear();
-        st.rcv.arrived.discardTail();
+        stopTuning(st);
+        st.rcv.clearBuffer();
+        if (st.rcv.arrived != null) st.rcv.arrived.discardTail();
         st.rcv.readOff = st.rcv.pushOff;
     }
 
@@ -660,11 +678,16 @@ public final class StreamRecv {
 
     /** The receiving part of a stream (RFC 9000 Section 3.2); written only here. */
     static final class RecvPart {
+        // Session loop only, including the final snapshot before publication.
+        private long bytesRead;
+        void readPayload(long delta) { bytesRead += delta; }
+        long payloadRead() { return bytesRead; }
+
         private io.zmux.internal.wire.Preamble peerPre;
         private Waiter rsig;
         private boolean forceMaxStreamData;
-        private final RecvBuffer buf = new RecvBuffer();
-        private final OffsetCoverage arrived = new OffsetCoverage();
+        private RecvBuffer buf;
+        private OffsetCoverage arrived;
         private long highest;
         private long finalSize;
         private long readOff;
@@ -693,22 +716,29 @@ public final class StreamRecv {
             if (hasRecv) relLo = io.zmux.internal.wire.VarInt.MAX;
         }
 
+        long contiguous() { return buf == null ? pushOff : buf.contiguous(pushOff); }
+        long clearBuffer() { return buf == null ? 0 : buf.clear(); }
+        long queuedBytes() { return buf == null ? 0 : buf.bytes(); }
+        long receivedBytes() { return arrived == null ? 0 : arrived.total(); }
+
         RecvBuffer buf() {
+            if (buf == null) buf = new RecvBuffer();
             return buf;
         }
         OffsetCoverage arrived() {
+            if (arrived == null) arrived = new OffsetCoverage();
             return arrived;
         }
 
-        void retireThrough(ConnFlow conn, long end) {
+        void retireThrough(ConnFlow conn, long end, long consumed) {
             long delta = end - retired;
             retired = end;
-            conn.retire(delta);
+            conn.retire(delta, consumed);
         }
 
         void discardHistory(ConnFlow conn) {
-            arrived.discardTail();
-            retireThrough(conn, finKnown ? finalSize : highest);
+            if (arrived != null) arrived.discardTail();
+            retireThrough(conn, finKnown ? finalSize : highest, 0);
         }
         long highest() {
             return highest;

@@ -146,7 +146,7 @@ final class StreamCarrier extends ChannelInboundHandlerAdapter {
         @Override public int channelDatagramLimit(int room) {
             return room > 0 ? room : stream.isActive() ? connection.maxDatagram() : 0;
         }
-        @Override public void send(byte[] datagram, long expiry, java.util.function.Consumer<Outcome> completed) {
+        @Override public void send(byte[] datagram, Expiry expiry, java.util.function.Consumer<Outcome> completed) {
             if (stream.isActive()) connection.sendDatagram(datagram, expiry, completed);
             else completed.accept(Outcome.REJECTED);
         }

@@ -17,7 +17,7 @@ class ResumeTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void tcpSessionResumesTheSameLogicalStreamAfterLosingEveryCarrier() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             var domain = clock.domain();
             var config = ZmuxConfig.builder().eventLoops(loops).clockDomain(domain).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(10)).noProbation().build();
             try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config));

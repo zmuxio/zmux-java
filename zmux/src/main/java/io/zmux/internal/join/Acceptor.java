@@ -38,15 +38,15 @@ public final class Acceptor {
     /**
      * Opens a parsed Hello with the joiner's key and the local carrier's Binding. A Bound
      * Hello without a Binding fails authentication. The session supplies its usable Groups
-     * (null accepts any known Group) and whether it negotiated held attachments.
+     * (null accepts any known Group).
      */
-    public static Acceptor accept(Hello h, Framing f, byte[] psk, byte[] binding, long[] usable, boolean pipeHold) throws SecureCarrierException {
+    public static Acceptor accept(Hello h, Framing f, byte[] psk, byte[] binding, long[] usable) throws SecureCarrierException {
         if (h.mode() == Mode.BOUND && (binding == null || binding.length == 0)) throw new SecureCarrierException(AUTH);
         Schedule c = new Schedule(h.suite(), h.mode(), f, psk);
         c.ri = h.r();
         c.begin(h.clear(), binding);
         byte[] plain = c.open1(c.k0, h.ciphertext());
-        Schedule.ParsedHello p = Schedule.parseHello(plain, usable, pipeHold);
+        Schedule.ParsedHello p = Schedule.parseHello(plain, usable);
         return new Acceptor(c, h.ciphertext(), p.payload(), p.share());
     }
 

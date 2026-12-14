@@ -11,8 +11,10 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.join.RecordProtection;
+import io.zmux.internal.join.Sealer;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.VarInt;
+import io.zmux.internal.core.Accounts;
 import io.zmux.internal.core.CarrierAdmission;
 import io.zmux.internal.core.HandshakePlans;
 import io.zmux.internal.join.Dispatch;
@@ -22,6 +24,10 @@ import io.zmux.internal.join.Mode;
 import io.zmux.internal.join.Tlv;
 import io.zmux.internal.loop.PipeIoAccess;
 import io.zmux.internal.loop.Bootstrap;
+import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.ClockDomain;
+import io.zmux.internal.core.Time;
+import io.zmux.shaping.UnitClass;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.SocketAddress;
@@ -69,7 +75,7 @@ public final class Seal {
         Objects.requireNonNull(cfg, "cfg");
         CompletableFuture<PipeIo> f = new CompletableFuture<>();
         java.util.concurrent.atomic.AtomicBoolean replied = new java.util.concurrent.atomic.AtomicBoolean();
-        Thread t = Thread.ofVirtual().name("zmux-seal-establish").unstarted(() -> {
+        Thread t = ZmuxThreads.unstarted("zmux-seal-establish", () -> {
             try {
                 PipeIo r = client(carrier, cfg, replied);
                 // A handshake that lost the race to the timeout or a cancel still owns the carrier: closing r's
@@ -81,16 +87,13 @@ public final class Seal {
             }
         });
         cfg.handshakeTimeout().ifPresent(limit -> {
-            long due = io.zmux.internal.core.Time.deadline(limit);
-            if (due == io.zmux.internal.core.Time.NEVER) return;
-            // The timer goes when the handshake ends first (completing it cancels the timer).
-            CompletableFuture<Boolean> timer = new CompletableFuture<Boolean>().completeOnTimeout(true, Math.max(0, due - System.nanoTime()), java.util.concurrent.TimeUnit.NANOSECONDS);
-            timer.thenAccept(expired -> {
-                if (!expired) return;
+            // Standalone client Establish precedes any session configuration.
+            var clock = ClockDomain.system();
+            var cancel = clock.schedule(Time.add(clock.now(), Time.nanos(limit)), () -> {
                 var timeout = new java.net.SocketTimeoutException("handshake timeout " + limit);
                 f.completeExceptionally(replied.get() ? timeout : new NoReplyException(timeout));
             });
-            f.whenComplete((r, e) -> timer.complete(false));
+            f.whenComplete((r, e) -> cancel.run());
         });
         f.whenComplete((r, e) -> {
             if (e != null) t.interrupt(); // The handshake wakes and closes the carrier.
@@ -114,7 +117,7 @@ public final class Seal {
         Objects.requireNonNull(cfg, "cfg");
         return (carrier, ctx) -> {
             CompletableFuture<PipeIo> f = new CompletableFuture<>();
-            Thread t = Thread.ofVirtual().name("zmux-seal-server").start(() -> {
+            Thread t = ZmuxThreads.start("zmux-seal-server", () -> {
                 try {
                     PipeIo established = server(carrier, cfg, ctx, f::isCancelled);
                     if (!f.complete(established)) Bootstrap.discard(established, new java.util.concurrent.CancellationException());
@@ -155,9 +158,9 @@ public final class Seal {
      * The plan of a message under the limits, after its wait: the padding field that takes the message from its length to the
      * planned one, wire and noise being what it is without padding.
      */
-    private static int shape(HandshakeShaper s, io.zmux.shaping.ShapingLimits.Effective limits, PipeIo p,
+    private static int shape(HandshakeShaper s, io.zmux.shaping.ShapingLimits limits, io.zmux.shaping.ShapingBudget budget, PipeIo p,
                              String message, int wire, int noise, ShapeCost cost) throws InterruptedIOException {
-        return shape(s, limits, p, message, wire, noise, cost, Seal::waitForShape);
+        return shape(s, limits, budget, p, message, wire, noise, cost, nanos -> waitForShape(ClockDomain.system(), nanos));
     }
 
     @FunctionalInterface
@@ -165,30 +168,35 @@ public final class Seal {
         void delay(long nanos) throws InterruptedIOException;
     }
 
-    static int shape(HandshakeShaper s, io.zmux.shaping.ShapingLimits.Effective limits, PipeIo p,
+    static int shape(HandshakeShaper s, io.zmux.shaping.ShapingLimits limits, io.zmux.shaping.ShapingBudget budget, PipeIo p,
                      String message, int wire, int noise, ShapeCost cost, ShapeWait clock) throws InterruptedIOException {
         var plan = s == null ? null : HandshakePlans.ask(s,
                 new HandshakeShaper.View(p.carrier(), Profile.HANDSHAKE_ESTABLISH, message), () -> { });
-        plan = HandshakePlans.limited(plan == null ? HandshakeShaper.UnitPlan.NONE : plan, limits);
+        plan = HandshakePlans.limited(plan == null ? HandshakeShaper.UnitPlan.NONE : plan, limits, budget);
         long wait = HandshakePlans.delayNanos(plan);
         if (wait > 0) clock.delay(wait);
         int room = Math.min(io.zmux.internal.join.Sealer.MAX_MESSAGE - noise, HandshakePlans.structuralRoom(wire));
+        // The optional bytes are cut to what the plan's charge admits after the messages before this one.
+        if (s != null) room = (int) Math.min(room, cost.room(budget, limits, plan.charge()));
         int baseline = Math.addExact(wire, p.capabilities().writeOverhead());
-        int allowance = HandshakePlans.fill(plan, baseline, room);
-        int item = HandshakePlans.fit(allowance);
+        int item = HandshakePlans.fit(HandshakePlans.fill(plan, baseline, room));
         int added = item == HandshakePlans.NO_ITEM ? 0 : HandshakePlans.itemSize(item);
-        cost.allowance = allowance;
         cost.extra = added;
+        cost.charge = plan.charge();
         cost.delay = wait;
         return Tlv.paddingField(item);
     }
 
-    private static void waitForShape(long nanos) throws InterruptedIOException {
+    private static void waitForShape(ClockDomain clock, long nanos) throws InterruptedIOException {
+        var ready = new java.util.concurrent.CountDownLatch(1);
+        var cancel = clock.schedule(Time.add(clock.now(), nanos), ready::countDown);
         try {
-            Thread.sleep(java.time.Duration.ofNanos(nanos));
+            ready.await();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException();
+        } finally {
+            cancel.run();
         }
     }
 
@@ -220,10 +228,9 @@ public final class Seal {
         var hs = EstablishClient.create(profile, mode, framing(p), c.handle(), c.psk(), binding, clientKey(c)).maxAppData(ClientConfig.appDataLimit(c.maxAppDataBound()));
         // Message 1 carries application data only under a pre-shared key.
         EstablishPayload first = new EstablishPayload(null, profile.isPskBased() ? appData(c.appData(), 1, new AppDataSource.Known(profile, null, null)) : null, null, 0);
-        if (profile.isPskBased()) first = first.offerFirstBytes();
         int noise = Handshake.minLength(profile, 0) + first.length();
         ShapeCost cost = new ShapeCost();
-        int pad = shape(c.shaper(), c.establishLimits(), p, "hello", EstablishHello.headerLength(profile) + unit(p, noise), noise, cost);
+        int pad = shape(c.shaper(), c.shapingLimits(), c.shapingBudget(), p, "hello", EstablishHello.headerLength(profile) + unit(p, noise), noise, cost);
         byte[] hello = hs.writeHello(first.withPadding(pad, false));
         HandshakeIo io = new HandshakeIo(p);
         try {
@@ -258,7 +265,7 @@ public final class Seal {
             EstablishPayload last = new EstablishPayload(c.credential(), appData(c.appData(), 3, hs.known()), null, 0)
                     .withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
             noise = Handshake.minLength(profile, 2) + last.length();
-            pad = shape(c.shaper(), c.establishLimits(), p, "finish", unit(p, noise), noise, cost);
+            pad = shape(c.shaper(), c.shapingLimits(), c.shapingBudget(), p, "finish", unit(p, noise), noise, cost);
             cost.write(io, hs.writeFinish(last.withPadding(pad, false), c.signer()), p.capabilities().writeOverhead());
             Established done = hs.finish();
             Peer peer = new Peer(reply.peerStatic(), reply.credential(), verdict, null, profile, c.mode(), hs.peerAppData(), profile.pqConfidential(), pqAuth, null);
@@ -312,18 +319,44 @@ public final class Seal {
         }
     }
 
-    /** A handshake on a layered carrier adds to what the layers below it padded. */
+    /**
+     * The messages an Establish wrote, paid for before the session exists from the accounts a new attachment starts
+     * with under the selected budget and limits. A handshake on a layered carrier adds to what the layers below it
+     * padded.
+     */
     static final class ShapeCost {
         final java.util.List<io.zmux.carrier.HandshakeCost.Unit> units = new java.util.ArrayList<>();
+        private Accounts accounts;
+        private Accounts.Scope scope;
 
-        int allowance, extra;
+        int extra;
+        String charge;
         long delay;
+
+        /** What the charge of this name, null: the default of handshake messages, admits for the next message. */
+        long room(io.zmux.shaping.ShapingBudget budget, io.zmux.shaping.ShapingLimits limits, String name) {
+            if (accounts == null) {
+                // The session clock does not run yet: the receipts transfer at attachment, in their own bins.
+                accounts = new Accounts(() -> 0);
+                accounts.install(budget, limits);
+                scope = accounts.attach();
+            }
+            return accounts.room(scope, accounts.chains(name, UnitClass.HANDSHAKE));
+        }
 
         void write(HandshakeIo io, byte[] bytes, int fixed) throws IOException {
             long dispatched = System.nanoTime();
             io.write(bytes);
-            units.add(new io.zmux.carrier.HandshakeCost.Unit(dispatched, (long) bytes.length + fixed - extra,
-                    allowance, extra, delay));
+            long baseline = (long) bytes.length + fixed - extra;
+            if (accounts != null) {
+                long payment = accounts.open(scope);
+                if (accounts.admit(payment, accounts.chains(charge, UnitClass.HANDSHAKE), extra, true, 0, 0) != extra) {
+                    throw new IllegalStateException("handshake layout exceeds shaping allowance");
+                }
+                accounts.commit(payment);
+                accounts.settle(payment, baseline, extra, false);
+            }
+            units.add(new io.zmux.carrier.HandshakeCost.Unit(dispatched, baseline, extra, charge, delay));
         }
 
         PipeIo attach(PipeIo pipe) {
@@ -354,7 +387,6 @@ public final class Seal {
 
     /** The most a first-bytes item adds beside its value: its type and a length of up to four bytes. */
     private static final int FIRST_BYTES_ITEM = 1 + 4;
-    private static final int MAX_HANDSHAKE_MESSAGE = io.zmux.internal.join.Sealer.MAX_MESSAGE;
 
     private static String reason(SecureCarrierException e) { return e.kind().name().toLowerCase(Locale.ROOT); }
 
@@ -479,12 +511,13 @@ public final class Seal {
                 } catch (IOException failed) {
                     throw refuse.of("gate_error", failed);
                 }
-                // The listener's parameters follow at completion if the PSK client did not offer
-                // to receive first bytes or if the parameters do not fit in message 2.
+                // Profiles 1 and 3 carry the listener's first bytes in message 2; they follow at
+                // completion only if they do not fit there.
                 byte[] first = null;
-                if (withPsk && hs.acceptsFirstBytes()) {
+                if (withPsk) {
                     var base = new EstablishPayload(cred, data, null, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
-                    int room = MAX_HANDSHAKE_MESSAGE - Handshake.minLength(h.profile(), 1) - base.length() - FIRST_BYTES_ITEM;
+                    int floor = Sealer.MESSAGE_FLOOR;
+                    int room = floor - (unit(p, floor) - floor) - Handshake.minLength(h.profile(), 1) - base.length() - FIRST_BYTES_ITEM;
                     first = context.presenter().firstBytes(mode, h.handle(), room).orElse(null);
                 }
                 EstablishPayload second = new EstablishPayload(cred, data, first, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
@@ -492,7 +525,8 @@ public final class Seal {
                 int noise = Handshake.minLength(h.profile(), 1) + second.length();
                 int pad;
                 try {
-                    pad = shape(c.shaper(), c.establishLimits(), p, "reply", unit(p, noise), noise, cost);
+                    pad = shape(c.shaper(), c.shapingLimits(), c.shapingBudget(), p, "reply", unit(p, noise), noise, cost,
+                            nanos -> waitForShape(context.deadline().clockDomain(), nanos));
                 } catch (InterruptedIOException e) {
                     throw refuse.of("timeout", e);
                 }

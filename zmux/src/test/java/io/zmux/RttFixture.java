@@ -94,12 +94,12 @@ final class RttFixture implements AutoCloseable {
         @Override public void abort(Throwable cause) { lower.abort(cause); }
     }
 
-    final HostClock clock;
+    final ManualClock clock;
     final SessionTestSupport.Fixture fixture;
     final HeldDirection wire;
     private ZmuxStream stream;
 
-    RttFixture(HostClock clock, ZmuxConfig config, CarrierKind kind) throws Exception {
+    RttFixture(ManualClock clock, ZmuxConfig config, CarrierKind kind) throws Exception {
         this.clock = clock;
         var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
         wire = new HeldDirection(pair[1].writer());
@@ -120,7 +120,7 @@ final class RttFixture implements AutoCloseable {
      * Moves the clock to at, which fires the acknowledgement delay the establishment of each fixture still owes, and
      * delivers those acknowledgements: afterwards the peers are idle and answer the next write at once.
      */
-    static void settle(HostClock clock, long at, PipeId pipe, RttFixture... fixtures) throws Exception {
+    static void settle(ManualClock clock, long at, PipeId pipe, RttFixture... fixtures) throws Exception {
         var owed = new java.util.ArrayList<CompletableFuture<Void>>();
         for (var fixture : fixtures) {
             fixture.wire.hold();
@@ -132,7 +132,7 @@ final class RttFixture implements AutoCloseable {
             // at: move to it when it is armed, instead of waiting for an advance the script does not make.
             long guard = System.nanoTime() + GUARD.toNanos();
             while (!arrival.isDone()) {
-                clock.advanceWithin(HostClock.ACK_DELAY_NANOS);
+                clock.advanceWithin(ManualClock.ACK_DELAY_NANOS);
                 try {
                     arrival.get(5, java.util.concurrent.TimeUnit.MILLISECONDS);
                 } catch (java.util.concurrent.TimeoutException pending) {
@@ -175,6 +175,6 @@ final class RttFixture implements AutoCloseable {
 
     @Override public void close() throws IOException {
         wire.release();
-        fixture.close();
+        fixture.close(clock);
     }
 }

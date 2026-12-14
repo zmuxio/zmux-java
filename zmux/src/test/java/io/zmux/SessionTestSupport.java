@@ -19,6 +19,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
@@ -151,7 +153,41 @@ final class SessionTestSupport {
                 throw failure;
             }
         }
-        @Override public void close() throws IOException { client.close(); server.close(); client.awaitClosed(); server.awaitClosed(); listener.close(); }
+        @Override public void close() throws IOException { close(null); }
+
+        void close(ManualClock clock) throws IOException {
+            client.close();
+            server.close();
+            try {
+                if (clock != null) awaitLinger(clock);
+                client.awaitClosed();
+                server.awaitClosed();
+            } finally {
+                listener.close();
+            }
+        }
+
+        /** After the script's last step, only the test can fire a remaining close or read-drain deadline. */
+        private void awaitLinger(ManualClock clock) throws IOException {
+            var closed = CompletableFuture.allOf(client.driver.closedFuture(), server.driver.closedFuture());
+            long deadline = Watchdog.deadline();
+            long horizon = io.zmux.internal.core.Session.closeCeiling();
+            while (!closed.isDone()) {
+                var armed = clock.whenDueBy(clock.now() + horizon);
+                try {
+                    CompletableFuture.anyOf(closed, armed).get(
+                            Watchdog.remaining(deadline, "both sessions to close", () -> clock), TimeUnit.NANOSECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.InterruptedIOException("interrupted during close");
+                } catch (java.util.concurrent.ExecutionException failure) {
+                    throw new IOException(failure.getCause());
+                } catch (java.util.concurrent.TimeoutException timeout) {
+                    throw Watchdog.expired("both sessions to close", () -> clock);
+                }
+                if (!closed.isDone()) clock.advanceWithin(horizon);
+            }
+        }
     }
 
     static CapacitySnapshot awaitCapacity(ZmuxSession session, Predicate<CapacitySnapshot> condition) throws Exception {
@@ -187,24 +223,88 @@ final class SessionTestSupport {
         return capacity;
     }
 
-    /**
-     * Rounds of both loops until every record either side sent was received by the other and the clock's pending wakes
-     * held still for a whole pass: what the last fired wakes started (a probe, the ACK it draws) has run.
-     */
-    static void quiesce(Fixture fixture, SpliceHooksTest.ManualClock clock) throws Exception {
-        String last = null;
+    /** Wait for the owner commands already queued, without requiring round-end publication. */
+    static void awaitOwners(ZmuxSession... sessions) throws IOException {
+        for (var session : sessions) session.run(op -> null);
+    }
+
+    /** Post all markers before waiting for any of them. */
+    private static void barrier(Duration timeout, Executor... loops) throws InterruptedException {
+        var done = new CountDownLatch(loops.length);
+        for (var loop : loops) loop.execute(done::countDown);
+        assertTrue(done.await(timeout.toNanos(), TimeUnit.NANOSECONDS));
+    }
+
+    static void awaitTurns(int turns, Executor... loops) throws InterruptedException {
+        for (int turn = 0; turn < turns; turn++) barrier(Duration.ofSeconds(5), loops);
+    }
+
+    static void afterRound(ZmuxSession session) throws InterruptedException {
+        afterRound(session, Duration.ofSeconds(20));
+    }
+
+    /** The nested marker runs after the first task's round end, when stats are published. */
+    static void afterRound(ZmuxSession session, Duration timeout) throws InterruptedException {
+        var loop = session.driver.loop();
+        barrier(timeout, marker -> loop.execute(() -> loop.execute(marker)));
+    }
+
+    record Pass<T>(T state, boolean settled) {}
+
+    /** Count consecutive settled passes with no state change, including the transition from the initial state. */
+    static <T> void quiesce(T previous, int passes, Callable<Pass<T>> sample, Function<T, ?> diagnostics) throws Exception {
         long deadline = Watchdog.deadline();
-        for (;;) {
-            CloseLingerTest.afterRound(fixture.server);
-            CloseLingerTest.afterRound(fixture.client);
-            var c = fixture.client.stats();
-            var s = fixture.server.stats();
-            String state = c.recordsSent() + "/" + s.recordsReceived() + " " + s.recordsSent() + "/" + c.recordsReceived() + " " + clock.pending();
-            if (c.recordsSent() == s.recordsReceived() && s.recordsSent() == c.recordsReceived() && state.equals(last)) return;
-            last = state;
-            String seen = state;
-            Watchdog.remaining(deadline, "the session pair to quiesce", () -> seen);
+        int stable = 0;
+        while (stable < passes) {
+            T last = previous;
+            Watchdog.remaining(deadline, "quiescence", () -> diagnostics.apply(last));
+            var current = sample.call();
+            stable = current.settled() && current.state().equals(previous) ? stable + 1 : 0;
+            previous = current.state();
         }
+    }
+
+    /** Both sides have received every record and the pending wakes held still for a whole pass. */
+    static void quiesce(Fixture fixture, ManualClock clock) throws Exception {
+        quiesce(fixture.client, fixture.server, clock);
+    }
+
+    static void quiesce(ZmuxSession client, ZmuxSession server, ManualClock clock) throws Exception {
+        quiesce(null, 1, () -> {
+            afterRound(server);
+            afterRound(client);
+            var c = client.stats();
+            var s = server.stats();
+            String state = c.recordsSent() + "/" + s.recordsReceived() + " " + s.recordsSent() + "/" + c.recordsReceived() + " " + clock.pending();
+            return new Pass<>(state, c.recordsSent() == s.recordsReceived() && s.recordsSent() == c.recordsReceived());
+        }, state -> state);
+    }
+
+    @FunctionalInterface interface Wait { void await(CompletableFuture<?> ready) throws Exception; }
+
+    /** A snapshot change wins a tie. Join and echo still pump an armed ACK when the operation finishes. */
+    enum AckRace { SNAPSHOT, OPERATION }
+
+    private static void awaitAckOrChange(ManualClock clock, Duration delay, Supplier<CompletableFuture<?>> change,
+                                         AckRace race, Wait wait) throws Exception {
+        var armed = clock.whenDueBy(clock.now() + delay.toNanos());
+        var changed = change.get();
+        if (race == AckRace.SNAPSHOT) {
+            wait.await(CompletableFuture.anyOf(armed, changed));
+            if (!changed.isDone()) clock.advance(delay);
+        } else {
+            wait.await(CompletableFuture.anyOf(changed, armed));
+            if (armed.isDone()) clock.advance(delay);
+        }
+    }
+
+    static void awaitSnapshotOrAck(ManualClock clock, SessionControl control, SessionControl.Snapshot view) throws Exception {
+        awaitAckOrChange(clock, Duration.ofNanos(ManualClock.ACK_DELAY_NANOS), () -> control.awaitSnapshotChange(view),
+                AckRace.SNAPSHOT, ready -> ready.get(30, TimeUnit.SECONDS));
+    }
+
+    static void awaitWithAcks(ManualClock clock, Duration delay, CompletableFuture<?> operation, Wait wait) throws Exception {
+        while (!operation.isDone()) awaitAckOrChange(clock, delay, () -> operation, AckRace.OPERATION, wait);
     }
 
     /** {@link #observe(SessionControl, Predicate)} on a host clock, as {@link #awaitCapacity(ZmuxSession, Predicate, Runnable)}. */

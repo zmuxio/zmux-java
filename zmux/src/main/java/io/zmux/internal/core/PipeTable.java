@@ -1,7 +1,9 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Seq;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalLong;
 
 /**
  * The session's pipes: an ordered list (attachment order, which every scan over the pipes
@@ -59,11 +61,12 @@ public final class PipeTable {
         }
         p.member().joined(io.zmux.PipeId.of(p.id));
         version++;
+        inputEpoch++;
         list.add(p);
         Pipe previous = byId.get(p.id);
         if (previous != null) {
             Shaping.pipeDown(previous);
-            retireOutbound(previous);
+            retireHistory(previous);
         }
         byId.put(p.id, p);
         if (shaping != null && p.out() != null) shaping.of(p);
@@ -72,29 +75,35 @@ public final class PipeTable {
     void remove(Pipe p) {
         Shaping.pipeDown(p);
         version++;
+        inputEpoch++;
         list.remove(p);
-        retireOutbound(p);
+        retireHistory(p);
         if (byId.get(p.id) == p) byId.remove(p.id);
         if (!goneW.isEmpty()) goneW.wakeEvery(outbox);
     }
 
     void clear() {
         version++;
-        for (Pipe pipe : list) retireOutbound(pipe);
+        for (Pipe pipe : list) retireHistory(pipe);
         list.clear();
         byId.clear();
         if (!goneW.isEmpty()) goneW.wakeEvery(outbox);
     }
 
-    /** Releases outbound backing while retaining terminal pipe snapshots. */
-    void releaseOutbound() {
-        for (Pipe pipe : list) retireOutbound(pipe);
+    /** Releases lane and quality history while retaining terminal pipe snapshots. */
+    void releaseHistory() {
+        for (Pipe pipe : list) retireHistory(pipe);
     }
 
-    private static void retireOutbound(Pipe pipe) {
+    private static void retireHistory(Pipe pipe) {
+        if (pipe.in() != null) {
+            if (pipe.in().quality() != null) pipe.in().quality().evidence.clear();
+            for (var lane : pipe.in().lanes) if (lane.timing() != null) lane.timing().clear();
+        }
         if (pipe.out() == null) return;
         pipe.out().cancelDeadlines();
         pipe.out().snd.clearHistory();
+        pipe.out().snd.qualityEvidence.clear();
         for (Pipe.OutLane lane : pipe.out().lanes) lane.retire();
     }
 
@@ -247,7 +256,10 @@ public final class PipeTable {
     public void setCarrierConn(long pipeId, Object c) {
         Pipe p = get(pipeId);
         if (p == null) return;
-        if (p.conn() != null && p.conn() != c) carrierReplaced.accept(pipeId);
+        if (p.conn() != null && p.conn() != c) {
+            p.carrierMinimum = -1;
+            carrierReplaced.accept(pipeId);
+        }
         p.conn(c);
     }
 
@@ -353,7 +365,7 @@ public final class PipeTable {
     void endLingeringPipes() {
         for (Pipe p : list) {
             Pipe.InDir in = p.in();
-            // SPEC §6.5: EOF and CONNECTION_CLOSE both complete the inbound wait.
+            // SPEC Section 6.5: EOF and CONNECTION_CLOSE both complete the inbound wait.
             if (in != null && !in.ended() && !in.closeRead()) continue;
             if (!closeComplete(p)) continue;
             if (in != null) in.end();
@@ -364,7 +376,7 @@ public final class PipeTable {
     /** Whether this pipe has no more close bytes to write or outbound lanes to shut. */
     private static boolean closeComplete(Pipe p) {
         if (p.out() == null || p.out().failed()) return true;
-        Pipe.OutLane first = p.out().lanes.getFirst();
+        Pipe.OutLane first = Seq.first(p.out().lanes);
         boolean sentClose = first.tx.closeSent();
         if (sentClose ? !first.tx.closeDone() : canCarryClose(p)) return false;
         for (Pipe.OutLane lane : p.out().lanes) {
@@ -380,28 +392,71 @@ public final class PipeTable {
     }
 
     /** The largest smoothed RTT over outbound pipes with a sample (single pipe). */
-    long srttMax() {
-        long m = 0;
+    OptionalLong srttMax() {
+        long m = -1;
         for (Pipe p : list) {
             if (p.out() != null && p.out().snd.rtt().has() && p.out().snd.rtt().smoothed() > m) m = p.out().snd.rtt().smoothed();
         }
-        return m;
+        return m < 0 ? OptionalLong.empty() : OptionalLong.of(m);
     }
 
-    /** pipe_min_rtt of an attachment, or -1. */
-    long minRtt(Pipe p) {
-        if (p == null || p.mp() == null) return -1;
-        if (p.out() != null && p.mp().rtt().has()) return p.mp().rtt().min();
+    /** Owner-loop minimum supplied by a carrier, in ns. -1 means absent. */
+    public void carrierMinimum(long id, long nanos) {
+        Pipe pipe = get(id);
+        if (pipe != null) pipe.carrierMinimum = nanos;
+    }
+
+    private static long ownMinimum(Pipe pipe) {
+        if (pipe.carrierMinimum >= 0) return pipe.carrierMinimum;
+        return pipe.mp().rtt().has() ? pipe.mp().rtt().min() : -1;
+    }
+
+    private long minimum(Pipe pipe) {
+        if (pipe.out() != null || pipe.carrierMinimum >= 0) return ownMinimum(pipe);
+        Attach member = pipe.mp();
+        if (member.fate == 0) return -1;
         long best = -1;
-        for (Pipe q : list) {
-            if (q == p || q.mp() == null || q.out() == null || !q.mp().rtt().has()) continue;
-            if (p.mp().fate != 0 && (q.mp().fate != p.mp().fate || q.mp().joinerLocal != p.mp().joinerLocal)) continue;
-            best = Math.max(best, q.mp().rtt().min());
-        }
-        if (best < 0 && p.mp().fate != 0) {
-            for (Pipe q : list) if (q != p && q.mp() != null && q.out() != null && q.mp().rtt().has()) best = Math.max(best, q.mp().rtt().min());
+        for (Pipe peer : list) {
+            if (!peer.servingOut() || peer.mp().fate != member.fate
+                    || peer.mp().joinerLocal != member.joinerLocal) continue;
+            best = Math.max(best, ownMinimum(peer));
         }
         return best;
+    }
+
+    private static boolean available(Pipe p) {
+        return p.servingIn() && Tiers.requestedStatus(p) == io.zmux.internal.wire.PipeStatus.AVAILABLE;
+    }
+
+    /** The receiving endpoint's grouping for incoming data, independently of reverse traffic. */
+    long classRtt(Pipe pipe) {
+        if (pipe == null || !pipe.liveIn()) return -1;
+        long best = minimum(pipe);
+        if (!available(pipe)) return best;
+        long priority = pipe.mp().tier.recvPrio();
+        for (Pipe peer : list) {
+            if (peer != pipe && available(peer) && peer.mp().tier.recvPrio() == priority)
+                best = Math.max(best, minimum(peer));
+        }
+        return best;
+    }
+
+    // Compare exact fields, so a same-tick replacement or change of request
+    // cannot be masked by an unchanged maximum RTT or an equal hash.
+    private long inputEpoch;
+
+    long inputEpoch() {
+        for (Pipe pipe : list) {
+            if (pipe.mp() == null) continue;
+            int state = (pipe.liveIn() ? 1 : 0) | (available(pipe) ? 2 : 0) | (pipe.servingOut() ? 4 : 0);
+            long priority = pipe.mp().tier.recvPrio();
+            if (state != pipe.observedClass || pipe.observedPriority != priority) {
+                pipe.observedClass = state;
+                pipe.observedPriority = priority;
+                inputEpoch++;
+            }
+        }
+        return inputEpoch;
     }
 
     /** Whether stream directions can spread: several working outbound pipes, or one with several lanes. */

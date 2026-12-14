@@ -23,9 +23,8 @@ import java.util.OptionalLong;
  *
  * <p>An accessor that returns an empty {@link Optional}, {@link OptionalInt} or
  * {@link OptionalLong} means the option's one setting that is not a value, as its documentation
- * names it: off or none ({@link #handshakeTimeout()}, {@link #resumeTimeout()}), unlimited
- * ({@link #memoryBudget()}), automatic ({@link #maxStreamReceiveWindow()},
- * {@link #maxConnectionReceiveWindow()}, {@link #sendBufferMax()},
+ * names it: off or none ({@link #handshakeTimeout()}, {@link #resumeTimeout()}), automatic ({@link #maxStreamReceiveWindow()},
+ * {@link #maxConnectionReceiveWindow()},
  * {@link #probation()}) or staged ({@link #maxIncomingUniStreams()}). No option has two such settings.
  */
 public final class ZmuxConfig {
@@ -67,7 +66,7 @@ public final class ZmuxConfig {
     final Liveness liveness;
     final long initialStreamReceiveWindow, initialConnectionReceiveWindow;
     final long maxStreamReceiveWindow, maxConnectionReceiveWindow; // 0: auto
-    final long memoryBudget; // -1: unlimited
+    final java.util.function.Supplier<MemoryBudget> memoryBudget;
     final Duration latencyBudget;
     final long maxIncomingStreams;
     final long maxIncomingUniStreams; // -1: staged credit
@@ -82,7 +81,7 @@ public final class ZmuxConfig {
     final long datagramReceiveBytes, datagramSendBytes;
     final long datagramStreamBytes; // -1: no byte bound
     final long datagramQueueDelay; // nanoseconds, 0: off
-    final long sendBuffer, sendBufferMax; // sendBufferMax 0: auto
+    final long sendBuffer;
     final List<String> alpn;
     final EventLoops eventLoops;
     final io.zmux.shaping.ShapingLimits shapingLimits;
@@ -107,7 +106,7 @@ public final class ZmuxConfig {
     final int spreadChunk;
     final Duration overflowDelay;
     final boolean redundancy;
-    final System.Logger logger;
+    final LogSink logger;
 
     private ZmuxConfig(Builder b) {
         handshakeTimeout = b.handshakeTimeout; maxIdleTimeout = b.maxIdleTimeout; liveness = b.liveness;
@@ -119,7 +118,7 @@ public final class ZmuxConfig {
         datagramStreamQueue = b.datagramStreamQueue; datagramReceiveBytes = b.datagramReceiveBytes;
         datagramSendBytes = b.datagramSendBytes;
         datagramStreamBytes = b.datagramStreamBytes; datagramQueueDelay = b.datagramQueueDelay;
-        sendBuffer = b.sendBuffer; sendBufferMax = b.sendBufferMax;
+        sendBuffer = b.sendBuffer;
         datagrams = b.datagrams;
         datagramCopyPolicy = b.datagramCopyPolicy;
         datagramWindow = b.datagramWindow;
@@ -213,8 +212,8 @@ public final class ZmuxConfig {
     public long initialConnectionReceiveWindow() { return initialConnectionReceiveWindow; }
     /** The fixed cap of connection window auto-tuning; empty: automatic. */
     public OptionalLong maxConnectionReceiveWindow() { return maxConnectionReceiveWindow == 0 ? OptionalLong.empty() : OptionalLong.of(maxConnectionReceiveWindow); }
-    /** The session's own memory budget; empty: unlimited. */
-    public OptionalLong memoryBudget() { return memoryBudget < 0 ? OptionalLong.empty() : OptionalLong.of(memoryBudget); }
+    /** Shared standalone budget, or null for a private 1 GiB per session. */
+    public MemoryBudget memoryBudget() { return memoryBudget == null ? null : memoryBudget.get(); }
     /** Configured peer bidirectional stream concurrency; 0: none. */
     public long maxIncomingStreams() { return maxIncomingStreams; }
     /** Configured initial unidirectional stream concurrency (0: none); empty: staged credit. */
@@ -236,9 +235,6 @@ public final class ZmuxConfig {
     /** The target queueing delay of every datagram queue; empty: no delay bound. */
     public Optional<Duration> datagramQueueDelay() { return datagramQueueDelay == 0 ? Optional.empty() : Optional.of(Duration.ofNanos(datagramQueueDelay)); }
     public long sendBuffer() { return sendBuffer; }
-    /** The fixed maximum the send buffer grows to in multipath sessions; empty: automatic. */
-    public OptionalLong sendBufferMax() { return sendBufferMax == 0 ? OptionalLong.empty() : OptionalLong.of(sendBufferMax); }
-
     /** The configured budget supplier, else the shaper's for the direction {@code role} sends. */
     private java.util.function.Supplier<io.zmux.shaping.ShapingBudget> budgetSource(CoreConfig.Role role) {
         if (shapingBudget != null || shaper == null) return shapingBudget;
@@ -249,9 +245,9 @@ public final class ZmuxConfig {
         });
     }
 
-    /** Resolves the direction budget. An absent supplier selects Lightweight with no cover account. */
+    /** Resolves the direction budget. An absent supplier selects Lightweight. */
     static io.zmux.shaping.ShapingBudget askBudget(java.util.function.Supplier<io.zmux.shaping.ShapingBudget> s) {
-        if (s == null) return io.zmux.shaping.ShapingBudget.NONE;
+        if (s == null) return io.zmux.shaping.ShapingBudget.LIGHTWEIGHT;
         return java.util.Objects.requireNonNull(s.get(), "shapingBudget");
     }
     /** Whether datagrams and datagram flows are on ({@link Builder#enableDatagrams}). */
@@ -297,7 +293,7 @@ public final class ZmuxConfig {
     /** Whether urgent data and the first chunk after an idle period are sent redundantly. */
     public boolean isRedundancy() { return redundancy; }
     /** The logger of warnings the application would otherwise not see; empty: nothing is logged. */
-    public Optional<System.Logger> logger() { return Optional.ofNullable(logger); }
+    public Optional<LogSink> logger() { return Optional.ofNullable(logger); }
 
     public static ZmuxConfig defaults() {
         return DEFAULTS;
@@ -329,20 +325,45 @@ public final class ZmuxConfig {
         return List.copyOf(withAliases(List.of(identifier.isEmpty() ? DEFAULT_ALPN : identifier)));
     }
 
-    /**
-     * The ALPN list a server accepts: the configured identifiers, then their draft-01
-     * aliases (qmux-02 accepts qmux-01, and each identifier ending in -02 its -01 form).
-     */
+    /** The draft-01 alias of a configured ALPN identifier (qmux-02 has qmux-01, and each other identifier ending in -02 its -01 form), or null. */
+    private static String alias(String id) {
+        if (id.equals("qmux-02")) return "qmux-01";
+        if (id.startsWith("qmux-02.")) return "qmux-01." + id.substring("qmux-02.".length());
+        if (id.endsWith("-02")) return id.substring(0, id.length() - 3) + "-01";
+        return null;
+    }
+
+    /** The ALPN list a client offers: the configured identifiers, then their draft-01 aliases. */
     public static List<String> withAliases(List<String> ids) {
         java.util.ArrayList<String> out = new java.util.ArrayList<>(ids);
         for (String id : ids) {
-            String alias = null;
-            if (id.equals("qmux-02")) alias = "qmux-01";
-            else if (id.startsWith("qmux-02.")) alias = "qmux-01." + id.substring("qmux-02.".length());
-            else if (id.endsWith("-02")) alias = id.substring(0, id.length() - 3) + "-01";
+            String alias = alias(id);
             if (alias != null && !out.contains(alias)) out.add(alias);
         }
         return out;
+    }
+
+    /**
+     * The ALPN list a server hands to its TLS stack: each configured identifier immediately followed by its
+     * draft-01 alias, so that the stack's selection by the server's own order is {@link #selectAlpn}.
+     */
+    public static List<String> serverAlpn(List<String> configured) {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        for (String id : configured) {
+            if (!out.contains(id)) out.add(id);
+            String alias = alias(id);
+            if (alias != null && !out.contains(alias)) out.add(alias);
+        }
+        return out;
+    }
+
+    /**
+     * Server-side ALPN selection: the first configured identifier, in the server's order, that the client offered
+     * as it is or as its alias (the identifier itself when both were offered); null: none.
+     */
+    public static String selectAlpn(List<String> configured, List<String> offered) {
+        for (String form : serverAlpn(configured)) if (offered.contains(form)) return form;
+        return null;
     }
 
     static long nanos(Duration d) { return Time.nanos(d); }
@@ -386,6 +407,9 @@ public final class ZmuxConfig {
         if (resumeTimeout != null) throw new IllegalArgumentException("resumeTimeout on a server or peer session without a listener, which cannot accept a rejoin");
     }
 
+    // Only immutable protocol settings are shared. Per-session state is created below.
+    private volatile CoreConfig.Settings protocolSettings;
+
     /** The core configuration for a session in the given transport role. */
     CoreConfig toCore(CoreConfig.Role role, CoreConfig.Role transportRole) {
         CoreConfig.Builder c = CoreConfig.builder();
@@ -405,6 +429,8 @@ public final class ZmuxConfig {
         p.maxStreamDataBidiLocal = initialStreamReceiveWindow;
         p.maxStreamDataBidiRemote = initialStreamReceiveWindow;
         p.maxStreamDataUni = initialStreamReceiveWindow;
+        // At most the initial stream windows (EXTENSIONS.md Section 4.1).
+        p.maxPreambleSize = Math.min(p.maxPreambleSize, initialStreamReceiveWindow);
         p.maxStreamsBidi = maxIncomingStreams;
         if (maxIncomingUniStreams >= 0) {
             c.stagedUni(false);
@@ -412,7 +438,7 @@ public final class ZmuxConfig {
         }
         c.streamWindowCap(maxStreamReceiveWindow);
         c.connWindowCap(maxConnectionReceiveWindow);
-        c.memoryBudget(memoryBudget < 0 ? CoreConfig.UNLIMITED : memoryBudget);
+        c.budget((memoryBudget != null ? memoryBudget.get() : MemoryBudget.create(DEFAULT_MEMORY_BUDGET)).ledger);
         c.windowPredicate(hooks.allowWindowGrowth() != null);
         c.datagramReceiveLimited(hooks.datagramReceive() != null);
         c.peerQuality(peerQuality);
@@ -423,18 +449,17 @@ public final class ZmuxConfig {
         c.datagramWindow(datagramWindow).datagramDefaults(datagramDefaults);
         c.datagramCopyPolicy(datagramCopyPolicy);
         c.sendBuffer(sendBuffer);
-        c.sendBufferMax(sendBufferMax);
         // The per-stream packet budget also bounds a packet stream's capsules, with or without datagrams.
         c.datagramStreamQueue(datagramStreamQueue < 0 ? Integer.MAX_VALUE : datagramStreamQueue); // no bound: never reached
         c.datagramStreamBytes(datagramStreamBytes);
+        c.datagramSendQueue(datagramSendQueue);
+        c.datagramSendBytes(datagramSendBytes);
         if (datagrams) {
             c.datagrams(true);
             p.present |= TransportParams.DATAGRAM;
             p.maxDatagramFrameSize = TransportParams.DEFAULT_DATAGRAM_FRAME_CAP;
-            c.datagramSendQueue(datagramSendQueue);
             c.datagramReceiveQueue(datagramReceiveQueue);
             c.datagramReceiveBytes(datagramReceiveBytes);
-            c.datagramSendBytes(datagramSendBytes);
             c.datagramQueueDelay(datagramQueueDelay);
         }
         p.maxLanes = maxLanes;
@@ -461,7 +486,7 @@ public final class ZmuxConfig {
         if (probation != null) c.probation(nanos(probation));
         if (isMultipath()) {
             c.resume(resumeTimeout == null ? 0 : nanos(resumeTimeout));
-            p.present |= TransportParams.MULTIPATH | TransportParams.PIPE_HOLD;
+            p.present |= TransportParams.MULTIPATH;
             if (pipeAuth != null && pipeAuth.useExporter()) p.secretFlags |= TransportParams.SECRET_EXPORTER;
             if (pipeAuth != null && pipeAuth.deferredPsk()) {
                 p.secretFlags |= TransportParams.SECRET_PSK;
@@ -481,7 +506,10 @@ public final class ZmuxConfig {
                 p.resumeGraceMillis = wireMillis(resumeTimeout);
             }
         }
-        return c.build();
+        var shared = protocolSettings;
+        var built = c.build(shared);
+        if (shared == null) protocolSettings = built.settings();
+        return built;
     }
 
     private static byte[] randomBytes(int n) {
@@ -498,7 +526,7 @@ public final class ZmuxConfig {
         private long initialStreamReceiveWindow = DEFAULT_INITIAL_STREAM_RECEIVE_WINDOW;
         private long initialConnectionReceiveWindow = DEFAULT_INITIAL_CONNECTION_RECEIVE_WINDOW;
         private long maxStreamReceiveWindow, maxConnectionReceiveWindow;
-        private long memoryBudget = DEFAULT_MEMORY_BUDGET;
+        private java.util.function.Supplier<MemoryBudget> memoryBudget;
         private Duration latencyBudget = Duration.ofNanos(CoreConfig.DEFAULT_LATENCY_BUDGET);
         private long maxIncomingStreams = CoreConfig.DEFAULT_BIDI_STREAMS, maxIncomingUniStreams = -1, maxLanes = DEFAULT_MAX_LANES;
         private DatagramCopyPolicy datagramCopyPolicy = DatagramCopyPolicy.DEFAULT;
@@ -546,7 +574,7 @@ public final class ZmuxConfig {
         private long datagramSendBytes = CoreConfig.DEFAULT_DATAGRAM_SEND_BYTES;
         private long datagramStreamBytes = io.zmux.internal.core.CoreConfig.DEFAULT_DATAGRAM_STREAM_BYTES;
         private long datagramQueueDelay = io.zmux.internal.core.CoreConfig.DEFAULT_DATAGRAM_QUEUE_DELAY;
-        private long sendBuffer = DEFAULT_SEND_BUFFER, sendBufferMax;
+        private long sendBuffer = DEFAULT_SEND_BUFFER;
         private List<String> alpn = List.of(DEFAULT_ALPN);
         private EventLoops eventLoops = EventLoops.shared();
         private io.zmux.shaping.ShapingLimits shapingLimits = io.zmux.shaping.ShapingLimits.defaults();
@@ -561,7 +589,7 @@ public final class ZmuxConfig {
             return this;
         }
 
-        /** Uses the supplied time base for the session's protocol and controller timers. */
+        /** Uses the supplied time base for the session's protocol and controller timers and its listener's deadlines. */
         public Builder clockDomain(ClockDomain domain) {
             clockDomain = java.util.Objects.requireNonNull(domain);
             return this;
@@ -589,7 +617,7 @@ public final class ZmuxConfig {
         private int spreadChunk = CoreConfig.DEFAULT_SPREAD_CHUNK;
         private Duration overflowDelay = Duration.ofNanos(CoreConfig.DEFAULT_OVERFLOW_DELAY);
         private boolean redundancy = true;
-        private System.Logger logger;
+        private LogSink logger;
 
         private Builder() {}
 
@@ -658,9 +686,9 @@ public final class ZmuxConfig {
          */
         public Builder liveness(Liveness l) { liveness = Objects.requireNonNull(l, "liveness"); return this; }
 
-        /** The initial stream receive window, default 256 KiB, at least 4 KiB. */
+        /** The initial stream receive window, default 256 KiB, at least 1. */
         public Builder initialStreamReceiveWindow(long n) {
-            if (n < 4096) throw new IllegalArgumentException("initialStreamReceiveWindow below 4096");
+            if (n < 1) throw new IllegalArgumentException("initialStreamReceiveWindow below 1");
             initialStreamReceiveWindow = n; return this;
         }
 
@@ -676,9 +704,9 @@ public final class ZmuxConfig {
         /** The latency budget B of window auto-tuning, default 100 us, non-negative. */
         public Builder latencyBudget(Duration d) { latencyBudget = nonNegative(d, "latencyBudget"); return this; }
 
-        /** The initial connection receive window, default 1 MiB, at least 16 KiB. */
+        /** The initial connection receive window, default 1 MiB, at least 1. */
         public Builder initialConnectionReceiveWindow(long n) {
-            if (n < 16384) throw new IllegalArgumentException("initialConnectionReceiveWindow below 16384");
+            if (n < 1) throw new IllegalArgumentException("initialConnectionReceiveWindow below 1");
             initialConnectionReceiveWindow = n; return this;
         }
 
@@ -691,25 +719,19 @@ public final class ZmuxConfig {
             maxConnectionReceiveWindow = n; return this;
         }
 
-        /**
-         * The memory budget of a session without a listener, default 1 GiB; 0 lets nothing grow
-         * beyond the floors. A listener's budget replaces it.
-         */
-        public Builder memoryBudget(long n) {
-            if (n < 0) throw new IllegalArgumentException("negative memoryBudget");
-            memoryBudget = n; return this;
+        /** Share this budget across standalone sessions. A listener supplies its own budget. */
+        public Builder memoryBudget(MemoryBudget budget) {
+            memoryBudget = budget.sharedSource();
+            return this;
         }
 
-        /** An unlimited memory budget. */
-        public Builder noMemoryBudget() { memoryBudget = -1; return this; }
-
         /**
-         * Target peer bidirectional stream concurrency, default 256: 0 (none), or from 4 to
+         * Target peer bidirectional stream concurrency, default 256: 0 (none) up to
          * {@link Zmux#MAX_STREAM_CREDIT}. The endpoint advertises what its memory budget can back.
          */
         public Builder maxIncomingStreams(long n) {
-            if ((n != 0 && n < 4) || n > Zmux.MAX_STREAM_CREDIT)
-                throw new IllegalArgumentException("maxIncomingStreams must be 0 or from 4 to Zmux.MAX_STREAM_CREDIT");
+            if (n < 0 || n > Zmux.MAX_STREAM_CREDIT)
+                throw new IllegalArgumentException("maxIncomingStreams must be from 0 to Zmux.MAX_STREAM_CREDIT");
             maxIncomingStreams = n; return this;
         }
 
@@ -751,18 +773,13 @@ public final class ZmuxConfig {
         }
 
         /**
-         * No entry bound on a stream's datagram queues: {@link #datagramStreamBytes()} bounds them. Outgoing, the
-         * session's send limits ({@link #datagramSendQueue}, {@link #datagramSendBytes}) still apply; incoming
-         * stream datagrams do not count against {@link #datagramReceiveBytes}, so with
-         * {@link #noDatagramStreamBytes()} as well a stream's receive queue has no count or byte bound, only
-         * {@link #datagramQueueDelay} and the receive lifetime drop from it.
+         * No per-stream entry bound. Session payload and send queue limits still apply.
          */
         public Builder noDatagramStreamQueue() { datagramStreamQueue = -1; return this; }
 
         /**
-         * Queued incoming bytes of session datagrams and of datagrams for peer streams not opened
-         * yet, default 1 MiB, at least 1. Stream datagram queues have their own bound
-         * ({@link #datagramStreamBytes()}) and do not count against it.
+         * Total incoming payload bytes across session, unopened stream, stream and limiter
+         * queues, default 1 MiB. Overflow evicts the oldest entry of the largest queue.
          */
         public Builder datagramReceiveBytes(long n) {
             if (n < 1) throw new IllegalArgumentException("datagramReceiveBytes below 1");
@@ -771,9 +788,10 @@ public final class ZmuxConfig {
 
         /**
          * The payload bytes the session holds for sending, default {@link #DEFAULT_DATAGRAM_SEND_BYTES} (1 MiB):
-         * the session queue, every stream's send queue, extra copies waiting for dispatch and native submissions
-         * whose carrier outcome is not settled yet, one bound for originals and copies. An original that does not
-         * fit drops the oldest queued originals, as {@link #datagramSendQueue} does; a copy that does not fit is not
+         * session and stream queues, unsent capsules, extra copies waiting for dispatch and native submissions
+         * whose carrier outcome is not settled yet. A session datagram that cannot fit beside protected items
+         * is refused without eviction. A packet stream admits even then, after evicting all eligible entries.
+         * A copy that does not fit is not
          * made (counted as a copy degraded by budget); a single datagram larger than the bound is kept alone. It is
          * a memory bound and has no unlimited setting.
          *
@@ -802,9 +820,7 @@ public final class ZmuxConfig {
         }
 
         /**
-         * No byte bound on a stream's datagram queues: {@link #datagramStreamQueue()} bounds them, and outgoing the
-         * session's send limits too. With {@link #noDatagramStreamQueue()} as well a stream's receive queue is
-         * unbounded (see there).
+         * Removes the per-stream byte bound. The session byte limits still apply in both directions.
          */
         public Builder noDatagramStreamBytes() { datagramStreamBytes = -1; return this; }
 
@@ -824,21 +840,12 @@ public final class ZmuxConfig {
         public Builder noDatagramQueueDelay() { datagramQueueDelay = 0; return this; }
 
         /**
-         * The initial written-but-unreleased budget, default 4 MiB, at least 1; multipath grows it up
-         * to {@link #sendBufferMax()}. Each direction has a 64 KiB floor, subject to its explicit stream limit.
+         * Unsent bytes shared by sending directions, default 4 MiB, at least 1.
+         * Each direction has a 64 KiB floor subject to its explicit limit and physical backing.
          */
         public Builder sendBuffer(long n) {
             if (n < 1) throw new IllegalArgumentException("sendBuffer below 1");
             sendBuffer = n; return this;
-        }
-
-        /**
-         * A fixed maximum of multipath send-buffer growth, at least {@link #sendBuffer()} (checked by
-         * {@link #build()}); not calling it: automatic, at least 64 MiB and beyond that within the memory budget.
-         */
-        public Builder sendBufferMax(long n) {
-            if (n < 1) throw new IllegalArgumentException("sendBufferMax below 1");
-            sendBufferMax = n; return this;
         }
 
         /**
@@ -931,7 +938,7 @@ public final class ZmuxConfig {
          * to supply a carrier, and failures inside host callbacks that zmux contains. It is called
          * outside every lock and must not block. Null (the default): nothing is logged.
          */
-        public Builder logger(System.Logger l) { logger = l; return this; }
+        public Builder logger(LogSink l) { logger = l; return this; }
 
         /** Datagrams and datagram flows on or off (default off). */
         public Builder enableDatagrams(boolean on) { datagrams = on; return this; }
@@ -1005,7 +1012,6 @@ public final class ZmuxConfig {
          * when a secure first carrier can supply them.
          */
         public ZmuxConfig build() {
-            if (sendBufferMax != 0 && sendBufferMax < sendBuffer) throw new IllegalArgumentException("sendBufferMax below sendBuffer");
             return new ZmuxConfig(this);
         }
 

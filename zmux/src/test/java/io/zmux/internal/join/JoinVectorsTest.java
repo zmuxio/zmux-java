@@ -125,7 +125,7 @@ class JoinVectorsTest {
         List<Map<String, Object>> all = VectorFiles.list("dispatch.json");
         for (Map<String, Object> v : all) {
             byte[] b = hex(v, "bytes");
-            Dispatch.Result r = Dispatch.classify(b, 0, b.length, framing(v), 1L << 30);
+            Dispatch.Result r = Dispatch.classify(b, 0, b.length, framing(v), 65535);
             String id = str(v, "framing") + " " + str(v, "bytes");
             assertEquals(str(v, "class").toUpperCase(java.util.Locale.ROOT), r.kind().name(), id);
             assertEquals((int) num(v, "need"), r.need(), id);
@@ -133,7 +133,7 @@ class JoinVectorsTest {
             boolean helloByte = b.length > 0 && b[0] >= 1 && b[0] <= 8;
             assertEquals(Boolean.TRUE.equals(v.get("hello")), helloByte, id);
         }
-        count("dispatch.json", all.size(), 36);
+        count("dispatch.json", all.size(), 54);
     }
 
     private record Case(Map<String, Object> v) {
@@ -181,7 +181,7 @@ class JoinVectorsTest {
             } else if (ph instanceof List<?> l) {
                 ok = l.stream().anyMatch(x -> ((Number) x).intValue() == h.phase());
             }
-            return Acceptor.accept(h, f, ok ? hex(v, "join_psk") : new byte[32], binding(), usable(), false);
+            return Acceptor.accept(h, f, ok ? hex(v, "join_psk") : new byte[32], binding(), usable());
         }
 
         void exchange(Acceptor a) throws SecureCarrierException {
@@ -347,7 +347,7 @@ class JoinVectorsTest {
         byte[] psk = new byte[32];
         Joiner j = Joiner.create(Suite.AES, Mode.TRUSTED, Framing.STREAM, new byte[] {1}, psk, null);
         byte[] hello = j.writeHello(new HelloPayload(new JoinPipe(1, 2, 0, 0, 0), null, 0));
-        Acceptor a = Acceptor.accept(Hello.parseExact(hello, 0, hello.length, Framing.STREAM), Framing.STREAM, psk, null, null, false);
+        Acceptor a = Acceptor.accept(Hello.parseExact(hello, 0, hello.length, Framing.STREAM), Framing.STREAM, psk, null, null);
         byte[] reply = a.writeReply(new ReplyPayload(1, null, 0));
         SecureCarrierException e = assertThrows(SecureCarrierException.class, () -> j.readReply(reply, 0, reply.length - 1));
         assertEquals(SecureCarrierException.Kind.INCOMPLETE, e.kind());

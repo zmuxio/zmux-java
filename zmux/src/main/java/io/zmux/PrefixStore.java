@@ -30,7 +30,7 @@ public interface PrefixStore extends AutoCloseable {
             }
         }
 
-        long slot(long seconds) { return seconds / slotLength.toSeconds(); }
+        long slot(long seconds) { return seconds / (slotLength.toMillis() / 1000); }
 
         long first(long current) {
             return Long.compareUnsigned(current, skew) < 0 ? 0 : current - skew;

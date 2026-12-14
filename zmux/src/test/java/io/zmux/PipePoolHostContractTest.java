@@ -62,7 +62,7 @@ public final class PipePoolHostContractTest {
     private static void session(String id, Map<String, Object> test) throws Exception {
         try (var loops = EventLoops.create(2)) {
             var setup = object(test.get("setup"));
-            var clock = new HostClock();
+            var clock = new ManualClock();
             var builder = ZmuxConfig.builder().eventLoops(loops).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
                     .noProbation().resumeTimeout(Duration.ofMinutes(1));
             switch (id) {
@@ -71,7 +71,7 @@ public final class PipePoolHostContractTest {
                     int members = list(setup.get("members")).stream().mapToInt(m -> list(object(m).get("pipes")).size()).sum();
                     var limits = CapacityLimits.defaults().withSteadyAttachments(Math.toIntExact(1 + members + free));
                     builder.clockDomain(clock.domain()).sessionPolicy(SessionPolicy.defaults().withLimits(limits)
-                            .withStabilityHold(HostClock.micros(setup.get("settle_us"))));
+                            .withStabilityHold(ManualClock.micros(setup.get("settle_us"))));
                 }
                 default -> builder.sessionPolicy(SessionPolicy.defaults()
                         .withLimits(CapacityLimits.defaults().withSteadyAttachments(6)).withStabilityHold(Duration.ZERO));
@@ -106,7 +106,7 @@ public final class PipePoolHostContractTest {
         });
     }
 
-    private static void split(Map<String, Object> test, Fixture f, HostClock clock) throws Exception {
+    private static void split(Map<String, Object> test, Fixture f, ManualClock clock) throws Exception {
         var setup = object(test.get("setup"));
         var oldName = string(object(list(setup.get("members")).getFirst()).get("id"));
         var old = add(f, new MemberSpec(oldName, SPLIT));
@@ -129,21 +129,25 @@ public final class PipePoolHostContractTest {
                         require(replacement != null, "replacement has not started");
                         if (direction.equals("receive")) {
                             gate.complete(null);
-                            var result = replacement.completion().get(30, TimeUnit.SECONDS);
+                            var result = replacement.completion().get();
                             require(result.disposition() == Attempt.Disposition.CONFIRMED, "replacement did not confirm");
                             prove(f.client, List.of(result.pipes().getLast()));
                         } else {
                             require(direction.equals("send"), "unknown replacement direction");
-                            var pipes = replacement.replies().get(30, TimeUnit.SECONDS);
+                            var pipes = replacement.replies().get();
                             awaitCapacity(f.client, c -> c.members().stream().anyMatch(m -> replacementName.equals(m.candidate())
                                     && m.covered().sends()));
                             prove(f.client, List.of(pipes.getFirst()));
                         }
                     }
-                    case "advance" -> clock.advance(step);
+                    case "advance" -> {
+                        var target = ManualClock.micros(step.get("at_us"));
+                        quiesce(f, clock);
+                        clock.advanceInSteps(target.minusNanos(clock.now()), () -> quiesce(f, clock));
+                    }
                     case "barrier" -> {
                         require("quiesce".equals(step.get("action")), "unknown replacement barrier");
-                        clock.apply(f.client);
+                        quiesce(f, clock);
                     }
                     case "expect" -> {
                         var result = change.commit();
@@ -358,7 +362,7 @@ public final class PipePoolHostContractTest {
         }
     }
 
-    private static ZmuxConfig.Builder qualityConfig(EventLoops loops, HostClock clock, int attachments, Duration settle) {
+    private static ZmuxConfig.Builder qualityConfig(EventLoops loops, ManualClock clock, int attachments, Duration settle) {
         return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
                 .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(attachments))
                         .withStabilityHold(settle))
@@ -372,7 +376,7 @@ public final class PipePoolHostContractTest {
     }
 
     @Test void settlesWithAnAckOnlyTail() throws Exception {
-        var clock = new HostClock();
+        var clock = ManualClock.host();
         try (var loops = EventLoops.create(2);
              var fixture = new Fixture(qualityConfig(loops, clock, 2, Duration.ZERO).build())) {
             settle(clock, fixture);
@@ -396,20 +400,20 @@ public final class PipePoolHostContractTest {
      * the peers have been idle for longer than the acknowledgement delay, so that the first record of the script is
      * acknowledged at once instead of waiting for a delay deadline that no advance would ever fire.
      */
-    private static long settle(HostClock clock, Fixture fixture) throws Exception {
+    private static long settle(ManualClock clock, Fixture fixture) throws Exception {
         long second = TimeUnit.SECONDS.toNanos(1);
-        clock.advance(clock.nanoTime() + second);
+        clock.advance(clock.now() + second);
         long hang = Watchdog.deadline();
         while (true) {
             Watchdog.remaining(hang, "the establishment's ack-eliciting records to be acknowledged", () -> clock);
             clock.apply(fixture.client);
             clock.apply(fixture.server);
             // ACK-only bytes can remain in flight indefinitely. Only ack-eliciting bytes keep the wait open.
-            boolean moved = clock.advanceWithin(HostClock.ACK_DELAY_NANOS);
+            boolean moved = clock.advanceWithin(ManualClock.ACK_DELAY_NANOS);
             if (!moved && !awaitingAck(fixture.client) && !awaitingAck(fixture.server)) break;
         }
-        clock.advance(clock.nanoTime() + second);
-        return clock.nanoTime();
+        clock.advance(clock.now() + second);
+        return clock.now();
     }
 
     private static CapacitySnapshot.Member member(CapacitySnapshot view, MemberId id) {
@@ -440,7 +444,7 @@ public final class PipePoolHostContractTest {
                 .minRttEvidenceValidity(validity(test, "publish_baseline_rtt"));
     }
 
-    private static void publishRtt(HostClock clock, ZmuxSession session, Map<String, Object> step) throws Exception {
+    private static void publishRtt(ManualClock clock, ZmuxSession session, Map<String, Object> step) throws Exception {
         long rtt = HostContract.nanos(object(step.get("args")).get("rtt_us"));
         boolean baseline = "publish_baseline_rtt".equals(step.get("action"));
         clock.apply(session);
@@ -453,7 +457,7 @@ public final class PipePoolHostContractTest {
 
     private static void measurementValidity(Map<String, Object> test) throws Exception {
         require("send".equals(object(test.get("setup")).get("direction")), "the bootstrap member's send direction is measured");
-        var clock = new HostClock();
+        var clock = ManualClock.host();
         try (var loops = EventLoops.create(2);
              var fixture = new Fixture(withValidity(qualityConfig(loops, clock, 2, Duration.ZERO), test).build())) {
             var session = fixture.client;
@@ -489,7 +493,7 @@ public final class PipePoolHostContractTest {
         require("send".equals(setup.get("direction")), "the replaced direction is send");
         String oldName = string(setup.get("member")), newName = string(setup.get("candidate"));
         boolean holdDrain = Boolean.TRUE.equals(setup.get("hold_before_drain"));
-        var clock = new HostClock();
+        var clock = ManualClock.host();
         var starts = new AtomicLong();
         var entered = new CompletableFuture<Void>();
         var gate = new CompletableFuture<Void>();
@@ -498,7 +502,7 @@ public final class PipePoolHostContractTest {
         pair[0] = pair[0].withCarrier(CarrierKind.STREAMING).withVariant("");
         int attachments = 1 + Math.toIntExact(integer(setup.get("free_attachment_slots")));
         try (var loops = EventLoops.create(2);
-             var fixture = new Fixture(withValidity(qualityConfig(loops, clock, attachments, HostClock.micros(setup.get("settle_us"))), test).build(), pair)) {
+             var fixture = new Fixture(withValidity(qualityConfig(loops, clock, attachments, ManualClock.micros(setup.get("settle_us"))), test).build(), pair)) {
             var session = fixture.client;
             var old = session.capacity().members().getFirst().id();
             long base = settle(clock, fixture);
@@ -592,7 +596,7 @@ public final class PipePoolHostContractTest {
                                 // A deadline the owner armed after the script's last advance fires on a move to the same time:
                                 // every wait of this barrier pumps it, the opener's entry included.
                                 Runnable pump = () -> {
-                                    clock.advance(clock.nanoTime());
+                                    clock.advance(clock.now());
                                     try { clock.apply(session); }
                                     catch (java.io.IOException closed) { throw new java.io.UncheckedIOException(closed); }
                                 };
@@ -668,11 +672,11 @@ public final class PipePoolHostContractTest {
         var setup = object(test.get("setup"));
         require("c".equals(setup.get("carrier_id")) && "native".equals(setup.get("source")) && "packets".equals(setup.get("unit")),
                 "the counters are native packet pairs of one carrier");
-        var clock = new HostClock();
+        var clock = ManualClock.host();
         var source = new CounterSource();
         var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
         pair[0] = onConnection(pair[0], source);
-        try (var probe = new SamplerProbe(clock::nanoTime); var loops = EventLoops.create(2);
+        try (var probe = new SamplerProbe(clock::now); var loops = EventLoops.create(2);
              var fixture = new Fixture(qualityConfig(loops, clock, 3, Duration.ZERO).build(), pair)) {
             var session = fixture.client;
             settle(clock, fixture);
@@ -686,7 +690,7 @@ public final class PipePoolHostContractTest {
                 second = result.member();
             }
             // The join may have moved the clock to an acknowledgement deadline: the script's time starts after it.
-            long base = clock.nanoTime();
+            long base = clock.now();
             var members = Map.of("m", session.capacity().members().getFirst().id(), "n", second);
             var views = new HashMap<String, CarrierLoss>();
             var totals = new LinkedHashMap<Interval, CarrierLoss>();
@@ -703,7 +707,7 @@ public final class PipePoolHostContractTest {
                         probe.pump();
                         var completion = source.pending.getAndSet(null);
                         require(completion != null, "the sampler did not query the connection");
-                        completion.accept(clock.nanoTime(), new QuicCounters(integer(args.get("sent")), integer(args.get("lost"))));
+                        completion.accept(clock.now(), new QuicCounters(integer(args.get("sent")), integer(args.get("lost"))));
                     }
                     case "barrier" -> {
                         require("quiesce".equals(step.get("action")), "unknown barrier");

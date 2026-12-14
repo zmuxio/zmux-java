@@ -2,10 +2,10 @@ package io.zmux;
 
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.core.StreamRecv;
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 import java.util.Objects;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /**
  * An owned, read-only byte range. Close it after reading, or transfer it to
@@ -15,13 +15,9 @@ import java.lang.invoke.VarHandle;
  * being used before the chunk is closed or transferred.
  */
 public final class Chunk implements AutoCloseable {
-    private static final VarHandle VALUE;
+    private static final AtomicReferenceFieldUpdater<Chunk, StreamRecv.Chunk> VALUE =
+            AtomicReferenceFieldUpdater.newUpdater(Chunk.class, StreamRecv.Chunk.class, "value");
     static {
-        try {
-            VALUE = MethodHandles.lookup().findVarHandle(Chunk.class, "value", StreamRecv.Chunk.class);
-        } catch (ReflectiveOperationException impossible) {
-            throw new ExceptionInInitializerError(impossible);
-        }
         io.zmux.internal.loop.ChunkAccess.install(Chunk::take, Chunk::new);
     }
 
@@ -30,7 +26,7 @@ public final class Chunk implements AutoCloseable {
 
     Chunk(StreamRecv.Chunk chunk) {
         Objects.requireNonNull(chunk.buf());
-        VALUE.setVolatile(this, chunk);
+        VALUE.set(this, chunk);
     }
 
     /** Transfers ownership of the buffer's remaining bytes, without copying. Do not mutate them afterwards. */
@@ -56,7 +52,7 @@ public final class Chunk implements AutoCloseable {
     public byte[] copy() {
         ByteBuffer data = owned().data();
         byte[] copy = new byte[data.remaining()];
-        data.get(data.position(), copy);
+        Bufs.get(data, data.position(), copy);
         return copy;
     }
 
@@ -76,14 +72,14 @@ public final class Chunk implements AutoCloseable {
     }
 
     StreamRecv.Chunk take() {
-        StreamRecv.Chunk result = (StreamRecv.Chunk) VALUE.getAndSet(this, null);
+        StreamRecv.Chunk result = VALUE.getAndSet(this, null);
         if (result == null) throw new IllegalStateException("chunk already closed or transferred");
         return result;
     }
 
     /** Releases this holder; idempotent. */
     @Override public void close() {
-        StreamRecv.Chunk chunk = (StreamRecv.Chunk) VALUE.getAndSet(this, null);
+        StreamRecv.Chunk chunk = VALUE.getAndSet(this, null);
         if (chunk != null) chunk.buf().unref();
     }
 }

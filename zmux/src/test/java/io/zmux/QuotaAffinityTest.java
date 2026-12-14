@@ -32,7 +32,7 @@ public final class QuotaAffinityTest {
 
     /** The return hold counts from the last fault and its retry, not from a later health reset. */
     @org.junit.jupiter.api.Test @Timeout(60) void lastFaultSurvivesAHealthReset() {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT
                 .withBackoff(new Backoff(Duration.ofSeconds(1), Duration.ofMinutes(1), 0, 0)),
                 clock.domain(), new FullDraw());
@@ -51,7 +51,7 @@ public final class QuotaAffinityTest {
 
     /** A protocol refusal backoff reports refusal_backoff on failover; an ordinary fault and a degradation report cooling. */
     @org.junit.jupiter.api.Test @Timeout(60) void refusalBackoffFailsOverAsRefusalBackoff() {
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT
                 .withBackoff(new Backoff(Duration.ofSeconds(1), Duration.ofMinutes(1), 0, 0)),
@@ -82,9 +82,8 @@ public final class QuotaAffinityTest {
     }
 
     /** Every draw takes the full nominal wait. */
-    private static final class FullDraw implements java.util.random.RandomGenerator {
-        @Override public long nextLong() { return 0; }
-        @Override public double nextDouble() { return 1; }
+    private static final class FullDraw implements java.util.function.DoubleSupplier {
+        @Override public double getAsDouble() { return 1; }
     }
 
     private static final class Member {
@@ -112,7 +111,7 @@ public final class QuotaAffinityTest {
 
     private static final class Driver {
         private final Map<?, ?> scenario, setup;
-        private final SpliceHooksTest.ManualClock clock = new SpliceHooksTest.ManualClock();
+        private final ManualClock clock = new ManualClock();
         private final ClockDomain domain = clock.domain();
         private CarrierCache cache;
         private SessionController controller;

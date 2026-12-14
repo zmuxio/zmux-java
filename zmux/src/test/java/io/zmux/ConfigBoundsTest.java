@@ -7,7 +7,7 @@ import io.zmux.internal.core.Time;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.shaping.RecordPlan;
-import io.zmux.shaping.WireAccount;
+import io.zmux.shaping.Account;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import org.junit.jupiter.api.Test;
@@ -35,16 +35,20 @@ class ConfigBoundsTest {
         var backoff = Backoff.defaults().withRange(Duration.ofMinutes(2), Duration.ofMinutes(5)).withJitter(0);
         assertEquals(new Backoff(Duration.ofMinutes(2), Duration.ofMinutes(5), 0, 0), backoff);
         assertEquals(new SessionPolicy(3, null, CapacityLimits.defaults(), java.util.Map.of(), Duration.ofSeconds(5), false), SessionPolicy.defaults().withRevision(3));
-        assertEquals(new CarrierCache.Observation(null, Duration.ofSeconds(1), Duration.ZERO, 5, Duration.ZERO,
+        assertEquals(new CarrierCache.Observation(null, Duration.ofSeconds(1), null, 5, Duration.ZERO,
                 CarrierCache.MeasurementSource.HOST_REPORT), CarrierCache.Observation.NOW.withDuration(Duration.ofSeconds(1)).withRate(5));
     }
 
     @Test void anAccountFieldAboveItsMaximumIsInvalid() {
-        assertDoesNotThrow(() -> new WireAccount(WireAccount.MAX_CEILING, 0, WireAccount.MAX_RATE, WireAccount.MAX_RATE));
-        assertThrows(IllegalArgumentException.class, () -> new WireAccount(WireAccount.MAX_CEILING + 1, 0, 0, 0));
-        assertThrows(IllegalArgumentException.class, () -> new WireAccount(0, 0, WireAccount.MAX_RATE + 1, 0));
-        assertThrows(IllegalArgumentException.class, () -> new WireAccount(0, 0, 0, WireAccount.MAX_RATE + 1));
-        assertThrows(IllegalArgumentException.class, () -> new WireAccount(-1, 0, 0, 0));
+        var scope = Account.Scope.DIRECTION;
+        assertDoesNotThrow(() -> Account.balance(scope, Account.MAX_BYTES, 0, Account.MAX_RATE, Account.MAX_RATE));
+        assertThrows(IllegalArgumentException.class, () -> Account.balance(scope, Account.MAX_BYTES + 1, 0, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> Account.balance(scope, 0, 0, Account.MAX_RATE + 1, 0));
+        assertThrows(IllegalArgumentException.class, () -> Account.balance(scope, 0, 0, 0, Account.MAX_RATE + 1));
+        assertThrows(IllegalArgumentException.class, () -> Account.balance(scope, -1, 0, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> Account.balance(scope, 1, 2, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> Account.window(scope, 0, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> Account.window(scope, 1, 1_000_001, 0));
     }
 
     @Test void sessionProbeIntervalBelowOneSecondIsInvalid() {
@@ -97,13 +101,16 @@ class ConfigBoundsTest {
         assertThrows(IllegalArgumentException.class, () -> builder.spreadChunk(Integer.MIN_VALUE));
     }
 
-    @Test void announcesPipeHoldWheneverMultipathIsOffered() throws Exception {
-        var single = ZmuxConfig.defaults();
+    @Test void neverAnnouncesTheRetiredPipeHold() throws Exception {
         var multi = ZmuxConfig.builder().resumeTimeout(Duration.ofSeconds(20)).pipeAuth(PipeAuth.psk(new byte[32])).build();
-        for (var config : java.util.List.of(single, multi)) {
-            var params = config.toCore(CoreConfig.Role.INITIATOR, CoreConfig.Role.INITIATOR).local().toBytes();
-            var decoded = TransportParams.decode(ByteBuffer.wrap(params), 0, params.length);
-            assertEquals(config.isMultipath(), decoded.has(TransportParams.PIPE_HOLD));
+        var params = multi.toCore(CoreConfig.Role.INITIATOR, CoreConfig.Role.INITIATOR).local().toBytes();
+        var b = ByteBuffer.wrap(params);
+        for (int at = 0; at < params.length; ) {
+            long id = io.zmux.internal.wire.VarInt.get(b, at, params.length);
+            at += io.zmux.internal.wire.VarInt.lengthOf(b.get(at));
+            long length = io.zmux.internal.wire.VarInt.get(b, at, params.length);
+            at += io.zmux.internal.wire.VarInt.lengthOf(b.get(at)) + (int) length;
+            assertNotEquals(0x023f6bbdL, id, "zmux_pipe_hold is retired");
         }
     }
 
@@ -112,7 +119,7 @@ class ConfigBoundsTest {
         assertEquals(Duration.ofSeconds(30), ZmuxConfig.DEFAULT_MAX_IDLE_TIMEOUT);
         assertEquals(java.util.Optional.of(Liveness.DEFAULT_KEEP_ALIVE_PERIOD), ZmuxConfig.defaults().liveness().keepAlivePeriod());
         assertEquals(java.util.Optional.of(ZmuxConfig.DEFAULT_MAX_IDLE_TIMEOUT), ZmuxConfig.defaults().maxIdleTimeout());
-        assertEquals(16382, RecordPlan.MAX_RECORD_LENGTH);
+        assertEquals(16382, TransportParams.DEFAULT_MAX_RECORD_SIZE);
         assertEquals(64, RecordPlan.MIN_MAX_LENGTH);
         assertEquals(0.25, Liveness.DEFAULT_PROBE_JITTER);
         assertEquals(Liveness.DEFAULT_PROBE_JITTER, ZmuxConfig.defaults().liveness().probeJitter());

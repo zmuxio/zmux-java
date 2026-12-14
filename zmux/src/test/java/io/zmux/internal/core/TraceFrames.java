@@ -33,14 +33,12 @@ final class TraceFrames {
             Map.entry("max_record_size", TransportParams.ID_MAX_RECORD_SIZE),
             Map.entry("zmux_role", TransportParams.ID_ROLE), Map.entry("zmux_goaway", TransportParams.ID_GOAWAY),
             Map.entry("zmux_preamble", TransportParams.ID_PREAMBLE), Map.entry("zmux_priority", TransportParams.ID_PRIORITY),
-            Map.entry("zmux_datagram_flows", TransportParams.ID_RETIRED_DATAGRAM_FLOWS),
-            Map.entry("zmux_datagram_family", TransportParams.ID_DATAGRAM_FAMILY),
+            Map.entry("zmux_family", TransportParams.ID_FAMILY),
             Map.entry("zmux_carrier_datagrams", TransportParams.ID_CARRIER_DATAGRAMS),
             Map.entry("zmux_carrier_datagram_padding", TransportParams.ID_CARRIER_DATAGRAM_PADDING),
             Map.entry("zmux_multipath", TransportParams.ID_MULTIPATH),
             Map.entry("zmux_session_crypto", TransportParams.ID_SESSION_CRYPTO),
             Map.entry("zmux_ack_threshold", TransportParams.ID_ACK_THRESHOLD),
-            Map.entry("zmux_pipe_hold", TransportParams.ID_PIPE_HOLD),
             Map.entry("zmux_pipe_ack", TransportParams.ID_PIPE_ACK),
             Map.entry("zmux_ack_time", TransportParams.ID_ACK_TIME),
             Map.entry("zmux_peer_quality", TransportParams.ID_PEER_QUALITY),
@@ -48,7 +46,7 @@ final class TraceFrames {
             Map.entry("zmux_max_lanes", TransportParams.ID_MAX_LANES), Map.entry("zmux_resume", TransportParams.ID_RESUME));
 
     static final Set<String> EMPTY_PARAMS = Set.of("reset_stream_at", "zmux_goaway", "zmux_priority",
-            "zmux_datagram_family", "zmux_datagram_flows", "zmux_pipe_ack", "zmux_pipe_hold", "zmux_ack_time", "zmux_peer_quality", "zmux_carrier_datagrams",
+            "zmux_family", "zmux_pipe_ack", "zmux_ack_time", "zmux_peer_quality", "zmux_carrier_datagrams",
             "zmux_carrier_datagram_padding");
 
     static byte[] hex(Object v) {
@@ -158,7 +156,7 @@ final class TraceFrames {
                 case "zmux_goaway" -> p.present |= TransportParams.GOAWAY;
                 case "zmux_preamble" -> { p.present |= TransportParams.PREAMBLE; p.maxPreambleSize = num(v); }
                 case "zmux_priority" -> p.present |= TransportParams.PRIORITY;
-                case "zmux_datagram_family" -> p.present |= TransportParams.FAMILY;
+                case "zmux_family" -> p.present |= TransportParams.FAMILY;
                 case "zmux_multipath" -> {
                     Map<String, Object> m = map(v);
                     p.present |= TransportParams.MULTIPATH;
@@ -179,7 +177,6 @@ final class TraceFrames {
                 }
                 case "zmux_ack_threshold" -> { p.present |= TransportParams.ACK_THRESHOLD; p.ackThreshold = num(v); }
                 case "zmux_pipe_ack" -> p.present |= TransportParams.PIPE_ACK;
-                case "zmux_pipe_hold" -> p.present |= TransportParams.PIPE_HOLD;
                 case "zmux_ack_time" -> p.present |= TransportParams.ACK_TIME;
                 case "zmux_peer_quality" -> p.present |= TransportParams.PEER_QUALITY;
                 case "zmux_carrier_datagrams" -> p.present |= TransportParams.CARRIER_DATAGRAMS;

@@ -266,7 +266,7 @@ class BeforeActiveTest {
             point.cancellation().onCancel(() -> cancelled.complete(null));
             cancelled.join();
         };
-        var clock = new SpliceHooksTest.ManualClock();
+        var clock = new ManualClock();
         try (var rig = new Rig(b -> b.clockDomain(clock.domain()).joinTimeout(Duration.ofSeconds(5))
                 .beforeActive(hook).beforeActiveTimeout(Duration.ofSeconds(20)).inboundJoin(results::add))) {
             rig.join(null);
@@ -310,8 +310,8 @@ class BeforeActiveTest {
                 var session = server.get();
                 session.close();
                 session.awaitClosed(WAIT);
-                waited.complete(true);
                 cancelled.set(point.cancellation().isCancelled());
+                waited.complete(true);
             } catch (IOException e) {
                 waited.complete(false);
                 throw e;
@@ -513,20 +513,23 @@ class BeforeActiveTest {
      * paused meanwhile, so no peer close would.
      */
     @Test void presentingWithUnwrittenParametersEndsAtTheHandshakeTimeout() throws Exception {
-        var clock = new HostClock();
+        var clock = ManualClock.host();
+        var timeout = Duration.ofSeconds(1);
         try (var loops = EventLoops.create(2)) {
             PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-            PipeIo stalled = pair[1].withHalves(pair[1].reader(), new PipeWriter() {
-                @Override public void write(OutboundBatch batch, Completion completion) { /* never written */ }
-                @Override public void close() { }
-            });
+            var writer = new CloseHandOffTest.Stalling(pair[1].writer());
+            writer.held.set(true);
+            PipeIo stalled = pair[1].withHalves(pair[1].reader(), writer);
             var server = open(stalled, Role.SERVER, ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                    .handshakeTimeout(Duration.ofSeconds(1)).beforeActive(point -> { }).build());
+                    .handshakeTimeout(timeout).beforeActive(point -> { }).build());
             var role = Zmux.core(Role.CLIENT);
             try (var client = Zmux.started(Zmux.startExternal(pair[0], ZmuxConfig.builder().eventLoops(loops).build(), role, role), null)) {
                 // Open returns on the peer's parameters: they were processed, the local ones were not written.
                 var held = server.get(30, TimeUnit.SECONDS);
-                clock.advance(Duration.ofSeconds(1).toNanos());
+                writer.pending.get(30, TimeUnit.SECONDS);
+                // The establishment waiter can wake before the owner finishes arming its timer.
+                SessionTestSupport.afterRound(held);
+                clock.advance(timeout.toNanos());
                 assertInstanceOf(SessionError.HandshakeTimeout.class, held.awaitClosed(WAIT));
                 client.abort(0, "");
             }

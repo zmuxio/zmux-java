@@ -39,13 +39,13 @@ final class QualityMonitor {
     /** Sets the quality band of one pipe, or (p null) the default of the session's pipes. */
     void band(Pipe p, Band b) {
         if (p == null) band = b;
-        else p.out().q.band = b;
+        else p.out().quality().band = b;
     }
 
     /** Judges p's estimates after they changed. */
     void sample(Pipe p) {
         if (p.out() == null) return;
-        QualityMonitor.PipeQ q = p.out().q;
+        QualityMonitor.PipeQ q = p.out().quality();
         Band b = q.band != null ? q.band : band;
         if (b != null && b != Band.OFF && estimates(p)) {
             if (!q.has) {
@@ -82,8 +82,8 @@ final class QualityMonitor {
     long timers(long now, boolean apply) {
         long next = Time.NEVER;
         for (Pipe p : s.pipes.all()) {
-            if (p.out() == null || !p.out().q.pending) continue;
-            QualityMonitor.PipeQ q = p.out().q;
+            if (p.out() == null || p.out().q == null || !p.out().q.pending) continue;
+            QualityMonitor.PipeQ q = p.out().quality();
             if (now >= q.pendTime) {
                 if (apply) {
                     if (estimates(p)) report(p, q, estRtt, estRate);
@@ -110,10 +110,10 @@ final class QualityMonitor {
     void checkFloor() {
         double sum = 0;
         PathSession mp = s.path() instanceof PathSession m ? m : null;
-        boolean probationFallback = mp != null && (mp.tiers.usableClass() & 2) != 0;
+        int regular = mp == null ? 0 : mp.tiers.usableClass() & ~1;
         for (Pipe p : s.pipes.all()) {
             if (p.out() == null || !p.out().snd.re().hasSample()) continue;
-            if (mp != null && !mp.tiers.classUsable(false, probationFallback, p)) continue;
+            if (mp != null && !mp.tiers.classUsable(regular, p)) continue;
             sum += p.out().snd.re().value();
         }
         if (!below && sum < floorRate) {

@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.platform.Alpn;
 import java.util.Objects;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -39,7 +40,7 @@ public record TlsOptions(SSLContext context, String serverName, boolean secure) 
         SSLEngine engine = context.createSSLEngine(serverName, port);
         engine.setUseClientMode(true);
         SSLParameters p = engine.getSSLParameters();
-        p.setApplicationProtocols(alpn.toArray(String[]::new));
+        Alpn.offer(p, alpn.toArray(new String[0]));
         p.setEndpointIdentificationAlgorithm("HTTPS");
         if (!literal(serverName)) {
             try { p.setServerNames(java.util.List.of(new javax.net.ssl.SNIHostName(serverName))); }
@@ -58,7 +59,7 @@ public record TlsOptions(SSLContext context, String serverName, boolean secure) 
         SSLEngine e = context.createSSLEngine();
         e.setUseClientMode(false);
         SSLParameters p = e.getSSLParameters();
-        p.setApplicationProtocols(protocols);
+        Alpn.offer(p, protocols);
         e.setSSLParameters(p);
         return e;
     }

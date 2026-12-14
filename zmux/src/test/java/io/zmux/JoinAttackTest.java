@@ -542,7 +542,7 @@ class JoinAttackTest {
         var timeout = Duration.ofSeconds(1);
         for (boolean reply : new boolean[] {true, false}) {
             try (var loops = EventLoops.create(2); var gate = new ReplyGate()) {
-                var clock = new SpliceHooksTest.ManualClock();
+                var clock = new ManualClock();
                 var cfg = config(loops).clockDomain(clock.domain()).joinTimeout(timeout).handshakeShaper(gate).build();
                 try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
                      var c = Zmux.connect(l.localAddress(), config(loops).build()); var s = l.accept(WAIT);
@@ -558,7 +558,7 @@ class JoinAttackTest {
                             assertTrue(near.read(ByteBuffer.allocate(4096)) > 0, "the Reply was handed off");
                         }
                         clock.advance(timeout.minusNanos(clock.now()).minusNanos(1));
-                        s.run(op -> null);
+                        SessionTestSupport.awaitOwners(s);
                         assertEquals(timedOut, l.stats().timedOut(), "before the slot deadline");
                         clock.advance(Duration.ofNanos(1));
                         assertEquals(-1, near.read(ByteBuffer.allocate(4096)), "the slot expired at equality");
@@ -743,7 +743,7 @@ class JoinAttackTest {
                 var wire = helloFor(c, 20, Mode.SEALED, new byte[0], new byte[2048]);
                 var framing = io.zmux.internal.join.Framing.STREAM;
                 var hello = io.zmux.internal.join.Hello.parseExact(wire, 0, wire.length, framing);
-                var budget = (io.zmux.internal.memory.MemoryBudget) s.core.sharedBudget();
+                var budget = s.core.sharedBudget().ledger();
                 long charge = 8192L + hello.ciphertext().length + 2048;
                 s.run(op -> {
                     long initial = budget.used();
@@ -751,6 +751,7 @@ class JoinAttackTest {
                     var denied = s.core.openHello(hello, framing, new byte[0]);
                     assertEquals(io.zmux.internal.core.Joins.JoinResult.CLOSE, denied.result());
                     assertEquals("memory_budget", denied.reason());
+                    assertEquals("memory_pressure", denied.rejectionReason());
                     assertNull(denied.join());
 
                     budget.limit(initial + charge);
@@ -1053,8 +1054,8 @@ class JoinAttackTest {
             ZmuxConfig cfg = config(loops).noMaxIdleTimeout().build();
             var pressure = new java.util.concurrent.CompletableFuture<Void>();
             var rejected = new java.util.concurrent.CompletableFuture<String>();
-            var lc = ListenerConfig.builder().session(cfg).noMemoryBudget()
-                    .memoryPressureListener((used, budget) -> { if (used >= budget) pressure.complete(null); })
+            var lc = ListenerConfig.builder().session(cfg).memoryBudget(
+                    MemoryBudget.unlimited().onPressure(event -> { if (event.pressure()) pressure.complete(null); }))
                     .onReject(i -> rejected.complete(i.reason())).rejection(RejectInfo.Action.CLOSE).build();
             try (var l = Zmux.listen(NetworkTest.any(), lc);
                  var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
@@ -1064,12 +1065,14 @@ class JoinAttackTest {
                 assertTrue(s.driver.post(() -> {
                     try {
                         var budget = s.core.sharedBudget();
-                        assertTrue(budget.tryCharge(4096));
-                        var stale = l.limits().toBuilder().memoryBudget(budget.used()).build();
-                        budget.release(4096);
-                        l.setLimits(stale);
+                        // Pressure starts once a new session no longer fits: sample with room for many.
+                        long room = 64L << 20;
+                        assertTrue(budget.tryCharge(room));
+                        long stale = budget.used();
+                        budget.release(room);
+                        lc.memoryBudget().setLimit(stale);
                         assertFalse(budget.pressure(), "released backing makes the earlier sample stale");
-                        l.setLimits(l.limits().toBuilder().memoryBudget(l.adapter().memoryUsed()).build());
+                        lc.memoryBudget().setLimit(l.adapter().memoryUsed());
                         limited.complete(null);
                     } catch (RuntimeException | AssertionError error) {
                         limited.completeExceptionally(error);
@@ -1123,10 +1126,11 @@ class JoinAttackTest {
     /** Hold the Confirm write report until the local deadline has conclusively won. */
     @Test void lateConfirmWriteCannotReviveAnExpiredJoin() throws Exception {
         var held = new java.util.concurrent.CompletableFuture<PipeWriter.Completion>();
+        var clock = ManualClock.eagerHost();
+        var timeout = Duration.ofMillis(500);
         try (EventLoops loops = EventLoops.create(2); var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
-            var server = config(loops).build();
-            var client = config(loops).joinTimeout(Duration.ofMillis(500))
-                    .build();
+            var server = config(loops).clockDomain(clock.domain()).build();
+            var client = config(loops).clockDomain(clock.domain()).joinTimeout(timeout).build();
             try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(server));
                  var c = Zmux.connect(listener.localAddress(), client); var s = listener.accept(WAIT)) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -1139,13 +1143,28 @@ class JoinAttackTest {
                     }
                     @Override public void close() { pair[0].writer().close(); }
                 };
-                var adding = workers.submit(() -> c.addPipe(PipeIo.of(pair[0].reader(), late), PeerAttachedTest.NO_WAIT));
+                // Let the joiner's session timer expire, independently of the blocking API's caller deadline.
+                var options = PeerAttachedTest.NO_WAIT;
+                var attempt = c.driver.addPipe(PipeIo.of(pair[0].reader(), late), options.join());
+                var pipe = c.joinCarrier(attempt, options, Long.MAX_VALUE);
                 var completion = held.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                JoinTimeoutException expired;
                 try {
-                    var pipe = adding.get(5, java.util.concurrent.TimeUnit.SECONDS);
-                    assertThrows(JoinTimeoutException.class, pipe::awaitAttached);
+                    assertFalse(attempt.confirmation().isDone());
+                    clock.advance(timeout.toNanos());
+                    expired = assertThrows(JoinTimeoutException.class, pipe::awaitAttached);
                 } finally { completion.completed(); }
-                alive(c, s);
+                SessionTestSupport.afterRound(c);
+                assertSame(expired, assertThrows(JoinTimeoutException.class, pipe::awaitAttached));
+                SessionTestSupport.inactive(pipe);
+                // The bulk echo still needs pacing and delayed ACK timers on the surviving pipe.
+                CacheHostSupport.awaitPumped(clock, java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    try { alive(c, s); }
+                    catch (Exception failure) { throw new java.util.concurrent.CompletionException(failure); }
+                }, workers));
+                // No more clock steps: don't wait for a graceful close on the frozen sessions.
+                c.abort(0, "");
+                s.abort(0, "");
             }
         }
     }

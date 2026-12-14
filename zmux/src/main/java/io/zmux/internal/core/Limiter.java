@@ -1,5 +1,7 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Num;
+
 /**
  * The carrier queue limiter of one outbound pipe: a pipe
  * whose carrier has neither a low-water mark nor an unsent count is paced from what
@@ -35,12 +37,12 @@ final class Limiter {
     }
 
     /**
-     * One acknowledgement that advanced the pipe's position: the RTT sample (0: none) and when its
+     * One acknowledgement that advanced the pipe's position: the RTT sample (when hasRtt) and when its
      * record was sent, the delivery-rate sample (0: none), whether a round ended, and the
      * acknowledged, sent and held-back positions. fwd is the sampled byte's one-way delay plus the clock offset
      * between the peer and this endpoint (from PIPE_ACK's ACK Time), valid when hasFwd.
      */
-    record Ack(long rtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long acked, long sent,
+    record Ack(long rtt, boolean hasRtt, long rttSentAt, long fwd, boolean hasFwd, double rate, boolean roundEnd, long acked, long sent,
                long held) {}
 
     private int mode = STARTUP;
@@ -229,7 +231,7 @@ final class Limiter {
         double t = bucket(now, rate, srtt, p);
         long c = cap(rate, srtt, p);
         if (t < 1 || inFlightNow >= c) return 0;
-        long r = Math.clamp((long) t, 1, c - inFlightNow);
+        long r = Num.clamp((long) t, 1, c - inFlightNow);
         long ch = Math.max(p.chunk(), 1);
         return (r + ch - 1) / ch * ch;
     }
@@ -274,7 +276,7 @@ final class Limiter {
             long rttContribution = Math.min(srtt - Math.max((long) recentRaw.get(), b) - aTime, b);
             revD = Math.max(revOnly, rttContribution);
         }
-        if (ev.rtt() > 0) rttSample(now, forwardU(now, ev, srtt), ev.rtt(), ev.fwd(), ev.rttSentAt(), srtt, p, aTime);
+        if (ev.hasRtt()) rttSample(now, forwardU(now, ev, srtt), ev.rtt(), ev.fwd(), ev.rttSentAt(), srtt, p, aTime);
         long base = baseOr(srtt);
         if (ev.rate() > 0) {
             roundMax = Math.max(roundMax, ev.rate());

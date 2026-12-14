@@ -26,6 +26,8 @@ class RecordGroupTest {
     private static class Policy implements Shaper {
         final List<RecordView> published = new ArrayList<>();
         final Function<RecordView, RecordPlan> plans;
+        AccountRef burst;
+        @Override public void install(ShapingNames names) { burst = names.definition("burst") == null ? null : names.account("burst"); }
         Policy(Function<RecordView, RecordPlan> plans) { this.plans = plans; }
         @Override public Set<Capability> capabilities() { return Set.of(Capability.PLAN); }
         @Override public void onEvent(Event e, Effects effects) {}
@@ -54,12 +56,12 @@ class RecordGroupTest {
     private static void reports(Session s, int count, long received) {
         // Thirty disjoint ranges, a two-byte delay, and the ordinary DATAGRAM_ACK encoder give 69 bytes.
         for (int path = 0; path < count; path++)
-            for (int seq = 0; seq < 60; seq += 2) s.datagrams().feedback.arrived(path / 2, path % 2 != 0, seq, received);
+            for (int seq = 0; seq < 60; seq += 2) s.datagrams().feedback().arrived(path / 2, path % 2 != 0, seq, received);
     }
 
     private static void install(Session s, Policy p, int floor) {
-        s.setShaper(ignored -> p, new ShapingBudget(null, new ProfileLimits(10, 0, floor, Duration.ofMillis(1)),
-                true, new WireAccount(20, 20, 0, 0)));
+        s.setShaper(ignored -> p, io.zmux.TestBudgets.burst(
+                io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, floor, Duration.ofMillis(1)), 20, 20, 0, 0), 20, 20));
     }
 
     /** Record sizes observed at the reader, grouped by actual carrier writes. */
@@ -114,11 +116,13 @@ class RecordGroupTest {
                 new Case(0, 100, false, false, true, split, 4, 0),
                 new Case(4, 100, false, true, false, List.of(List.of(69), List.of(69), List.of(69)), 4, 0))) {
             var s = session();
+            var installed = new Policy[1];
             var policy = new Policy(v -> {
                 var plan = new RecordPlan().maxLength(c.onlyFirst && v.seq() > 0 ? 0 : c.max).flush(c.flush);
-                if (v.seq() != 0 || c.grantFirst) plan.effects().grant(4);
+                if (v.seq() != 0 || c.grantFirst) plan.effects().release(installed[0].burst, 4, 10_000_000);
                 return plan;
             });
+            installed[0] = policy;
             install(s, policy, c.floor);
             reports(s, 3);
             assertEquals(c.writes, drain(s, NOW), c::toString);
@@ -126,13 +130,14 @@ class RecordGroupTest {
             int records = c.writes.stream().mapToInt(List::size).sum();
             assertEquals(records - 1, stats.recordSplits(), c::toString);
             assertEquals(c.rejected, stats.recordSplitRejectedOverheadLimit());
-            assertEquals(c.paid, stats.overhead().measuredBytes());
+            assertEquals(c.paid, io.zmux.TestBudgets.account(stats, "ongoing").consumedBytes()
+                    + io.zmux.TestBudgets.account(stats, "burst").consumedBytes());
             assertEquals(records, policy.published.size());
             for (int i = 0; i < records; i++) {
                 assertEquals(i, policy.published.get(i).seq());
                 assertEquals(i == 0 || c.flush, policy.published.get(i).writeStart());
             }
-            assertEquals(4L * (records - 1 + (c.grantFirst ? 1 : 0)), stats.grants().grantedBytes());
+            assertEquals(4L * (records - 1 + (c.grantFirst ? 1 : 0)), io.zmux.TestBudgets.account(stats, "burst").releasedBytes());
         }
     }
 
@@ -165,7 +170,7 @@ class RecordGroupTest {
                 };
             }
         };
-        s.setShaper(ignored -> policy, new ShapingBudget(null, new ProfileLimits(10, 0, 0, Duration.ZERO), true));
+        s.setShaper(ignored -> policy, io.zmux.TestBudgets.window(10, 0, 0, Duration.ZERO));
         reports(s, 1);
         var stream = s.streams().openStream(true);
         s.sending().write(stream, ByteBuffer.wrap(new byte[80]), false);
@@ -181,7 +186,7 @@ class RecordGroupTest {
         assertEquals(List.of(List.of(69)), drain(s, NOW));
         assertEquals(0, s.shapingStats().recordSplits());
         assertEquals(0, s.shapingStats().recordSplitRejectedOverheadLimit());
-        assertEquals(0, s.shapingStats().overhead().measuredBytes());
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
     }
 
     @Test void suffixDelayStartsARealWriteAndKeepsTheSelectedData() throws Exception {
@@ -219,14 +224,13 @@ class RecordGroupTest {
                     CoverIntent.Placement.STANDALONE, 1, false, 0, 0, null));
             return plan;
         });
-        s.setShaper(_ -> policy, new ShapingBudget(new WireAccount(10, 10, 0, 0),
-                new ProfileLimits(10, 0, 4, Duration.ZERO), true));
+        s.setShaper(_ -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, 4, Duration.ZERO), 10, 10, 0, 0));
         reports(s, 3);
         assertEquals(List.of(List.of(69, 69, 69)), drain(s, NOW));
-        assertEquals(4, s.shapingStats().overhead().measuredBytes());
+        assertEquals(4, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
         assertTrue(drain(s, NOW + Time.MICROSECOND).isEmpty());
         assertEquals(0, s.shapingStats().injection().injectionAcceptedRequests());
-        assertEquals(0, s.shapingMeters().wireSpent());
+        assertEquals(0, io.zmux.TestBudgets.spent(s.shapingStats(), "cover"));
     }
 
     @Test void urgentCloseReleasesTheUndispatchedDelayedSuffix() {
@@ -235,15 +239,15 @@ class RecordGroupTest {
                 .delayNanos(v.seq() == 1 ? Time.MILLISECOND : 0)), 4);
         reports(s, 3);
         assertEquals(List.of(List.of(69)), drain(s, NOW));
-        assertEquals(2, s.shapingStats().overhead().policy().reservedBytes());
+        assertEquals(2, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
         s.close(0, new byte[0]);
         var b = new Batch();
         assertTrue(s.pollTransmit(0, 0, b, 8192, NOW));
         var bytes = BatchFixture.flat(b);
         assertEquals(io.zmux.internal.wire.FrameType.CLOSE_APPLICATION, bytes[VarInt.lengthOf(bytes[0])]);
         s.writeDone(b, null, NOW);
-        assertEquals(0, s.shapingStats().overhead().policy().reservedBytes());
-        assertEquals(0, s.shapingStats().overhead().measuredBytes());
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
     }
 
     private record ParkedCover(Session session, List<Event> results) {}
@@ -264,24 +268,24 @@ class RecordGroupTest {
             }
             return plan;
         });
-        s.setShaper(_ -> policy, new ShapingBudget(new WireAccount(3, 3, 0, 0),
-                new ProfileLimits(10, 0, 4, Duration.ofMillis(1)), true));
+        s.setShaper(_ -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, 4, Duration.ofMillis(1)), 3, 3, 0, 0));
         s.pipes().shaping().observe(e -> {
             if (e.requestId() != 0) results.add(e);
         });
         reports(s, 1);
         // One byte of cover grows this 63-byte STREAM record's Size from one byte to two.
-        int header = io.zmux.internal.wire.FrameEncoder.streamHeaderLength(stream.tab.id(), stream.snd.sent(), 0, false);
+        int header = io.zmux.internal.wire.FrameEncoder.streamHeaderLength(stream.id, stream.snd.sent(), 0, false);
         byte[] payload = new byte[63 - header];
         java.util.Arrays.fill(payload, (byte) 42);
         assertEquals(payload.length, s.sending().write(stream, ByteBuffer.wrap(payload), false));
         var output = s.pipes().get(0).wireObservation();
         assertEquals(List.of(List.of(70)), drain(s, NOW, b -> {
             assertEquals(b.bytes(), output.pending(0, 0));
-            assertEquals(1, s.shapingMeters().wireSpent());
+            // One byte in flight, and the PADDING and Size growth of the delayed record reserved at its layout.
+            assertEquals(3, io.zmux.TestBudgets.spent(s.shapingStats(), "cover"));
         }));
         assertEquals(0, output.pending(0, 0));
-        assertEquals(3, s.shapingStats().overhead().policy().reservedBytes());
+        assertEquals(3, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
         assertEquals(List.of(EventKind.INJECTION_ACCEPTED, EventKind.INJECTION_CARRIER_COMPLETED),
                 results.stream().map(Event::kind).toList());
         assertTrue(results.stream().allMatch(e -> e.requestId() == 1));
@@ -295,7 +299,7 @@ class RecordGroupTest {
         assertTrue(drain(s, due - 1).isEmpty());
         assertEquals(List.of(List.of(64)), drain(s, due, b -> {
             assertEquals(b.bytes(), s.pipes().get(0).wireObservation().pending(0, 0));
-            assertEquals(3, s.shapingMeters().wireSpent());
+            assertEquals(3, io.zmux.TestBudgets.spent(s.shapingStats(), "cover"));
             assertEquals(2, s.shapingStats().injection().injectionAcceptedRequests());
             assertEquals(1, s.shapingStats().injectionSentBytes());
             var accepted = held.results().getLast();
@@ -307,7 +311,7 @@ class RecordGroupTest {
         assertEquals(4, held.results().size());
         assertEquals(EventKind.INJECTION_CARRIER_COMPLETED, held.results().getLast().kind());
         assertEquals(2, s.shapingStats().injectionSentBytes());
-        assertEquals(0, s.shapingStats().overhead().policy().reservedBytes());
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
     }
 
     @Test void urgentCloseCancelsOnlyUndispatchedMergedCover() throws Exception {
@@ -317,14 +321,14 @@ class RecordGroupTest {
         assertEquals(1, drain(s, NOW).size());
         assertTrue(drain(s, NOW + Time.MILLISECOND).isEmpty());
         assertCancelledSuffix(held);
-        assertEquals(1, s.shapingStats().overhead().measuredBytes());
+        assertEquals(1, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
     }
 
     @Test void replacementRemovesParkedCoverAndSendsItsOrdinaryFrames() throws Exception {
         var held = parkMergedCover();
         var s = held.session();
         s.setPipeShaper(0, null);
-        assertEquals(1, s.shapingStats().overhead().policy().reservedBytes());
+        assertEquals(1, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
         assertEquals(List.of(List.of(63)), drain(s, NOW + Time.MILLISECOND, b -> {
             var wire = BatchFixture.flat(b);
             assertEquals(64, wire.length);
@@ -335,7 +339,7 @@ class RecordGroupTest {
             while (in.hasRemaining()) assertEquals(42, in.get());
         }));
         assertCancelledSuffix(held);
-        assertEquals(2, s.shapingStats().overhead().measuredBytes());
+        assertEquals(2, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
 
         // The replacement can use the two credits held for the cancelled PADDING and Size growth.
         s.setPipeShaper(0, new Policy(_ -> {
@@ -345,7 +349,7 @@ class RecordGroupTest {
         }));
         s.sendDatagram(null, 0, new byte[]{42});
         assertEquals(1, drain(s, NOW + Time.MILLISECOND).size());
-        assertEquals(3, s.shapingMeters().wireSpent());
+        assertEquals(3, io.zmux.TestBudgets.spent(s.shapingStats(), "cover"));
     }
 
     private static void assertCancelledSuffix(ParkedCover held) {
@@ -356,10 +360,10 @@ class RecordGroupTest {
         assertEquals(2, result.requestId());
         assertEquals(RuntimeReason.CANCELLED, result.reason());
         assertEquals(0, result.wireCost());
-        assertEquals(1, s.shapingMeters().wireSpent());
+        assertEquals(1, io.zmux.TestBudgets.spent(s.shapingStats(), "cover"));
         assertEquals(1, s.shapingStats().injection().injectionAcceptedRequests());
         assertEquals(1, s.shapingStats().injectionSentBytes());
-        assertEquals(0, s.shapingStats().overhead().policy().reservedBytes());
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
     }
 
     enum ParkedChange {
@@ -408,22 +412,23 @@ class RecordGroupTest {
                 }
             }
         };
-        s.setShaper(_ -> policy, new ShapingBudget(new WireAccount(8, 8, 0, 0),
-                new ProfileLimits(1, expiry ? 100_000 : 0, expiry ? 0 : 8, Duration.ofMillis(1)), true));
+        s.setShaper(_ -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(1, expiry ? 100_000 : 0, expiry ? 0 : 8, Duration.ofMillis(1)), 8, 8, 0, 0));
         var events = new ArrayList<Event>();
         s.pipes().shaping().observe(e -> { if (e.requestId() > 0) events.add(e); });
         if (expiry) nativeWrite(s, NOW);
         reports(s, 2, start - NOW);
         assertEquals(List.of(List.of(69)), drain(s, start));
-        assertEquals(0, s.shapingMeters().wireSpent());
-        assertEquals(standalone ? 5 : 4, s.shapingStats().overhead().policy().reservedBytes());
+        // The cover of the delayed record is reserved at its layout.
+        assertEquals(standalone ? 3 : 2, io.zmux.TestBudgets.account(s.shapingStats(), "cover").reservedBytes());
+        assertEquals(standalone ? 5 : 4, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
         s.handleTimeout(timer);
         if (change == ParkedChange.TARGET_MET) {
             nativeWrite(s, timer);
             s.beginShapingTurn(timer);
         }
         if (change == ParkedChange.LOCAL_LIMIT) s.setShapingLimits(ShapingLimits.defaults()
-                .withProfile(new ProfileLimits(1, 0, 3, Duration.ofMillis(1))));
+                .withMaxAddedDelay(Duration.ofMillis(1))
+                .withRequired("local", Account.window(Account.Scope.DIRECTION, 1, 0, 1)));
 
         var reason = switch (change) {
             case TIMER_CANCEL, TIMER_REPLACE, STANDALONE_CANCEL -> RuntimeReason.CLIPPED_ROOM;
@@ -436,8 +441,8 @@ class RecordGroupTest {
             assertEquals(List.of(reason), events.stream().map(Event::reason).toList());
         }
         assertEquals(List.of(List.of(reason == null ? 71 : 69)), drain(s, Time.SECOND));
-        assertEquals(0, s.shapingStats().overhead().policy().reservedBytes());
-        assertEquals(reason == null ? 2 : 0, s.shapingMeters().wireSpent());
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
+        assertEquals(reason == null ? 2 : 0, io.zmux.TestBudgets.spent(s.shapingStats(), "cover"));
         if (reason == null) {
             assertEquals(List.of(EventKind.INJECTION_ACCEPTED, EventKind.INJECTION_CARRIER_COMPLETED),
                     events.stream().map(Event::kind).toList());
@@ -475,16 +480,18 @@ class RecordGroupTest {
         var b = new Batch();
         assertTrue(s.pollTransmit(0, 0, b, 8192, NOW));
         assertEquals(71, b.bytes());
-        assertEquals(17, s.shapingStats().overhead().policy().reservedBytes());
+        assertEquals(17, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
         s.writeDone(b, null, NOW);
         assertTrue(s.pollTransmit(0, 0, b, 8192, NOW));
         assertEquals(148, b.bytes());
         s.writeProgress(b, 1, NOW);
-        assertEquals(1, s.shapingStats().overhead().measuredBytes());
+        assertEquals(1, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
         s.writeDone(b, 1, new java.io.IOException("partial carrier write"), NOW);
-        assertEquals(1, s.shapingStats().overhead().measuredBytes());
-        assertEquals(7, s.shapingStats().overhead().policy().reservedBytes());
-        assertEquals(OverheadMeters.Precision.UNAVAILABLE, s.shapingStats().overhead().precision());
+        assertEquals(1, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
+        // The opaque envelope of the second write stays as an unresolved estimate; nothing remains reserved.
+        assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
+        assertEquals(7, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").unresolvedBytes());
+        assertEquals(ShapingStats.Precision.UNAVAILABLE, s.shapingStats().precision());
     }
 
     @Test void terminalFlushBetweenMandatoryRecordsRequiresAnActualFollowingWrite() throws Exception {
@@ -505,8 +512,9 @@ class RecordGroupTest {
             if (delayed) assertEquals(1, drain(s, NOW + Time.MICROSECOND).size());
             assertEquals(scenario == 2 ? 1 : 0, s.shapingStats().recordSplits());
             assertEquals(scenario == 1 ? 1 : 0, s.shapingStats().recordSplitRejectedOverheadLimit());
-            assertEquals(0, s.shapingStats().overhead().measuredBytes());
-            assertEquals(scenario == 2 ? 7 : 0, s.shapingStats().overhead().policy().reservedBytes());
+            assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
+            assertEquals(0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").reservedBytes());
+            assertEquals(scenario == 2 ? 7 : 0, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").unresolvedBytes());
         }
     }
 }

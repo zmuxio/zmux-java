@@ -225,7 +225,7 @@ class SpliceProgressTest {
      * failing direction and the other each end with one final equal to the result.
      */
     @Test void failuresEndEveryDirectionWithOneFinalEqualToTheResult() throws Exception {
-        record Case(String name, java.util.function.Function<SpliceHooksTest.ManualClock, SpliceOptions.Builder> options,
+        record Case(String name, java.util.function.Function<ManualClock, SpliceOptions.Builder> options,
                     Class<? extends SpliceEnd> end) {}
         var timeout = Duration.ofMillis(1);
         io.zmux.helper.Limiter failing = new io.zmux.helper.Limiter() {
@@ -245,7 +245,7 @@ class SpliceProgressTest {
                         new SpliceHook.Pass(SpliceWait.after(Duration.ofDays(1), timeout))), List.of(), List.of())),
                         SpliceEnd.WaitTimeout.class));
         for (var c : cases) {
-            var clock = new SpliceHooksTest.ManualClock();
+            var clock = new ManualClock();
             try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(config(loops))) {
                 relay.b.flush(); // opened at the peer before anything is forwarded: the failure may come first
                 var peer = relay.destination();

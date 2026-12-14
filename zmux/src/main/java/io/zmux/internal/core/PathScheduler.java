@@ -1,5 +1,7 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Num;
+import io.zmux.internal.util.Seq;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -32,9 +34,6 @@ public final class PathScheduler {
         /** See {@link Resume}. */
         boolean reinjectRoom(Pipe p);
 
-        /** The session's effective send buffer. */
-        long sessionSendBuffer();
-
         /** See {@link Tiers}. */
         boolean takes(Tiers.Gate g, Pipe p);
 
@@ -57,14 +56,14 @@ public final class PathScheduler {
     private final Decision dec = new Decision();
     private final Decision stallDecision = new Decision();
     // Affinity re-evaluation.
-    private final ArrayList<Long> affSeen = new ArrayList<>(0);
+    private ArrayList<Long> affSeen;
     private long affEpoch;
     private boolean affProvisional;
     private boolean affStale;
     // Custom policy.
     private long pickGen;
     private boolean pickWanted;
-    private final ArrayList<Stream> pickQ = new ArrayList<>(0);
+    private ArrayList<Stream> pickQ;
     private long inputEpoch;
     private final SessionStats stats;
     private boolean pickTimer;
@@ -104,6 +103,21 @@ public final class PathScheduler {
         Pipe p() { return p; }
         private Tiers.Gate g;
         Tiers.Gate g() { return g; }
+        private long now;
+        private java.util.IdentityHashMap<Pipe, Arrival> arrivals;
+
+        private Arrival estimate(PathScheduler scheduler, Pipe pipe) {
+            Arrival value = arrivals.get(pipe);
+            if (value == null) {
+                value = scheduler.estimate(pipe, now);
+                arrivals.put(pipe, value);
+            }
+            return value;
+        }
+
+        private double reorderLimit;
+        private double commonResidual;
+        double commonResidual() { return commonResidual; }
         private Pipe fastest;
         Pipe fastest() { return fastest; }
         private LevelStats lv;
@@ -148,8 +162,12 @@ public final class PathScheduler {
     void newDecision(Decision d, Pipe p, Tiers.Gate gate) {
         LevelStats lv = d.lv;
         d.p = p;
+        d.now = port.now();
+        if (d.arrivals == null) d.arrivals = new java.util.IdentityHashMap<>(pipes.all().size());
+        else d.arrivals.clear();
         if (lv != null) lv.valid = false;
         d.fastest = null;
+        d.reorderLimit = -1;
         d.tier = -1;
         d.multiTier = d.usable = d.takes = false;
         d.open = metrics.open(p);
@@ -160,7 +178,7 @@ public final class PathScheduler {
         d.usable = port.gateUsable(d.g, p);
         d.takes = port.takes(d.g, p);
         d.tier = d.g.tierOf(p);
-        if (d.tier >= 0) d.fastest = fastestIn(d.g, d.tier, cfg.spreadChunk(), null);
+        if (d.tier >= 0) d.fastest = earliestTwo(d, d.g, d.tier, cfg.spreadChunk(), null)[0];
     }
 
     /** Updates the decision after a chunk: only a multi-tier gate depends on the data the chunk took. */
@@ -183,8 +201,8 @@ public final class PathScheduler {
         PathStreamState m = sp.mps();
         if (m != null && (m.ret.history.resendBytes() != 0 || m.ret.finResend())) return d.takes && d.fastest == p && port.reinjectRoom(p);
         if (d.takes && redundant(st)) {
-            long l = Math.clamp(metrics.readyBytes(st), 1, cfg.spreadChunk());
-            Pipe[] two = earliestTwo(d.g, d.tier, l, null);
+            long l = Num.clamp(metrics.readyBytes(st), 1, cfg.spreadChunk());
+            Pipe[] two = earliestTwo(d, d.g, d.tier, l, null);
             if (two[1] != null && (two[0] == p || two[1] == p)) return true;
         }
         return switch (policyOf(st)) {
@@ -215,12 +233,12 @@ public final class PathScheduler {
         RateEstimator e = p.out().snd.re();
         double own = e.value();
         Attach a = p.mp();
-        if (e.measured() || (a.sched.placedSet && e.round() >= a.sched.placedFrom + PLACEMENT_ROUNDS) || !metrics.pipeUsable(p, false)) return own;
+        if (a.rtt().inflated() || e.measured() || (a.sched.placedSet && e.round() >= a.sched.placedFrom + PLACEMENT_ROUNDS) || !metrics.pipeUsable(p, false)) return own;
         long pr = a.effPrio();
         boolean sb = a.effStandby();
         double fastest = 0;
         for (Pipe q : pipes.all()) {
-            if (q == p || q.mp() == null || q.out() == null || !q.out().snd.re().measured() || !metrics.pipeUsable(q, false)) continue;
+            if (q == p || q.mp() == null || q.out() == null || q.mp().rtt().inflated() || !q.out().snd.re().measured() || !metrics.pipeUsable(q, false)) continue;
             if (q.mp().effPrio() == pr && q.mp().effStandby() == sb) fastest = Math.max(fastest, q.out().snd.re().value());
         }
         if (fastest <= own) return own;
@@ -231,27 +249,35 @@ public final class PathScheduler {
         return fastest;
     }
 
-    /** ETA_p(L) in seconds. */
-    double eta(Pipe p, long l) {
-        return eta(l, metrics.queued(p), Math.max(placementRate(p), 1), metrics.owd(p));
-    }
-
-    private static double eta(long bytes, double queued, double rate, long oneWay) {
-        return (queued + bytes) / rate + oneWay / 1e9;
-    }
-
-    /** The scheduler inputs that determine ETA for a range of any length at handoff. */
-    record Arrival(double queued, double rate, long oneWay) {
+    /** The same handoff snapshot prices every candidate length, including
+     * ECF's counterfactual fast backlog and the BLEST delay spread. */
+    record Arrival(double visible, double rate, double residual, long propagation, double service) {
+        double delay() { return propagation / 1e9 + residual; }
+        double seconds(long bytes) { return delay() + visible + bytes / rate; }
         long nanos(long bytes) {
-            long serialization = (long) Math.ceil((queued + bytes) / rate * Time.SECOND);
-            return Time.add(oneWay, serialization);
+            if (rate == Double.POSITIVE_INFINITY) return propagation;
+            return (long) Math.ceil(seconds(bytes) * Time.SECOND);
         }
     }
 
+    private Arrival estimate(Pipe p, long now) {
+        double rate = Math.max(placementRate(p), 1);
+        double visible = metrics.queued(p) / rate;
+        long propagation = metrics.owd(p);
+        double residual = metrics.residual(p, visible, now);
+        return new Arrival(visible, rate, residual, propagation, metrics.rateOf(p));
+    }
+
+    private Arrival estimate(Decision d, Pipe p) {
+        return d == null ? estimate(p, port.now()) : d.estimate(this, p);
+    }
+
+    double eta(Pipe p, long bytes) { return estimate(p, port.now()).seconds(bytes); }
+
     Arrival arrival(Pipe p) {
         var measured = metrics.measured(p);
-        if (measured != null) return new Arrival(0, Double.POSITIVE_INFINITY, measured.eta());
-        return new Arrival(metrics.queued(p), Math.max(placementRate(p), 1), metrics.owd(p));
+        if (measured != null) return new Arrival(0, Double.POSITIVE_INFINITY, 0, measured.eta(), 0);
+        return estimate(p, port.now());
     }
 
     long repairEta(Pipe p, long bytes) {
@@ -264,12 +290,16 @@ public final class PathScheduler {
 
     /** The two pipes of tier ti with the smallest ETA for l bytes, earliest first (ties to the lower ID). */
     Pipe[] earliestTwo(Tiers.Gate g, int ti, long l, Pipe except) {
+        return earliestTwo(null, g, ti, l, except);
+    }
+
+    private Pipe[] earliestTwo(Decision d, Tiers.Gate g, int ti, long l, Pipe except) {
         Pipe a = null, b = null;
         double ea = 0, eb = 0;
         if (ti >= 0 && ti < g.tiers.size()) {
             for (Pipe q : g.tierPipes(ti)) {
                 if (q == except) continue;
-                double e = eta(q, l);
+                double e = estimate(d, q).seconds(l);
                 if (a == null || e < ea || (e == ea && q.id < a.id)) {
                     b = a;
                     eb = ea;
@@ -295,9 +325,9 @@ public final class PathScheduler {
         for (Stream st = it.next(); st != null; st = it.next()) {
             long r = metrics.readyBytes(st);
             if (r == 0) continue;
-            int u = st.tab.urgency() & 7;
+            int u = st.urgency & 7;
             lv.total[u] += r;
-            if (st.tab.incremental()) {
+            if (st.incremental) {
                 if (lv.incr[u] == null || lv.incrN[u] == lv.incr[u].length) {
                     lv.incr[u] = Arrays.copyOf(lv.incr[u] == null ? new long[0] : lv.incr[u], Math.max(4, lv.incrN[u] * 2));
                 }
@@ -308,12 +338,23 @@ public final class PathScheduler {
         }
         for (int u = 0; u < 8; u++) {
             int n = lv.incrN[u];
+            long[] incremental = lv.incr[u];
+            if (incremental == null) continue; // No incremental stream has used this level.
+            if (incremental.length > 4) {
+                int capacity = incremental.length;
+                while (capacity > 4 && n <= capacity / 4) capacity /= 2;
+                if (capacity != incremental.length) {
+                    incremental = Arrays.copyOf(incremental, capacity);
+                    lv.incr[u] = incremental;
+                    lv.prefix[u] = null;
+                }
+            }
             if (n == 0) continue;
-            Arrays.sort(lv.incr[u], 0, n);
-            if (lv.prefix[u] == null || lv.prefix[u].length < n) lv.prefix[u] = new long[lv.incr[u].length];
+            Arrays.sort(incremental, 0, n);
+            if (lv.prefix[u] == null || lv.prefix[u].length < n) lv.prefix[u] = new long[incremental.length];
             long sum = 0;
             for (int k = 0; k < n; k++) {
-                sum += lv.incr[u][k];
+                sum += incremental[k];
                 lv.prefix[u][k] = sum;
             }
         }
@@ -327,14 +368,15 @@ public final class PathScheduler {
         Pipe p = d.p;
         long ready = metrics.readyBytes(st);
         long whole = cfg.spreadChunk();
-        long chunk = Math.clamp(ready, 1, whole);
+        long chunk = Num.clamp(ready, 1, whole);
         Pipe f = d.fastest;
-        if (chunk != whole) f = fastestIn(g, d.tier, chunk, null);
+        if (chunk != whole) f = earliestTwo(d, g, d.tier, chunk, null)[0];
         if (f == null) return false;
         if (f == p) return true;
-        double etaP = eta(p, chunk);
-        if (etaP <= eta(f, chunk)) return true;
-        int u = st.tab.urgency() & 7;
+        Arrival fast = estimate(d, f);
+        double etaP = estimate(d, p).seconds(chunk);
+        if (etaP <= fast.seconds(chunk)) return true;
+        int u = st.urgency & 7;
         LevelStats lv = levels(d);
         long more = 0;
         for (int v = 0; v < u; v++) more += lv.total[v];
@@ -345,39 +387,42 @@ public final class PathScheduler {
             backlog = Math.min(room, more);
             beta = 0;
         } else {
-            long level = st.tab.incremental() ? lv.nonIncr[u] + lv.cappedSum(u, ready) : lv.total[u];
+            long level = st.incremental ? lv.nonIncr[u] + lv.cappedSum(u, ready) : lv.total[u];
             backlog = Math.min(room, more + level);
             backlog -= Math.min(backlog, chunk);
         }
-        if (etaP > (1 + beta) * eta(f, backlog + chunk)) return false;
-        double need = metrics.rateOf(f) * Math.max(0, etaP - metrics.owd(f) / 1e9);
-        long w = Math.min(room, reorderBudget());
-        if (need > w) return false;
-        int n = st.tab.incremental() ? Math.max(1, lv.incrN[u]) : 1;
+        if (etaP > (1 + beta) * fast.seconds(backlog + chunk)) return false;
+        double interval = etaP - fast.propagation() / 1e9;
+        double need = fast.service() * interval;
+        if (need > room) return false;
+        int n = st.incremental ? Math.max(1, lv.incrN[u]) : 1;
         long sroom = st.snd.maxData() - Math.min(st.snd.maxData(), st.snd.sent());
-        return need / n <= sroom;
+        if (need / n > sroom) return false;
+        double budget = reorderBudget(d);
+        return fast.service() * (interval - d.commonResidual) <= budget;
     }
 
-    /** Twice the summed delivery rate times the one-way-delay spread of the usable pipes, plus one chunk. */
-    long reorderBudget() {
-        long room = conn.room();
-        double sum = 0;
-        long lo = 0, hi = 0;
-        boolean first = true;
-        for (Pipe p : pipes.all()) {
-            Attach a = p.mp();
-            if (a == null || p.out() == null || a.handshaking() || !a.liveOut()) continue;
-            sum += metrics.rateOf(p);
-            if (metrics.pipeUsable(p, true)) {
-                long o = metrics.owd(p);
-                if (first || o < lo) lo = o;
-                if (first || o > hi) hi = o;
-                first = false;
+    /** The arrival snapshot lasts one decision. Credit may change after each chunk. */
+    double reorderBudget(Decision d) {
+        if (d.reorderLimit < 0) {
+            double service = 0;
+            for (Pipe p : pipes.all()) {
+                if (p.liveOut()) service += metrics.rateOf(p);
             }
+            double lo = 0, hi = 0, common = 0;
+            // All usable tiers, including those below the overflow gate.
+            if (d.g != null) {
+                for (int i = 0; i < d.g.pipes.size(); i++) {
+                    Arrival price = estimate(d, d.g.pipes.get(i));
+                    if (i == 0 || price.delay() < lo) lo = price.delay();
+                    if (i == 0 || price.delay() > hi) hi = price.delay();
+                    if (i == 0 || price.residual() < common) common = price.residual();
+                }
+            }
+            d.commonResidual = common;
+            d.reorderLimit = 2 * service * (hi - lo) + cfg.spreadChunk();
         }
-        double b = 2 * sum * (hi - lo) / 1e9 + cfg.spreadChunk();
-        if (b >= 9.2e18) return room;
-        return Math.min(room, (long) b);
+        return Math.min((double) conn.room(), d.reorderLimit);
     }
 
     private interface WeightVisitor {
@@ -490,12 +535,7 @@ public final class PathScheduler {
     }
 
     long expectedBytes(Stream st) {
-        long e = st.unsent();
-        if (st.snd.wwait()) {
-            long lim = st.snd.bufLimit() > 0 ? st.snd.bufLimit() : port.sessionSendBuffer();
-            e = Math.max(e, lim);
-        }
-        return e;
+        return metrics.demand(st);
     }
 
     /** A_p: the expected bytes of the other directions bound to p. */
@@ -550,7 +590,7 @@ public final class PathScheduler {
     /** The pipe an affinity direction binds to. */
     Pipe bindingChoice(Tiers.Gate g, Stream st) {
         long e = expectedBytes(st);
-        boolean small = e < SMALL_STREAM || st.tab.urgency() <= 2;
+        boolean small = e < SMALL_STREAM || st.urgency <= 2;
         int ti = passingTier(g, st);
         List<Pipe> within = ti >= 0 ? g.tierPipes(ti) : small ? g.tierPipes(0) : g.pipes;
         Pipe best = null;
@@ -592,6 +632,7 @@ public final class PathScheduler {
         boolean prov = affProvisional && sampled;
         if (prov) affProvisional = false;
         boolean grew = false;
+        if (affSeen == null) affSeen = new ArrayList<>(g.pipes.size());
         for (Pipe q : g.pipes) if (!affSeen.contains(q.id)) { grew = true; break; }
         affSeen.clear();
         for (Pipe q : g.pipes) affSeen.add(q.id);
@@ -602,7 +643,7 @@ public final class PathScheduler {
         boolean staleNow = sampled && affStale;
         boolean topOnly = true;
         for (Pipe q : pipes.all()) {
-            if (q.mp() != null && q.out() != null && Long.compareUnsigned(q.mp().effPrio(), g.tiers.getFirst().prio()) > 0) topOnly = false;
+            if (q.mp() != null && q.out() != null && Long.compareUnsigned(q.mp().effPrio(), Seq.first(g.tiers).prio()) > 0) topOnly = false;
         }
         if (!prov && !staleNow && topOnly) return;
         if (sampled) affStale = false;
@@ -652,6 +693,7 @@ public final class PathScheduler {
             }
             if (!m.sched.pickQueued) {
                 m.sched.pickQueued = true;
+                if (pickQ == null) pickQ = new ArrayList<>();
                 pickQ.add(st);
             }
             pickWanted = true;
@@ -698,7 +740,7 @@ public final class PathScheduler {
         if (policyOf(st) == CoreConfig.Policy.SESSION_AFFINITY) return false;
         int r = st.snd.mps() == null ? 0 : st.snd.mps().sched.redundant;
         if (r != 0) return r > 0;
-        return cfg.redundancy() && st.tab.urgency() <= 2;
+        return cfg.redundancy() && st.urgency <= 2;
     }
 
     boolean idleCopied(Stream st) {
@@ -735,7 +777,7 @@ public final class PathScheduler {
     }
 
     boolean wantsPick() {
-        return pickWanted && !pickQ.isEmpty();
+        return pickWanted && pickQ != null && !pickQ.isEmpty();
     }
 
     boolean takePick(PickRequest req) {
@@ -744,6 +786,7 @@ public final class PathScheduler {
         req.keys.clear();
         pickWanted = false;
         req.gen = pickGen;
+        if (pickQ == null) return false;
         Tiers.Gate g = port.buildGate();
         for (Pipe p : pipes.all()) {
             if (p.mp() == null || p.out() == null || p.mp().handshaking() || !p.mp().liveOut()) continue;
@@ -762,7 +805,7 @@ public final class PathScheduler {
         for (Stream st : pickQ) {
             PathStreamState m = st.snd.mps();
             m.sched.pickQueued = false;
-            if (st.tab.discarded()) continue;
+            if (st.discarded) continue;
             // A question nothing waits for any more (the fallback carried the data) is withdrawn, as is one about
             // a direction that cannot be named: its next data asks the policy again rather than staying a miss. The
             // policy names a direction by its identifier, so one not opened yet is pinned now, as its next chunk
@@ -771,8 +814,8 @@ public final class PathScheduler {
                 m.sched.clearPick();
                 continue;
             }
-            req.frames.add(new PickFrame(st.tab.id(), metrics.readyBytes(st), g != null ? g.tiers.getFirst().prio() : 0, g != null,
-                    m.sched.bindPipe, m.sched.bindSet, st.tab.urgency()));
+            req.frames.add(new PickFrame(st.id, metrics.readyBytes(st), g != null ? Seq.first(g.tiers).prio() : 0, g != null,
+                    m.sched.bindPipe, m.sched.bindSet, st.urgency));
             req.keys.add(st);
         }
         pickQ.clear();
@@ -783,7 +826,7 @@ public final class PathScheduler {
     void answerPick(PickRequest req, List<PickAnswer> answers, boolean failed) {
         for (int i = 0; i < req.keys.size(); i++) {
             Stream st = req.keys.get(i);
-            if (st.tab.discarded() || st.snd.mps() == null) continue;
+            if (st.discarded || st.snd.mps() == null) continue;
             PathStreamState m = st.snd.mps();
             m.sched.clearPick();
             m.sched.pickAsked = true;

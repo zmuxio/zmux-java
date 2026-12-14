@@ -3,8 +3,6 @@ package io.zmux.internal.core;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.TransportParams;
-import java.lang.reflect.Field;
-import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -39,10 +37,7 @@ class LoneRangeRateTest {
         long start = end;
         end += n;
         Poke.set(ps, "so", end);
-        Field samples = AckEngine.Send.class.getDeclaredField("samples");
-        samples.setAccessible(true);
-        ((ArrayList<Pipe.Sample>) samples.get(ps)).add(
-                new Pipe.Sample(end, sent, start, now - 100 * MS, sent, 0, true, backlog, 0, false));
+        ps.samples().add(new Pipe.Sample(end, sent, start, now - 100 * MS, sent, 0, true, backlog, 0, false));
         Poke.set(ps, "deliveredAt", now - 100 * MS);
         lane.segs.add(start, end, start);
         engine.acked(lane, end);

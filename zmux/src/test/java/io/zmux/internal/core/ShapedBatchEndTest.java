@@ -6,11 +6,9 @@ import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.shaping.RecordCursor;
 import io.zmux.shaping.Capability;
-import io.zmux.shaping.ProfileLimits;
 import io.zmux.shaping.RecordPlan;
 import io.zmux.shaping.RuntimeReason;
 import io.zmux.shaping.Shaper;
-import io.zmux.shaping.ShapingBudget;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -40,7 +38,7 @@ class ShapedBatchEndTest {
                 return _ -> new RecordPlan().padTo(1000);
             }
             @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
-        }, new ShapingBudget(null, new ProfileLimits(10, 0, 2000, Duration.ZERO), true));
+        }, io.zmux.TestBudgets.window(10, 0, 2000, Duration.ZERO));
         return s;
     }
 

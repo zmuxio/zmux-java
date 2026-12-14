@@ -1,6 +1,7 @@
 package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
+import io.zmux.internal.core.CoreConfig;
 import java.time.Duration;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,34 @@ class ListenerLimitsTest {
     @Test void splitBootstrapRequiresTwoSourceSlots() {
         assertThrows(IllegalArgumentException.class, () -> ListenerLimits.builder().maxPendingPerSource(1));
         assertEquals(2, ListenerLimits.builder().maxPendingPerSource(2).build().maxPendingPerSource());
+    }
+
+    @Test void setLimitsUpdatesTheGrowthPolicyOfAnExistingAccount() {
+        assertEquals(0, ListenerLimits.defaults().sessionReceiveGrowthLimit());
+        var initial = ListenerLimits.builder().sessionReceiveGrowthLimit(16).build();
+        try (var loops = EventLoops.create(1);
+             var listener = Zmux.listener(ListenerConfig.builder()
+                     .session(ZmuxConfig.builder().eventLoops(loops).build()).limits(initial).build())) {
+            assertEquals(16, listener.limits().sessionReceiveGrowthLimit());
+            var budget = listener.hub.prepare(CoreConfig.defaults()).budget();
+            var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(32, 32, 2, 0, 0, 0, 0, 1, 1, 1));
+            assertNotNull(account);
+            try {
+                assertEquals(39, account.growWindow(account.windowAllowance()));
+                var raised = listener.limits().toBuilder().sessionReceiveGrowthLimit(32).build();
+                listener.setLimits(raised);
+                assertEquals(raised, listener.limits());
+                assertEquals(47, account.growWindow(account.windowAllowance()));
+                var lowered = raised.toBuilder().sessionReceiveGrowthLimit(4).build();
+                listener.setLimits(lowered);
+                assertEquals(47, account.growWindow(account.windowAllowance()));
+                assertEquals(32, account.renew(32, 32, Long.MAX_VALUE, 0));
+                assertEquals(33, account.growWindow(account.windowAllowance()));
+                assertEquals(34, account.renew(33, 34, 1, 1));
+            } finally {
+                account.close();
+            }
+        }
     }
 
     @Test void setLimitsRoundTripsAndALoweredMaxSuspendedClosesSuspendedSessions() throws Exception {
@@ -40,19 +69,19 @@ class ListenerLimitsTest {
         }
     }
 
-    @Test void loweringMemoryBelowCommitmentsRejectsTheEntireLimitUpdate() throws Exception {
+    @Test void loweringMemoryBelowCommitmentsLeavesListenerLimitsIntact() throws Exception {
         var events = new LinkedBlockingQueue<long[]>();
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var cfg = ListenerResourcesTest.config(loops);
-            var lc = ListenerConfig.builder().session(cfg).noMemoryBudget().memoryPressureListener((u, l) -> events.add(new long[] {u, l})).build();
+            var lc = ListenerConfig.builder().session(cfg).memoryBudget(MemoryBudget.unlimited().onPressure(event -> events.add(new long[] {event.used(), event.limit()}))).build();
             try (var listener = Zmux.listen(NetworkTest.any(), lc)) {
                 var original = listener.limits();
-                assertTrue(original.memoryBudget().isEmpty());
+                assertEquals(Long.MAX_VALUE, lc.memoryBudget().limit());
                 var accepted = ex.submit((Callable<ZmuxSession>) listener::accept);
                 var c = Zmux.connect(listener.localAddress(), cfg); var s = accepted.get();
-                var invalid = original.toBuilder().memoryBudget(0).maxPending(5).maxSuspended(0)
+                var valid = original.toBuilder().maxPending(5).maxSuspended(0)
                         .firstRecordTimeout(Duration.ofSeconds(1)).build();
-                assertThrows(IllegalArgumentException.class, () -> listener.setLimits(invalid));
+                assertThrows(IllegalArgumentException.class, () -> lc.memoryBudget().setLimit(0));
                 assertEquals(original, listener.limits());
                 assertEquals(original.firstRecordTimeout(), listener.adapter().firstRecordTimeout());
                 assertTrue(events.isEmpty());
@@ -61,7 +90,7 @@ class ListenerLimitsTest {
                 byte[] value = new byte[1];
                 assertEquals(1, held.read(value, 0, 1));
                 assertEquals(42, value[0]);
-                var valid = invalid.toBuilder().memoryBudget(1L << 30).build();
+                lc.memoryBudget().setLimit(1L << 30);
                 listener.setLimits(valid);
                 assertEquals(valid, listener.limits());
                 held.close(); w.close();

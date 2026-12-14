@@ -1,6 +1,7 @@
 package io.zmux.internal.wire;
 
 import io.zmux.internal.buffer.ReceiveSpans;
+import io.zmux.internal.util.Bufs;
 import java.nio.ByteBuffer;
 
 /**
@@ -119,7 +120,7 @@ public final class Frame {
 
     void writeData(ByteBuffer destination) {
         if (spans == null) {
-            destination.put(destination.position(), src, dataPos, dataLen);
+            Bufs.put(destination, destination.position(), src, dataPos, dataLen);
             destination.position(destination.position() + dataLen);
         } else {
             spans.write(dataPos, destination, dataLen);

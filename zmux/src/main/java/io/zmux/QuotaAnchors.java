@@ -1,6 +1,7 @@
 package io.zmux;
 
 import io.zmux.internal.core.Time;
+import io.zmux.internal.util.Lists;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -182,10 +183,10 @@ final class QuotaAnchors {
             var key = new Key(group.id(), quota.id());
             var state = states.get(key);
             if (state == null) continue;
-            var candidates = members.stream().filter(member -> eligible(member, quota)).toList();
+            var candidates = members.stream().filter(member -> eligible(member, quota)).collect(Lists.toList());
             if (state.adopt) {
                 state.adopt = false;
-                String derived = derive(candidates.stream().filter(QuotaAnchors::settled).toList());
+                String derived = derive(candidates.stream().filter(QuotaAnchors::settled).collect(Lists.toList()));
                 if (derived != null) {
                     if (!derived.equals(state.anchor)) changes.add(new Change(key, state.anchor, derived, AffinityCause.ADOPTED, null));
                     state.anchor = derived;
@@ -198,7 +199,7 @@ final class QuotaAnchors {
                 state.anchor = null;
                 state.clearPending();
             }
-            var confirmed = candidates.stream().filter(QuotaAnchors::confirmed).toList();
+            var confirmed = candidates.stream().filter(QuotaAnchors::confirmed).collect(Lists.toList());
             if (state.pending != null && confirmed.stream().anyMatch(member -> member.candidate().equals(state.pending))) {
                 if (!state.pending.equals(state.anchor)) {
                     changes.add(new Change(key, state.anchor, state.pending, state.pendingCause, state.pendingBlocker));
@@ -335,7 +336,7 @@ final class QuotaAnchors {
         var degraded = ports.degraded(quota, now);
         if (anchor == null || ports.unavailable(anchor, quota, degraded) != null) return null;
         var live = members.stream().filter(member -> !member.draining())
-                .sorted(Comparator.comparingLong(CapacitySnapshot.Member::joinedAt)).toList();
+                .sorted(Comparator.comparingLong(CapacitySnapshot.Member::joinedAt)).collect(Lists.toList());
         if (live.stream().noneMatch(member -> member.candidate().equals(anchor.id()) && settled(member))) return null;
         Long retry = null;
         var target = returnTarget(quota, anchor, now, degraded);

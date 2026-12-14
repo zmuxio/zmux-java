@@ -107,7 +107,7 @@ class FuzzTest {
         long[] ids = {0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x1d, 0x20, TransportParams.ID_MAX_RECORD_SIZE,
                 TransportParams.ID_ROLE, TransportParams.ID_GOAWAY, TransportParams.ID_PREAMBLE,
                 TransportParams.ID_MULTIPATH, TransportParams.ID_PIPE_ACK, TransportParams.ID_MAX_LANES,
-                TransportParams.ID_RESUME, TransportParams.ID_APP_PROTOCOLS, 27, 58};
+                TransportParams.ID_RESUME, 27, 58};
         for (int i = 0; i < ROUNDS / 4; i++) {
             ByteBuffer b = ByteBuffer.allocate(512);
             for (int k = r.nextInt(6); k > 0; k--) {

@@ -107,7 +107,7 @@ class PrefixAuthVectorsTest {
     }
 
     private static Admission.Deadline deadline() {
-        return new Admission.Deadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(10));
+        return new Admission.Deadline(ClockDomain.system(), ClockDomain.system().now() + TimeUnit.SECONDS.toNanos(10), () -> false);
     }
 
     private static CarrierInfo carrier(String form, OuterSecurity security, byte[] binding, List<String> fields) {
@@ -248,6 +248,7 @@ class PrefixAuthVectorsTest {
         java.util.function.BiFunction<Claim, Attempt, CompletionStage<Boolean>> delayedClaim;
         Claim lastClaim;
         boolean loseReceipt;
+        CompletableFuture<Boolean> delayedResolution;
 
         StoreProbe(MemoryPrefixStore store) { this.store = store; }
 
@@ -269,7 +270,7 @@ class PrefixAuthVectorsTest {
         @Override public CompletionStage<Boolean> resolveClaim(Claim claim, Admission.Deadline deadline) {
             resolutions++;
             assertEquals(lastClaim, claim);
-            return store.resolveClaim(claim, deadline);
+            return delayedResolution != null ? delayedResolution : store.resolveClaim(claim, deadline);
         }
     }
 
@@ -375,6 +376,27 @@ class PrefixAuthVectorsTest {
                 assertEquals(0, probe.claims);
                 assertTrue(result.isCancelled());
             }
+        }
+    }
+
+    @Test void lostClaimResolutionGetsOneSecondOnTheAdmissionClock() throws Exception {
+        var clock = new ManualClock();
+        var vector = vectors().get("unbound");
+        try (var probe = new StoreProbe(new MemoryPrefixStore(new Window(SLOT, 1), List.of(vector.generation())))) {
+            probe.store.addTicket(vector.ticket(true));
+            probe.loseReceipt = true;
+            probe.delayedResolution = new CompletableFuture<>();
+            var verifier = new PrefixAuth.Verifier(new PrefixAuth.CarrierOptions(false, false), probe, 2, new TestClock(vector.utc));
+            var info = carrier("stream", OuterSecurity.TLS_1_3, EMPTY, List.of());
+            var deadline = new Admission.Deadline(clock.domain(), Long.MAX_VALUE, () -> false);
+            var result = verifier.decide(info, ByteBuffer.wrap(vector.token), deadline).toCompletableFuture();
+            assertEquals(1, probe.resolutions);
+            clock.advance(Duration.ofSeconds(1).minusNanos(1));
+            assertFalse(result.isDone());
+            clock.advance(Duration.ofNanos(1));
+            assertEquals(Admission.Decision.CLOSE, result.get());
+            probe.delayedResolution.complete(true);
+            assertTrue(clock.pending().isEmpty());
         }
     }
 

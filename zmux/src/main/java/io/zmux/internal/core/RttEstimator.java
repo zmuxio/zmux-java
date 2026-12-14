@@ -8,6 +8,12 @@ final class RttEstimator {
     long smoothed() { return smoothed; }
     private long rttvar;
     long rttvar() { return rttvar; }
+    /** Excess of four positive minima. Division avoids overflowing 4*m. */
+    boolean severe(long adjusted) {
+        return has && min > 0 && adjusted >= min && (adjusted - min) / 4 >= min;
+    }
+    boolean inflated() { return severe(smoothed); }
+
     private long min;
     long min() { return min; }
     private long minAt;
@@ -16,6 +22,13 @@ final class RttEstimator {
     long sampledAt() { return sampledAt; }
     private long latest;
     long latest() { return latest; }
+
+    // floor(((n-1)*previous + sample)/n) without an overflowing intermediate.
+    private static long weighted(long previous, long sample, int n) {
+        long difference = sample - previous;
+        long increment = difference / n;
+        return previous + increment - (difference % n < 0 ? 1 : 0);
+    }
 
     /** Sets the estimate before any sample (RFC 9002 Section 5.3). */
     void initial(long d) {
@@ -46,8 +59,8 @@ final class RttEstimator {
         long ad = Math.min(ackDelay, maxAckDelay);
         if (sample - ad >= min) adj = sample - ad;
         long d = Math.abs(smoothed - adj);
-        rttvar = (3 * rttvar + d) / 4;
-        smoothed = (7 * smoothed + adj) / 8;
+        rttvar = weighted(rttvar, d, 4);
+        smoothed = weighted(smoothed, adj, 8);
         return adj;
     }
 }

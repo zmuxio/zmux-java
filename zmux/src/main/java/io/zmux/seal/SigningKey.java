@@ -3,22 +3,22 @@ package io.zmux.seal;
 import static io.zmux.seal.SecureCarrierException.Kind.INVALID_CONFIG;
 import static io.zmux.seal.SecureCarrierException.Kind.RANDOM_FAILED;
 
+import io.zmux.internal.platform.ZmuxCrypto;
 import java.io.Serial;
 import java.security.GeneralSecurityException;
-import java.security.KeyPair;
-import java.security.PrivateKey;
 import java.security.SecureRandom;
 
 /** A proof key held in this process: a {@link Signer} of ML-DSA-44. Immutable and thread-safe. */
 public final class SigningKey implements Signer {
     private final KeyAlg alg;
-    private final PrivateKey priv;
+    /** The implementation's private key ({@link ZmuxCrypto}). */
+    private final Object priv;
     private final byte[] pub;
 
-    private SigningKey(KeyAlg alg, KeyPair kp) {
+    private SigningKey(KeyAlg alg, ZmuxCrypto.SignatureKeyPair kp) {
         this.alg = alg;
-        this.priv = kp.getPrivate();
-        this.pub = MlDsa44.raw(kp.getPublic());
+        this.priv = kp.privateKey();
+        this.pub = kp.publicKey();
     }
 
     /**

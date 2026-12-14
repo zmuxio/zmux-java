@@ -18,7 +18,8 @@ public final class TimerHeap {
         public abstract void fire(long now);
     }
 
-    private Entry[] heap = new Entry[4];
+    private static final Entry[] EMPTY = new Entry[0];
+    private Entry[] heap = EMPTY;
     private int n;
 
     public int size() { return n; }
@@ -32,7 +33,7 @@ public final class TimerHeap {
             return;
         }
         if (t.index < 0) {
-            if (n == heap.length) heap = Arrays.copyOf(heap, n * 2);
+            if (n == heap.length) heap = Arrays.copyOf(heap, Math.max(4, n * 2));
             t.deadline = deadline;
             t.index = n;
             heap[n++] = t;
@@ -53,6 +54,7 @@ public final class TimerHeap {
         t.deadline = Time.NEVER;
         Entry last = heap[--n];
         heap[n] = null;
+        if (heap.length > 4 && n <= heap.length / 4) heap = Arrays.copyOf(heap, heap.length / 2);
         if (i == n) return;
         heap[i] = last;
         last.index = i;
@@ -85,6 +87,7 @@ public final class TimerHeap {
             heap[i] = null;
         }
         n = 0;
+        if (heap.length > 4) heap = new Entry[4];
     }
 
     private void up(int i) {

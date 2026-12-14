@@ -6,6 +6,7 @@ import io.zmux.internal.join.Acceptor;
 import io.zmux.internal.join.Framing;
 import io.zmux.internal.join.Hello;
 import io.zmux.internal.join.HelloPayload;
+import io.zmux.internal.util.Seq;
 import io.zmux.seal.SecureCarrierException;
 import io.zmux.internal.join.JoinPipe;
 import io.zmux.internal.join.Joiner;
@@ -15,6 +16,7 @@ import io.zmux.internal.join.ReplyPayload;
 import io.zmux.internal.join.Result;
 import io.zmux.internal.join.Suite;
 import io.zmux.internal.join.Tlv;
+import io.zmux.internal.util.Num;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameType;
 import io.zmux.internal.wire.PipeStatus;
@@ -83,8 +85,11 @@ public final class Joins {
         /** A verified Reply refused: retired at once. */
         void retireDeclined(Pipe p);
 
-        long joinPaddingRoom();
-        boolean profileBounded();
+        long joinPaddingRoom(OutputObservation output, String charge);
+
+        /** Reserves the padding of a Join message for output's attachment, laid out within the room just read. */
+        long reserveJoinPadding(OutputObservation output, String charge, int bytes);
+        boolean shapingEnabled();
 
         /** The session clock. */
         long now();
@@ -112,7 +117,6 @@ public final class Joins {
     private final CoreConfig cfg;
     private final PipeTable pipes;
     private final boolean initiator;
-    private final Features features;
     private final long[] usable;
     /** The exporter kept while the join keys wait. */
     private byte[] heldExporter;
@@ -138,10 +142,10 @@ public final class Joins {
     private int backoffExp;
     private final SessionStats stats;
     private final ConnFlow conn;
-    private final java.util.ArrayDeque<JoinReservation> reservations = new java.util.ArrayDeque<>();
+    private java.util.ArrayDeque<JoinReservation> reservations;
     private int reserved;
 
-    Joins(CoreConfig cfg, SessionStats stats, TransportParams peer, boolean initiator, Features features, PipeTable pipes, Port port,
+    Joins(CoreConfig cfg, SessionStats stats, TransportParams peer, boolean initiator, PipeTable pipes, Port port,
           byte[] exporter, byte[] psk, ConnFlow conn) {
         this.conn = conn;
         this.port = port;
@@ -149,7 +153,6 @@ public final class Joins {
         this.stats = stats;
         this.pipes = pipes;
         this.initiator = initiator;
-        this.features = features;
         TransportParams l = cfg.local();
         ep = new EpochSet(peer.locator);
         initNonce = initiator ? l.sessionNonce : peer.sessionNonce;
@@ -429,6 +432,7 @@ public final class Joins {
         if (attachments > room || (grant != null && !grant.getAsBoolean())) return null;
         var reservation = new JoinReservation(this, attachments);
         reserved += attachments;
+        if (reservations == null) reservations = new java.util.ArrayDeque<>(2);
         reservations.addLast(reservation);
         port.capacityChanged();
         return reservation;
@@ -477,7 +481,7 @@ public final class Joins {
     }
 
     void invalidateReservations() {
-        while (!reservations.isEmpty()) release(reservations.getFirst());
+        while (reservations != null && !reservations.isEmpty()) release(reservations.getFirst());
     }
 
     int localLimit() { return port.sessionPolicy().limits().attachmentLimit(); }
@@ -541,7 +545,7 @@ public final class Joins {
     static int firstBatchLimit(int limit, int padTo, int base) {
         if (padTo <= 0) return limit;
         // limit is never negative: the configuration rejects a negative joinEarlyHello.
-        return Math.clamp(HandshakePlans.fit(padTo - base), 0, limit);
+        return Num.clamp(HandshakePlans.fit(padTo - base), 0, limit);
     }
 
     /** What a Reply may hold: the frames, and the room left for padding, -1 when not limited. */
@@ -600,10 +604,10 @@ public final class Joins {
         int status = up ? PipeStatus.AVAILABLE : Tiers.requestedStatus(p);
         JoinPipe pipe = new JoinPipe(p.id, a.dir, a.fate, up ? 0 : a.tier.recvPrio(), status);
         HelloPayload empty = new HelloPayload(pipe, null, 0);
-        int limit = a.joining.early && maySendFirstBatch(p) ? firstBatchLimit(earlyLimit, port.profileBounded() ? 0 : plan.padTo(), j.helloLength(empty) + overhead) : 0;
+        int limit = a.joining.early && maySendFirstBatch(p) ? firstBatchLimit(earlyLimit, port.shapingEnabled() ? 0 : plan.padTo(), j.helloLength(empty) + overhead) : 0;
         // The frames item stays within what the Hello's ciphertext holds.
         // and within the handshake message floor, which every acceptor takes.
-        if (limit > 0) limit = Math.clamp(HandshakePlans.fit(Sealer.MESSAGE_FLOOR - j.helloLength(empty)), 0, limit);
+        if (limit > 0) limit = Num.clamp(HandshakePlans.fit(Sealer.MESSAGE_FLOOR - j.helloLength(empty)), 0, limit);
         // Early encoding can own the sized arena, its compact copy, the temporary
         // snapshot, and the plaintext TLV staging at the same time. Replay keeps
         // only send queue pins, history and carrier receipts after this method.
@@ -617,10 +621,9 @@ public final class Joins {
             var first = limit > 0 ? port.firstBatch(limit, receipt) : null;
             byte[] batch = first == null ? null : first.frames();
             HelloPayload bare = new HelloPayload(pipe, batch, 0);
-            int item = HandshakePlans.item(plan, j.helloLength(bare) + overhead, paddingRoom(HandshakePlans.structuralRoom(j.helloLength(bare))));
+            int item = HandshakePlans.item(plan, j.helloLength(bare) + overhead, paddingRoom(p.wireObservation(), plan, HandshakePlans.structuralRoom(j.helloLength(bare))));
             byte[] hello = j.writeHello(new HelloPayload(pipe, batch, Tlv.paddingField(item)));
-            if (receipt != null && item != HandshakePlans.NO_ITEM)
-                receipt.handshakePadding(new HandshakePlans.Padding(j.helloPayloadOffset(), HandshakePlans.itemSize(item)));
+            if (receipt != null) receipt.handshakePadding(padding(p.wireObservation(), plan, j.helloPayloadOffset(), item));
             a.joining.joinedEpoch = e.n;
             a.joining.firstStreams = first == null ? java.util.List.of() : first.firstStreams();
             a.reply(new ReplyReader(j, framing));
@@ -630,8 +633,19 @@ public final class Joins {
         }
     }
 
-    private int paddingRoom(int structuralRoom) {
-        return (int) Math.min(structuralRoom, port.joinPaddingRoom());
+    private int paddingRoom(OutputObservation output, UnitPlan plan, int structuralRoom) {
+        if (plan.padTo() == 0 && plan.padMultiple() == 0 && plan.pad() == 0) return 0;
+        return (int) Math.min(structuralRoom, port.joinPaddingRoom(output, plan.charge()));
+    }
+
+    /** The padding span of a laid out message, reserved under the plan's charge; none without an item. */
+    private HandshakePlans.Padding padding(OutputObservation output, UnitPlan plan, int offset, int item) {
+        return item == HandshakePlans.NO_ITEM ? HandshakePlans.Padding.NONE : reserved(output, plan, offset, HandshakePlans.itemSize(item));
+    }
+
+    private HandshakePlans.Padding reserved(OutputObservation output, UnitPlan plan, int offset, int length) {
+        if (length == 0) return HandshakePlans.Padding.NONE;
+        return new HandshakePlans.Padding(offset, length, port.reserveJoinPadding(output, plan.charge(), length));
     }
 
     private boolean maySendFirstBatch(Pipe joining) {
@@ -752,11 +766,10 @@ public final class Joins {
         HandshakePlans.Padding padding;
         Result result;
         try {
-            int fill = HandshakePlans.fill(plan, j.confirmLength() + overhead, paddingRoom(Math.min(j.confirmRoom(), HandshakePlans.structuralRoom(j.confirmLength()))));
+            int fill = HandshakePlans.fill(plan, j.confirmLength() + overhead, paddingRoom(p.wireObservation(), plan, Math.min(j.confirmRoom(), HandshakePlans.structuralRoom(j.confirmLength()))));
             confirm = j.writeConfirm(fill);
-            padding = fill == 0 ? HandshakePlans.Padding.NONE : new HandshakePlans.Padding(
-                    j.confirmLength() - (a.mode() == Mode.SEALED ? Suite.TAG_LEN : 0), fill);
             result = j.finish();
+            padding = reserved(p.wireObservation(), plan, j.confirmLength() - (a.mode() == Mode.SEALED ? Suite.TAG_LEN : 0), fill);
         } catch (SecureCarrierException e) {
             failedStep(p, e);
             throw e;
@@ -796,6 +809,8 @@ public final class Joins {
     /** An authenticated Hello owned by authorization, then by the confirmation gate. */
     public static final class PeerJoin implements AutoCloseable {
         final OutputObservation output = new OutputObservation();
+        /** The attachment's pipe took output, and with it the accounts its handshake started. */
+        private boolean adopted;
 
         private final JoinPipe pipe;
         private final Mode mode;
@@ -841,7 +856,15 @@ public final class Joins {
             return payload.firstBatch() == null ? 0 : payload.firstBatch().length;
         }
 
+        /** The pipe of the attachment takes output. */
+        private OutputObservation adopt() {
+            adopted = true;
+            return output;
+        }
+
         @Override public void close() {
+            // An attachment that will not exist ends the accounts its Reply or Establish receipts started.
+            if (!adopted && output.accounts() != null) output.accounts().end();
             if (release == null) return;
             acceptor = null;
             Runnable refund = release;
@@ -862,6 +885,9 @@ public final class Joins {
      */
     public record Opened(JoinResult result, PeerJoin join, String reason) {
         public Opened(JoinResult result, PeerJoin join) { this(result, join, "auth"); }
+
+        /** The listener reports all refusals under the session memory bound alike (API, Join rejection). */
+        public String rejectionReason() { return "memory_budget".equals(reason) ? "memory_pressure" : reason; }
     }
 
     /** A Hello in Bound refused because its carrier has no Binding. */
@@ -884,7 +910,7 @@ public final class Joins {
             // The key of the joiner's role, which is the peer's, never inferred from the ID.
             // The epoch by the key phase; none matching opens with a key no joiner has, failing as auth.
             byte[] psk = e != null ? e.keysOf(h.suite())[initiator ? 1 : 0] : NO_EPOCH_KEY;
-            acceptor = Acceptor.accept(h, f, psk, binding, usableGroups, features.pipeHold());
+            acceptor = Acceptor.accept(h, f, psk, binding, usableGroups);
         } catch (SecureCarrierException failed) {
             stats.joinAuthFailed();
             port.emit(Event.joinAuthFailed(failed.kind().name().toLowerCase(java.util.Locale.ROOT)));
@@ -1012,10 +1038,9 @@ public final class Joins {
             int wire = pj.acceptor.replyLength(bare) + overhead;
             int room = HandshakePlans.structuralRoom(pj.acceptor.replyLength(bare));
             int limited = replyRoom(pj.mode, received, wire, 0).paddingRoom();
-            int item = HandshakePlans.item(plan, wire, paddingRoom(limited < 0 ? room : Math.min(room, limited)));
+            int item = HandshakePlans.item(plan, wire, paddingRoom(pj.output, plan, limited < 0 ? room : Math.min(room, limited)));
             byte[] reply = pj.acceptor.writeReply(new ReplyPayload(bare.decision(), null, Tlv.paddingField(item)));
-            var padding = item == HandshakePlans.NO_ITEM ? HandshakePlans.Padding.NONE
-                    : new HandshakePlans.Padding(pj.acceptor.replyPayloadOffset(), HandshakePlans.itemSize(item));
+            var padding = padding(pj.output, plan, pj.acceptor.replyPayloadOffset(), item);
             return refuse ? new Claimed(JoinResult.REFUSED, reply, null, "auth", padding)
                     : new Claimed(JoinResult.ACCEPTED, reply, holdUnconfirmed(pj, c, deadline, pendingLimit), null, padding);
         } catch (SecureCarrierException failed) {
@@ -1078,7 +1103,7 @@ public final class Joins {
         CarrierInfo info = needOut ? c.out() : c.in();
         Pipe p = new Pipe(id, needIn ? new Pipe.InDir(new Pipe.InLane(0, false, false)) : null,
                 needOut ? new Pipe.OutDir(c.out()) : null, a, info.kind());
-        p.wireObservation(pj.output);
+        p.wireObservation(pj.adopt());
         p.setPeerHold(peerHold);
         // Held for BeforeActive from its first moment: a hold is reported only when activation is released.
         p.holdState(activationHeld ? HoldState.ACTIVATING : HoldState.NONE);
@@ -1118,7 +1143,7 @@ public final class Joins {
 
     /** Whether a Suite is in both sets and has its keys. */
     boolean usableSuite(long id) {
-        return !ep.list.isEmpty() && ep.list.getFirst().keys.containsKey(id);
+        return !ep.list.isEmpty() && Seq.first(ep.list).keys.containsKey(id);
     }
 
     /**
@@ -1288,7 +1313,7 @@ public final class Joins {
         final long n;
         private byte[] secret;
         /** Per usable Suite: {initiator's, responder's}. */
-        final HashMap<Long, byte[][]> keys = new HashMap<>();
+        final HashMap<Long, byte[][]> keys = new HashMap<>(2);
         /** The local Locator joins of this epoch name, and the peer's. */
         final byte[] local, peer;
 
@@ -1455,7 +1480,7 @@ public final class Joins {
 
     /** Derives and accepts epoch d+1 from the two bodies and the shared secrets. */
     private void commit(byte[] offerBody, byte[] answerBody, byte[][] ss, byte[] localLoc, byte[] peerLoc) throws WireException {
-        Epoch cur = ep.list.getLast();
+        Epoch cur = Seq.last(ep.list);
         long n = ep.d + 1;
         byte[] secret = Kdf.nextEpochSecret(cur.secret, n, sessionCrypto, offerBody, answerBody, ss);
         for (byte[] x : ss) java.util.Arrays.fill(x, (byte) 0);
@@ -1474,8 +1499,8 @@ public final class Joins {
     /** Deletes epoch d, its keys and its Locators, and enters Stable(d+1). */
     private void deleteOld() {
         if (ep.list.size() >= 2) {
-            Epoch old = ep.list.removeFirst();
-            ep.join = ep.list.getFirst();
+            Epoch old = Seq.removeFirst(ep.list);
+            ep.join = Seq.first(ep.list);
             if (!java.util.Arrays.equals(old.local, ep.join.local)) port.emit(Event.locator(Event.Kind.LOCATOR_REMOVED, old.local.clone()));
             old.wipe();
             port.emit(Event.epoch(Event.Kind.EPOCH_DELETED, old.n));
@@ -1491,7 +1516,7 @@ public final class Joins {
 
     /** New joins use d+1, and the retention of d starts. */
     private void useNext() {
-        ep.join = ep.list.getLast();
+        ep.join = Seq.last(ep.list);
         ep.st = EpochState.RETAINING;
         ep.dropAt = Time.add(port.now(), CoreConfig.EPOCH_RETENTION);
         port.epochInUse();

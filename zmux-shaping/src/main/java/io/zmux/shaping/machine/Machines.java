@@ -1,6 +1,9 @@
 package io.zmux.shaping.machine;
 
+import io.zmux.internal.util.Seq;
+import io.zmux.shaping.AccountRef;
 import io.zmux.shaping.Capability;
+import io.zmux.shaping.Charge;
 import io.zmux.shaping.CoverIntent;
 import io.zmux.shaping.CoverIntent.Placement;
 import io.zmux.shaping.EventKind;
@@ -36,6 +39,7 @@ public final class Machines {
         return new ShaperFactory() {
             @Override public Shaper create(io.zmux.shaping.ShapedPipe pipe) { return c.newShaper(); }
             @Override public io.zmux.shaping.GateRequirement gateRequirement() { return d.gates; }
+            @Override public void install(io.zmux.shaping.ShapingNames names) { c.resolve(names); }
         };
     }
 
@@ -50,7 +54,7 @@ public final class Machines {
         return MachinePoolPolicy.read(new String(json, StandardCharsets.UTF_8), o);
     }
 
-    /** Reads local account and profile limits. Durations in JSON are microseconds. */
+    /** Reads local limits: switches, a bound on one wait, local accounts and the classes that must pay from them. Durations in JSON are microseconds. */
     public static ShapingLimits limits(byte[] json, MachineOptions o) throws DefinitionException {
         o.limits().check(json.length);
         return DefinitionJson.limits(DefinitionJson.parse(new String(json, StandardCharsets.UTF_8)));
@@ -63,10 +67,15 @@ public final class Machines {
         /** Read only: every shaper of the definition returns it. */
         final Set<Capability> caps;
         private final MachineOptions o;
+        /** The names as handles no budget knows, which a shaper holds until it is installed. */
+        final Charge[] charges;
+        final AccountRef[] accounts;
 
         Compiled(Definition d, Sampler compile, MachineOptions o) {
             this.d = d;
             this.o = o;
+            charges = d.names.charges().stream().map(Unbound::new).toArray(Charge[]::new);
+            accounts = d.names.accounts().stream().map(Unbound::new).toArray(AccountRef[]::new);
             shared = new long[d.sharedSlots];
             for (Value v : d.sites()) if (v.scope == Scope.SHARED) shared[v.slot] = compile.draw(v.segments);
             Set<Capability> caps = EnumSet.of(Capability.PLAN);
@@ -74,7 +83,7 @@ public final class Machines {
             for (Machine m : d.machines) {
                 for (State st : m.states()) {
                     if (st.datagram() != null) caps.add(Capability.DATAGRAM_PLAN);
-                    if (st.enter().stream().anyMatch(a -> a.op() == Op.RESET || a.to() != null)) caps.add(Capability.BUDGET);
+                    if (st.enter().stream().anyMatch(a -> a.op() == Op.RESET || (a.op() == Op.INJECT && a.to() != null))) caps.add(Capability.BUDGET);
                     for (Transition t : st.next()) {
                         switch (t.on()) {
                             case OUTBOUND -> caps.add(Capability.OUTBOUND);
@@ -90,7 +99,30 @@ public final class Machines {
         }
 
         MachineShaper newShaper() { return new MachineShaper(this, Sampler.of(o)); }
+
+        /**
+         * The handles of the names the machines use under the budget, charges first; a name it lacks or an account of
+         * the wrong kind fails the installation.
+         */
+        Resolved resolve(io.zmux.shaping.ShapingNames names) {
+            Names used = d.names;
+            Charge[] resolvedCharges = new Charge[used.charges().size()];
+            for (int i = 0; i < resolvedCharges.length; i++) resolvedCharges[i] = names.charge(used.charges().get(i));
+            AccountRef[] resolvedAccounts = new AccountRef[used.accounts().size()];
+            for (int i = 0; i < resolvedAccounts.length; i++) {
+                String wrong = used.misuse(i, names.definition(used.accounts().get(i)));
+                if (wrong != null) throw new IllegalArgumentException(wrong);
+                resolvedAccounts[i] = names.account(used.accounts().get(i));
+            }
+            return new Resolved(resolvedCharges, resolvedAccounts);
+        }
     }
+
+    /** The handles of a definition's names under one budget. */
+    record Resolved(Charge[] charges, AccountRef[] accounts) {}
+
+    /** A name before a budget resolves it: an engine moves nothing for it and admits nothing under it. */
+    private record Unbound(String name) implements Charge, AccountRef {}
 
     /** The shaper of one pipe. Times inside are microseconds of the session clock. */
     static final class MachineShaper implements Shaper {
@@ -102,11 +134,18 @@ public final class Machines {
 
         MachineShaper(Compiled c, Sampler source) {
             this.source = source;
-            live = new Sampler(() -> unread.isEmpty() ? source.next() : unread.removeFirst());
+            live = new Sampler(() -> unread.isEmpty() ? source.next() : Seq.removeFirst(unread));
             state = new MachineState(c, live);
         }
 
         @Override public io.zmux.shaping.GateRequirement gateRequirement() { return state.c.d.gates; }
+
+        /** Resolves the names the machines use under the budget; a name it lacks or an account of the wrong kind fails the installation. */
+        @Override public void install(io.zmux.shaping.ShapingNames names) {
+            Resolved resolved = state.c.resolve(names);
+            state.charges = resolved.charges();
+            state.accounts = resolved.accounts();
+        }
         @Override public Set<Capability> capabilities() { return state.c.caps; }
         @Override public void onEvent(Event e, Effects effects) { state.onEvent(e, effects); }
         @Override public void planDatagram(DatagramView v, UnitPlan p, Effects e) { state.planDatagram(v, p, e); }
@@ -160,6 +199,12 @@ public final class Machines {
         private ShapingMeters meters = ShapingMeters.ZERO;
         private final long[] pipeKept;
         private final BitsOf pipeHas;
+        /** The handles of the names the machines use: those of the budget once installed, their bare names before. */
+        private Charge[] charges;
+        private AccountRef[] accounts;
+        /** The releases and credits of this entrance, four words each: kind, account, bytes, period. */
+        private long[] transfers = new long[8];
+        private int transferWords;
         /** The FIFO of triggers, four ints each: machine, trigger, slot, generation. */
         private int[] q = new int[64];
         private int qHead, qTail;
@@ -192,6 +237,8 @@ public final class Machines {
             }
             pipeKept = new long[c.d.pipeSlots];
             pipeHas = new BitsOf(c.d.pipeSlots);
+            charges = c.charges;
+            accounts = c.accounts;
         }
 
         MachineState(MachineState from, Sampler random) {
@@ -208,6 +255,8 @@ public final class Machines {
             }
             System.arraycopy(from.pipeKept, 0, pipeKept, 0, pipeKept.length);
             System.arraycopy(from.pipeHas.words, 0, pipeHas.words, 0, pipeHas.words.length);
+            charges = from.charges;
+            accounts = from.accounts;
             seq = from.seq;
             stopped = from.stopped;
             pauseUntil = from.pauseUntil;
@@ -235,7 +284,7 @@ public final class Machines {
                 flush |= rule.flush();
             }
             p.maxLength(maxLen).padTo(sizes.padTo()).padMultiple(sizes.padMultiple()).pad(sizes.pad())
-                    .delayNanos(sizes.delayNanos()).flush(flush);
+                    .delayNanos(sizes.delayNanos()).flush(flush).charge(sizes.charge());
             fire(Trigger.RECORD_PLAN, -1, 0, -1);
             seq++;
             p.stop(stopped);
@@ -267,10 +316,22 @@ public final class Machines {
             if (rule.padMultiple() != null) p.padMultiple(Math.max(p.padMultiple(), (int) val(rule.padMultiple())));
             if (rule.pad() != null) p.pad((int) Math.min(p.pad() + val(rule.pad()), Integer.MAX_VALUE));
             if (rule.delay() != null) p.delayNanos(Math.max(p.delayNanos(), val(rule.delay()) * NANOS));
+            // The first machine that names a charge decides it.
+            if (rule.charge() >= 0 && p.charge() == null) p.charge(charges[rule.charge()]);
             return maxLen;
         }
 
-        private final java.util.ArrayList<Long> grants = new java.util.ArrayList<>();
+        private static final long RELEASE = 0, CREDIT = 1, CREDIT_TO = 2;
+
+        private void transfer(long kind, int account, long bytes, long period) {
+            if (bytes == 0) return;
+            if (transferWords == transfers.length) transfers = Arrays.copyOf(transfers, 2 * transfers.length);
+            transfers[transferWords] = kind;
+            transfers[transferWords + 1] = account;
+            transfers[transferWords + 2] = bytes;
+            transfers[transferWords + 3] = period;
+            transferWords += 4;
+        }
 
         private void begin(long nanos, ShapingMeters snapshot, Long streamId, boolean peerUnidirectional) {
             now = nanos / NANOS;
@@ -279,7 +340,7 @@ public final class Machines {
             stream = streamId;
             peerUni = peerUnidirectional;
             resetWindows.clear();
-            grants.clear();
+            transferWords = 0;
             consumedWake = false;
         }
 
@@ -379,12 +440,12 @@ public final class Machines {
                 case COUNTER -> counters[m][k.slot()];
                 case LEN -> len;
                 case SEQ -> seq;
-                case WIRE_LEFT -> meters.wireLeft();
                 case STALL_LEFT -> meters.stallLeft();
-                case WIRE_SPENT -> meters.wireSpent();
                 case EARNED_BYTES -> meters.earnedBytes();
-                case WIRE_PPM -> meters.wirePpm();
                 case WIRE_OUT -> meters.wireOut();
+                case LEFT -> meters.left(accounts[k.account()]);
+                case CONSUMED -> meters.consumed(accounts[k.account()]);
+                case PPM -> meters.ppm(accounts[k.account()]);
                 case WINDOW_OUT -> resetWindows.get(m) ? 0 : meters.windowOut(m);
             };
             return k.cmp().holds(x, val(k.value()));
@@ -413,7 +474,11 @@ public final class Machines {
 
         private void act(int m, Action a) {
             switch (a.op()) {
-                case GRANT -> grants.add(val(a.len()));
+                case RELEASE -> {
+                    long bytes = val(a.len());
+                    transfer(RELEASE, a.name(), bytes, val(a.period()));
+                }
+                case CREDIT -> transfer(a.to() != null ? CREDIT_TO : CREDIT, a.name(), val(a.to() != null ? a.to() : a.len()), 0);
                 case INJECT -> {
                     if (a.cancel()) {
                         if (intent != null && m == intent.owner()) intent = null;
@@ -426,7 +491,7 @@ public final class Machines {
                             long delay = after * NANOS;
                             long notBefore = entryNanos > Long.MAX_VALUE - delay ? Long.MAX_VALUE : entryNanos + delay;
                             intent = new CoverIntent(++requestSeq, notBefore, a.place(), amount,
-                                    target, m, windows[m], first ? stream : null);
+                                    target, m, windows[m], first ? stream : null, a.name() < 0 ? null : charges[a.name()]);
                         }
                     }
                 }
@@ -480,7 +545,12 @@ public final class Machines {
 
         /** What differs from the last report. */
         private void effects(Effects out) {
-            grants.forEach(out::grant);
+            for (int i = 0; i < transferWords; i += 4) {
+                AccountRef account = accounts[(int) transfers[i + 1]];
+                if (transfers[i] == RELEASE) out.release(account, transfers[i + 2], transfers[i + 3]);
+                else if (transfers[i] == CREDIT) out.credit(account, transfers[i + 2]);
+                else out.creditTo(account, transfers[i + 2]);
+            }
             long requestId = intent == null ? 0 : intent.id();
             if (requestId != lastInjection) {
                 if (intent == null) out.noInject();
