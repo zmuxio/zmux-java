@@ -269,19 +269,29 @@ public final class Transmitter {
      * waits for p (its budget spent, a capped frame, the limiter holding the pipe) makes p the bottleneck; one that
      * ends with nothing more for p, empty or not, is an application-limited moment.
      */
-    private void rateMoment(Pipe p, Pipe.OutLane ol) {
-        if (dataPendingOn(p, ol)) p.out().snd.re().blocked();
+    private void rateMoment(Pipe p) {
+        if (dataForPipe(p)) p.out().snd.re().blocked();
         else p.out().snd.re().appLimited(p.out().snd.so());
     }
 
-    /** Stream data that would go on the lane now. */
+    /** All lanes share the pipe's send order and limiter, including when an idle lane polls. */
+    private boolean dataForPipe(Pipe p) {
+        if (sched.isEmpty()) return false;
+        return p.mp() == null ? dataPendingOn(p, null) : mp().dataForPipe(p);
+    }
+
     private final StreamScheduler.Iter interest = new StreamScheduler.Iter();
 
     boolean dataPendingOn(Pipe p, Pipe.OutLane ol) {
+        return dataPendingOn(p, ol, null);
+    }
+
+    /** Sendable stream data on the requested lane (null for any), subject to the supplied path decision. */
+    boolean dataPendingOn(Pipe p, Pipe.OutLane ol, PathScheduler.Decision d) {
         if (sched.isEmpty()) return false;
         StreamScheduler.Iter it = interest.reset(sched);
         for (Stream st = it.next(); st != null; st = it.next()) {
-            if (!canSendNow(st)) continue;
+            if (!canSendNow(st) || (d != null && !mp().scheduler.onPipe(d, st))) continue;
             if (p == null || !p.out().lo.offered()) return true;
             if (lanes.writesOn(p, st, ol)) return true;
         }
@@ -465,7 +475,7 @@ public final class Transmitter {
         if (b.n() == 0) {
             if (p.mp() != null && b.expanded())
                 ol.log.trim(ol, ol.lane == 0 ? p.out().snd.historySize() : 0);
-            if (ack != null && !ol.tx.notWritable()) rateMoment(p, ol);
+            if (ack != null && !ol.tx.notWritable()) rateMoment(p);
             return false;
         }
         if (w.dataSpent() != 0) ol.shapeDelay.reset();
@@ -495,7 +505,7 @@ public final class Transmitter {
         b.committed(ol, ol.st.info().framing(), observer, p);
         sent.dispatched(t);
         afterWrite(sent, b, p, ol);
-        if (port.ack() != null) rateMoment(p, ol);
+        if (port.ack() != null) rateMoment(p);
         if (b.shutdown()) port.closeSent();
         ol.tx.writing = true;
         ol.tx.inCall = b.bytes();
@@ -628,7 +638,7 @@ public final class Transmitter {
         if (port.ack() != null) {
             RateEstimator e = p.out().snd.re();
             e.blockedNow(!writable);
-            if (!writable && dataPendingOn(null, null)) e.blocked();
+            if (!writable && dataForPipe(p)) e.blocked();
         }
         if (writable) {
             if (p.mp() != null) mp().tryRecover(p);

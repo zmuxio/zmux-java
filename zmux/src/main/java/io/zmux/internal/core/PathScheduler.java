@@ -49,12 +49,11 @@ public final class PathScheduler {
     private final ConnFlow conn;
     private final StreamScheduler sched;
     private final Transmitter tx;
-    private final Lanes lanes;
     private final PipeTable pipes;
     private final StreamsView streams;
     private final PathMetrics metrics;
     private final Decision dec = new Decision();
-    private final Decision stallDecision = new Decision();
+    private final Decision probeDecision = new Decision();
     // Affinity re-evaluation.
     private ArrayList<Long> affSeen;
     private long affEpoch;
@@ -69,7 +68,7 @@ public final class PathScheduler {
     private boolean pickTimer;
     private long pickDeadline;
 
-    PathScheduler(CoreConfig cfg, SessionStats stats, ConnFlow conn, StreamScheduler sched, Transmitter tx, Lanes lanes, PipeTable pipes, StreamsView streams,
+    PathScheduler(CoreConfig cfg, SessionStats stats, ConnFlow conn, StreamScheduler sched, Transmitter tx, PipeTable pipes, StreamsView streams,
                   PathMetrics metrics, Port port) {
         this.port = port;
         this.cfg = cfg;
@@ -77,24 +76,16 @@ public final class PathScheduler {
         this.conn = conn;
         this.sched = sched;
         this.tx = tx;
-        this.lanes = lanes;
         this.pipes = pipes;
         this.streams = streams;
         this.metrics = metrics;
     }
 
 
-    /** Whether some stream direction would put data on lane ol of p now. */
+    /** Probes placement without consuming a turn or requesting a custom pick. A null lane checks all of p. */
     boolean anyStreamOn(Pipe p, Pipe.OutLane ol, Tiers.Gate gate) {
-        Decision d = stallDecision;
-        newDecision(d, p, gate);
-        StreamScheduler.Iter it = new StreamScheduler.Iter().reset(sched);
-        for (Stream st = it.next(); st != null; st = it.next()) {
-            if (!tx.canSendNow(st) || !onPipe(d, st)) continue;
-            if (p.out().lo.offered() && !lanes.writesOn(p, st, ol)) continue;
-            return true;
-        }
-        return false;
+        newDecision(probeDecision, p, gate);
+        return tx.dataPendingOn(p, ol, probeDecision);
     }
 
     /** What every stream's choice at one write opportunity of a pipe shares. */
@@ -674,7 +665,8 @@ public final class PathScheduler {
     }
 
     boolean customOk(Decision d, Stream st) {
-        PathStreamState m = st.snd.mp();
+        PathStreamState m = d == probeDecision ? st.snd.mps() : st.snd.mp();
+        if (m == null) return false;
         if (m.sched.pickSet && m.sched.pickGen == pickGen) {
             if (m.sched.pickWait) {
                 if (m.sched.pickEpoch == inputEpoch) return false;
@@ -683,6 +675,7 @@ public final class PathScheduler {
             }
         }
         if (!m.sched.pickAsked || m.sched.pickGen != pickGen) {
+            if (d == probeDecision) return false;
             m.sched.clearPick();
             m.sched.pickAsked = true;
             m.sched.pickGen = pickGen;
@@ -700,7 +693,7 @@ public final class PathScheduler {
             return false;
         }
         if (Time.sub(port.now(), m.sched.pickAskedAt) < PICK_WAIT) return false;
-        stats.schedulerFallback();
+        if (d != probeDecision) stats.schedulerFallback();
         return d.usable && affinityTarget(d, st) == d.p;
     }
 

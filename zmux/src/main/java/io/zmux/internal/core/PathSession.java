@@ -112,7 +112,7 @@ final class PathSession implements PathLayer {
         health = new PathHealth(cfg, stats, feat, pipes, ack, ka, outbox, metrics, w);
         probation = new Probation(cfg, pipes, metrics, now, w);
         tiers = new Tiers(cfg, conn, sched, pipes, metrics, w);
-        scheduler = new PathScheduler(cfg, stats, conn, sched, tx, lanes, pipes, streams, metrics, w);
+        scheduler = new PathScheduler(cfg, stats, conn, sched, tx, pipes, streams, metrics, w);
         retention = new Retention(cfg, stats, ack, conn, ctl, sched, lanes, life, pipes, streams, metrics, tx.copyBudget(), health, w);
         resume = new Resume(cfg, peer, pipes, w);
         holdSettle = new HoldSettle(pipes, outbox, port::emit, tiers::requestStatus);
@@ -639,11 +639,21 @@ final class PathSession implements PathLayer {
         return ol == a.ret.copyLane() && !a.ret.selfCopyQ().isEmpty() && metrics.laneOpen(p, ol);
     }
 
-    private final Tiers.Gate stallGate = new Tiers.Gate();
+    private final Tiers.Gate probeGate = new Tiers.Gate();
+
+    /** Would the scheduler give any lane of p data if its writer had room? */
+    boolean dataForPipe(Pipe p) {
+        metrics.unpaced(p);
+        try {
+            return scheduler.anyStreamOn(p, null, tiers.buildGate(probeGate));
+        } finally {
+            metrics.unpaced(null);
+        }
+    }
 
     private boolean waitsFor(Pipe p, Pipe.OutLane ol) {
         return wantsControl(p, ol, false)
-                || (tx.dataPendingOn(p, ol) && scheduler.anyStreamOn(p, ol, tiers.buildGate(stallGate)));
+                || (tx.dataPendingOn(p, ol) && scheduler.anyStreamOn(p, ol, tiers.buildGate(probeGate)));
     }
 
     /** Accounts a produced batch on a pipe of a multipath session. */

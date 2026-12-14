@@ -15,6 +15,7 @@ final class PathMetrics {
     private final Features feat;
     private final long chunk;
     private Pipe openAs;
+    private Pipe unpaced;
     /** Scripted measurements may be supplied by a deterministic test runner. */
     private java.util.function.LongFunction<Measurement> measured;
     record Measurement(long srtt, long variation, long eta, long deviation) {}
@@ -129,8 +130,11 @@ final class PathMetrics {
     /** Whether a pipe's carrier takes bytes now (its lane 0). */
     boolean open(Pipe p) {
         if (p.out() == null || p.out().failed()) return false;
-        return laneOpen(p, Seq.first(p.out().lanes));
+        return unpaced == p || laneOpen(p, Seq.first(p.out().lanes));
     }
+
+    /** Rate observation assumes room on this pipe only, preserving every carrier's actual queue. */
+    void unpaced(Pipe p) { unpaced = p; }
 
     /** An accepting lane whose current write owns its next write opportunity. */
     boolean writingOnAcceptingLane(Pipe p) {

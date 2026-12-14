@@ -149,11 +149,12 @@ public final class Lanes {
     /**
      * Whether lane ol's writer would write st now: st is placed on ol, lane 0 does not hold it back, and, on a data
      * lane, it is not an unbound direction waiting for a lane that is still coming. The one predicate of the
-     * writer, its pending check and routing.
+     * writer, its pending check and routing. A null lane accepts whichever lane placement selects.
      */
     boolean writesOn(Pipe p, Stream st, Pipe.OutLane ol) {
-        if (laneFor(p, st) != ol) return false;
-        if (ol.lane == 0) return !lane0Held(p, st);
+        Pipe.OutLane placed = laneFor(p, st);
+        if (ol != null && placed != ol) return false;
+        if (placed.lane == 0) return !lane0Held(p, st);
         return !(wantsDataLane(p, st) && laneComing(p));
     }
 
