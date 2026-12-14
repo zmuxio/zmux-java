@@ -23,7 +23,7 @@ class RoundRobinTurnTest {
             assertEquals(chunk, transmit(s, paced, st));
         }
         assertTrue(Pacer.held(paced));
-        assertEquals(2 * chunk, transmit(s, fast, st));
+        assertEquals(2L * chunk, transmit(s, fast, st));
 
         // The held pipe has accumulated no claim on the next burst.
         assertEquals(2 * chunk, s.send.write(st, ByteBuffer.allocate(2 * chunk), false));
