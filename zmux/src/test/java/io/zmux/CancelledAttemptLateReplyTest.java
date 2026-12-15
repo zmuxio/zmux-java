@@ -80,6 +80,11 @@ final class CancelledAttemptLateReplyTest {
                 writer = new CountedWriter(pair[0].writer());
                 carrier = PipeIo.of(reply, writer).withCarrier(CarrierKind.STREAMING);
                 var session = split.session();
+                // Let pipe 0 retire while both directions can still carry its abandon and ACK. Otherwise it
+                // can disappear between the member snapshots taken on either side of the late Reply.
+                awaitCapacity(session, capacity -> capacity.members().stream()
+                        .noneMatch(member -> member.pipes().contains(PipeId.BOOTSTRAP)),
+                        () -> split.clock.advanceWithin(ManualClock.ACK_DELAY_NANOS));
                 split.sendPipe().abort();
                 awaitCapacity(session, capacity -> capacity.covered() == Directions.RECEIVE);
                 // The aborted send pipe's carrier is released at once, but its protocol slot stays until the peer acknowledges its
@@ -129,8 +134,14 @@ final class CancelledAttemptLateReplyTest {
         void deliver() throws Exception {
             reply.release();
             get(writer.ended());
-            awaitOwners(session());
+            awaitCarrierRelease();
+        }
+
+        void awaitCarrierRelease() throws Exception {
             awaitDomain(a, domain -> occupancy(domain).domainCleanup() == 0 && occupancy(domain).domainOpeners() == 0);
+            // Controller cleanup and the session's carrier lease both follow I/O release. The session
+            // owner may still have to process the lease return after the controller is clear.
+            awaitCapacity(session(), capacity -> capacity.localCarriers() == carriers);
         }
 
         Map<String, Object> cacheView() {
@@ -292,18 +303,24 @@ final class CancelledAttemptLateReplyTest {
 
     @Test void aReplyThatNeverComesEndsAtTheJoinDeadline() throws Exception {
         try (var scenario = new Scenario(bytes -> bytes)) {
+            // Jumping to the Join deadline can age an in-flight write on the surviving receive pipe
+            // past the peer's stall deadline. Keep that independent failure out of this test.
+            var peer = scenario.split.fixture.server;
+            peer.setLiveness(peer.liveness().toBuilder().noDeadTimeout().build());
             scenario.maintain();
             scenario.returnCarrier();
             scenario.revoke(1);
             assertEquals(0, scenario.writer.ends());
+            assertEquals(scenario.carriers + 1, scenario.session().capacity().localCarriers());
 
             long due = scenario.split.clock.domain().now() + ZmuxConfig.DEFAULT_JOIN_TIMEOUT.toNanos();
             advanceUntil(scenario.split.clock, due, scenario.writer.ended());
-            awaitOwners(scenario.session());
-            awaitDomain(scenario.a, domain -> occupancy(domain).domainCleanup() == 0);
+            scenario.awaitCarrierRelease();
 
             assertEquals(Map.of("successful_handshakes", 0L, "candidate_failures", 0L, "recovery_resets", 0L), scenario.cacheView());
-            assertEquals(scenario.carriers, scenario.session().capacity().localCarriers());
+            var capacity = scenario.session().capacity();
+            assertEquals(Directions.RECEIVE, capacity.covered());
+            assertEquals(scenario.carriers, capacity.localCarriers());
             assertEquals(1, scenario.writer.ends());
         }
     }
