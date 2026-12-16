@@ -371,21 +371,33 @@ class QuicPoolTest {
     }
     /** A request that a connection with room was passed over for, to reach the count, waits for a growth dial: the view counts it. */
     @Test void aDialForADivertedRequestIsStillAGrowthDial() throws Exception {
-        PoolPolicy policy = v -> PoolDecision.KEEP.withCount(2).withDialAfter(Duration.ofSeconds(1));
+        var growthSeen = new CountDownLatch(1);
+        PoolPolicy policy = v -> {
+            if (v.dialing() == 1) growthSeen.countDown();
+            return PoolDecision.KEEP.withCount(2).withDialAfter(Duration.ofSeconds(1));
+        };
         var clock = new AtomicLong();
         try (var f=new Fixture();var pool=f.poolWithClock(policy, clock)) {
             var one=get(pool);
             until(() -> pool.appliedLooks()>=1);
-            var growth=QuicPool.class.getDeclaredMethod("growthDial"); growth.setAccessible(true);
             io.zmux.ZmuxFuture<PipeIo> request;
-            // Holding the lock keeps the pool's own looks out, so that the request meets the due growth dial first.
-            synchronized (pool) {
-                assertEquals(1,pool.connections().size());
-                clock.set(TimeUnit.SECONDS.toNanos(1));
-                request=pool.openPipeAsync();
-                assertTrue((Boolean) growth.invoke(pool),"the dial the request was diverted to is a growth dial");
+            // A fast dial can already be complete when the pool registers its callback.
+            // Keep it in flight until the policy has seen the diverted request.
+            var resume = new CompletableFuture<Void>();
+            f.client.nativeLoop().execute(resume::join);
+            try {
+                synchronized (pool) {
+                    assertEquals(1,pool.connections().size());
+                    clock.set(TimeUnit.SECONDS.toNanos(1));
+                    request=pool.openPipeAsync();
+                }
+                assertTrue(growthSeen.await(5, TimeUnit.SECONDS), "the policy must count the growth dial");
+            } finally {
+                resume.complete(null);
             }
-            release(request.get(5,TimeUnit.SECONDS)); release(one);
+            var two=request.get(5,TimeUnit.SECONDS);
+            assertNotSame(one.carrierConn(), two.carrierConn());
+            release(two); release(one);
         }
     }
     /** The look loop leaves and clears its flag in one step: a look asked for meanwhile goes on, never lost. */

@@ -147,12 +147,11 @@ final class Tuner {
         lastTime = now;
         seenRtt(pipe);
         delivered += bytes;
-        if (window != measurementWindow) startMeasurement(window, 0);
+        if (window != measurementWindow) startMeasurement(window, 0, now);
         long count = Num.clamp(off - Math.max(previous, excludeThrough), 0, bytes);
         if (excludeThrough == 0) count = bytes;
         if (off > excludeThrough) excludeThrough = 0;
         if (count > 0) {
-            if (measurementBytes == 0) measurementStart = now;
             measurementBytes += count;
             if (measurementBytes >= window) {
                 long elapsed = Time.sub(now, measurementStart);
@@ -165,25 +164,28 @@ final class Tuner {
                         validating = false;
                     }
                 }
+                // Consecutive windows include the wait for the next credit grant.
+                measurementStart = now;
                 measurementBytes = 0;
             }
         }
         if (off > previous) arrived(off, now, minimum, span);
     }
 
-    private void startMeasurement(long window, long advertised) {
+    private void startMeasurement(long window, long advertised, long now) {
         measurementWindow = window;
+        measurementStart = now;
         measurementBytes = 0;
         excludeThrough = advertised;
         lastRate = 0;
     }
 
-    void grew(long window, long advertised, boolean trial) {
+    void grew(long window, long advertised, boolean trial, long now) {
         if (trial) {
             validating = true;
             reference = lastRate;
         }
-        startMeasurement(window, advertised);
+        startMeasurement(window, advertised, now);
         invalidate();
     }
 

@@ -2,7 +2,9 @@ package io.zmux.internal.core;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.wire.TransportParams;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -39,7 +41,11 @@ class AckTailSampleTest {
 
     private long send(Pipe.OutLane ol, int size, boolean elicits, long now) {
         WriteHandoff w = new WriteHandoff();
-        w.addRecord(size, elicits, false);
+        w.addRecord(size, elicits, true);
+        return send(ol, w, now);
+    }
+
+    private long send(Pipe.OutLane ol, WriteHandoff w, long now) {
         long start = ol.tx.pos();
         Poke.set(ol.tx, "pos", start + w.position());
         engine.onSent(pipe, ol, start, w, now, 0);
@@ -125,5 +131,104 @@ class AckTailSampleTest {
         send(20, false, 20 * MS);
         ack(first, 5 * MS, 35 * MS);
         assertEquals(0, sampled.size());
+    }
+
+    @Test
+    void aPromptAckOfTheFirstRecordCanMeasureAShortWrite() throws Exception {
+        Session sender = shortRecords(CoreConfig.Role.INITIATOR);
+        Session receiver = shortRecords(CoreConfig.Role.RESPONDER);
+        try {
+            HeldControlTest.pump(sender, receiver);
+            var snd = sender.pipes.get(0).out().snd;
+            assertEquals(RateEstimator.INITIAL, snd.re().value());
+            assertTrue(snd.samples().isEmpty(), () -> snd.samples().toString());
+            long delivered = snd.delivered();
+            long start = snd.so();
+            sender.setNow(50 * MS);
+            sender.sendDatagram(null, 0, new byte[8_000]);
+            sender.sendDatagram(null, 0, new byte[8_000]);
+
+            var batch = new Batch();
+            assertTrue(sender.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 50 * MS));
+            assertEquals(2, batch.messageCount());
+            int first = Batch.positionBytes(batch.recordSize(0));
+            byte[] bytes = BatchFixture.flat(batch);
+            sender.writeDone(batch, null, 50 * MS);
+
+            // The first record prompts an ACK. The second is below the byte threshold and waits 25 ms.
+            receive(receiver, ByteBuffer.wrap(bytes, 0, first).slice(), 52 * MS);
+            assertTrue(receiver.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 52 * MS));
+            byte[] prompt = BatchFixture.flat(batch);
+            receiver.writeDone(batch, null, 52 * MS);
+            receive(receiver, ByteBuffer.wrap(bytes, first, bytes.length - first).slice(), 53 * MS);
+            assertFalse(receiver.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 53 * MS));
+
+            receive(sender, ByteBuffer.wrap(prompt), 54 * MS);
+            assertEquals(start + first, snd.cum());
+            double expected = (start + first - delivered) * 1e9 / (4 * MS);
+            assertEquals(expected, snd.re().value());
+            assertTrue(snd.re().hasSample());
+            assertFalse(snd.re().measured(), "the first sample is application-limited");
+
+            receiver.handleTimeout(78 * MS);
+            assertTrue(receiver.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 78 * MS));
+            byte[] delayed = BatchFixture.flat(batch);
+            receiver.writeDone(batch, null, 78 * MS);
+            receive(sender, ByteBuffer.wrap(delayed), 80 * MS);
+            assertEquals(start + bytes.length, snd.cum());
+            assertEquals(expected, snd.re().value(), "the slower application-limited sample leaves the maximum alone");
+        } finally {
+            sender.finishClose();
+            receiver.finishClose();
+        }
+    }
+
+    private static Session shortRecords(CoreConfig.Role role) {
+        var config = CoreConfig.builder().role(role).transportRole(role).datagrams(true);
+        config.local().present |= TransportParams.DATAGRAM;
+        config.local().maxDatagramFrameSize = TransportParams.DEFAULT_DATAGRAM_FRAME_CAP;
+        var session = new Session(config.build(), 0);
+        var limited = new CarrierInfo(Framing.BYTES, false, true, false, true).withMaxRecord(8192);
+        session.attachBootstrap(limited, limited);
+        return session;
+    }
+
+    private static void receive(Session session, ByteBuffer bytes, long now) {
+        int size = bytes.remaining();
+        assertEquals(size, session.receive(0, 0, new ReadBuf(bytes, null), bytes, 0, size, now));
+        assertNull(session.error());
+    }
+
+    @Test
+    void anAckOfOnlyTheNonElicitingPrefixDoesNotMeasureRate() {
+        var write = new WriteHandoff();
+        write.addRecord(8_000, false, true);
+        long prefix = write.position();
+        write.addRecord(8_000, true, true);
+        long end = send(lane, write, MS);
+        var rate = pipe.out().snd.re();
+
+        ack(prefix, 0, 5 * MS);
+        assertEquals(prefix, pipe.out().snd.cum());
+        assertFalse(rate.hasSample());
+        ack(end, 25 * MS, 31 * MS);
+        assertEquals(end, pipe.out().snd.cum());
+        assertFalse(rate.hasSample(), "a below-initial application-limited sample is discarded");
+        assertEquals(RateEstimator.INITIAL, rate.value());
+    }
+
+    @Test
+    void anElicitingPrefixWithNoElapsedTimeDoesNotMeasureRate() {
+        var write = new WriteHandoff();
+        write.addRecord(8_000, true, true);
+        long first = write.position();
+        write.addRecord(8_000, true, true);
+        send(lane, write, MS);
+        var rate = pipe.out().snd.re();
+
+        ack(first, 0, MS);
+        assertEquals(first, pipe.out().snd.cum());
+        assertFalse(rate.hasSample());
+        assertEquals(RateEstimator.INITIAL, rate.value());
     }
 }

@@ -167,7 +167,7 @@ public final class WindowTuner {
         // Stream limits share the session's funded positions.
         long w = grow(r.tune(), r.window(), maxW, conn.window());
         if (w > r.window()) {
-            r.tune().grew(w, r.adv(), trial);
+            r.tune().grew(w, r.adv(), trial, port.now());
             StreamRecv.growWindow(st, w);
             long cw = w + w / 2;
             if (cfg.connWindowCap() > 0) cw = Math.min(cw, cfg.connWindowCap());
@@ -210,7 +210,7 @@ public final class WindowTuner {
         long before = conn.window();
         conn.grow(w);
         if (conn.window() > before && conn.tuner() != null)
-            conn.tuner().grew(conn.window(), conn.advertised(), fromLoop);
+            conn.tuner().grew(conn.window(), conn.advertised(), fromLoop, port.now());
     }
 
     /** The byte increase corresponding to proposal w. */

@@ -353,10 +353,8 @@ final class AckEngine {
         }
         ps.so += n;
         int capacity = Seq.first(p.out().lanes).log.capacity();
-        if (p.mp() != null) {
-            for (int i = 0; i < w.deliveryEnds.size(); i++) {
-                ps.deliveryEnds.addBounded(so + w.deliveryEnds.get(i), capacity);
-            }
+        for (int i = 0; i < w.deliveryEnds.size(); i++) {
+            ps.deliveryEnds.addBounded(so + w.deliveryEnds.get(i), capacity);
         }
         if (p.mp() != null && (w.constrained() || Pacer.paced(p) || ps.re.bound() > 0
                 || (p.shape() != null && p.shape().active()))) ps.constrain(so, ps.so, capacity);
@@ -486,6 +484,13 @@ final class AckEngine {
         Pipe.Sample last = null;
         int i = 0;
         while (i < ps.samples.size() && ps.samples.get(i).end() <= cum) last = ps.samples.get(i++);
+        boolean complete = last != null;
+        if (!complete && covered > 0 && !ps.samples.isEmpty()) {
+            // A prompt ACK can cover an eliciting record before the end of its write.
+            // The range already has the write's delivery state, and stays in flight for its remaining bytes.
+            var prefix = Seq.first(ps.samples);
+            if (ps.ackedElicitEnd > prefix.end() - prefix.lead()) last = prefix;
+        }
         if (last != null) {
             var byteSent = top >= 0 && top <= cum ? byteSent(ps.samples, top) : OptionalLong.empty();
             boolean known = byteSent.isPresent();
@@ -509,7 +514,7 @@ final class AckEngine {
                     && last.backlog() * 1e9 / ps.re.value() >= 4.0 * r.min();
             boolean sampleOk = p.mp() == null || p.mp().sampleOk(last.sent());
             boolean rateOk = sampleOk || (proven && p.mp().health.out() != Attach.OUT_FAILED);
-            if (known && rtt >= 0 && !late && (sampleOk || (last.probe() && ps.paced(i, last, now)))) {
+            if (complete && known && rtt >= 0 && !late && (sampleOk || (last.probe() && ps.paced(i, last, now)))) {
                 boolean first = !r.has();
                 sampleRtt = r.update(rtt, Math.min(ad, peerDelay), peerDelay, now, p.mp() != null && port.quiet());
                 sampleSentAt = sent;
@@ -549,10 +554,12 @@ final class AckEngine {
                 sampleRate = p.mp() == null ? ps.re.sample(rate, last.bubble(), last.epoch(), proven, now)
                         : ps.re.acknowledge(rate, last, proven, r, sampleRtt, hasRtt && ad <= peerDelay, now);
             }
-            ps.firstSentAt = last.sent();
-            ps.prevSent = last.sent();
-            ps.prevAckAt = now;
-            ps.prevOk = true;
+            if (complete) {
+                ps.firstSentAt = last.sent();
+                ps.prevSent = last.sent();
+                ps.prevAckAt = now;
+                ps.prevOk = true;
+            }
         }
         ps.samples.discard(i);
         long oldest = ps.samples.isEmpty() ? ps.delivered : Seq.first(ps.samples).delivered();

@@ -465,19 +465,21 @@ public final class Benchmark {
         });
         try {
             try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-                if (family == Family.LOADED) loaded(loops, workers);
-                else if (family == Family.CLOSE) closeExchange(loops, workers);
-                else if (family == Family.FOOTPRINT) {
-                    footprint(loops, workers, false);
-                    footprint(loops, workers, true);
-                }
-                else {
-                    var config = ZmuxConfig.builder().eventLoops(loops).build();
-                    try (var pair = openPair(MemoryPipe.pair(Framing.BYTE_STREAM), config, workers)) { control(pair.client); }
-                    bulk(loops, workers);
-                    splice(loops, workers);
-                    exchange(loops, workers);
-                    footprint(loops, workers, false);
+                switch (family) {
+                    case LOADED -> loaded(loops, workers);
+                    case CLOSE -> closeExchange(loops, workers);
+                    case FOOTPRINT -> {
+                        footprint(loops, workers, false);
+                        footprint(loops, workers, true);
+                    }
+                    case STANDARD -> {
+                        var config = ZmuxConfig.builder().eventLoops(loops).build();
+                        try (var pair = openPair(MemoryPipe.pair(Framing.BYTE_STREAM), config, workers)) { control(pair.client); }
+                        bulk(loops, workers);
+                        splice(loops, workers);
+                        exchange(loops, workers);
+                        footprint(loops, workers, false);
+                    }
                 }
                 if (io.zmux.internal.diag.Diagnostics.outstandingBuffers(loops) != 0) throw new AssertionError("outstanding receive buffers");
             }

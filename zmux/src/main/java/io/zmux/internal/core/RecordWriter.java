@@ -106,7 +106,9 @@ final class RecordWriter {
     private boolean elicit;
     private final WriteHandoff firstWrite = new WriteHandoff();
     private WriteHandoff handoff = firstWrite;
+    private boolean trackDelivery;
     WriteHandoff firstWrite() { return firstWrite; }
+    void trackDelivery() { trackDelivery = true; }
     private void startHandoff() {
         if (recs > 0 && b.startsWrite(recs)) {
             handoff = new WriteHandoff();
@@ -196,6 +198,7 @@ final class RecordWriter {
         elicit = closed = laneOnly = newData = held = noHold = false;
         handoff = firstWrite;
         firstWrite.clear();
+        trackDelivery = false;
         if (touched != NO_STREAMS) touched.clear();
         dataSpent = 0;
         added = 0;
@@ -642,7 +645,7 @@ final class RecordWriter {
         b.addRecord(first, b.segmentCount(), recBytes);
         b.recordReceipt(own, data && !prefix, control && !prefix);
         recs++;
-        handoff.addRecord(recBytes, elicit, pipe != null && pipe.mp() != null);
+        handoff.addRecord(recBytes, elicit, trackDelivery);
     }
 
     private void endGroup(boolean allowQuality) {
@@ -1021,6 +1024,7 @@ final class RecordWriter {
     /** Multipath: log the frames of a batch for pipe p for retention. */
     void retainFor(Pipe p, int slots) {
         retain = true;
+        trackDelivery(); // Retained frames need record boundaries for partial ACKs.
         historySlots = slots;
         pipe = p;
     }

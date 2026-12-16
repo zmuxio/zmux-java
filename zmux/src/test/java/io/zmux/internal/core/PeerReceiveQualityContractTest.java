@@ -581,16 +581,19 @@ public final class PeerReceiveQualityContractTest {
                     boolean ack = false, report = false, stream = false;
                     while (pos < end) {
                         pos += decoder.decode(buf, pos, end, frame);
-                        if (frame.kind == FrameKind.PIPE_ACK) {
-                            ack = true;
-                            var entry = frame.entries(new Frame.AckEntries());
-                            if (entry.next()) snapshotIncludesProgress = entry.position > baselinePosition;
-                        } else if (frame.kind == FrameKind.PIPE_QUALITY) {
-                            report = true;
-                            batches.merge(target, 1, Integer::sum);
-                            lastRecordBytes = end - start;
-                        } else if (frame.kind == FrameKind.STREAM) {
-                            stream = true;
+                        switch (frame.kind) {
+                            case PIPE_ACK -> {
+                                ack = true;
+                                var entry = frame.entries(new Frame.AckEntries());
+                                if (entry.next()) snapshotIncludesProgress = entry.position > baselinePosition;
+                            }
+                            case PIPE_QUALITY -> {
+                                report = true;
+                                batches.merge(target, 1, Integer::sum);
+                                lastRecordBytes = end - start;
+                            }
+                            case STREAM -> stream = true;
+                            default -> { }
                         }
                         decoded.add(frameObj(frame));
                     }

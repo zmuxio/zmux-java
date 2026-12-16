@@ -445,6 +445,7 @@ public final class Transmitter {
         w.init(b, ol.st.info().framing(), recMax(ol), max, p);
         w.chargeRecordWorkspace(recordWorkspace);
         AckEngine ack = port.ack();
+        if (ack != null) w.trackDelivery();
         boolean established = port.established();
         long now = port.now();
         if (established && state.compareTo(SessionState.CLOSING) < 0 && FrameClass.maySend(p, FrameKind.PIPE_QUALITY, -1)) {

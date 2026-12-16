@@ -40,7 +40,7 @@ class TunerGrowthStepTest {
         t.sent(1400, 1400, 0, 29 * ms);
         t.data(1400, 1800, 400, 1, 30 * ms, 1000, null, interval);
         assertEquals(1250, t.proposal(1000, 1));
-        t.grew(1250, 2100, true);
+        t.grew(1250, 2100, true, 30 * ms);
         t.data(1800, 2100, 300, 1, 31 * ms, 1250, null, interval);
         t.sent(2100, 2100, 0, 31 * ms);
         t.data(2100, 2725, 625, 1, 80 * ms, 1250, null, interval);
@@ -50,9 +50,15 @@ class TunerGrowthStepTest {
         t.data(3350, 3975, 625, 1, 150 * ms, 1250, null, interval);
         assertEquals(1250, t.proposal(1250, 1), "plateau");
         t.data(3975, 4600, 625, 1, 151 * ms, 1250, null, interval);
-        assertEquals(1250, t.proposal(1250, 1), "improvement alone cannot authorize a trial");
+        assertEquals(1250, t.proposal(1250, 1), "the 1 ms burst followed a 67 ms wait");
         t.sent(4600, 4600, 0, 151 * ms);
         t.data(4600, 4601, 1, 1, 170 * ms, 1250, null, interval);
+        assertEquals(1250, t.proposal(1250, 1), "fresh blockage alone cannot end a plateau");
+        t.data(4601, 5850, 1249, 1, 171 * ms, 1250, null, interval);
+        t.data(5850, 7100, 1250, 1, 173 * ms, 1250, null, interval);
+        assertEquals(1250, t.proposal(1250, 1), "improvement alone cannot authorize a trial");
+        t.sent(7100, 7100, 0, 173 * ms);
+        t.data(7100, 7101, 1, 1, 190 * ms, 1250, null, interval);
         assertTrue(t.proposal(1250, 1) > 1250);
     }
 }

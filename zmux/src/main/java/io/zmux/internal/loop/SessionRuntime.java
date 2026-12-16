@@ -170,7 +170,10 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                     try { allowed = hooks.allowWindowGrowth().test(delta); }
                     catch (RuntimeException | AssertionError e) { allowed = false; }
                     boolean answer = allowed;
-                    post(() -> core.tuner().applyProposal(proposal, answer));
+                    post(() -> {
+                        core.setNow(now());
+                        core.tuner().applyProposal(proposal, answer);
+                    });
                 });
             }
         }

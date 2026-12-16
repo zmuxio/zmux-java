@@ -8,6 +8,35 @@ import io.zmux.internal.wire.Frame;
 import org.junit.jupiter.api.Test;
 
 class TunerStaleRttTest {
+    @Test void blockedBurstsRecoverEvenWhenTheCarrierMinimumIsStale() {
+        checkRecovery(600 * Time.MILLISECOND, 75_000_000L); // 1 Gbit/s
+        checkRecovery(5 * Time.SECOND, 62_500_000L); // 100 Mbit/s
+        checkRecovery(5 * Time.SECOND, 6_250_000_000L); // 10 Gbit/s
+        checkRecovery(Time.MILLISECOND, 100_000_000L); // 800 Gbit/s
+        checkRecovery(100 * Time.MILLISECOND, 5_000_000_000L); // 400 Gbit/s
+    }
+
+    private static void checkRecovery(long rtt, long bdp) {
+        var t = new Tuner();
+        long stale = 600 * Time.MICROSECOND;
+        Tuner.Span interval = ignored -> Tuner.RATE_FLOOR;
+        long window = 1L << 20;
+        long off = window;
+        long now = 0;
+        t.data(0, off, window, -1, now, window, null, interval);
+        // A whole window arrives at a single clock tick after waiting for credit.
+        for (int i = 0; i < 20 && window < bdp; i++) {
+            t.sent(off, off, 0, now);
+            now += rtt;
+            t.data(off, off + window, window, -1, now, window, null, interval);
+            off += window;
+            long next = WindowTuner.growthStep(t.proposal(window, stale), window);
+            if (next > window) t.grew(next, off, true, now);
+            window = next;
+        }
+        assertTrue(window >= bdp, "window " + window + " below BDP " + bdp);
+    }
+
     @Test void delayedApprovalCannotCrossAReplacementEvenAtTheSameTickAndSize() {
         var session = new Session(CoreConfig.builder().windowPredicate(true).build(), 0);
         try {
@@ -213,7 +242,7 @@ class TunerStaleRttTest {
         assertEquals(4 * ms, t.minLoopSeen());
         assertEquals(8000, t.proposal(1000, 1));
         assertEquals(1000, t.proposal(1000, 1));
-        t.grew(2000, 1001, true);
+        t.grew(2000, 1001, true, 5 * ms);
         assertEquals(-1, t.minLoopSeen());
         assertEquals(251, ConnFlow.updateThreshold(1001));
     }

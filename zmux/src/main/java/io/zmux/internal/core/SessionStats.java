@@ -38,7 +38,7 @@ public final class SessionStats {
                 long n = drops[reason.index];
                 if (n != 0) result.put(reason, n);
             }
-            return result;
+            return java.util.Collections.unmodifiableMap(result);
         }
         private long datagramCopiesSent, datagramCopyBytes;
         private long datagramCopyBudgetDropped;

@@ -137,6 +137,6 @@ final class CandidateEligibility {
         if (facts.isEmpty()) return Set.of();
         var degraded = new HashSet<String>();
         for (var candidate : candidates) if (degradedUntil(candidate, need, now, capacity) != 0) degraded.add(candidate.id());
-        return degraded;
+        return java.util.Collections.unmodifiableSet(degraded);
     }
 }
