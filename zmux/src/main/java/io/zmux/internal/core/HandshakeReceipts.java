@@ -39,7 +39,7 @@ public final class HandshakeReceipts implements HandshakeCost {
         var once = Collections.newSetFromMap(new IdentityHashMap<Message, Boolean>(messages.size()));
         var ordered = new ArrayList<Message>(messages.size());
         for (Message message : messages) if (once.add(message)) ordered.add(message);
-        long origin = ordered.getFirst().dispatchNanoTime();
+        long origin = ordered.get(0).dispatchNanoTime();
         ordered.sort(java.util.Comparator.comparingLong(message -> message.dispatchNanoTime() - origin));
         return new HandshakeReceipts(Collections.unmodifiableList(ordered));
     }

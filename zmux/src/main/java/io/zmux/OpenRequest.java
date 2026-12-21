@@ -62,7 +62,7 @@ public final class OpenRequest {
 
     /** Checks a request at an adapter opening a single duplex carrier. */
     public void requireDuplex() {
-        if (layout.size() != 1 || layout.getFirst().directions() != Directions.BOTH) {
+        if (layout.size() != 1 || layout.get(0).directions() != Directions.BOTH) {
             throw new IllegalArgumentException("one duplex attachment required");
         }
     }

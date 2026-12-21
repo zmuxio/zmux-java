@@ -160,8 +160,11 @@ class SessionTest {
             for (int i = 1; i <= 3; i++) a.trySendDatagram(i, ByteBuffer.wrap(new byte[] {(byte) i}), DatagramSendOptions.INHERIT);
             a.finish();
             ZmuxStream b = p.server().acceptBi();
-            // The datagrams precede the FIN on the wire: reading to the end means they are queued.
             assertArrayEquals(new byte[] {9}, b.inputStream().readAllBytes());
+            // Datagrams and stream data travel unordered: wait until all three are queued on the stream.
+            long queued = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (p.server().stats().datagramsReceived() < 3 && System.nanoTime() < queued) Thread.sleep(2);
+            assertEquals(3, p.server().stats().datagramsReceived(), "the datagrams did not arrive");
             b.finish();
             long end = System.nanoTime() + Duration.ofSeconds(10).toNanos();
             while (p.server().stats().streamsActive() > 0 && System.nanoTime() < end) Thread.sleep(2);

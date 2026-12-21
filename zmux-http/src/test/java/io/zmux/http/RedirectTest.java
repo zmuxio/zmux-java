@@ -74,6 +74,12 @@ class RedirectTest {
                             + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     s.getOutputStream().write(resp.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
                     s.getOutputStream().flush();
+                    // Close gracefully: a close with unread input resets the connection, and on Windows the
+                    // reset can discard the response before the client reads it.
+                    s.shutdownOutput();
+                    s.setSoTimeout(5_000);
+                    byte[] drain = new byte[4096];
+                    while (in.read(drain) >= 0) { /* Discard until the client closes. */ }
                     return;
                 }
                 try (var up = new java.net.Socket(upstream.getHost(), upstream.getPort())) {

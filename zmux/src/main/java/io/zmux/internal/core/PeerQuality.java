@@ -184,7 +184,7 @@ final class PeerQuality {
                 table.add(entry);
                 entryBytes += bytes;
                 if (size() <= room) continue;
-                table.removeLast();
+                table.remove(table.size() - 1);
                 entryBytes -= bytes;
                 incomplete = true;
             }
