@@ -96,16 +96,16 @@ class SpliceChargeTest {
         assertTrue(budget.tryCharge(total));
         assertTrue(backing.blockReady(), "the payload floor is separate");
         assertFalse(backing.prepareReceipt(charge));
-        backing.waitForBacking(charge.backingBytes(), wakes::incrementAndGet);
+        backing.waitForBacking(SendBacking.Need.receipt(charge.backingBytes()), wakes::incrementAndGet);
         budget.release(page);
         assertEquals(0, wakes.get());
         assertFalse(backing.prepareReceipt(charge));
-        backing.cancelWait();
+        backing.cancelWait(null);
         budget.release(total - page);
         assertEquals(0, wakes.get(), "cancelled wait was removed from the account");
 
         assertTrue(budget.tryCharge(total));
-        backing.waitForBacking(charge.backingBytes(), wakes::incrementAndGet);
+        backing.waitForBacking(SendBacking.Need.receipt(charge.backingBytes()), wakes::incrementAndGet);
         budget.release(total);
         assertEquals(1, wakes.get());
         assertTrue(backing.prepareReceipt(charge));
@@ -130,7 +130,7 @@ class SpliceChargeTest {
             Pipe first = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
             Pipe second = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
             session.datagramIndependence(Set.of(new IndependentPair(PipeId.of(first.id), PipeId.of(second.id))));
-            var options = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, true);
+            var options = DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(2)).distinct(true).build();
             var datagrams = session.datagrams();
             datagrams.peer(65535, 65535, true);
 

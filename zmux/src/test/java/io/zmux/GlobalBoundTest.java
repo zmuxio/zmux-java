@@ -11,7 +11,7 @@ import java.util.function.BiConsumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** The listener-wide bound of carriers before a session ({@link ListenerConfig#maxPending()}), through its real entries. */
+/** The listener-wide bound of carriers before a session ({@link ListenerLimits#maxPending()}), through its real entries. */
 @Timeout(60)
 class GlobalBoundTest {
     private static final long WATCHDOG_SECONDS = Watchdog.DURATION.toSeconds();
@@ -41,7 +41,7 @@ class GlobalBoundTest {
                 @Override public void abort(Throwable cause) { close(); }
                 @Override public CompletionStage<Void> released() { return released; }
             };
-            io = PipeIo.of(read ? r : null, write ? w : null);
+            io = PipeIo.of(read ? r : PipeIo.NO_READER, write ? w : PipeIo.NO_WRITER);
         }
 
         Fake() { this(true, true); }
@@ -62,17 +62,18 @@ class GlobalBoundTest {
     }
 
     static ListenerConfig.Builder base(EventLoops loops) {
-        return ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build()).firstRecordTimeout(Duration.ofSeconds(30));
+        return ListenerConfig.builder().session(ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).limits(ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(30)).build());
     }
 
-    /** With maxPending 1, a carrier occupied in one stage leaves no slot: a new carrier is closed at once, counted rejected, nothing written. */
+    /** With maxPending 1, a carrier occupied in one stage leaves no slot: a new carrier is closed at once, counted refused, nothing written. */
     static void holdsTheSlot(String stage, ListenerConfig.Builder b, Occupy occupy) throws Exception {
-        try (var l = Zmux.listener(b.maxPending(1).build())) {
+        try (var l = Zmux.listener(b.limits(ListenerLimits.builder().maxPending(1).build()).build())) {
             occupy.awaitStage(l);
-            long rejected = l.stats().rejected();
+            long refused = l.stats().refused();
             Fake late = handle(l, "late");
             late.handled.closed().get(WATCHDOG_SECONDS, TimeUnit.SECONDS);
-            assertEquals(rejected + 1, l.stats().rejected(), stage);
+            assertEquals(refused + 1, l.stats().refused(), stage);
             assertEquals(0, late.written.get(), stage);
         }
     }
@@ -143,7 +144,7 @@ class GlobalBoundTest {
             Admission adm = Admission.builder(1, (info, prefix, deadline) -> prefix.get(0) == 1
                             ? CompletableFuture.completedFuture(Admission.Decision.STALL) : never)
                     .peekTimeout(Duration.ofSeconds(30)).stall(Duration.ofSeconds(30), Duration.ofSeconds(30)).build();
-            try (var l = Zmux.listener(base(loops).maxPending(4).admission(adm).build())) {
+            try (var l = Zmux.listener(base(loops).limits(ListenerLimits.builder().maxPending(4).build()).admission(adm).build())) {
                 Fake s1 = handle(l, "s1"); s1.send((byte) 1);
                 assertEquals(AdmissionVerdict.STALL, s1.handled.verdict().get(5, TimeUnit.SECONDS));
                 Fake s2 = handle(l, "s2"); s2.send((byte) 1);
@@ -173,7 +174,7 @@ class GlobalBoundTest {
                 // None stalled: the new carrier is closed at once, without a byte.
                 Fake d5 = handle(l, "d5");
                 d5.awaitClosed();
-                assertEquals(rejected + 1, l.stats().rejected());
+                assertEquals(1, l.stats().refused());
                 assertEquals(0, d5.written.get());
                 assertFalse(d1.isClosed() || d2.isClosed() || d3.isClosed() || d4.isClosed());
                 assertEquals(4, l.stats().peakPending(), "eviction and rejection preserve the peak");
@@ -197,8 +198,7 @@ class GlobalBoundTest {
                 entered.complete(null);
                 return decision;
             }).peekTimeout(Duration.ofMinutes(1)).build();
-            try (var listener = Zmux.listen(NetworkTest.any(),
-                    base(loops).maxPending(1).maxPendingPerSource(4).admission(admission).build());
+            try (var listener = Zmux.listener(base(loops).limits(ListenerLimits.builder().maxPending(1).maxPendingPerSource(4).build()).admission(admission).build()).serve(NetworkTest.any());
                  var first = java.nio.channels.SocketChannel.open(listener.localAddress())) {
                 entered.get(WATCHDOG_SECONDS, TimeUnit.SECONDS);
                 try (var second = java.nio.channels.SocketChannel.open(listener.localAddress())) {
@@ -208,8 +208,9 @@ class GlobalBoundTest {
                 }
                 first.socket().setSoTimeout((int) TimeUnit.SECONDS.toMillis(WATCHDOG_SECONDS));
                 assertEquals(-1, first.socket().getInputStream().read());
-                assertEquals(1, listener.stats().rejected());
-                assertEquals(0, listener.stats().refused());
+                // The one over the bound, and the one the close ended.
+                assertEquals(1, listener.stats().refused());
+                assertEquals(0, listener.stats().rejected());
                 assertEquals(1, listener.stats().peakPending());
             }
         }
@@ -217,9 +218,9 @@ class GlobalBoundTest {
 
     @Test void unlimitedNeverClosesForTheBound() throws Exception {
         try (EventLoops loops = EventLoops.create(2);
-             var l = Zmux.listener(base(loops).noMaxPending().build())) {
-            assertTrue(base(loops).noMaxPending().build().maxPending().isEmpty());
-            assertEquals(1024, base(loops).build().maxPending().orElseThrow());
+             var l = Zmux.listener(base(loops).limits(ListenerLimits.builder().noMaxPending().build()).build())) {
+            assertTrue(base(loops).limits(ListenerLimits.builder().noMaxPending().build()).build().limits().maxPending().isEmpty());
+            assertEquals(1024, base(loops).build().limits().maxPending().orElseThrow());
             var all = new java.util.ArrayList<Fake>();
             for (int i = 0; i < 2000; i++) all.add(handle(l, "u" + i));
             var started = all.stream().map(f -> f.sink).toArray(CompletableFuture<?>[]::new);

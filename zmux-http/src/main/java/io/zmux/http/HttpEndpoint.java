@@ -102,8 +102,24 @@ public final class HttpEndpoint implements AutoCloseable {
                 ApplicationProtocolNames.HTTP_2, ApplicationProtocolNames.HTTP_1_1)).build();
     }
 
-    /** A new handler for one channel's pipeline (an HTTP/1.1 connection or an HTTP/2 stream), after its HTTP codec. */
+    /**
+     * A new handler for one channel's pipeline (an HTTP/1.1 connection or an HTTP/2 stream), after its HTTP codec. A
+     * host that runs TLS with a handler of its own calls {@link #watchServerName} on that handler's engine:
+     * <pre>{@code
+     * SslHandler tls = sslContext.newHandler(channel.alloc());
+     * HttpEndpoint.watchServerName(tls.engine());
+     * channel.pipeline().addLast(tls, new HttpServerCodec(), endpoint.handler(), hostHandler);
+     * }</pre>
+     */
     public ChannelHandler handler() { return new Router(this); }
+
+    /**
+     * Makes a host's server TLS engine keep the server name (SNI) its client asks for, which the endpoint's carriers
+     * then report ({@link io.zmux.Admission.CarrierInfo#serverName()}). Call it before the handshake; matchers set on
+     * the engine before still decide. Without it a carrier reports the name of its TLS session: on a resumed session
+     * that can be the name of an earlier handshake. {@link #initializer} does it for its own connections.
+     */
+    public static void watchServerName(javax.net.ssl.SSLEngine engine) { io.zmux.internal.spi.ServerNames.watch(engine); }
 
     /**
      * A server pipeline for accepted connections: ssl (null: cleartext, HTTP/1.1 or HTTP/2 by
@@ -118,6 +134,7 @@ public final class HttpEndpoint implements AutoCloseable {
                 if (trusted != null && trusted.isProxyProtocol()) p.addLast(new ProxyProtocolHandler(trusted));
                 if (ssl != null) {
                     io.netty.handler.ssl.SslHandler tls = ssl.newHandler(ch.alloc());
+                    watchServerName(tls.engine());
                     p.addLast(tls);
                     p.addLast(new ApplicationProtocolNegotiationHandler(ApplicationProtocolNames.HTTP_1_1) {
                         @Override protected void configurePipeline(ChannelHandlerContext ctx, String protocol) {
@@ -199,7 +216,7 @@ public final class HttpEndpoint implements AutoCloseable {
         private TrustedProxies trusted;
         private String pairField = "";
 
-        /** Among {@link #webSocket} or {@link HttpCarrierClient#webSocketPipe}'s protocols: a WebSocket without a subprotocol. */
+        /** Among {@link #webSocket} or {@link HttpCarrierClient#dial(URI, HttpDialOptions)}'s protocols: a WebSocket without a subprotocol. */
         public static final String NO_SUBPROTOCOL = "";
 
         private Builder(ZmuxListener listener) { this.listener = Objects.requireNonNull(listener); }

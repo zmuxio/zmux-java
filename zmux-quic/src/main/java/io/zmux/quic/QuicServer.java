@@ -9,6 +9,7 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.quic.*;
 import io.zmux.ZmuxListener;
+import io.zmux.quic.internal.QuicHandshake;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.Set;
@@ -21,6 +22,12 @@ import java.util.concurrent.TimeUnit;
  * <p>A connection closes after the zmux close of its last pipe was delivered or lingered, with
  * an application close carrying the last session's code. Netty's QUIC close takes a 32-bit
  * code: a session code above 2<sup>31</sup> - 1 closes the connection with 0.
+ *
+ * <p>With datagrams enabled on both sessions, an eligible payload can use the native
+ * QUIC datagram channel. A payload beyond that channel's limit can use reliable records.
+ * Native channel use requires the session to run on the connection's event loop.
+ * Session statistics count native datagrams as a subset of the total datagrams sent
+ * and received. Sessions on different streams can share the same connection's channel.
  */
 public final class QuicServer implements AutoCloseable {
     private final EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
@@ -39,8 +46,7 @@ public final class QuicServer implements AutoCloseable {
      */
     public QuicServer(InetSocketAddress address, QuicSslContextBuilder tlsBuilder, QuicOptions options, ZmuxListener listener) throws IOException {
         try {
-            QuicSslContext tls = tlsBuilder.earlyData(false).keylog(QuicExporter.KEYLOG).build();
-            if (tls.isClient()) throw new IllegalArgumentException("server TLS builder required");
+            QuicSslContext tls = QuicHandshake.serverContext(tlsBuilder, options);
             ChannelHandler codec = options.apply(new QuicServerCodecBuilder()).sslContext(tls)
                     .handler(new ChannelInitializer<QuicChannel>() {
                         @Override protected void initChannel(QuicChannel channel) {
@@ -132,12 +138,14 @@ public final class QuicServer implements AutoCloseable {
     public static ChannelHandler streamHandler() { return STREAMS; }
 
     /**
-     * Observes the negotiated native datagram size of a host-owned connection. Call on its
-     * event loop from the codec's connection initializer, before Netty activates the channel.
+     * Observes the negotiated native datagram size of a host-owned connection and, when its TLS
+     * context has an SNI mapping, the server name its client asks for. Call on its event loop
+     * from the codec's connection initializer, before Netty activates the channel.
      */
     public static void observeDatagramCapacity(QuicChannel connection) {
         if (!getBorrowedEventLoop(connection).inEventLoop()) throw new IllegalStateException("QUIC connection loop required");
         io.zmux.quic.internal.QuicDatagrams.observe(connection);
+        QuicHandshake.watch(connection);
     }
 
     private static final ChannelHandler STREAMS = streams(null);
@@ -178,7 +186,8 @@ public final class QuicServer implements AutoCloseable {
     }
 
     /** Opens a bidi carrier on an owned connection; cancellation returns only that stream, not the connection. */
-    public io.zmux.ZmuxFuture<io.zmux.carrier.PipeIo> openPipeAsync(QuicChannel connection) {
+    public io.zmux.ZmuxFuture<io.zmux.carrier.PipeIo> openPipeAsync(QuicChannel connection, io.zmux.OpenRequest request) {
+        request.requireDuplex();
         if (closed.get() || admissionStopped.get()) return QuicClient.future(java.util.concurrent.CompletableFuture.failedFuture(new io.zmux.CarrierFailedException("QUIC admission stopped")));
         if (connection == null || !connections.contains(connection))
             return QuicClient.future(java.util.concurrent.CompletableFuture.failedFuture(new IllegalArgumentException("connection is not owned by this endpoint")));
@@ -188,8 +197,8 @@ public final class QuicServer implements AutoCloseable {
     }
 
     /** {@link #openPipeAsync}, waiting for the pipe input. */
-    public io.zmux.carrier.PipeIo openPipe(QuicChannel connection) throws IOException {
-        return QuicClient.await(openPipeAsync(connection));
+    public io.zmux.carrier.PipeIo openPipe(QuicChannel connection, io.zmux.OpenRequest request) throws IOException {
+        return QuicClient.await(openPipeAsync(connection, request));
     }
 
     /**

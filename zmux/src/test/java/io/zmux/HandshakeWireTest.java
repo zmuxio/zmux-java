@@ -9,6 +9,7 @@ import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeWriter;
+import io.zmux.internal.core.HandshakeReceipts;
 import io.zmux.seal.*;
 import io.zmux.shaping.ShapingLimits;
 import java.net.InetSocketAddress;
@@ -62,7 +63,7 @@ class HandshakeWireTest {
         Side[] s = new Side[2];
         for (int i = 0; i < 2; i++) {
             Writes w = new Writes(m[i].writer());
-            s[i] = new Side(new PipeIo(m[i].reader(), w, f, "memory", null).withWriteOverhead(overhead), w);
+            s[i] = new Side(PipeIo.of(m[i].reader(), w).withFraming(f).withLabel("memory").withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.writeOverhead(overhead)), w);
         }
         return s;
     }
@@ -77,13 +78,15 @@ class HandshakeWireTest {
     /** Runs an Establish and a Join under the plans and returns the writes of the join's carrier, joiner and acceptor. */
     static void run(Framing f, int overhead, RecordMode mode, HandshakeShaper shaper, Check check) throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).handshakeShaper(shaper).build();
-            var seal = Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).allowRecordMode((c, m, p) -> true).shaper(shaper).build());
+            ZmuxConfig cfg = SealTest.sessions(loops)
+                    .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build())
+                    .shaping(ShapingConfig.builder().handshakeShaper(shaper).build()).build();
+            var seal = Seal.server(ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).allowRecordMode((c, m, p) -> true).shaper(shaper).build());
             try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(seal).build())) {
                 Side[] first = carrier(f, overhead);
                 l.adapter().handle(first[1].io(), JoinHint.inBand(SRC));
                 PipeIo p = Seal.establish(first[0].io(), SealTest.client().shaper(shaper).build()).toCompletableFuture().get(10, java.util.concurrent.TimeUnit.SECONDS);
-                try (var c = Zmux.open(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var c = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     Side[] second = carrier(f, overhead);
                     l.adapter().handle(second[1].io(), JoinHint.inBand(SRC));
                     var options = PipeOptions.builder().recordMode(mode).build();
@@ -116,8 +119,8 @@ class HandshakeWireTest {
                         assertOn(700, j[0].writes().length(0), over, what + " join/hello");
                         assertOn(800, j[1].writes().length(0), over, what + " join/reply");
                         assertEquals(300, j[0].writes().length(1) + over, what + " join/confirm");
-                        assertTrue(TestBudgets.account(c.shapingStats(), "handshake").consumedBytes() > 0, what);
-                        assertTrue(TestBudgets.account(s.shapingStats(), "handshake").consumedBytes() > 0, what);
+                        assertTrue(TestBudgets.account(c.shaping().stats(), "handshake").consumedBytes() > 0, what);
+                        assertTrue(TestBudgets.account(s.shaping().stats(), "handshake").consumedBytes() > 0, what);
                     });
                 }
             }
@@ -127,7 +130,7 @@ class HandshakeWireTest {
     @Test void theMessageOfAKeylessHelloIsPaddedWithRandomBytes() throws Exception {
         var m = MemoryPipe.pair(Framing.MESSAGES);
         Writes w = new Writes(m[0].writer());
-        PipeIo io = new PipeIo(m[0].reader(), w, Framing.MESSAGES, "memory", null);
+        PipeIo io = PipeIo.of(m[0].reader(), w).withFraming(Framing.MESSAGES).withLabel("memory");
         var cfg = ClientConfig.builder().anchor(new PinAnchor(KeyId.staticKeyId(SealTest.NODE.publicKey())))
                 .shaper(v -> new UnitPlan(2000, 0, 0, null)).handshakeTimeout(Duration.ofMillis(200)).build();
         var stage = Seal.establish(io, cfg).toCompletableFuture();
@@ -156,15 +159,15 @@ class HandshakeWireTest {
     @Test void aFailingHookIsNoPlanAndAFault() throws Exception {
         HandshakeShaper bad = v -> { throw new IllegalStateException("plan"); };
         run(Framing.BYTE_STREAM, 0, RecordMode.SEALED, bad, (e, j, c, s) -> {
-            assertTrue(c.shapingStats().faults() >= 2, c.shapingStats().toString()); // hello and confirm
-            assertTrue(s.shapingStats().faults() >= 1, s.shapingStats().toString());
+            assertTrue(c.shaping().stats().faults() >= 2, c.shaping().stats().toString()); // hello and confirm
+            assertTrue(s.shaping().stats().faults() >= 1, s.shaping().stats().toString());
         });
     }
 
     @Test void aMessageWithoutAPlanIsCounted() throws Exception {
         run(Framing.BYTE_STREAM, 0, RecordMode.SEALED, plans(Map.of()), (e, j, c, s) -> {
-            assertTrue(c.shapingStats().handshakeUnplanned() >= 2, c.shapingStats().toString());
-            assertEquals(0, c.shapingStats().faults());
+            assertTrue(c.shaping().stats().handshakeUnplanned() >= 2, c.shaping().stats().toString());
+            assertEquals(0, c.shaping().stats().faults());
         });
     }
 
@@ -173,5 +176,28 @@ class HandshakeWireTest {
         assertEquals(new UnitPlan(0, 0, 0, Duration.ofMillis(2)), io.zmux.internal.core.HandshakePlans.limited(p, ShapingLimits.defaults().withPadding(false)));
         assertEquals(new UnitPlan(100, 16, 5, null), io.zmux.internal.core.HandshakePlans.limited(p, ShapingLimits.defaults().withPause(false)));
         assertEquals(new UnitPlan(100, 16, 5, Duration.ofMillis(1)), io.zmux.internal.core.HandshakePlans.limited(p, ShapingLimits.defaults().withMaxAddedDelay(Duration.ofMillis(1))));
+    }
+
+    /** The receipts of a handshake cover the messages it wrote and nothing the carrier adds to a write. */
+    @Test void receiptsCountTheMessagesAsTheyAreEncoded() throws Exception {
+        for (int overhead : new int[] {0, 37}) {
+            Side[] ends = carrier(Framing.BYTE_STREAM, overhead);
+            var server = Seal.server(ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).build());
+            try (var loops = EventLoops.create(1);
+                 var l = Zmux.listener(ListenerConfig.builder().session(SealTest.sessions(loops).build()).inboundTransform(server).build())) {
+                l.adapter().handle(ends[1].io(), JoinHint.inBand(SRC));
+                var plans = plans(Map.of("establish/hello", 1500, "establish/finish", 600));
+                var done = Seal.establish(ends[0].io(), SealTest.client().shaper(plans).build()).toCompletableFuture().get(10, TimeUnit.SECONDS);
+                var messages = HandshakeReceipts.of(done.capabilities().handshakeCost()).messages();
+                assertEquals(2, messages.size());
+                for (int i = 0; i < 2; i++) {
+                    var message = messages.get(i);
+                    assertTrue(message.extraBytes() > 0);
+                    assertEquals(ends[0].writes().length(i), message.ordinaryBytes() + message.extraBytes(), "overhead " + overhead);
+                    assertEquals("handshake", message.payment().charge());
+                }
+                done.writer().close();
+            }
+        }
     }
 }

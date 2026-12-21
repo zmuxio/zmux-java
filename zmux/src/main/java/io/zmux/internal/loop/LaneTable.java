@@ -26,8 +26,47 @@ public final class LaneTable {
     public StreamLanes of(Stream st) {
         StreamLanes l = map.get(st);
         if (l != null) return l;
-        l = new StreamLanes(st, st.hasSend() ? new SendLane(driver, st) : null, st.hasRecv() ? new RecvLane(driver, st) : null);
-        map.put(st, l);
+        return install(create(st));
+    }
+
+    private StreamLanes create(Stream st) {
+        return new StreamLanes(st, st.hasSend() ? new SendLane(driver, st) : null, st.hasRecv() ? new RecvLane(driver, st) : null);
+    }
+
+    /** Publish lane installation ahead of any commands the returned handle can submit. */
+    public StreamLanes tryOpen(Stream prepared) throws CoreException {
+        try {
+            driver.core.streams().tryOpen(prepared);
+        } catch (CoreException error) {
+            if (error.reason() == CoreException.Reason.STREAM_LIMIT)
+                driver.mailbox().offer(() -> driver.core.streams().markStreamsBlocked(prepared.hasRecv() ? 0 : 1));
+            throw error;
+        }
+        var lanes = create(prepared);
+        if (!driver.mailbox().offer(new Mailbox.Command() {
+            @Override public void run() {
+                if (driver.core.error() != null) {
+                    abandon(driver.core.error().cause());
+                    return;
+                }
+                driver.core.streams().registerOpen(prepared);
+                install(lanes);
+            }
+            @Override public void abandon(Throwable terminal) {
+                driver.core.streams().abandonOpen(prepared);
+                var failure = CoreException.session(driver.terminal());
+                lanes.send().sessionEnded(failure);
+                if (lanes.recv() != null) lanes.recv().sessionEnded(failure);
+            }
+        })) {
+            driver.core.streams().abandonOpen(prepared);
+            throw CoreException.session(driver.terminal());
+        }
+        return lanes;
+    }
+
+    private StreamLanes install(StreamLanes l) {
+        map.put(l.stream(), l);
         if (driver.finished()) {
             if (l.send() != null) l.send().sessionEnded(CoreException.session(driver.terminal()));
             if (l.recv() != null) l.recv().sessionEnded(CoreException.session(driver.terminal()));
@@ -43,10 +82,6 @@ public final class LaneTable {
         StreamLanes l = map.get(st);
         if (l != null && l.recv() != null) l.recv().close();
         driver.core.receiving().stop(st, code);
-        if (l != null && l.recv() != null) {
-            l.recv().appDone = true;
-            driver.post(() -> partEnded(st));
-        }
     }
 
     /** Moves written data into the core before a command that must follow it; on the loop. */
@@ -58,37 +93,15 @@ public final class LaneTable {
     /** Resets st's sending part after the data written before; on the loop. */
     public void resetSending(Stream st, long code) {
         flushSending(st);
+        StreamLanes l = map.get(st);
         driver.core.sending().reset(st, code);
-        endSending(st);
-        StreamLanes l = map.get(st);
-        if (l != null && l.send() != null) {
-            l.send().appDone = true;
-            driver.post(() -> partEnded(st));
-        }
-    }
-
-    /**
-     * One part of st ended for the application. Once it is done with both, as after reading the end and
-     * finishing, the stream is released as if its handle were closed: a graceful shutdown does not wait
-     * for handles nobody will close; on the loop.
-     */
-    void partEnded(Stream st) {
-        StreamLanes l = map.get(st);
-        if (l == null) return;
-        if ((l.send() == null || l.send().appDone) && (l.recv() == null || l.recv().appDone)) endStream(st);
-    }
-
-    /** Releases st as ended: as {@link #releaseStream}, keeping the datagrams queued for it readable; on the loop. */
-    private void endStream(Stream st) {
-        StreamLanes l = map.remove(st);
-        if (l != null && l.recv() != null) l.recv().close();
-        driver.pickers.forget(st);
-        driver.core.streams().releaseEnded(st);
         endSending(st, l);
     }
 
-    private void endSending(Stream st) {
-        endSending(st, map.get(st));
+    /** Detach loop indexes only. A retained handle still owns its lanes and their original outcomes. */
+    void discarded(Stream st) {
+        map.remove(st);
+        driver.pickers.forget(st);
     }
 
     private void endSending(Stream st, StreamLanes l) {
@@ -96,7 +109,7 @@ public final class LaneTable {
         CoreException e = driver.core.sending().writeError(st);
         // A part that finished cleanly ended well: its release is no failure for the lane's watcher.
         l.send().terminate(e != null ? e : CoreException.stream(StreamError.of(
-                StreamError.Kind.CLOSED_LOCALLY, -1)), !l.send().appDone);
+                StreamError.Kind.CLOSED_LOCALLY, -1)), !l.send().finished());
         l.send().drain();
     }
 
@@ -115,7 +128,7 @@ public final class LaneTable {
         if (l != null && l.recv() != null) l.recv().close();
         flushSending(st);
         driver.core.streams().reject(st);
-        endSending(st);
+        endSending(st, l);
     }
 
     /** Hands st's sending to loop-run code: written data moves into the core, no lease is granted again; on the loop. */

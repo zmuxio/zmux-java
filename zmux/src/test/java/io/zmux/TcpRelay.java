@@ -22,7 +22,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class TcpRelay implements AutoCloseable {
     private final ServerSocket acceptor = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
-    private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+    // Platform threads: the relay stands for the network, and a parked virtual-thread socket write on Windows
+    // was seen never to resume with the receiver's window open, stalling a pipe the test meant to keep alive.
+    private final ExecutorService workers = Executors.newThreadPerTaskExecutor(Thread.ofPlatform().daemon().factory());
     private final Set<Link> links = ConcurrentHashMap.newKeySet();
     /** Swallow every byte, keeping connections open. */
     volatile boolean blackhole;

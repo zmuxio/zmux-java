@@ -11,24 +11,26 @@ import org.junit.jupiter.api.Test;
 class RuntimeSettingsTest {
     @Test void sessionAndStreamSettingsReadBack() throws Exception {
         try (var loops = EventLoops.create(1);
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).scheduler(Scheduler.SPREAD_ETA).build())) {
+             var pair = Pair.memory(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                     .scheduling(Scheduling.builder().scheduler(Scheduler.SPREAD_ETA).build()).build())) {
             var s = pair.client();
-            assertEquals(Scheduler.SPREAD_ETA, s.scheduler());
-            s.setScheduler(Scheduler.AFFINITY);
-            assertEquals(Scheduler.AFFINITY, s.scheduler());
-            assertEquals(Optional.empty(), s.qualityBand());
+            assertEquals(Scheduler.SPREAD_ETA, s.tuning().scheduler(Direction.OUTBOUND));
+            s.tuning().setScheduler(Direction.OUTBOUND, Scheduler.AFFINITY);
+            assertEquals(Scheduler.AFFINITY, s.tuning().scheduler(Direction.OUTBOUND));
+            assertEquals(Optional.empty(), s.observation().qualityBand());
             var band = QualityBand.builder().rtt(Duration.ofMillis(5)).build();
-            s.setQualityBand(band);
-            assertEquals(Optional.of(band), s.qualityBand());
-            s.clearQualityBand();
-            assertEquals(Optional.empty(), s.qualityBand());
-            assertEquals(Optional.empty(), s.capacityFloor());
-            s.setCapacityFloor(new CapacityFloor(1000));
-            assertEquals(Optional.of(new CapacityFloor(1000)), s.capacityFloor());
-            s.clearCapacityFloor();
-            assertEquals(Optional.empty(), s.capacityFloor());
+            s.observation().setQualityBand(band);
+            assertEquals(Optional.of(band), s.observation().qualityBand());
+            s.observation().clearQualityBand();
+            assertEquals(Optional.empty(), s.observation().qualityBand());
+            assertEquals(Optional.empty(), s.observation().capacityFloor());
+            s.observation().setCapacityFloor(new CapacityFloor(1000));
+            assertEquals(Optional.of(new CapacityFloor(1000)), s.observation().capacityFloor());
+            s.observation().clearCapacityFloor();
+            assertEquals(Optional.empty(), s.observation().capacityFloor());
 
-            var st = s.openStream();
+            var st = s.openBi(Preamble.EMPTY);
             assertEquals(new Priority(3, true), st.priority()); // the local default
             st.setPriority(new Priority(1, true));
             assertEquals(new Priority(1, true), st.priority());
@@ -63,9 +65,9 @@ class RuntimeSettingsTest {
     }
 
     @Test void sendBufferAndReceiveWindowReadBackWhatTheStreamHolds() throws Exception {
-        long configured = ZmuxConfig.defaults().sendBuffer();
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var st = pair.client().openStream();
+        long configured = ZmuxConfig.defaults().windows().sendBuffer();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var st = pair.client().openBi(Preamble.EMPTY);
             assertEquals((int) configured, st.sendBuffer(), "copied from the session's configuration at creation");
             var initial = st.receiveWindow();
             assertTrue(initial.initial() > 0, "the configured initial window");
@@ -113,8 +115,10 @@ class RuntimeSettingsTest {
     /** Max 0 makes the cap automatic even where the session configures a fixed one. */
     @Test void zeroMaxOverridesTheConfiguredCap() throws Exception {
         try (var loops = EventLoops.create(1);
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).maxStreamReceiveWindow(1L << 20).build())) {
-            var st = pair.client().openStream();
+             var pair = Pair.memory(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                     .windows(Windows.builder().maxStreamReceiveWindow(1L << 20).build()).build())) {
+            var st = pair.client().openBi(Preamble.EMPTY);
             assertEquals(1L << 20, st.receiveWindow().max(), "the configured cap until set");
             st.setReceiveWindow(st.receiveWindow().initial(), 0);
             assertEquals(0, st.receiveWindow().max(), "set automatic");
@@ -122,12 +126,12 @@ class RuntimeSettingsTest {
     }
 
     @Test void aStreamsSettingsAreItsOwn() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var a = pair.client().openStream();
-            var b = pair.client().openStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var a = pair.client().openBi(Preamble.EMPTY);
+            var b = pair.client().openBi(Preamble.EMPTY);
             a.setSendBuffer(1 << 20);
             a.setReceiveWindow(3L << 20, 0);
-            assertEquals((int) ZmuxConfig.defaults().sendBuffer(), b.sendBuffer());
+            assertEquals((int) ZmuxConfig.defaults().windows().sendBuffer(), b.sendBuffer());
             assertNotEquals(a.receiveWindow(), b.receiveWindow());
         }
     }
@@ -136,35 +140,37 @@ class RuntimeSettingsTest {
         var liveness = Liveness.builder().suspectFloor(Duration.ofSeconds(2)).build();
         var limits = io.zmux.shaping.ShapingLimits.defaults();
         try (var loops = EventLoops.create(1);
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).scheduler(Scheduler.SPREAD_ETA).build())) {
+             var pair = Pair.memory(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                     .scheduling(Scheduling.builder().scheduler(Scheduler.SPREAD_ETA).build()).build())) {
             var s = pair.client();
-            assertNotNull(s.liveness());
-            assertNotNull(s.shapingLimits());
-            s.setLiveness(liveness);
-            s.setShapingLimits(limits);
-            s.setScheduler(Scheduler.AFFINITY);
+            assertNotNull(s.tuning().liveness());
+            assertNotNull(s.shaping().limits());
+            s.tuning().setLiveness(liveness);
+            s.shaping().setLimits(limits);
+            s.tuning().setScheduler(Direction.OUTBOUND, Scheduler.AFFINITY);
             var band = QualityBand.builder().rtt(Duration.ofMillis(5)).build();
-            s.setQualityBand(band);
-            s.setCapacityFloor(new CapacityFloor(1000));
+            s.observation().setQualityBand(band);
+            s.observation().setCapacityFloor(new CapacityFloor(1000));
             s.close();
             s.awaitClosed();
-            assertEquals(liveness, s.liveness());
-            assertEquals(limits, s.shapingLimits());
-            assertEquals(Scheduler.AFFINITY, s.scheduler());
-            assertEquals(Optional.of(band), s.qualityBand());
-            assertEquals(Optional.of(new CapacityFloor(1000)), s.capacityFloor());
+            assertEquals(liveness, s.tuning().liveness());
+            assertEquals(limits, s.shaping().limits());
+            assertEquals(Scheduler.AFFINITY, s.tuning().scheduler(Direction.OUTBOUND));
+            assertEquals(Optional.of(band), s.observation().qualityBand());
+            assertEquals(Optional.of(new CapacityFloor(1000)), s.observation().capacityFloor());
         }
     }
 
     /** A setting of a part the stream does not have is refused, and nothing is sent that would make the peer close the session. */
     @Test void aSettingOfAMissingPartIsRefusedAndTheSessionLives() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var out = pair.client().openSendStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var out = pair.client().openUni(Preamble.EMPTY);
             out.write(new byte[] {1});
-            var in = pair.server().acceptReceiveStream(Duration.ofSeconds(5));
+            var in = pair.server().acceptUni(Duration.ofSeconds(5));
             assertThrows(IllegalStateException.class, () -> ((ZmuxReceiveStream) out).setReceiveWindow(1L << 20, 0));
             assertThrows(IllegalStateException.class, () -> ((ZmuxSendStream) in).setSendBuffer(1 << 20));
-            assertEquals(ZmuxConfig.defaults().sendBuffer(), ((ZmuxSendStream) in).sendBuffer(), "a refused call holds nothing");
+            assertEquals(ZmuxConfig.defaults().windows().sendBuffer(), ((ZmuxSendStream) in).sendBuffer(), "a refused call holds nothing");
             // Both sides keep working: a window update for a part that does not exist would end the session.
             out.write(new byte[] {2});
             out.finish();
@@ -177,8 +183,8 @@ class RuntimeSettingsTest {
 
     /** The initial and the cap are one setting: a reader never sees two setters' halves mixed, and the end state is one setter's. */
     @Test void concurrentReceiveWindowSettersLeaveOneSettingBehind() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var st = pair.client().openStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var st = pair.client().openBi(Preamble.EMPTY);
             var unset = st.receiveWindow();
             var failure = new java.util.concurrent.atomic.AtomicReference<AssertionError>();
             var stop = new java.util.concurrent.atomic.AtomicBoolean();

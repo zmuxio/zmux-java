@@ -3,7 +3,9 @@ package io.zmux.internal.core;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.zmux.DrainOutcome;
 import java.nio.ByteBuffer;
+import org.junit.jupiter.api.RepeatedTest;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -42,6 +44,59 @@ class CloseDrainTest {
         HeldControlTest.pump(a, b);
         b.pipeEnded(0, 0, true, false, null, 0);
         b.outputShut(0, 0, 0);
+    }
+
+    @RepeatedTest(200) void crossedClosesPreserveBothTheLocalVerdictAndPeerRejection() throws Exception {
+        Session a = a(), b = b();
+        HeldControlTest.pump(a, b);
+        a.close(0, new byte[0]);
+        b.close(7, "declined".getBytes(UTF_8));
+        HeldControlTest.pump(a, b);
+        assertEquals(SessionError.application(0, "", false), a.error());
+        assertEquals(SessionError.application(7, "declined", true), a.shutdownError());
+        assertEquals(DrainOutcome.HANDED_OFF, a.drainOutcome());
+        a.finishClose();
+        b.finishClose();
+    }
+
+    @RepeatedTest(200) void peerRejectionAfterTerminationCannotChangeShutdown() throws Exception {
+        Session a = a(), b = b();
+        HeldControlTest.pump(a, b);
+        a.close(0, new byte[0]);
+        a.finishClose();
+        assertEquals(SessionState.CLOSED, a.state());
+        var late = new io.zmux.internal.wire.Frame();
+        late.application = true;
+        late.code = 7;
+        late.src = ByteBuffer.allocate(0);
+        a.onClose(late);
+        assertEquals(SessionError.application(0, "", false), a.shutdownError());
+        b.finishClose();
+    }
+
+    @RepeatedTest(200) void peerCloseAcrossTheFinalCarrierCompletion() throws Exception {
+        for (boolean finOnly : new boolean[]{true, false}) {
+            for (int order = 0; order < 4; order++) {
+                Session a = a(), b = b();
+                Stream out = setUp(b, a, 1, true)[0];
+                if (!finOnly) b.sending().write(out, ByteBuffer.wrap(new byte[]{1}), false);
+                b.sending().finish(out);
+                Batch last = new Batch();
+                assertTrue(b.pollTransmit(0, 0, last, Session.DEFAULT_BATCH, 0));
+                if (order == 0) b.writeDone(last, null, 0);
+                a.close(0, new byte[0]);
+                HeldControlTest.pump(a, b);
+                assertTrue(b.error().remote());
+                if (order != 0) {
+                    assertEquals(DrainOutcome.PENDING, b.drainOutcome());
+                    if (order == 3) b.finishClose();
+                    b.writeDone(last, order == 2 ? new java.io.IOException("lost") : null, 0);
+                }
+                assertEquals(order < 2 ? DrainOutcome.HANDED_OFF : DrainOutcome.UNKNOWN, b.drainOutcome());
+                b.finishClose();
+                a.finishClose();
+            }
+        }
     }
 
     @Test void unreadDataHoldsTheEndUntilItIsRead() throws Exception {

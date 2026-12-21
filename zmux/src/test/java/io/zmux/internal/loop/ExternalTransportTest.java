@@ -29,7 +29,7 @@ class ExternalTransportTest {
         };
         try {
             run(loop, () -> {
-                ExternalTransport carrier = new ExternalTransport(loop, PipeIo.of(null, writer));
+                ExternalTransport carrier = new ExternalTransport(loop, PipeIo.of(PipeIo.NO_READER, writer));
                 var batch = new io.zmux.internal.core.Batch();
                 var payload = loop.pool.take();
                 BatchFixture.pin(batch, payload); payload.unref();
@@ -56,7 +56,7 @@ class ExternalTransportTest {
         };
         try {
             run(loop, () -> {
-                var carrier = new ExternalTransport(loop, PipeIo.of(null, writer));
+                var carrier = new ExternalTransport(loop, PipeIo.of(PipeIo.NO_READER, writer));
                 carrier.start(new Inbound() {
                     @Override public int bytes(Transport t, io.zmux.internal.buffer.ReadBuf b, ByteBuffer data, int pos, int lim) {
                         return lim - pos;
@@ -95,7 +95,7 @@ class ExternalTransportTest {
         };
         try {
             run(source, () -> {
-                ExternalTransport carrier = new ExternalTransport(source, PipeIo.of(reader, null).withReceiveMemory(size));
+                ExternalTransport carrier = new ExternalTransport(source, PipeIo.of(reader, PipeIo.NO_WRITER).withCapabilities(caps -> caps.receiveMemory(size)));
                 carrier.start(new Inbound() {
                     @Override public int bytes(Transport c, io.zmux.internal.buffer.ReadBuf b, ByteBuffer data, int pos, int lim) {
                         Transport moved = CarrierSetup.moveUnowned(c, target);
@@ -140,7 +140,7 @@ class ExternalTransportTest {
                 @Override public void start(Sink input) { sink.set(input); }
                 @Override public void close() { rejected.complete(null); }
             };
-            run(loop, () -> new ExternalTransport(loop, PipeIo.of(reader, null)).start(new Inbound() {
+            run(loop, () -> new ExternalTransport(loop, PipeIo.of(reader, PipeIo.NO_WRITER)).start(new Inbound() {
                 @Override public int bytes(Transport c, io.zmux.internal.buffer.ReadBuf b, ByteBuffer data, int pos, int lim) {
                     throw new AssertionError("oversized backing reached the parser");
                 }
@@ -178,7 +178,7 @@ class ExternalTransportTest {
             }
             @Override public void close() {}
         };
-        var carrier = new ExternalTransport(loop, PipeIo.of(reader, null).withReceiveMemory(InputCharge.ENTRY_BYTES));
+        var carrier = new ExternalTransport(loop, PipeIo.of(reader, PipeIo.NO_WRITER).withCapabilities(caps -> caps.receiveMemory(InputCharge.ENTRY_BYTES)));
         try {
             carrier.start(new Inbound() {
                 @Override public boolean session() { return true; }
@@ -248,14 +248,12 @@ class ExternalTransportTest {
                 @Override public void start(Sink input) { sink.set(input); }
                 @Override public void close() { closed.incrementAndGet(); }
             };
-            var hub = new ListenerHub(new ListenerHub.Owner() {
-                @Override public io.zmux.internal.core.CoreConfig config() { return io.zmux.internal.core.CoreConfig.defaults(); }
-                @Override public DriverHooks hooks() { return DriverHooks.NONE; }
-                @Override public void started(SessionRuntime driver, String protocol, io.zmux.CarrierCredential credential, CarrierSetup setup) { fail("incomplete first record started a session"); }
+            var hub = new ListenerHub(new TestOwner() {
+                @Override public void started(SessionRuntime driver, String protocol, SessionBootstrap boot) { fail("incomplete first record started a session"); }
             }, null, new byte[0], io.zmux.ListenerLimits.builder().maxSuspended(0).build());
             try {
-                if (knownLane) ListenerHub.laneInput(loop, PipeIo.of(reader, null));
-                else { hub.external(loop, PipeIo.of(reader, null), io.zmux.JoinHint.inBand(null), false, null, ListenerHub.Entry.Stream.CARRIER, null, PairingShutdownTest.reserved(hub)); }
+                if (knownLane) ListenerHub.laneInput(loop, PipeIo.of(reader, PipeIo.NO_WRITER));
+                else { hub.external(loop, PipeIo.of(reader, PipeIo.NO_WRITER), io.zmux.JoinHint.inBand(null), false, null, ListenerHub.Entry.Stream.CARRIER, null, PairingShutdownTest.reserved(hub)); }
                 run(loop, () -> {});
                 var consumed = new CompletableFuture<Void>();
                 sink.get().onLent(ByteBuffer.wrap(new byte[] {0x40}), () -> consumed.complete(null));
@@ -264,7 +262,7 @@ class ExternalTransportTest {
                 loop.close();
                 // A half's close runs off the loop.
                 awaitCount(closed, 1); assertEquals(0, loop.pool.outstanding());
-                hub.external(loop, PipeIo.of(reader, null), io.zmux.JoinHint.inBand(null), false, null, ListenerHub.Entry.Stream.CARRIER, null, PairingShutdownTest.reserved(hub));
+                hub.external(loop, PipeIo.of(reader, PipeIo.NO_WRITER), io.zmux.JoinHint.inBand(null), false, null, ListenerHub.Entry.Stream.CARRIER, null, PairingShutdownTest.reserved(hub));
                 awaitCount(closed, 2);
             } finally { hub.close(); loop.close(); }
         }
@@ -280,10 +278,10 @@ class ExternalTransportTest {
         };
         try {
             long start = System.nanoTime();
-            ListenerHub.laneInput(loop, PipeIo.of(reader, null));
+            ListenerHub.laneInput(loop, PipeIo.of(reader, PipeIo.NO_WRITER));
             awaitCount(closed, 1);
             long took = System.nanoTime() - start;
-            assertTrue(took >= io.zmux.ListenerConfig.DEFAULT_FIRST_RECORD_TIMEOUT.toNanos() * 9 / 10, "not before the timeout: " + took);
+            assertTrue(took >= io.zmux.ListenerLimits.DEFAULT_FIRST_RECORD_TIMEOUT.toNanos() * 9 / 10, "not before the timeout: " + took);
             assertTrue(took < io.zmux.ZmuxConfig.DEFAULT_JOIN_TIMEOUT.toNanos() / 2, "well before the join timeout: " + took);
         } finally { loop.close(); }
     }

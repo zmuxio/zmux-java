@@ -23,7 +23,10 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class EventStreamTest {
     private static ZmuxConfig.Builder multipath(EventLoops loops, byte[] psk) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(psk).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(psk).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     /** Records the tracer's events of every session it serves, and completes a future once want holds. */
@@ -44,13 +47,13 @@ class EventStreamTest {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             long[] ids = new long[2];
             Seen tracer = new Seen(events -> events.stream().filter(SessionEvent.PipesRetired.class::isInstance).count() >= 2);
-            ZmuxConfig cfg = multipath(loops, new byte[32]).tracer(tracer).build();
+            ZmuxConfig cfg = multipath(loops, new byte[32]).hooks(Hooks.builder().tracer(tracer).build()).build();
             ZmuxConfig plain = multipath(loops, new byte[32]).build();
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(plain))) {
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(plain)).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>) listener::accept);
-                ZmuxSession c = Zmux.connect(listener.localAddress(), cfg), s = accepted.get();
+                ZmuxSession c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg), s = accepted.get();
                 for (int i = 0; i < ids.length; i++) {
-                    ZmuxPipe pipe = c.addPipe(listener.localAddress(), PipeOptions.defaults());
+                    ZmuxPipe pipe = c.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                     ids[i] = pipe.id().value();
                     pipe.awaitAttached(Duration.ofSeconds(10));
                     pipe.close();
@@ -98,14 +101,13 @@ class EventStreamTest {
             byte[] other = new byte[32];
             other[0] = 1;
             Seen tracer = new Seen(events -> events.stream().filter(SessionEvent.JoinAuthFailed.class::isInstance).count() >= failures);
-            var lc = ListenerConfig.builder().session(multipath(loops, new byte[32]).tracer(tracer).build())
-                    .firstRecordTimeout(Duration.ofMillis(200)).build();
-            try (ZmuxListener l = Zmux.listen(NetworkTest.any(), lc)) {
+            var lc = ListenerConfig.builder().session(multipath(loops, new byte[32]).hooks(Hooks.builder().tracer(tracer).build()).build()).build();
+            try (ZmuxListener l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), multipath(loops, other).build()), s = accepted.get();
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, multipath(loops, other).build()), s = accepted.get();
                 // An unread event of another key, before the storm.
                 s.pipes().getFirst().update(PipeUpdate.builder().sendPriority(7).build());
-                for (int i = 0; i < failures; i++) assertThrows(java.io.IOException.class, () -> c.addPipe(l.localAddress(), PipeOptions.defaults()));
+                for (int i = 0; i < failures; i++) assertThrows(java.io.IOException.class, () -> c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()));
                 tracer.enough.get(10, TimeUnit.SECONDS);
                 synchronized (tracer.events) {
                     for (SessionEvent e : tracer.events) if (e instanceof SessionEvent.JoinAuthFailed f) assertEquals(1, f.count(), "the tracer sees each failure");

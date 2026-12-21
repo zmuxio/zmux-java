@@ -162,10 +162,12 @@ public final class Accounts {
 
     /** The chains one unit pays under, local chains included, and the width of its part table. */
     public static final class Chains {
+        private final String charge;
         private final Slot[][] chains;
         private final int width;
 
-        private Chains(Slot[][] chains) {
+        private Chains(String charge, Slot[][] chains) {
+            this.charge = charge;
             this.chains = chains;
             int n = 0;
             for (Slot[] chain : chains) for (Slot slot : chain) n += slot.def().gated() ? MAX_TRANCHES : 1;
@@ -301,13 +303,13 @@ public final class Accounts {
         for (var entry : next.charges().entrySet()) {
             ChargeSlot charge = charges.computeIfAbsent(entry.getKey(), n -> new ChargeSlot(n, this));
             for (UnitClass c : UnitClass.values()) {
-                charge.byClass.put(c, resolve(entry.getValue(), local.get(c)));
+                charge.byClass.put(c, resolve(entry.getKey(), entry.getValue(), local.get(c)));
             }
         }
         next.defaults().forEach((c, name) -> defaults.put(c, charges.get(name).byClass.get(c)));
     }
 
-    private Chains resolve(List<List<String>> chains, List<Slot> required) {
+    private Chains resolve(String charge, List<List<String>> chains, List<Slot> required) {
         var slots = new ArrayList<Slot[]>();
         for (var chain : chains) {
             Slot[] resolved = new Slot[chain.size()];
@@ -315,7 +317,7 @@ public final class Accounts {
             slots.add(resolved);
         }
         for (Slot slot : required) slots.add(new Slot[] {slot});
-        return new Chains(slots.toArray(new Slot[0][]));
+        return new Chains(charge, slots.toArray(new Slot[0][]));
     }
 
     /**
@@ -1076,14 +1078,22 @@ public final class Accounts {
         long take = want == 0 || chains == null ? 0 : room(into.pipe, chains, now);
         take = atomic ? (want <= take ? want : 0) : Math.min(want, take);
         if (take == 0 && clipped == 0) return 0;
-        into.begin(key, take, clipped, take == 0 ? 0 : chains.width);
-        if (take != 0) {
+        reserve(into, take == 0 ? null : chains, take, key, clipped, null, now);
+        return take;
+    }
+
+    /** Reserves a unit that its chains admit, each account paying what it can in turn or what shares, when given, says. */
+    private void reserve(Payment into, Chains chains, long take, int key, long clipped, List<ShapingReceipt.Share> shares, long now) {
+        into.begin(key, take, clipped, chains);
+        int next = 0;
+        if (chains != null) {
             for (Slot[] chain : chains.chains) {
                 long need = take;
                 for (Slot slot : chain) {
+                    var share = shares == null || slot.local ? null : shares.get(next++);
                     Instance instance = at(into.pipe, slot);
                     if (instance == null) continue;
-                    long part = Math.min(need, instance.available(now));
+                    long part = share != null ? share.paid() : Math.min(need, instance.available(now));
                     instance.reserve(part, into);
                     into.use(slot, RESERVED, part);
                     need -= part;
@@ -1092,27 +1102,89 @@ public final class Accounts {
             }
         }
         into.endUnit();
-        return take;
+    }
+
+    /** What the one unit of payment paid, for the accounts that take it over; null when it paid nothing. */
+    public ShapingReceipt receipt(long payment) {
+        Payment p = payment(payment);
+        if (p == null || p.total == 0) return null;
+        if (p.units != 1) throw new IllegalStateException("a receipt is for one unit");
+        Chains chains = p.under[0];
+        var shares = new ArrayList<ShapingReceipt.Share>();
+        int at = 0;
+        for (int c = 0; c < chains.chains.length; c++) {
+            for (Slot slot : chains.chains[c]) {
+                long paid = 0;
+                while (at < p.parts && p.who[at].slot == slot) paid += p.bytes[at++];
+                if (!slot.local) shares.add(new ShapingReceipt.Share(c, slot.name, slot.scope, slot.kind, paid));
+            }
+        }
+        return new ShapingReceipt(chains.charge, shares);
     }
 
     /**
-     * Admits the optional bytes of the handshake messages run before an attachment as one unit. Each receipt pays
-     * in full after those before it. Already transferred or repeated receipts need no payment. Returns payments in
-     * receipt order, or null when one does not fit, in which case every reservation is back, newest first.
+     * Takes over an increment of extra bytes that other accounts paid before this attachment existed: the same bytes
+     * from the accounts of the same names, and all of them from each local account its class requires here. Returns the
+     * open payment, or {@link #NONE} with nothing reserved when the charge is not defined the way it was paid or an
+     * account falls short; another account that could help never does.
      */
-    public long[] admitHandshake(Scope pipe, List<io.zmux.carrier.HandshakeCost.Unit> units, OutputObservation output) {
-        long[] payments = new long[units.size()];
-        var seen = units.size() > 1 ? new java.util.IdentityHashMap<io.zmux.carrier.HandshakeCost.Unit, Boolean>() : null;
-        for (int i = 0; i < payments.length; i++) {
-            var unit = units.get(i);
-            if (output != null && output.transferred(unit)) continue;
-            if (seen != null && seen.put(unit, Boolean.TRUE) != null) continue;
-            payments[i] = open(pipe);
-            var chains = chains(unit.charge(), UnitClass.HANDSHAKE);
-            if (admit(payments[i], chains, unit.extraBytes(), true, 0, 0) != unit.extraBytes()) {
-                for (int j = i; j >= 0; j--) if (payments[j] != NONE) release(payments[j]);
-                return null;
+    public long redeem(Scope pipe, UnitClass c, ShapingReceipt receipt, long extra, long clipped) {
+        Chains chains = null;
+        long now = now();
+        if (extra != 0) {
+            if (receipt == null) return NONE;
+            chains = chains(receipt.charge(), c);
+            if (chains == null || !covers(pipe, chains, receipt.shares(), extra, now)) return NONE;
+        }
+        changes++;
+        Payment into = beginPayment(pipe);
+        if (extra != 0 || clipped != 0) reserve(into, chains, extra, 0, clipped, receipt == null ? null : receipt.shares(), now);
+        return into.handle();
+    }
+
+    /** Whether shares are the accounts of chains, each able to pay its own, and every chain pays the whole increment. */
+    private boolean covers(Scope pipe, Chains chains, List<ShapingReceipt.Share> shares, long extra, long now) {
+        int next = 0;
+        for (int c = 0; c < chains.chains.length; c++) {
+            long left = extra;
+            for (Slot slot : chains.chains[c]) {
+                long paid = extra;
+                if (!slot.local) {
+                    if (next == shares.size()) return false;
+                    var share = shares.get(next++);
+                    if (share.chain() != c || !share.account().equals(slot.name) || share.scope() != slot.scope
+                            || share.kind() != slot.kind) return false;
+                    paid = share.paid();
+                }
+                if (paid < 0 || paid > left) return false;
+                left -= paid;
+                if (paid == 0) continue;
+                Instance instance = at(pipe, slot);
+                if (instance == null || instance.available(now) < paid) return false;
             }
+            if (left != 0) return false;
+        }
+        return next == shares.size();
+    }
+
+    /**
+     * Takes over the messages of the handshakes run before an attachment and the parameters record after them as one
+     * unit, each after those before it. Returns the open payments in that order, or null when one cannot be taken over:
+     * every reservation is then back, newest first.
+     */
+    public long[] redeem(Scope pipe, HandshakeReceipts receipts, OfferReceipt offer) {
+        var messages = receipts.messages();
+        long[] payments = new long[messages.size() + 1];
+        for (int i = 0; i < payments.length; i++) {
+            if (i < messages.size()) {
+                var message = messages.get(i);
+                payments[i] = redeem(pipe, UnitClass.HANDSHAKE, message.payment(), message.extraBytes(), 0);
+            } else {
+                payments[i] = redeem(pipe, UnitClass.RECORD, offer.payment(), offer.extra(), offer.clipped());
+            }
+            if (payments[i] != NONE) continue;
+            while (--i >= 0) release(payments[i]);
+            return null;
         }
         return payments;
     }
@@ -1253,6 +1325,8 @@ public final class Accounts {
         // Per unit: its key, increment, proved prefix, clipped padding and the end of its chains in chainEnd.
         private int[] key = new int[2], unitEnd = new int[2];
         private long[] amount = new long[2], proved = new long[2], clip = new long[2];
+        // Per unit: the chains it pays under; null when it has no increment.
+        private Chains[] under = new Chains[2];
         // Per chain: the end of its parts. Per part: the account, the tranche (-1: none) and the bytes.
         private int[] chainEnd = new int[4];
         private Instance[] who = new Instance[4];
@@ -1279,6 +1353,7 @@ public final class Accounts {
             state = FREE;
             pipe = null;
             Arrays.fill(who, 0, parts, null);
+            Arrays.fill(under, 0, units, null);
             units = chains = parts = 0;
         }
 
@@ -1293,8 +1368,8 @@ public final class Accounts {
             if (pipe != null && n != 0) pipe.use(slot, meter, n);
         }
 
-        /** Starts a unit; width: the parts its chains may add. */
-        void begin(int k, long take, long clipped, int width) {
+        /** Starts a unit that pays under charged, null without an increment. */
+        void begin(int k, long take, long clipped, Chains charged) {
             if (units == key.length) {
                 int size = units * 2;
                 key = Arrays.copyOf(key, size);
@@ -1302,14 +1377,16 @@ public final class Accounts {
                 amount = Arrays.copyOf(amount, size);
                 proved = Arrays.copyOf(proved, size);
                 clip = Arrays.copyOf(clip, size);
+                under = Arrays.copyOf(under, size);
             }
             if (units != 0 && key[units - 1] > k) sorted = false;
             key[units] = k;
             amount[units] = take;
             proved[units] = 0;
             clip[units] = clipped;
+            under[units] = charged;
             total += take;
-            growParts(parts + width);
+            if (charged != null) growParts(parts + charged.width);
         }
 
         private void growParts(int need) {
@@ -1338,12 +1415,10 @@ public final class Accounts {
 
         void endUnit() { unitEnd[units++] = chains; }
 
-        int partEnd(int u) { return unitEnd[u] == chainStart(u) ? partStart(u) : chainEnd[unitEnd[u] - 1]; }
-
         /** Appends unit u of other under key k. */
         void copy(Payment other, int u, int k) {
             int from = other.partStart(u);
-            begin(k, other.amount[u], other.clip[u], other.partEnd(u) - from);
+            begin(k, other.amount[u], other.clip[u], other.under[u]);
             proved[units] = other.proved[u];
             for (int c = other.chainStart(u); c < other.unitEnd[u]; c++) {
                 for (int i = from; i < other.chainEnd[c]; i++) part(other.who[i], other.tranche[i], other.bytes[i]);
@@ -1380,10 +1455,12 @@ public final class Accounts {
                 amount[keptUnits] = amount[u];
                 proved[keptUnits] = proved[u];
                 clip[keptUnits] = clip[u];
+                under[keptUnits] = under[u];
                 kept += amount[u];
                 unitEnd[keptUnits++] = keptChains;
             }
             Arrays.fill(who, keptParts, parts, null);
+            Arrays.fill(under, keptUnits, units, null);
             units = keptUnits;
             chains = keptChains;
             parts = keptParts;
@@ -1415,11 +1492,13 @@ public final class Accounts {
             int[] k = key, ue = unitEnd, ce = chainEnd, tr = tranche;
             long[] am = amount, pr = proved, cl = clip, by = bytes;
             Instance[] wh = who;
+            Chains[] un = under;
             key = s.key; unitEnd = s.unitEnd; chainEnd = s.chainEnd; tranche = s.tranche;
-            amount = s.amount; proved = s.proved; clip = s.clip; bytes = s.bytes; who = s.who;
+            amount = s.amount; proved = s.proved; clip = s.clip; bytes = s.bytes; who = s.who; under = s.under;
             s.key = k; s.unitEnd = ue; s.chainEnd = ce; s.tranche = tr;
-            s.amount = am; s.proved = pr; s.clip = cl; s.bytes = by; s.who = wh;
+            s.amount = am; s.proved = pr; s.clip = cl; s.bytes = by; s.who = wh; s.under = un;
             Arrays.fill(s.who, 0, parts, null);
+            Arrays.fill(s.under, 0, units, null);
             units = s.units;
             chains = s.chains;
             parts = s.parts;

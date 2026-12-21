@@ -55,13 +55,13 @@ class AppDataTest {
             ZmuxConfig cfg = SealTest.sessions(loops).build();
             List<Asked> client = new CopyOnWriteArrayList<>(), server = new CopyOnWriteArrayList<>();
             List<VerifyInput> judged = new CopyOnWriteArrayList<>();
-            var sc = ServerConfig.builder(SealTest.gate(null), SealTest.NODE)
+            var sc = ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE)
                     .anchor(in -> { judged.add(in); return new VerifyVerdict(new Principal(Principal.NODE_KEY, in.peerStatic())); }).localContext("edge")
                     .appData(answering(server, m -> "two".getBytes(UTF_8))).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build()).serve(NetworkTest.any())) {
                 PipeIo p = SealTest.establish(SealTest.tcp(l.localAddress()), SealTest.client().appData(answering(client, m -> new byte[] {(byte) m})).build());
                 List<AppData> fromClient = List.of(new AppData(1, new byte[] {1}, false, false), new AppData(3, new byte[] {3}, true, true));
-                try (var _ = Zmux.open(p, Role.CLIENT, cfg); var s = l.accept(SealTest.WAIT)) {
+                try (var _ = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(SealTest.WAIT)) {
                     same(fromClient, ((Peer) s.admitted().orElseThrow()).appData());
                 }
                 same(List.of(new AppData(2, "two".getBytes(UTF_8), true, true)), Seal.peerOf(p).orElseThrow().appData());
@@ -94,13 +94,13 @@ class AppDataTest {
             ZmuxConfig cfg = SealTest.sessions(loops).build();
             List<String> reasons = new CopyOnWriteArrayList<>();
             var refused = new CountDownLatch(1);
-            var sc = ServerConfig.builder(SealTest.gate(null), SealTest.NODE).acceptedProfiles(Profile.XXHFS_CHACHA, Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
+            var sc = ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).acceptedProfiles(Profile.XXHFS_CHACHA, Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc))
                     .onReject(i -> {
                         reasons.add(i.reason());
                         if ("too_large".equals(i.reason())) refused.countDown();
                     }).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 List<Asked> asked = new CopyOnWriteArrayList<>();
                 var noPsk = io.zmux.seal.ClientConfig.builder().anchor(SealTest.client().build().anchor()).allowedProfiles(Profile.XXHFS_CHACHA)
                         .appData(answering(asked, m -> null)).build();

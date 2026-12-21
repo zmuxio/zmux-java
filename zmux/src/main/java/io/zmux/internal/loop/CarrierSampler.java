@@ -9,12 +9,14 @@ import io.zmux.Direction;
 import io.zmux.QuicCounters;
 import io.zmux.TcpPacketCounters;
 import io.zmux.TcpSegmentCounters;
+import io.zmux.internal.core.CarrierCounters;
 import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.CarrierProvider;
 
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -71,12 +73,14 @@ public final class CarrierSampler {
         }
     }
 
-    static final class Connection {
+    static final class Connection implements CarrierCounters {
         private final CarrierId id;
         private final LongSupplier clock;
         private final Executor background;
         /** The latest publication, null before the first. */
         private volatile CarrierSample sample;
+        /** The counts of sample, null when it has none. */
+        private volatile Sample counters;
         private volatile CarrierProvider.Query query;
         private volatile Poll inFlight;
         private int users;
@@ -115,7 +119,7 @@ public final class CarrierSampler {
         private void adopt(CarrierSource next, boolean collects) {
             source = next;
             canCollect = collects;
-            sample = null;
+            published(null);
             baseline = null;
             intervalBase = null;
             loss = null;
@@ -133,6 +137,20 @@ public final class CarrierSampler {
             if (query != null && inFlight == null
                     && (cached == null || clock.getAsLong() - cached.sampledAt() >= INTERVAL)) refresh();
             return Optional.ofNullable(cached);
+        }
+
+        @Override public Sample latest() { return counters; }
+
+        @Override public long request() {
+            long wait = untilDue();
+            if (wait > 0) return wait;
+            refresh();
+            return INTERVAL;
+        }
+
+        private synchronized long untilDue() {
+            if (query == null || inFlight != null) return INTERVAL;
+            return observed ? INTERVAL - (clock.getAsLong() - lastObservation) : 0;
         }
 
         void refresh() {
@@ -189,12 +207,7 @@ public final class CarrierSampler {
                     intervalStart = at;
                     return;
                 }
-                var unit = switch (counts) {
-                    case QuicCounters q -> CarrierLoss.Unit.QUIC_PACKETS;
-                    case TcpPacketCounters t -> CarrierLoss.Unit.TCP_PACKETS;
-                    case TcpSegmentCounters t -> CarrierLoss.Unit.TCP_SEGMENTS;
-                };
-                loss = new CarrierLoss(id, generation, source, unit, intervalStart, at,
+                loss = new CarrierLoss(id, generation, source, unit(counts), intervalStart, at,
                         lost(counts) - lost(intervalBase), sent - sent(intervalBase));
             }
             intervalBase = counts;
@@ -209,14 +222,22 @@ public final class CarrierSampler {
                 // Publishers hold the connection monitor. Readers see one immutable snapshot.
                 CarrierSample previous = sample;
                 if (!reset && sameSent(baseline, counts) && previous != null && previous.counts().isPresent()) {
-                    if (!baseline.equals(counts)) sample = new CarrierSample(id, generation, Direction.OUTBOUND,
-                            source, previous.sampledAt(), Optional.of(counts));
+                    if (!baseline.equals(counts)) published(new CarrierSample(id, generation, Direction.OUTBOUND,
+                            source, previous.sampledAt(), Optional.of(counts)));
                     baseline = counts;
                     return;
                 }
                 baseline = counts;
             }
-            sample = new CarrierSample(id, generation, Direction.OUTBOUND, source, sampledAt, Optional.ofNullable(counts));
+            published(new CarrierSample(id, generation, Direction.OUTBOUND, source, sampledAt, Optional.ofNullable(counts)));
+        }
+
+        /** Replaces the publication and its counts, which sessions compare across samples. */
+        private void published(CarrierSample next) {
+            var counts = next == null ? null : next.counts().orElse(null);
+            counters = counts == null ? null : new Sample(next.sampledAt(), Map.entry(next.source(), unit(counts)),
+                    next.generation(), sent(counts), lost(counts));
+            sample = next;
         }
     }
 
@@ -269,6 +290,14 @@ public final class CarrierSampler {
             case QuicCounters c -> c.packetsLost();
             case TcpPacketCounters c -> c.packetsRetransmitted();
             case TcpSegmentCounters c -> c.totalRetrans();
+        };
+    }
+
+    private static CarrierLoss.Unit unit(CarrierCounts counts) {
+        return switch (counts) {
+            case QuicCounters q -> CarrierLoss.Unit.QUIC_PACKETS;
+            case TcpPacketCounters t -> CarrierLoss.Unit.TCP_PACKETS;
+            case TcpSegmentCounters t -> CarrierLoss.Unit.TCP_SEGMENTS;
         };
     }
 

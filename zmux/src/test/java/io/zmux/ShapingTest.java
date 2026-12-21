@@ -92,13 +92,13 @@ class ShapingTest {
     static Pair pair(ZmuxConfig shapedCfg, ZmuxConfig otherCfg, boolean server) throws Exception {
         var m = MemoryPipe.pair(Framing.BYTE_STREAM);
         var rec = new Recorder(server ? m[1].writer() : m[0].writer());
-        PipeIo c = server ? m[0] : new PipeIo(m[0].reader(), rec, Framing.BYTE_STREAM, "memory", null);
-        PipeIo s = server ? new PipeIo(m[1].reader(), rec, Framing.BYTE_STREAM, "memory", null) : m[1];
+        PipeIo c = server ? m[0] : PipeIo.of(m[0].reader(), rec).withLabel("memory");
+        PipeIo s = server ? PipeIo.of(m[1].reader(), rec).withLabel("memory") : m[1];
         ZmuxConfig ccfg = server ? otherCfg : shapedCfg, scfg = server ? shapedCfg : otherCfg;
         var ex = Executors.newVirtualThreadPerTaskExecutor();
         try {
-            Future<ZmuxSession> sf = ex.submit(() -> Zmux.open(s, Role.SERVER, scfg));
-            ZmuxSession client = Zmux.open(c, Role.CLIENT, ccfg);
+            Future<ZmuxSession> sf = ex.submit(() -> Zmux.start(s, Role.SERVER, scfg));
+            ZmuxSession client = Zmux.start(c, Role.CLIENT, ccfg);
             ZmuxSession srv = sf.get(5, TimeUnit.SECONDS);
             return server ? new Pair(srv, client, rec) : new Pair(client, srv, rec);
         } finally { ex.shutdown(); }
@@ -110,11 +110,11 @@ class ShapingTest {
         Arrays.fill(data, (byte) 7);
         var ex = Executors.newVirtualThreadPerTaskExecutor();
         try {
-            var st = from.openStream();
+            var st = from.openBi(Preamble.EMPTY);
             Future<?> w = ex.submit(() -> { st.write(data); st.finish(); return null; });
-            try (var in = to.acceptStream(Duration.ofSeconds(10))) {
+            try (var in = to.acceptBi(Duration.ofSeconds(10))) {
                 assertNotNull(in);
-                assertArrayEquals(data, in.readAll(1 << 24));
+                assertArrayEquals(data, in.readToEnd(1 << 24));
             }
             w.get(10, TimeUnit.SECONDS);
             st.close();
@@ -143,10 +143,10 @@ class ShapingTest {
     @Test void paddedRecordsHitTheirTargetsExactly() throws Exception {
         int[][] plans = {{100, 100, 0}, {200, 200, 0}, {1000, 1000, 0}, {1000, 200, 0}, {448, 0, 50}, {301, 0, 7}, {0, 0, 50}};
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             for (int[] pl : plans) {
                 try (var p = pair(cfg, cfg, false)) {
-                    p.shaped().setShaper(planShaper(r -> r.maxLength(pl[0]).padTo(pl[1]).padMultiple(pl[2])),
+                    p.shaped().shaping().setShaper(planShaper(r -> r.maxLength(pl[0]).padTo(pl[1]).padMultiple(pl[2])),
                             () -> io.zmux.TestBudgets.window(10, 0, 1 << 20, Duration.ZERO));
                     p.rec().startNow();
                     for (int n = 1; n < 700; n += 37) transfer(p.shaped(), p.other(), n);
@@ -181,12 +181,12 @@ class ShapingTest {
 
     @Test void aThrowingShaperEndsShapingOfItsPipe() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var p = pair(cfg, cfg, false)) {
-                p.shaped().setShaper(planShaper(pl -> { throw new IllegalStateException("plan failure"); }));
+                p.shaped().shaping().setShaper(planShaper(pl -> { throw new IllegalStateException("plan failure"); }), null);
                 transfer(p.shaped(), p.other(), 5000);
-                p.shaped().shapingMeters(); // Synchronize with the session owner.
-                assertEquals(1, p.shaped().shapingStats().faults());
+                p.shaped().shaping().meters(); // Synchronize with the session owner.
+                assertEquals(1, p.shaped().shaping().stats().faults());
             }
         }
     }

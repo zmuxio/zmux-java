@@ -70,18 +70,13 @@ public final class ServerConfig {
         maxAppData = b.maxAppData;
     }
 
-    /**
-     * A builder of a server with its {@link Gate} and the node's default static key: that of a Handle whose
-     * {@link Resolution} names none, and of the Profiles without a pre-shared key, which require it. Null: every
-     * Handle's Resolution names its key.
-     */
-    public static Builder builder(Gate gate, StaticKey key) {
-        return new Builder(gate, key);
-    }
+    /** A builder of a server with its {@link Gate}. */
+    public static Builder builder(Gate gate) { return new Builder(gate); }
 
     /** A builder holding this configuration. */
     public Builder toBuilder() {
-        Builder b = new Builder(gate, key);
+        Builder b = new Builder(gate);
+        b.key = key;
         b.acceptedProfiles = acceptedProfiles == DEFAULT_PROFILES ? List.of() : acceptedProfiles;
         b.allowRecordMode = allowRecordMode;
         b.shaper = shaper;
@@ -145,7 +140,7 @@ public final class ServerConfig {
     /** Builds a {@link ServerConfig}: the default Profiles, Sealed only, unshaped, clients not judged. */
     public static final class Builder {
         private final Gate gate;
-        private final StaticKey key;
+        private StaticKey key;
         private List<Profile> acceptedProfiles = List.of();
         private AllowRecordMode allowRecordMode;
         private HandshakeShaper shaper;
@@ -159,9 +154,15 @@ public final class ServerConfig {
         private HandshakeLimits handshakeLimits;
         private int maxAppData = ClientConfig.DEFAULT_MAX_APP_DATA;
 
-        private Builder(Gate gate, StaticKey key) {
-            this.gate = gate;
-            this.key = key;
+        private Builder(Gate gate) { this.gate = gate; }
+
+        /**
+         * The node's default static key: that of a Handle whose {@link Resolution} names none, and of the Profiles
+         * without a pre-shared key, which require it. Not calling it: every Handle's Resolution names its key.
+         */
+        public Builder staticKey(StaticKey k) {
+            key = java.util.Objects.requireNonNull(k, "staticKey");
+            return this;
         }
 
         /**
@@ -177,7 +178,7 @@ public final class ServerConfig {
 
         /**
          * The check of a Hello's mode, with the Establish's {@link Peer} as its peer; null: only Sealed. Joins have
-         * their own check, {@link io.zmux.ZmuxConfig.Builder#allowRecordMode(AllowRecordMode)}.
+         * their own check, {@link io.zmux.SecurityConfig.Builder#allowRecordMode(AllowRecordMode)}.
          */
         public Builder allowRecordMode(AllowRecordMode a) { allowRecordMode = a; return this; }
 

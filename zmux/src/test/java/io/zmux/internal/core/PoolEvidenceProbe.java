@@ -111,6 +111,11 @@ public final class PoolEvidenceProbe {
         /** Moves virtual time to the script time at, nanoseconds after the setup. */
         public void advanceTo(long at) throws Exception { advance(origin + at); }
 
+        /** Publishes the scripted delivery window of pipe 0, classified by the state of the session now. */
+        public void script(long start, long end, long bytes) {
+            client.s.recordClassifiedDelivery(0, origin + start, origin + end, bytes);
+        }
+
         /** Lets the responder's acknowledgements reach the initiator from now on. */
         public void release() throws Exception {
             held = false;

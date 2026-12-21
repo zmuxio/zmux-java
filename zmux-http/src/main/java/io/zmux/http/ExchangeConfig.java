@@ -15,6 +15,14 @@ import java.util.Objects;
  *
  * <p>The MACs authenticate and bind responses to requests, but nothing is encrypted: when TLS is
  * terminated by a proxy or CDN, that intermediary can read the carrier.
+ *
+ * <p>Both peers share the key and the body encoding. The URL template can carry
+ * {@code {instance}} and {@code {nonce}}. Configure a separate downlink URL with
+ * {@code downUrl}, extra headers with {@code headers}, and retry delay with
+ * {@code backoff}. The carrier authenticates each request before accepting its body.
+ * Keep at least two pending slots per source so the first carrier can hold its slot
+ * while later requests continue it. Authentication protects the exchanges; use TLS
+ * or an appropriate end-to-end carrier for confidentiality.
  */
 public final class ExchangeConfig {
     private final byte[] psk;

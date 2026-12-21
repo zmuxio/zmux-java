@@ -12,6 +12,7 @@ import io.zmux.carrier.PipeWriter;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -70,39 +71,42 @@ class UsabilityTest {
 
     @Test void multipathOrResumeWithoutASourceFailsBeforeAnyByteAndClosesTheCarrier() throws Exception {
         for (ZmuxConfig cfg : new ZmuxConfig[] {
-                ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).build(),
-                ZmuxConfig.builder().resumeTimeout(Duration.ofSeconds(5)).build(),
-                ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.none().withEndToEnd()).build()}) {
+                ZmuxConfig.builder().multipath(MultipathConfig.builder().steadyAttachments(2).build()).build(),
+                ZmuxConfig.builder().multipath(MultipathConfig.builder().resumeTimeout(Duration.ofSeconds(5)).build()).build(),
+                ZmuxConfig.builder().multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().endToEnd(true).build()).build()).build()}) {
             var c = counting();
-            var e = assertThrows(IllegalArgumentException.class, () -> Zmux.open(c.io, Role.CLIENT, cfg));
+            var e = assertThrows(IllegalArgumentException.class, () -> Zmux.start(c.io, Role.CLIENT, cfg));
             assertTrue(e.getMessage().contains("secret source"), e.getMessage());
             c.closedUnwritten();
         }
     }
 
     @Test void aServerOrPeerWithoutAListenerRejectsJoinsAndResume() throws Exception {
-        var multipath = ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).build();
-        var resume = ZmuxConfig.builder().resumeTimeout(Duration.ofSeconds(5)).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).build();
+        var multipath = ZmuxConfig.builder()
+                .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build()).build();
+        var resume = ZmuxConfig.builder()
+                .multipath(MultipathConfig.builder().resumeTimeout(Duration.ofSeconds(5)).pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build()).build();
         for (Role role : new Role[] {Role.SERVER, Role.AUTO}) {
             for (ZmuxConfig cfg : new ZmuxConfig[] {multipath, resume}) {
                 var c = counting();
-                assertThrows(IllegalArgumentException.class, () -> Zmux.open(c.io, role, cfg));
+                assertThrows(IllegalArgumentException.class, () -> Zmux.start(c.io, role, cfg));
                 c.closedUnwritten();
             }
         }
     }
 
     @Test void valuesOutOfRangeAreErrorsNeverCorrected() {
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().resumeTimeout(Duration.ZERO), "resume off is not calling it");
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().resumeTimeout(Duration.ofNanos(-1)));
-        assertEquals(2, ZmuxConfig.builder().resumeTimeout(Duration.ofMillis(1).plusNanos(1)).pipeAuth(PipeAuth.psk(PSK)).build()
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().multipath(MultipathConfig.builder().resumeTimeout(Duration.ZERO).build()), "resume off is not calling it");
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().multipath(MultipathConfig.builder().resumeTimeout(Duration.ofNanos(-1)).build()));
+        assertEquals(2, ZmuxConfig.builder()
+                .multipath(MultipathConfig.builder().resumeTimeout(Duration.ofMillis(1).plusNanos(1)).pipeAuth(PipeAuth.builder().psk(PSK).build()).build()).build()
                 .toCore(io.zmux.internal.core.CoreConfig.Role.INITIATOR, io.zmux.internal.core.CoreConfig.Role.INITIATOR).local().resumeGraceMillis,
                 "a fraction of a millisecond is rounded up on the wire");
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinEarlyHello(0), "0 is not off");
-        assertEquals(java.util.OptionalInt.empty(), ZmuxConfig.builder().noJoinEarlyHello().build().joinEarlyHello(), "off");
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinTimeout(Duration.ZERO));
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinTimeout(Duration.ofSeconds(-1)));
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().joinTimeout(Duration.ofSeconds(61)));
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().multipath(MultipathConfig.builder().joinEarlyHello(0).build()), "0 is not off");
+        assertEquals(java.util.OptionalInt.empty(), ZmuxConfig.builder().multipath(MultipathConfig.builder().noJoinEarlyHello().build()).build().multipath().joinEarlyHello(), "off");
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().timeouts(Timeouts.builder().joinTimeout(Duration.ZERO).build()));
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().timeouts(Timeouts.builder().joinTimeout(Duration.ofSeconds(-1)).build()));
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().timeouts(Timeouts.builder().joinTimeout(Duration.ofSeconds(61)).build()));
         assertThrows(IllegalArgumentException.class, () -> CapacityLimits.defaults().withSteadyAttachments(Integer.MAX_VALUE).withJoinHeadroom(1));
         assertEquals(12, CapacityLimits.defaults().withSteadyAttachments(4).attachmentLimit());
         assertThrows(IllegalArgumentException.class,
@@ -110,28 +114,42 @@ class UsabilityTest {
         assertEquals(OptionalLong.empty(), ZmuxConfig.defaults().maxIncomingUniStreams(), "unset: staged credit");
         assertEquals(OptionalLong.of(0), ZmuxConfig.builder().maxIncomingUniStreams(0).build().maxIncomingUniStreams(), "none");
         assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().maxIncomingUniStreams(-1));
-        assertEquals(ZmuxConfig.DEFAULT_MAX_LANES, ZmuxConfig.defaults().maxLanes());
+        assertEquals(ZmuxConfig.DEFAULT_MAX_LANES, ZmuxConfig.defaults().multipath().maxLanes());
         assertEquals(16382, Zmux.DEFAULT_MAX_RECORD_SIZE);
     }
 
     @Test void theJoinTimeoutBoundsAJoinWhileTheHandshakeHasNone() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout()
-                    .joinTimeout(Duration.ofMillis(400)).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation().build();
-            try (var f = new SessionTestSupport.Fixture(cfg)) {
-                long t0 = System.nanoTime();
-                assertThrows(SocketTimeoutException.class, () -> PeerAttachedTest.lateJoin(f, 3_000, PipeOptions.defaults()));
-                long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
-                assertTrue(took >= 350 && took < 2_000, "the join took " + took + " ms");
-            }
+            var clock = new ManualClock();
+            var limit = Duration.ofMillis(400);
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .timeouts(Timeouts.builder().joinTimeout(limit).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build())
+                    .scheduling(Scheduling.builder().noProbation().build()).build();
+            var f = new SessionTestSupport.Fixture(cfg);
+            try {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                var held = new CompletableFuture<Runnable>();
+                f.listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("late-confirm")));
+                var joining = new java.util.concurrent.FutureTask<>(() -> f.client.addPipe(
+                        PipeIo.of(pair[0].reader(), new SessionTestSupport.LateConfirm(pair[0].writer(), held::complete)), PipeOptions.defaults()));
+                Thread.ofVirtual().start(joining);
+                held.get(30, TimeUnit.SECONDS);
+                clock.advance(limit.minusNanos(1));
+                for (int i = 0; i < 2; i++) loops.next().advanceTimersForTests(0).get(); // a turn of each loop
+                assertFalse(joining.isDone(), "the join still has time");
+                clock.advance(Duration.ofNanos(1));
+                var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> joining.get(30, TimeUnit.SECONDS));
+                assertInstanceOf(SocketTimeoutException.class, failure.getCause());
+            } finally { f.close(clock); }
         }
     }
 
     @Test void aFailingRecordPolicyClosesTheJoinsCarrier() throws Exception {
         var logger = new CapturingLogger();
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
-                    .recordPolicy(c -> { throw new IllegalStateException("policy failed"); }).logger(logger).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build()).scheduling(Scheduling.builder().noProbation().build()).security(SecurityConfig.builder().recordPolicy(c -> { throw new IllegalStateException("policy failed"); }).build()).hooks(Hooks.builder().logger(logger).build()).build();
             try (var f = new SessionTestSupport.Fixture(cfg)) {
                 var c = counting();
                 var e = assertThrows(java.io.IOException.class, () -> f.client.addPipe(c.io, PipeOptions.defaults()));
@@ -146,10 +164,12 @@ class UsabilityTest {
         try (EventLoops loops = EventLoops.create(2)) {
             record Case(PipeAuth auth, boolean endToEnd, boolean psk, String text) {}
             for (Case k : new Case[] {
-                    new Case(PipeAuth.psk(PSK), true, false, "end-to-end declaration"),
-                    new Case(PipeAuth.deferred().withEndToEnd(), false, true, "deferred PSK"),
-                    new Case(PipeAuth.deferred(), true, true, "and the deferred PSK")}) {
-                var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(k.auth()).build();
+                    new Case(PipeAuth.builder().psk(PSK).build(), true, false, "end-to-end declaration"),
+                    new Case(PipeAuth.builder().deferredPsk(true).endToEnd(true).build(), false, true, "deferred PSK"),
+                    new Case(PipeAuth.builder().deferredPsk(true).build(), true, true, "and the deferred PSK")}) {
+                var cfg = ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                        .multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(k.auth()).build()).build();
                 try (var f = new SessionTestSupport.Fixture(cfg)) {
                     var c = counting();
                     var e = assertThrows(JoinPendingException.class, () -> f.client.addPipe(c.io, PipeOptions.defaults()));
@@ -183,8 +203,12 @@ class UsabilityTest {
     }
 
     private static ZmuxConfig.Builder resuming(EventLoops loops, CapturingLogger logger) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
-                .resumeTimeout(Duration.ofSeconds(20)).logger(logger);
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(2)
+                        .pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(20)).build())
+                .scheduling(Scheduling.builder().noProbation().build())
+                .hooks(Hooks.builder().logger(logger).build());
     }
 
     /** Both ends of a resumable session whose client has a listener too, so that either can rejoin. */
@@ -195,7 +219,7 @@ class UsabilityTest {
             var cl = Zmux.listener(ListenerConfig.of(client));
             var io = MemoryPipe.pair(Framing.BYTE_STREAM);
             sl.adapter().handle(io[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-            var c = cl.open(io[0], Role.CLIENT);
+            var c = cl.start(io[0], Role.CLIENT);
             return new Rejoinable(sl, cl, c, sl.accept(Duration.ofSeconds(5)));
         }
 
@@ -212,7 +236,7 @@ class UsabilityTest {
         var serverLog = new CapturingLogger();
         try (EventLoops loops = EventLoops.create(2);
              var r = Rejoinable.open(resuming(loops, serverLog).build(), resuming(loops, clientLog).build())) {
-            var open = r.client().openStream();
+            var open = r.client().openBi(Preamble.EMPTY);
             open.write(new byte[] {1});
             r.client().pipes().getFirst().abort();
             RelayTest.event(r.client(), SessionEvent.SessionSuspended.class, e -> true);
@@ -229,19 +253,18 @@ class UsabilityTest {
         var clientLog = new CapturingLogger();
         try (EventLoops loops = EventLoops.create(2);
              var r = Rejoinable.open(resuming(loops, new CapturingLogger()).build(), resuming(loops, clientLog).build());
-             var _ = r.client().openStream()) {
+             var _ = r.client().openBi(Preamble.EMPTY)) {
             r.client().pipes().getFirst().abort();
             assertTrue(clientLog.has("the last of a direction, while streams are open"));
         }
     }
 
-
     @Test void closeAfterFinishEndsTheStreamCleanly() throws Exception {
-        try (EventLoops loops = EventLoops.create(2); var p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var s = p.client().openStream();
+        try (EventLoops loops = EventLoops.create(2); var p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var s = p.client().openBi(Preamble.EMPTY);
             s.write(new byte[] {1, 2, 3});
             s.finish();
-            try (var accepted = p.server().acceptStream(Duration.ofSeconds(5))) {
+            try (var accepted = p.server().acceptBi(Duration.ofSeconds(5))) {
                 accepted.write(new byte[] {9});
                 accepted.finish();
                 assertArrayEquals(new byte[] {9}, SessionTest.readAll(s));

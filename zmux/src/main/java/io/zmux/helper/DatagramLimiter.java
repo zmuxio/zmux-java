@@ -1,7 +1,7 @@
 package io.zmux.helper;
 
 /**
- * The datagram limiters of a session, one per direction ({@link io.zmux.ZmuxConfig.Builder#datagramLimiter}).
+ * The datagram limiters of a session, one per direction ({@link io.zmux.DatagramConfig.Builder#limiter}).
  * Each datagram's payload is asked {@code tryAcquire(n, n)} outside every lock: before it is queued
  * to send, and off the event loop before it enters the application's queue; one refused is dropped
  * and counted, one granted and then not queued is refunded. An empty datagram passes no limiter.

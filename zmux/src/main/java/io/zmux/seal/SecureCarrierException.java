@@ -11,7 +11,7 @@ public final class SecureCarrierException extends ZmuxException {
     @Serial
     private static final long serialVersionUID = 1L;
 
-    /** The error classes of the secure carrier (secure-carrier/SPEC.md Section 9): what happened, not a wire error code. */
+    /** The error classes of the secure carrier: what happened, not a wire error code. */
     public enum Kind {
         INCOMPLETE,
         MALFORMED,

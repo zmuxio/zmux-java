@@ -9,7 +9,6 @@ import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.zmux.ZmuxSession;
 import io.zmux.ZmuxListener;
 import io.zmux.carrier.PipeIo;
-import io.zmux.internal.core.Time;
 import io.zmux.quic.internal.QuicDatagrams;
 import io.zmux.quic.internal.QuicHandshake;
 import java.io.IOException;
@@ -40,8 +39,8 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     private final CompletableFuture<Void> sendReady = new CompletableFuture<>();
     /** A server connection's source slot, taken when it is accepted, before its handshake; used by its first stream. */
     private io.zmux.adapter.Slot slot;
-    private long slotDeadline = Time.NEVER;
-    private Runnable cancelSlotTimer;
+    /** The slot under the listener's clock: it bounds the outer handshake, then the wait for the first admission stream. */
+    private io.zmux.internal.spi.AdapterPorts.Reservation reservation;
     /** An accepted (server) connection. */
     private final boolean server;
     /** The handover of the admitted first stream, through which the connection's further streams go. */
@@ -120,7 +119,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     void stop(QuicChannel connection) {
         stopSetups();
         Loops.dispatch(getBorrowedEventLoop(connection), getBorrowedEventLoop(connection).inEventLoop(), () -> {
-            releaseSlot();
+            withdrawSlot();
             if (lanesStopped) {
                 discardWaiting();
                 discardLaneHeaders();
@@ -142,16 +141,11 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     private io.zmux.adapter.Slot takeSlot() {
         var reserved = slot;
         slot = null;
-        if (cancelSlotTimer != null) {
-            cancelSlotTimer.run();
-            cancelSlotTimer = null;
+        if (reservation != null) {
+            reservation.unwatch();
+            reservation = null;
         }
         return reserved;
-    }
-
-    private void releaseSlot() {
-        var reserved = takeSlot();
-        if (reserved != null) reserved.release();
     }
 
     private static void rejectHeldPipes(ArrayList<StreamCarrier> streams) {
@@ -207,6 +201,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
         if (!channel.attr(KEY).compareAndSet(null, this)) throw new IllegalStateException("QUIC connection already served");
         if (server) channel.attr(SERVED_ONCE).set(true);
         datagrams = QuicDatagrams.observe(channel);
+        if (server) QuicHandshake.watch(channel);
         releaseDatagrams = datagrams.claim();
         if (disposed.get()) { channel.close(); return; }
         if (server && listener != null && !stopped) {
@@ -220,27 +215,16 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
             confirmed();
         }
     }
-    /** The source slot covers the outer handshake and the wait for the first admission stream. */
     private void watchReservation(io.zmux.adapter.Slot reserved) {
-        listener.config().handshakeTimeout().ifPresent(limit -> boundReservation(Time.nanos(limit)));
-        io.zmux.internal.spi.AdapterPorts.reservation(reserved).onFinished(() ->
+        reservation = io.zmux.internal.spi.AdapterPorts.reservation(reserved);
+        reservation.watch(host, () -> {
+            endSlot();
+            channel.close();
+        });
+        reservation.onFinished(() ->
                 Loops.run(getBorrowedEventLoop(channel), () -> {
                     if (slot == reserved) channel.close();
                 }, () -> {}));
-    }
-
-    private void boundReservation(long limit) {
-        var clock = listener.config().clockDomain();
-        long deadline = Time.add(clock.now(), limit);
-        if (deadline >= slotDeadline) return;
-        if (cancelSlotTimer != null) cancelSlotTimer.run();
-        slotDeadline = deadline;
-        cancelSlotTimer = host.schedule(clock, new io.zmux.internal.core.TimerHeap.Timer() {
-            @Override public void fire(long now) {
-                handshakeFailed();
-                channel.close();
-            }
-        }, deadline);
     }
 
     @Override public void userEventTriggered(ChannelHandlerContext context, Object event) {
@@ -248,7 +232,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
             if (completed.isSuccess()) confirmed();
             else {
                 sendReady.completeExceptionally(completed.cause());
-                handshakeFailed();
+                endSlot();
                 context.close();
             }
         }
@@ -257,9 +241,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
 
     private void confirmed() {
         handshake = true;
-        // The first-record budget starts after QUIC negotiation (API §4.4).
-        // The original handshake deadline still bounds an unused reservation.
-        if (slot != null) boundReservation(Time.nanos(listener.adapter().firstRecordTimeout()));
+        if (reservation != null) reservation.outerComplete();
         sendReady.complete(null);
         routePending();
     }
@@ -271,8 +253,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     @Override public void channelInactive(ChannelHandlerContext context) {
         stopSetups();
         sendReady.completeExceptionally(new java.nio.channels.ClosedChannelException());
-        if (!handshake) handshakeFailed();
-        else releaseSlot();
+        endSlot();
         admissionFinished = true;
         discardWaiting();
         drained.complete(null);
@@ -280,10 +261,19 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
     }
     @Override public void exceptionCaught(ChannelHandlerContext context, Throwable error) { context.close(); }
 
-    /** The handshake of a server connection failed, timed out, or the connection ended before it completed. */
-    private void handshakeFailed() {
+    /** A server connection ended before its first bidirectional stream came. */
+    private void endSlot() {
         var s = takeSlot();
         if (s != null) s.handshakeFailed();
+    }
+
+    /** The connection admits no stream any more: its slot goes as cancelled, however late that is. The connection stays. */
+    private void withdrawSlot() {
+        var waiting = reservation;
+        var s = takeSlot();
+        if (s == null) return;
+        waiting.setup().interrupt();
+        s.handshakeFailed();
     }
 
     // ---- the datagram channel ----
@@ -435,7 +425,7 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
 
     private void routeLane(StreamCarrier carrier) {
         if (listener == null) {
-            io.zmux.Zmux.handleLane(carrier.io(this));
+            io.zmux.adapter.Lanes.handleLane(carrier.io(this));
             return;
         }
         laneHeaders.add(carrier);
@@ -538,6 +528,9 @@ final class ConnectionCarrier extends ChannelInboundHandlerAdapter {
 
     /** The exporter of this connection's handshake; null until it completes. */
     byte[] export(String label, byte[] context, int length) { return QuicExporter.export(channel.sslEngine(), label, context, length); }
+
+    /** The server name a client dialled, or the one a server's client asked for. */
+    String serverName() { return server ? QuicHandshake.serverName(channel) : serverName; }
 
     /** The client's view of this connection for its credential. */
     private io.zmux.Admission.CarrierInfo clientInfo() {

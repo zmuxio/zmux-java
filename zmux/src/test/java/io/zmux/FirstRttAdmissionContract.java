@@ -24,7 +24,6 @@ import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,7 +39,7 @@ public final class FirstRttAdmissionContract {
         String entry = (String) steps.getFirst().get("action");
         var clock = new ManualClock();
         try (EventLoops loops = EventLoops.create(1); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).noHandshakeTimeout().build();
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
             PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
             if ("secure_establish_and_start".equals(entry)) secure(steps, clock, cfg, workers, pair);
             else admit(steps, clock, cfg, workers, pair, entry);
@@ -49,12 +48,12 @@ public final class FirstRttAdmissionContract {
 
     private static void secure(List<Map<String, Object>> steps, ManualClock clock,
                                ZmuxConfig cfg, ExecutorService workers, PipeIo[] pair) throws Exception {
-        var server = Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build());
-        var inbound = server.transform(pair[1], new InboundTransform.Context(JoinHint.inBand(null), Optional.empty(),
-                new Admission.Deadline(ClockDomain.system(), Long.MAX_VALUE, () -> false), InboundTransform.Presenter.NONE)).toCompletableFuture();
+        var server = Seal.server(ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).build());
+        var inbound = server.transform(pair[1], new InboundTransform.Context(JoinHint.inBand(null), null,
+                new Admission.Deadline(ClockDomain.system(), Long.MAX_VALUE, () -> false))).toCompletableFuture();
         var secured = Seal.establish(pair[0], SealTest.client().noHandshakeTimeout().build()).get();
         try (var peer = new Peer(inbound.get())) {
-            var opening = workers.submit(() -> Zmux.open(secured, Role.CLIENT, cfg));
+            var opening = workers.submit(() -> Zmux.start(secured, Role.CLIENT, cfg));
             parameters(peer);
             long initial = readParameters(peer);
             try (var session = opening.get()) {
@@ -106,7 +105,7 @@ public final class FirstRttAdmissionContract {
         assertFalse(wait.isDone());
         assertFalse(independent.isDone());
 
-        try (var stream = session.openStream()) {
+        try (var stream = session.openBi(Preamble.EMPTY)) {
             stream.write(new byte[]{17});
             long pos = initialPosition;
             boolean streamWritten = false;

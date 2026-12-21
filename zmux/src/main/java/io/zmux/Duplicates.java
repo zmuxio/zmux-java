@@ -57,10 +57,9 @@ final class Duplicates {
 
     private static Attempt rejoin(ZmuxSession session, DuplicateOptions options) throws IOException {
         var route = options.rejoin();
-        var capacity = session.capacity();
-        var request = new ChangeRequest(capacity.policyRevision(), capacity.observed(),
-                java.time.Duration.ofNanos(session.core.joinDeadline()), java.util.List.of(route.member()), java.util.Set.of(), 0);
-        return rejoin(session.beginChange(request), options);
+        var capacity = session.membership().capacity();
+        var request = ChangeRequest.builder(capacity.policyRevision(), capacity.observed(), java.time.Duration.ofNanos(session.core.joinDeadline())).add(java.util.List.of(route.member())).build();
+        return rejoin(session.membership().beginChange(request), options);
     }
 
     /** Registers the change's cancel on the caller's cancellation, which the caller keeps owning. */

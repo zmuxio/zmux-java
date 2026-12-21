@@ -19,16 +19,17 @@ class AutotuneIdleReverseTest {
     @Test
     void theWindowGrowsWithAnIdleReverseDirection() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops)
-                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var relay = new TcpRelay(listener.localAddress())) {
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var relay = new TcpRelay(listener.localAddress())) {
                 relay.delayMs = 50;
                 var accepted = ex.submit((Callable<ZmuxSession>) listener::accept);
-                try (var c = Zmux.connect(relay.address(), cfg); var s = accepted.get(10, TimeUnit.SECONDS)) {
+                try (var c = Zmux.start(Zmux.dial(relay.address(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = accepted.get(10, TimeUnit.SECONDS)) {
                     byte[] data = new byte[4 << 20];
-                    var st = c.openStream();
+                    var st = c.openBi(Preamble.EMPTY);
                     var writer = ex.submit(() -> { st.write(data); st.finish(); return null; });
-                    var in = s.acceptStream();
+                    var in = s.acceptBi();
                     assertEquals(data.length, SessionTest.readAll(in).length);
                     writer.get(10, TimeUnit.SECONDS);
                     long w = in.stats().recvWindow();

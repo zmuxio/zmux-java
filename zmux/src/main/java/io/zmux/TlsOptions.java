@@ -10,7 +10,7 @@ import javax.net.ssl.SSLParameters;
  * The TLS side of a carrier. A client sends {@code serverName} as its server name (SNI)
  * unless it is an IP address literal, and verifies the server certificate for it with the
  * context's trust; a server has no server name. ALPN identifiers come from
- * {@link ZmuxConfig#alpn()}.
+ * {@link io.zmux.RuntimeConfig#protocols()}.
  */
 public record TlsOptions(SSLContext context, String serverName, boolean secure) {
     public TlsOptions {

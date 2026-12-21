@@ -2,7 +2,6 @@ package io.zmux.internal.core;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.carrier.HandshakeCost;
 import io.zmux.shaping.Account;
 import io.zmux.shaping.ShapingBudget;
 import io.zmux.shaping.ShapingLimits;
@@ -225,22 +224,6 @@ class AccountsTest {
         assertEquals(50, h.creditedBytes());
         assertEquals(10, h.consumedBytes());
         assertEquals(40, h.voidBytes());
-    }
-
-    /** Handshake messages are admitted as one unit: when one does not fit, none holds anything. */
-    @Test void handshakeMessagesAreAdmittedAsOne() {
-        accounts.install(budget(Map.of("h", balance(50))), ShapingLimits.defaults());
-        var first = new HandshakeCost.Unit(0, 0, 30, "h", 0);
-        var exceeds = new HandshakeCost.Unit(0, 0, 30, "h", 0);
-        assertNull(accounts.admitHandshake(null, List.of(first, exceeds), null));
-        assertEquals(0, accounts.stats(false).get("h").reservedBytes());
-        assertEquals(50, accounts.stats(false).get("h").left().orElseThrow());
-        var fits = new HandshakeCost.Unit(0, 0, 20, "h", 0);
-        long[] payments = accounts.admitHandshake(null, List.of(first, first, fits), null);
-        assertNotNull(payments);
-        assertEquals(30, accounts.amount(payments[0]));
-        assertEquals(Accounts.NONE, payments[1]);
-        assertEquals(20, accounts.amount(payments[2]));
     }
 
     @Test void aLocalAccountIsRequiredAtMostOnceForAClass() {

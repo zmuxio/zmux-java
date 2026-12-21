@@ -66,11 +66,16 @@ for module, name, tests, skipped in (('zmux-quic', 'io.zmux.quic.QuicPeerInterop
     root = ET.parse(Path(sys.argv[1]) / module / f'target/surefire-reports/TEST-{name}.xml').getroot()
     assert (int(root.attrib['tests']), int(root.attrib['failures']), int(root.attrib['errors']), int(root.attrib['skipped'])) == (tests, 0, 0, skipped), name
 CHECK
+# The Go submodules may use a root module that is not released yet.
+export GOWORK="$repo_root/target/interop/go.work"
+export GOFLAGS=
+rm -f "$GOWORK"
+go work init "$ZMUX_GO_ROOT" "$ZMUX_GO_ROOT/seal" "$ZMUX_GO_ROOT/zmuxws" "$ZMUX_GO_ROOT/zmuxquic"
 # Packet streams of the Go suite against the Rust peer (PeerInterop covers Java against it).
-(cd "$ZMUX_GO_ROOT" && timeout --kill-after=5s 120s go test -race . -run '^TestInteropPackets$' -count=1 -timeout=100s)
+(cd "$ZMUX_GO_ROOT" && timeout --kill-after=5s 120s go test -race ./helpers -run '^TestInteropPackets$' -count=1 -timeout=100s)
 # Existing Go scripted scenarios drive the Java peer in both ordinary and MP roles, and its packet streams.
 export ZMUX_INTEROP_PEER="$repo_root/tools/interop-peer.sh"
-(cd "$ZMUX_GO_ROOT" && timeout --kill-after=5s 180s go test -race . -run '^TestInterop(Client|Server|MultipathClient|MultipathServer|Packets)$' -count=1 -timeout=160s)
+(cd "$ZMUX_GO_ROOT" && timeout --kill-after=5s 180s go test -race . ./helpers -run '^TestInterop(Client|Server|MultipathClient|MultipathServer|Packets)$' -count=1 -timeout=160s)
 # The TLS exporter, secure carrier Establish and WebSocket carriers of the Go suites, driving the Java peer.
 (cd "$ZMUX_GO_ROOT" && timeout --kill-after=5s 180s go test -race . -run '^TestInteropTLSExporter' -count=1 -timeout=160s)
 (cd "$ZMUX_GO_ROOT/seal" && timeout --kill-after=5s 180s go test -race . -run '^TestInteropEstablish' -count=1 -timeout=160s)

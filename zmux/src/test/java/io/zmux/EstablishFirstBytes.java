@@ -2,7 +2,6 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.carrier.Framing;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeWriter;
@@ -21,14 +20,14 @@ final class EstablishFirstBytes {
 
     static void run() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).build();
-            var server = ServerConfig.builder(SealTest.gate(null), SealTest.NODE).allowRecordMode((c, m, p) -> true).build();
+            ZmuxConfig cfg = SealTest.sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
+            var server = ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).allowRecordMode((c, m, p) -> true).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 SocketChannel ch = SocketChannel.open(l.localAddress());
                 PipeIo carrier = io.zmux.seal.SealTestAccess.handshakeUpToFinish(ch);
                 PipeWriter raw = carrier.writer();
-                PipeIo withFirst = new PipeIo(carrier.reader(), new PipeWriter() {
+                PipeIo withFirst = PipeIo.of(carrier.reader(), new PipeWriter() {
                     private boolean first = true;
                     @Override public void write(OutboundBatch batch, Completion done) {
                         if (!first) { raw.write(batch, done); return; }
@@ -44,10 +43,10 @@ final class EstablishFirstBytes {
                         }
                     }
                     @Override public void close() { raw.close(); }
-                }, Framing.BYTE_STREAM, null, null);
-                try (var c = Zmux.open(io.zmux.seal.SealTestAccess.established(withFirst), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(10))) {
+                });
+                try (var c = Zmux.start(io.zmux.seal.SealTestAccess.established(withFirst), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(10))) {
                     SealTest.echo(c, s);
-                    assertEquals(RecordMode.TRUSTED, s.weakestRecordMode());
+                    assertEquals(RecordMode.TRUSTED, s.info().weakestRecordMode());
                 }
             }
         }

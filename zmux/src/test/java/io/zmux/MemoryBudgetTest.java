@@ -114,7 +114,7 @@ class MemoryBudgetTest {
             assertEquals(16, session.localParams().maxStreamsUni);
             assertEquals(2_818_304, a.budget().used());
             assertEquals(0, b.budget().used());
-        } finally { session.finishUnstarted(); }
+        } finally { session.abandon(); }
         assertEquals(0, a.budget().used());
     }
 
@@ -146,19 +146,19 @@ class MemoryBudgetTest {
 
     @Test void releasedLanesReturnAllRoomWithoutAnotherWriter() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().clockDomain(new ManualClock().domain()).eventLoops(loops).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var client = Zmux.connect(listener.localAddress(), cfg);
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().clockDomain(new ManualClock().domain()).eventLoops(loops).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                  var server = listener.accept(Duration.ofSeconds(5))) {
                 for (int i = 0; i < 10000; i++) {
-                    if (i % 2 == 0) client.openStream().close();
-                    else client.openSendStream().close();
+                    if (i % 2 == 0) client.openBi(Preamble.EMPTY).close();
+                    else client.openUni(Preamble.EMPTY).close();
                 }
                 assertEquals(0, client.stats().memory().reservedUncommitted());
                 assertEquals(0, client.stats().sendBuffered());
-                try (var st = client.openStream()) {
+                try (var st = client.openBi(Preamble.EMPTY)) {
                     st.write(new byte[] {1});
-                    var accepted = server.acceptStream();
+                    var accepted = server.acceptBi();
                     accepted.reject();
                     accepted.close();
                     assertEquals(0, server.stats().memory().reservedUncommitted());
@@ -178,25 +178,25 @@ class MemoryBudgetTest {
         var budget = MemoryBudget.create(24L << 20);
         try (var loops = EventLoops.create(2)) {
             var clock = new ManualClock();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2)))
-                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation()
-                    .resumeTimeout(Duration.ofSeconds(10)).memoryBudget(budget)
-                    .initialStreamReceiveWindow(32 << 10).maxStreamReceiveWindow(4 << 20)
-                    .initialConnectionReceiveWindow(256 << 10).maxConnectionReceiveWindow(8 << 20)
-                    .maxIncomingStreams(4).maxIncomingUniStreams(0).sendBuffer(1 << 20)
-                    .datagramReceiveBytes(256 << 10).datagramSendBytes(256 << 10).build();
-            var options = ListenerConfig.builder().session(cfg).memoryBudget(budget)
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2)
+                            .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(10)).build())
+                    .scheduling(Scheduling.builder().noProbation().build())
+                    .windows(Windows.builder().initialStreamReceiveWindow(32 << 10).maxStreamReceiveWindow(4 << 20)
+                            .initialConnectionReceiveWindow(256 << 10).maxConnectionReceiveWindow(8 << 20).sendBuffer(1 << 20).build())
+                    .maxIncomingStreams(4).maxIncomingUniStreams(0).datagram(DatagramConfig.builder().receiveBytes(256 << 10).sendBytes(256 << 10).build());
+            var options = ListenerConfig.builder().session(cfg.build()).memoryBudget(budget)
                     .limits(ListenerLimits.builder().sessionReceiveGrowthLimit(1 << 20).build()).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), options);
-                 var client = Zmux.connect(listener.localAddress(), cfg);
+            try (var listener = Zmux.listener(options).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg.memoryBudget(budget).build());
                  var server = listener.accept(Duration.ofSeconds(5))) {
                 var pipe = PipeOptions.builder().noProbation().build();
-                client.addPipe(listener.localAddress(), pipe);
+                client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), pipe);
                 byte[] payload = new byte[4096];
-                try (var a = client.openStream()) {
+                try (var a = client.openBi(Preamble.EMPTY)) {
                     a.write(payload);
-                    try (var b = server.acceptStream()) {
+                    try (var b = server.acceptBi()) {
                         read(b, payload);
                         for (int i = 0; i < 128; i++) {
                             payload[0] = (byte) i;
@@ -211,7 +211,7 @@ class MemoryBudgetTest {
                         client.pipes().forEach(p -> p.abort());
                         ResumeTest.event(client, SessionEvent.SessionSuspended.class);
                         ResumeTest.event(server, SessionEvent.SessionSuspended.class);
-                        client.addPipe(listener.localAddress(), pipe);
+                        client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), pipe);
                         ResumeTest.event(client, SessionEvent.SessionResumed.class);
                         ResumeTest.event(server, SessionEvent.SessionResumed.class);
                         a.write(payload);

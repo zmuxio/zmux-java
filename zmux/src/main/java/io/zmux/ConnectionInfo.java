@@ -4,10 +4,11 @@ import java.util.Optional;
 
 /**
  * The negotiation results of a session as of its loop's last round: the complete list every zmux implementation reports. The
- * weakest record mode of its pipes is {@link ZmuxSession#weakestRecordMode()}, the largest
+ * weakest record mode of its pipes is {@link ConnectionInfo#weakestRecordMode()}, the largest
  * datagram payload of a stream {@link ZmuxStream#maxDatagramPayload(long)} and
- * {@link ZmuxStream#pathDatagramPayload(long)}.
+ * {@link ZmuxStream#datagramPath(long)}.
  *
+ * @param weakestRecordMode the weakest record protection across carriers, UNMANAGED without a managed first carrier
  * @param established whether establishment has completed
  * @param initiator whether this endpoint has the initiator role
  * @param qmuxVersion the QMux version in use, {@link #QMUX_VERSION} (the only one)
@@ -27,10 +28,7 @@ import java.util.Optional;
  * @param joinPending the session is join pending: it has no join keys yet ({@link JoinPendingException})
  * @param suspended whether the session is suspended, waiting for a join to resume it
  * @param peerGoAway the watermarks of the GOAWAY frames received and the latest code; empty while none was received
- * @param maxDatagramPayload the largest session datagram payload the peer accepts now, 0 when none
- * @param pathDatagramPayload the largest payload on an eligible path
- * @param nativeDatagramPayload the largest payload on an eligible native channel, zero when unavailable
- * @param nativeDatagramAvailable whether an eligible native channel can carry at least an empty datagram
+ * @param datagramPath the structural and current path payload limits for session datagrams
  * @param preamble whether stream preambles are in use
  * @param priority whether stream priorities are in use
  * @param datagramFlows whether datagram flows are in use
@@ -40,9 +38,8 @@ public record ConnectionInfo(boolean established, boolean initiator, String qmux
                              Optional<javax.net.ssl.SSLSession> tls, boolean peerIsZmux, boolean localDatagrams,
                              boolean peerDatagrams, boolean localResetStreamAt, boolean peerResetStreamAt,
                              boolean multipath, boolean pipeAck, boolean resume, boolean joinSecurityUnavailable,
-                             boolean joinPending, boolean suspended, Optional<GoAway> peerGoAway, int maxDatagramPayload,
-                             int pathDatagramPayload, int nativeDatagramPayload, boolean nativeDatagramAvailable,
-                             boolean preamble, boolean priority, boolean datagramFlows, boolean lanesToPeer) {
+                             boolean joinPending, boolean suspended, Optional<GoAway> peerGoAway, DatagramPath datagramPath,
+                             boolean preamble, boolean priority, boolean datagramFlows, boolean lanesToPeer, RecordMode weakestRecordMode) {
     /** The QMux version of every session. */
     public static final String QMUX_VERSION = "draft-02";
 

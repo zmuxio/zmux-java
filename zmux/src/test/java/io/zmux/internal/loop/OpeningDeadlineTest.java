@@ -3,7 +3,6 @@ package io.zmux.internal.loop;
 import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.adapter.Upgrade;
 import io.zmux.internal.core.Action;
-import io.zmux.internal.core.CoreConfig;
 import io.zmux.internal.core.Session;
 import io.zmux.internal.core.Time;
 import java.util.concurrent.CompletableFuture;
@@ -29,10 +28,7 @@ class OpeningDeadlineTest {
     private final Host host = new Host();
     private final CarrierSetup setup = new CarrierSetup();
     private final LinkedBlockingQueue<io.zmux.LogSink.Level> logs = new LinkedBlockingQueue<>();
-    private final ListenerHub.Owner listener = new ListenerHub.Owner() {
-        @Override public CoreConfig config() { return CoreConfig.defaults(); }
-        @Override public DriverHooks hooks() { return DriverHooks.NONE; }
-        @Override public void started(SessionRuntime d, String proto, io.zmux.CarrierCredential cred, CarrierSetup setup) { }
+    private final ListenerHub.Owner listener = new TestOwner() {
         @Override public void log(io.zmux.LogSink.Level level, String message, Throwable error) { logs.add(level); }
     };
 

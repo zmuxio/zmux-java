@@ -17,9 +17,9 @@ class ReceiveOwnershipTest {
         assertTrue(ledger.tryCharge(held));
         var seen = new java.util.ArrayList<Integer>();
         Object first = new Object(), cancelled = new Object(), last = new Object();
-        a.await(first, 80, () -> seen.add(1));
-        a.await(cancelled, 40, () -> seen.add(2));
-        b.await(last, 40, () -> seen.add(3));
+        a.register(first, 80, 80, 0, false, () -> seen.add(1));
+        a.register(cancelled, 40, 40, 0, false, () -> seen.add(2));
+        b.register(last, 40, 40, 0, false, () -> seen.add(3));
         a.withdraw(cancelled);
         ledger.release(39);
         assertFalse(b.grow(1));
@@ -31,9 +31,12 @@ class ReceiveOwnershipTest {
         assertFalse(b.grow(80));
         assertEquals(40, b.offered(last));
         b.withdraw(last);
+        assertTrue(ledger.pressure());
+        assertFalse(b.grow(80));
+        ledger.release(held - 80);
+        assertFalse(ledger.pressure());
         assertTrue(b.grow(80));
         b.releaseView(80);
-        ledger.release(held - 80);
         a.close();
         b.close();
         assertEquals(0, ledger.used());
@@ -49,7 +52,7 @@ class ReceiveOwnershipTest {
         Object[] keys = {null, new Object(), new Object(), new Object()};
         for (int i = 1; i <= 3; i++) {
             int number = i;
-            a.await(keys[i], 40, () -> seen.add(number));
+            a.register(keys[i], 40, 40, 0, false, () -> seen.add(number));
         }
         ledger.release(40);
         assertEquals(java.util.List.of(1), seen);
@@ -63,7 +66,7 @@ class ReceiveOwnershipTest {
         assertEquals(java.util.List.of(1, 2, 3), seen);
         a.withdraw(keys[3]);
         assertTrue(ledger.tryCharge(20));
-        a.await(new Object(), 80, () -> seen.add(4));
+        a.register(new Object(), 80, 80, 0, false, () -> seen.add(4));
         ledger.limit(price + 20);
         assertEquals(4, seen.size());
         assertEquals(io.zmux.internal.memory.SharedMemory.Decision.IMPOSSIBLE, a.decide(80, 80));
@@ -72,7 +75,7 @@ class ReceiveOwnershipTest {
         assertEquals(io.zmux.internal.memory.SharedMemory.Decision.ENDED, a.decide(1, 1));
     }
 
-    @Test void smallRefundsAccumulateAfterOneBypassAndCancellationRecyclesPartialGrants() {
+    @Test void smallRefundsAccumulateAfterOneBypassAndCancellationRemovesProtection() {
         for (boolean cancel : new boolean[]{false, true}) {
             var budget = new io.zmux.internal.memory.MemoryBudget(4L << 20, null);
             var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
@@ -81,16 +84,17 @@ class ReceiveOwnershipTest {
             assertTrue(budget.tryCharge(128));
             Object large = new Object();
             var seen = new java.util.ArrayList<Integer>();
-            a.await(large, 96, () -> seen.add(0));
+            a.register(large, 96, 96, 0, false, () -> seen.add(0));
             for (int i = 1; i <= 4; ++i) {
                 int id = i;
-                a.await(new Object(), 32, () -> seen.add(id));
+                a.register(new Object(), 32, 32, 0, false, () -> seen.add(id));
             }
             budget.release(32);
             assertEquals(java.util.List.of(1), seen);
             for (int i = 0; i < 64; ++i) {
                 budget.release(1);
-                assertEquals(budget.limit(), budget.used());
+                assertEquals(budget.limit() - i - 1, budget.used());
+                assertEquals(i + 1, budget.snapshot().protectedBytes());
                 assertEquals(0, a.offered(large));
                 assertFalse(budget.tryCharge(1));
             }
@@ -117,17 +121,17 @@ class ReceiveOwnershipTest {
             assertTrue(budget.tryCharge(40));
             Object first = new Object(), second = new Object(), last = new Object();
             var seen = new java.util.ArrayList<Integer>();
-            a.await(first, 40, () -> {
+            a.register(first, 40, 40, 0, false, () -> {
                 assertEquals(base + 40, budget.snapshot().committed());
                 assertFalse(budget.tryCharge(1));
                 assertFalse(b.claim(first, 40, use));
                 assertFalse(a.claim(first, 39, use));
                 seen.add(1);
             });
-            b.await(second, 40, () -> seen.add(2));
-            b.await(last, 40, () -> seen.add(3));
+            b.register(second, 40, 40, 0, false, () -> seen.add(2));
+            b.register(last, 40, 40, 0, false, () -> seen.add(3));
             // Redundant registration during a concurrent owner turn retains FIFO age.
-            b.await(second, 40, () -> fail("reordered"));
+            b.register(second, 40, 40, 0, false, () -> fail("reordered"));
             budget.release(40);
             assertEquals(java.util.List.of(1), seen);
             if (cancelFirst) a.withdraw(first);
@@ -157,9 +161,9 @@ class ReceiveOwnershipTest {
         assertTrue(budget.tryCharge(80));
         Object first = new Object(), stale = new Object(), next = new Object();
         var seen = new java.util.ArrayList<Integer>();
-        a.await(first, 40, () -> { seen.add(1); a.withdraw(stale); });
-        a.await(stale, 40, () -> fail("cancelled in the same batch"));
-        a.await(next, 40, () -> seen.add(3));
+        a.register(first, 40, 40, 0, false, () -> { seen.add(1); a.withdraw(stale); });
+        a.register(stale, 40, 40, 0, false, () -> fail("cancelled in the same batch"));
+        a.register(next, 40, 40, 0, false, () -> seen.add(3));
         budget.release(80);
         assertEquals(java.util.List.of(1, 3), seen);
         assertEquals(40, a.offered(first));
@@ -175,8 +179,8 @@ class ReceiveOwnershipTest {
         assertTrue(a.reserveView(80));
         Object self = new Object(), other = new Object();
         var seen = new java.util.ArrayList<Integer>();
-        a.await(self, 40, 80, () -> seen.add(1));
-        a.await(other, 40, () -> seen.add(2));
+        a.register(self, 40, 40, 80, false, () -> seen.add(1));
+        a.register(other, 40, 40, 0, false, () -> seen.add(2));
         assertEquals(java.util.List.of(1), seen);
         assertEquals(0, a.offered(self));
         a.releaseView(80);
@@ -223,9 +227,9 @@ class ReceiveOwnershipTest {
         for (int i = 0; i < writers.length; i++) {
             int index = i;
             writers[i] = new SendBacking(null, account, 0);
-            writers[i].waitForBacking(SendBacking.PAYLOAD_BLOCK, () -> sequence.add(index));
+            writers[i].waitForBacking(writers[i].minimum(null, 1, 0, 0), () -> sequence.add(index));
         }
-        writers[1].cancelWait();
+        writers[1].cancelWait(null);
         budget.release(price);
         assertEquals(java.util.List.of(0), sequence);
         var first = writers[0].block();
@@ -243,13 +247,13 @@ class ReceiveOwnershipTest {
         var receipt = new io.zmux.internal.buffer.CarrierCharge(4096, false, ignored -> {});
         ledger.limit(ledger.used() + SendBacking.BLOCK_CHARGE);
         assertTrue(reply.prepareReceipt(receipt));
-        assertTrue(reply.impossible(SendBacking.PAYLOAD_BLOCK, receipt.heldBytes()));
-        assertFalse(reply.impossible(SendBacking.PAYLOAD_BLOCK, 0));
+        assertTrue(reply.impossible(reply.minimum(null, 1, 0, receipt.heldBytes())));
+        assertFalse(reply.impossible(reply.minimum(null, 1, 0, 0)));
         receipt.release();
         ledger.limit(ledger.used() + SendBacking.FLOOR);
         assertEquals(1, account.reserveStreams(1, 0, SendBacking.FLOOR));
         var local = new SendBacking(null, account, SendBacking.FLOOR);
-        assertTrue(local.impossible(256));
+        assertTrue(local.impossible(SendBacking.Need.receipt(256)));
         local.close(() -> {});
         account.close();
         assertEquals(0, ledger.used());

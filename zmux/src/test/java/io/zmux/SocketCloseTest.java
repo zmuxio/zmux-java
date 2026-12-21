@@ -15,8 +15,8 @@ class SocketCloseTest {
     @Test void endedSessionsHoldNoDescriptors() throws Exception {
         Assumptions.assumeTrue(Files.isDirectory(FDS), "descriptor counts need " + FDS);
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).build())) {
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).build()).serve(NetworkTest.any())) {
                 cycle(l, cfg, 2); // Whatever a first use opens once stays out of the count.
                 long before = descriptors();
                 cycle(l, cfg, 40);
@@ -35,7 +35,7 @@ class SocketCloseTest {
 
     private static void cycle(ZmuxListener l, ZmuxConfig cfg, int n) throws Exception {
         for (int i = 0; i < n; i++) {
-            var c = Zmux.connect(l.localAddress(), cfg);
+            var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
             var s = l.accept(Duration.ofSeconds(5));
             c.close();
             c.closed().toCompletableFuture().get();

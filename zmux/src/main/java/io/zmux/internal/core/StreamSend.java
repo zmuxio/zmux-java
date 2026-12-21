@@ -24,8 +24,10 @@ public final class StreamSend {
         /** The session's terminal error, or null. */
         SessionError error();
 
-        /** Whether the peer's parameters arrived. */
+        /** Both parameter blocks are exchanged: the local one written, the peer's processed. */
         boolean established();
+        /** The peer's parameters were processed. */
+        boolean peerKnown();
         boolean earlySending();
 
         /** The peer's parameters once established. */
@@ -42,6 +44,9 @@ public final class StreamSend {
         /** Stream data or a control frame wants to be written. */
         void wantWrite();
 
+        /** Counts st where its new data met the limit of its credit. */
+        void holdCredit(Stream st);
+
         void memoryCommand(Runnable command);
 
         void endStreamCover(long id);
@@ -56,6 +61,53 @@ public final class StreamSend {
     private final Port port;
     /** Streams with send-capacity waiters. */
     private ArrayList<Stream> capWaiters;
+    private java.util.LinkedHashSet<Stream> roomObservers;
+    /** Plain writers waiting for room; they take no ordered turn. */
+    private java.util.LinkedHashSet<Stream> roomWriters;
+
+    private void watchWriter(Stream st, boolean watch) {
+        if (watch) {
+            if (roomWriters == null) roomWriters = new java.util.LinkedHashSet<>();
+            roomWriters.add(st);
+        } else if (roomWriters != null) {
+            roomWriters.remove(st);
+            if (roomWriters.isEmpty()) roomWriters = null;
+        }
+    }
+
+    public void watchRoom(Stream st, boolean watch) {
+        if (watch) {
+            if (roomObservers == null) roomObservers = new java.util.LinkedHashSet<>();
+            roomObservers.add(st);
+        } else if (roomObservers != null) {
+            roomObservers.remove(st);
+            if (roomObservers.isEmpty()) roomObservers = null;
+        }
+    }
+
+    private void wakeRoom(SendPart alreadyWaking) {
+        SendPart next = (SendPart) conn.readyDirection(port.sendBuffer(), alreadyWaking);
+        if (next != null) {
+            var flow = next.stream.packet();
+            outbox.wake(flow != null && flow.waitingRoom() ? flow : next.wsig);
+        }
+        if (roomObservers != null) {
+            for (Stream st : roomObservers) if (logicalRoom(st) > 0) outbox.wake(st.snd.wsig);
+        }
+        if (roomWriters != null) {
+            for (var it = roomWriters.iterator(); it.hasNext(); ) {
+                Stream st = it.next();
+                // A writer stays registered until its write ends or is cancelled: woken
+                // with room that another stream takes first, it must hear the next change.
+                if (st.snd.wsig == null || !st.snd.wwait) {
+                    it.remove();
+                    continue;
+                }
+                if (logicalRoom(st) > 0) outbox.wake(st.snd.wsig);
+            }
+            if (roomWriters.isEmpty()) roomWriters = null;
+        }
+    }
 
     StreamSend(SessionStats stats, Outbox outbox, ConnFlow conn, StreamScheduler sched, ControlQueue ctl, StreamTable table,
                Port port) {
@@ -116,6 +168,7 @@ public final class StreamSend {
         if (e != null) throw e;
         StreamSend.SendPart sp = st.snd;
         int want = data.remaining();
+        sp.shortage = null;
         long now = port.now();
         int n = want == 0 || (st.packet() != null && st.packet().staging()) ? 0
                 : reservePrefix(st, want, 1, sp.q().tailRoom(), buf);
@@ -130,15 +183,24 @@ public final class StreamSend {
             if (sp.refill != null) sp.refill.accepted(n);
         }
         if (n > 0) settle(st, n, 0, true);
-        if (n < want && sendRoom(st) == 0) limited(st);
-        else if (n == 0 && want > 0 && sp.backing().impossible(sp.backing().minimum(buf)))
-            throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
-        if (fin && n == want) sp.finWritten = true;
+        if (n < want) {
+            if (sendRoom(st) == 0) limited(st);
+            else {
+                sp.shortage = sp.backing().minimum(buf, 1, sp.q().tailRoom(), 0);
+                if (n == 0 && sp.backing().impossible(sp.shortage))
+                    throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
+            }
+        }
+        if (fin && n == want) {
+            sp.finWritten = true;
+            table.maybeDiscard(st);
+        }
         if (n == want) {
             sp.wwait = false;
             sp.writeDone = now;
         }
         conn.refresh(st);
+        wakeRoom(null);
         if (n > 0 || sp.finWritten) becomeSend(st);
         return n;
     }
@@ -162,7 +224,7 @@ public final class StreamSend {
             conn.settle(st.snd, accepted, refund, direct ? st.unsent() : -1);
             if (refund > 0) st.snd.backing().refundBlocks();
         } finally {
-            if (account != null) account.endSettlement();
+            if (account != null) account.endSettlement(null);
         }
     }
 
@@ -193,7 +255,8 @@ public final class StreamSend {
         CoreException e = writeError(st);
         if (e != null || sp.cancelled) {
             if (paidView) sp.backing().releaseSlice();
-            drained(st, n);
+            conn.drained(st, n);
+            wakeRoom(null);
             if (e != null) throw e;
             return;
         }
@@ -206,12 +269,31 @@ public final class StreamSend {
             if (sp.refill != null) sp.refill.accepted(n);
         }
         sp.writeDone = now;
-        drained(st, n);
+        // A lease moving into the queue leaves this direction's occupancy unchanged.
+        conn.drained(st, n);
         if (n > 0) becomeSend(st);
     }
 
-    private void drained(Stream st, int n) {
-        conn.refresh(st.snd, st.unsent(), st.snd.wwait, n, false);
+    /** The FIFO already owns the backing and descriptor. Only logical room is incremental. */
+    int reserveCapsule(PacketSend.Flow flow, int max, int min) {
+        int n = conn.reserve(flow.st.snd, port.sendBuffer(), null, max, min, 0, null);
+        if (n == 0) waitCapsule(flow, max, min);
+        else flow.waitingRoom(false);
+        return n;
+    }
+
+    void waitCapsule(PacketSend.Flow flow, int remaining, int min) {
+        if (!flow.waitingRoom()) flow.st.snd.wwaitAt = port.now();
+        flow.waitingRoom(true);
+        conn.waitForRoom(flow.st.snd, remaining, min);
+        if (logicalRoom(flow.st) >= min) outbox.wake(flow);
+    }
+
+    void cancelCapsuleWait(PacketSend.Flow flow) {
+        if (!flow.waitingRoom()) return;
+        flow.waitingRoom(false);
+        conn.waitForRoom(flow.st.snd, 0, 1);
+        wakeRoom(null);
     }
 
     /** The entry descriptor stays with the root through the final staged view. */
@@ -220,6 +302,8 @@ public final class StreamSend {
 
         if (st.unsent() == 0) sp.waitAt = port.now();
         sp.q().writeRef(Bufs.slice(root.data(), offset, n), root, false, null);
+        conn.settle(sp, n, 0, st.unsent());
+        wakeRoom(null);
         stats.appWritten(n);
         sp.appWritten += n;
         conn.refresh(st);
@@ -229,6 +313,7 @@ public final class StreamSend {
     private void becomeSend(Stream st) {
         if (st.snd.state == Stream.SEND_READY && st.idSet) st.snd.state = Stream.SEND_SEND;
         sched.ensure(st);
+        port.holdCredit(st);
         port.wantWrite();
     }
 
@@ -253,7 +338,7 @@ public final class StreamSend {
     /** Watches sending state without declaring an application write blocked on buffer space. */
     public void waitWriteState(Stream st, Waiter sig) { st.snd.wsig = sig; }
 
-    public boolean resetAtInUse() { return port.established() && port.peer().has(TransportParams.RESET_AT); }
+    public boolean resetAtInUse() { return port.peerKnown() && port.peer().has(TransportParams.RESET_AT); }
 
     /** A queue-limited try supplies an observation but no pending length. */
     public void limited(Stream st) {
@@ -266,21 +351,25 @@ public final class StreamSend {
 
     /** Registers sig for write progress of st. */
     public void waitWrite(Stream st, Waiter sig, int remaining) {
-        waitWrite(st, sig, remaining, null);
-    }
-
-    public void waitWrite(Stream st, Waiter sig, int remaining, ReadBuf input) {
         st.snd.wsig = sig;
-        if (remaining > 0 && sendRoom(st) > 0 && !st.snd.backing().blockReady()) {
+        SendBacking.Need need = st.snd.shortage;
+        st.snd.shortage = null;
+        if (remaining > 0 && need != null && sendRoom(st) > 0) {
             st.snd.backingWait = true;
             st.snd.refill = null;
-            st.snd.backing().waitForBacking(st.snd.backing().minimum(input),
+            st.snd.backing().waitForBacking(need,
                     () -> port.memoryCommand(() -> { if (st.snd.wsig == sig) changed(st); }));
             remaining = 0;
-        } else if (remaining > 0) limited(st);
-        else st.snd.refill = null;
-        conn.waitingBytes(st.snd, remaining);
+        } else if (remaining > 0) {
+            limited(st);
+        } else st.snd.refill = null;
+        conn.expectRoom(st.snd, remaining);
+        watchWriter(st, remaining > 0 && !st.snd.backingWait);
         StreamSend.SendPart sp = st.snd;
+        if (remaining == 0) {
+            sp.wwait = false;
+            return;
+        }
         if (!sp.wwait) {
             long now = port.now();
             if (!sp.wwaitSet || Time.sub(now, sp.writeDone) > Time.MILLISECOND) sp.wwaitAt = now;
@@ -295,15 +384,19 @@ public final class StreamSend {
     public void cancelWriteWait(Stream st, Waiter sig) {
         if (st.snd.wsig != sig) return;
         st.snd.wsig = null;
+        if (!st.snd.wwait && !st.snd.backingWait) return;
         if (st.snd.backingWait) {
             st.snd.backingWait = false;
-            st.snd.backing().cancelWait();
+            st.snd.backing().cancelWait(null);
         }
         if (st.snd.outstanding() > 0) st.snd.refill = null;
-        conn.waitingBytes(st.snd, 0);
+        conn.expectRoom(st.snd, 0);
+        watchWriter(st, false);
 
+        boolean wasWaiting = st.snd.wwait;
         st.snd.wwait = false;
         conn.refresh(st);
+        if (wasWaiting) wakeRoom(null);
     }
 
     /** Queues FIN after the buffered data. */
@@ -312,6 +405,7 @@ public final class StreamSend {
         CoreException e = writeError(st);
         if (e != null) throw e;
         st.snd.finWritten = true;
+        table.maybeDiscard(st);
         changed(st);
         becomeSend(st);
     }
@@ -395,6 +489,7 @@ public final class StreamSend {
         if (sp.resetRel == 0) sp.resetAt = false;
         if (st.idSet) port.endStreamCover(st.id);
         sp.finWritten = false;
+        table.maybeDiscard(st);
         ctl.stream(st, ControlQueue.RESET);
         sched.ensure(st);
         changed(st);
@@ -439,7 +534,7 @@ public final class StreamSend {
     boolean onSendCredit(Stream st, long v) {
         if (v <= st.snd.maxData) return false;
         if (st.unsent() > 0 && Math.max(st.snd.sent, st.snd.queueBase()) >= st.snd.maxData) st.snd.creditAt = port.now();
-        st.snd.maxData = v;
+        st.snd.raise(v);
         changed(st);
         sched.ensure(st);
         port.wantWrite();
@@ -458,6 +553,7 @@ public final class StreamSend {
         conn.sentPreamble(-Math.min(sp.sent, sp.preLen));
         sp.sent = 0;
         sp.maxData = 0;
+        sp.dropCreditHold(); // it goes back to the scheduler
         if (sp.finSent) {
             sp.finSent = false;
             if (!sp.reset) sp.state = Stream.SEND_SEND;
@@ -494,7 +590,7 @@ public final class StreamSend {
         conn.preamble(-sp.unsentPreamble());
 
         sp.wwait = false;
-        conn.waitingBytes(sp, 0);
+        conn.waitForRoom(sp, 0, 1);
         sp.refill = null;
         sp.dropQueue();
         conn.refresh(st);
@@ -579,6 +675,7 @@ public final class StreamSend {
             sp.finSent = true;
             sp.state = Stream.SEND_DATA_SENT;
         }
+        wakeRoom(st.snd);
         wakeAll(outbox, st); // A waiting flush, also where the bytes are retained.
         PacketSend.Flow packets = st.packet();
         if (packets != null) packets.progress();
@@ -624,6 +721,7 @@ public final class StreamSend {
 
     /** The one entry for a change of st's sending state: its waiters wake, and its capacity waiters are checked. */
     void changed(Stream st) {
+        wakeRoom(st.snd);
         wakeAll(outbox, st);
         checkCapacity(st);
         PacketSend.Flow packets = st.packet();
@@ -691,7 +789,7 @@ public final class StreamSend {
     /** Raises st's send credit to v (initial parameters); true when it grew. */
     static boolean raiseCredit(Stream st, long v) {
         if (v <= st.snd.maxData) return false;
-        st.snd.maxData = v;
+        st.snd.raise(v);
         return true;
     }
 
@@ -792,6 +890,53 @@ public final class StreamSend {
 
         SendPart(Stream stream) { this.stream = stream; }
 
+        /** Where the direction is counted as awaiting credit, or null. */
+        private CreditHold creditHold;
+        /** Counted among the session's directions with unsent data. */
+        private boolean unsentCounted;
+
+        private boolean holdsUnsent() { return !cancelled && !stream.discarded && stream.unsent() != 0; }
+
+        /**
+         * Whether the peer's stream credit keeps unsent data back, or before the stream has an identifier the stream
+         * limit, at which only a direction that met it is counted.
+         */
+        private boolean awaitsCredit() {
+            if (!holdsUnsent()) return false;
+            if (!stream.idSet) return true;
+            long off = Math.max(sent, queueBase());
+            return off >= maxData || (off == 0 && preLen > maxData);
+        }
+
+        boolean creditHeld() { return creditHold != null; }
+
+        /** Counts the direction on {@code on}, and nowhere else, while it awaits credit. */
+        void holdCredit(CreditHold on) {
+            if (creditHold == on || !awaitsCredit()) return;
+            dropCreditHold();
+            creditHold = on;
+            on.add(1);
+        }
+
+        private void dropCreditHold() {
+            if (creditHold == null) return;
+            creditHold.add(-1);
+            creditHold = null;
+        }
+
+        private void raise(long credit) {
+            maxData = credit;
+            if (!awaitsCredit()) dropCreditHold();
+        }
+
+        /** Brings the counts up to date with the unsent bytes; returns the change of the directions with unsent data. */
+        int syncUnsent() {
+            if (!awaitsCredit()) dropCreditHold();
+            boolean now = holdsUnsent();
+            if (now == unsentCounted) return 0;
+            unsentCounted = now;
+            return now ? 1 : -1;
+        }
         private boolean cancelled;
         private Waiter wsig;
         private Ext ext;
@@ -820,8 +965,9 @@ public final class StreamSend {
         private boolean resetSent;
         private boolean stopped;
         private boolean backingWait;
+        private SendBacking.Need shortage;
         Refill refill;
-        int waitingBytes() { return wwait && !reset && !cancelled ? outstanding() : 0; }
+        int waitingBytes() { return wwait() && !reset && !cancelled ? outstanding() : 0; }
         private boolean wwait;
         private boolean wwaitSet;
         /** The path-side state; null outside multipath. */
@@ -940,7 +1086,8 @@ public final class StreamSend {
             return stopped;
         }
         boolean wwait() {
-            return wwait;
+            var flow = stream.packet();
+            return wwait || (flow != null && flow.waitingRoom());
         }
         boolean wwaitSet() {
             return wwaitSet;

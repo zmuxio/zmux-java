@@ -18,6 +18,16 @@ import java.util.Objects;
  * The operations of a {@link ZmuxListener} that only a carrier adapter, or a host running its own
  * accept loop, needs: arrival slots, handing carriers over, join lookups, setup-failure counting,
  * and the listener's own bounds. Reached through {@link ZmuxListener#adapter()}; thread-safe.
+ *
+ * <p>An HTTP host commits the acceptance head for a takeover before handing off its body.
+ * The host's response step reports head completion and release separately; after
+ * withdrawal the source slot remains held until the write is released.
+ * For an upgrade, the listener can defer from the request head to the first binary
+ * message after the upgrade, within the original admission deadline.
+ * Report an unsuccessful outer handshake through the reserved slot; the listener
+ * classifies it using its clock. Use {@link io.zmux.JoinHint#withSource} for a client
+ * address resolved by the host, and supply the real carrier's TLS metadata through
+ * its capabilities.
  */
 public final class ListenerAdapter {
     static {
@@ -25,7 +35,7 @@ public final class ListenerAdapter {
             @Override public io.zmux.internal.spi.CarrierBudget carrierBudget(ListenerAdapter listener) { return listener.port.carrierBudget(); }
             @Override public ListenerAdapter listener(AdapterPorts.Listener port) { return new ListenerAdapter(port); }
             @Override public io.zmux.internal.loop.CarrierSetup setup(Handled handled) { return handled.setup(); }
-            @Override public AdapterPorts.Setup reservation(Slot slot) { return slot.reservation(); }
+            @Override public AdapterPorts.Reservation reservation(Slot slot) { return slot.reservation(); }
             @Override public SessionAdapter session(AdapterPorts.Session port) { return new SessionAdapter(port); }
         });
     }
@@ -61,10 +71,10 @@ public final class ListenerAdapter {
 
     /**
      * Takes a slot of source (null: peer) and one of the listener ({@link
-     * ListenerConfig#maxPending()}) for a carrier an entry just accepted, before its outer
+     * io.zmux.ListenerLimits#maxPending()}) for a carrier an entry just accepted, before its outer
      * handshake; null when the source has its share of pending carriers or the listener takes
      * no carrier any more (counted in {@link ListenerStats#refused()}), or when every slot of the
-     * listener is taken and none is stalled (counted in {@link ListenerStats#rejected()}): the
+     * listener is taken and none is stalled (counted in {@link ListenerStats#refused()}): the
      * entry then closes the connection at once, without a handshake, a read or a decision.
      */
     public Slot reserve(InetSocketAddress peer, InetSocketAddress source) {
@@ -144,8 +154,9 @@ public final class ListenerAdapter {
 
     /**
      * Counts a connection that an adapter running its own accept loop could not make a pipe input
-     * of (a failed TLS handshake or its timeout, a failed HTTP or WebSocket upgrade) in
-     * {@link ListenerStats#setupFailures()}; any thread.
+     * of, and for which it holds no slot (a failed HTTP or WebSocket upgrade, say), in
+     * {@link ListenerStats#setupFailures()}; any thread. With a slot, {@link Slot#handshakeFailed()}
+     * also tells a timeout from a failure.
      */
     public void countSetupFailure() {
         port.countSetupFailure();
@@ -153,7 +164,7 @@ public final class ListenerAdapter {
 
     /**
      * How long a new carrier may take to send its first record ({@link
-     * ListenerConfig#firstRecordTimeout()}); adapters that read a header of their own before the
+     * io.zmux.ListenerLimits#firstRecordTimeout()}); adapters that read a header of their own before the
      * listener sees the carrier (an exchange request's authentication header) bound it with this.
      */
     public Duration firstRecordTimeout() {

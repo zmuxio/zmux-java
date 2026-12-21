@@ -13,6 +13,13 @@ import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
  *
  * <p>Close or transfer every chunk to return its storage. Any borrowed view must stop
  * being used before the chunk is closed or transferred.
+ *
+ * <p>For pooled storage, supply a release callback when creating a chunk. It must return
+ * promptly because the last reference can be released on an event loop. Keep NIO views and
+ * their slices inside {@link #withBuffer}. An application-owned chunk stays valid after its
+ * session closes. Release held chunks or use an ordinary copy read when
+ * {@link ChunkBudgetException} reports exhaustion. Chunk reads fail before consuming
+ * stream bytes if they would exceed the session's backing or lease allowance.
  */
 public final class Chunk implements AutoCloseable {
     private static final AtomicReferenceFieldUpdater<Chunk, StreamRecv.Chunk> VALUE =

@@ -204,6 +204,23 @@ final class ChannelReader {
         }
     }
 
+    /** A short partial header should not pin a full frame across readiness waits. */
+    void parkSocket() {
+        if (!hasPartial()) {
+            releaseTail();
+            return;
+        }
+        int count = lim - pos;
+        if (hasRanges() || count > BufferPool.IDLE_SIZE || capacity() <= BufferPool.IDLE_SIZE) return;
+        ReadBuf header = pool.takeIdle(cache);
+        Bufs.put(header.data(), 0, buf.data(), pos, count);
+        ReadBuf old = buf;
+        buf = header;
+        pos = 0;
+        lim = count;
+        old.unref();
+    }
+
     /** Drops the buffer (the half ended). */
     void release() {
         if (ranges != null) ranges.release();

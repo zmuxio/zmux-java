@@ -114,14 +114,14 @@ public final class ReadBuf {
             this.from = from;
         }
 
-        public synchronized boolean commit(Account target, long view) {
-            if (done || target.recipient() == null) return false;
-            boolean committed = from.source().transfer(this, target, view);
-            if (committed) {
+        public boolean commit(Account target, long view) {
+            synchronized (this) {
+                if (done || target.recipient() == null) return false;
                 done = true;
-                lender.returned();
             }
-            return committed;
+            if (from.source().transfer(this, target, view)) return true;
+            publish();
+            return false;
         }
 
         public int bytes() { return capacity; }
@@ -139,7 +139,11 @@ public final class ReadBuf {
             externalPins = 0;
         }
 
-        public void detach() { lender.detach(ReadBuf.this); }
+        public void complete() {
+            lender.detach(ReadBuf.this);
+            publish();
+            lender.returned();
+        }
 
         @Override public synchronized void close() {
             if (done) return;
@@ -147,7 +151,7 @@ public final class ReadBuf {
             REFS.set(ReadBuf.this, 1);
         }
 
-        public void publish() { REFS.set(ReadBuf.this, 1); }
+        private void publish() { REFS.set(ReadBuf.this, 1); }
     }
 
     private volatile Account account;

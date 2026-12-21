@@ -35,7 +35,7 @@ public final class PickerBridge {
     /** Installs one policy and callback together on the owning loop. Null stream means the session. */
     public void install(Stream stream, io.zmux.internal.core.CoreConfig.Policy policy, Picker custom) {
         if (stream == null) { picker = custom; core.setPolicy(policy); }
-        else {
+        else if (stream.released() == null) {
             if (custom == null) forget(stream);
             else {
                 if (streamPickers == null) streamPickers = new java.util.IdentityHashMap<>(1);

@@ -107,21 +107,28 @@ public interface SharedMemory {
         io.zmux.SessionMemory snapshot();
         void workspace(long delta);
         void materialize(long delta);
-        void sends(long leased, long preamble, long preambleFlight, long send, long gap);
         void flight(long bytes);
         void received(long buffered, long outstanding);
+        /** Starts a short admission transaction without waiting for another owner's settlement. */
+        boolean tryBeginSettlement();
+        boolean tryReservePacket(long bytes);
         void beginSettlement();
-        void endSettlement();
+        void endSettlement(Receive outer);
         void afterPackets(Runnable release);
         void packets(long send, long received, long entries, long metadata, long capacity);
         @Override void pinned(long delta);
-        boolean borrow(long bytes, long descriptor, Object request, Runnable wake);
+        /** Publish budget transitions after the loan table has released its monitor. */
+        enum Loan {
+            GRANTED, GRANTED_CHANGED, REFUSED, REFUSED_CHANGED;
+            public boolean granted() { return this == GRANTED || this == GRANTED_CHANGED; }
+        }
+        Loan borrow(long bytes, long descriptor, Object request, Runnable wake);
+        void publishLoan(Loan result);
         boolean pressure();
         long pressureSequence();
         void releaseStreams(long count, long receive, long send);
-        long viewRoom();
-        default void await(Object request, long bytes, Runnable retry) { await(request, bytes, 0, retry); }
-        void await(Object request, long bytes, long dependent, Runnable retry);
+        /** Minimum after independent progress may be zero when a prepaid block can return. */
+        void register(Object request, long bytes, long minimum, long dependent, boolean observer, Runnable retry);
         long offered(Object request);
         /** The commitment that consumes a pending grant. */
         enum Use { PACKET, VIEW, RECEIPT }

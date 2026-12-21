@@ -20,7 +20,7 @@ class PipeHoldApiTest {
                     changes.add(change);
                 }
             };
-            var cfg = SessionTestSupport.configBuilder(loops, 3).tracer(tracer).build();
+            var cfg = SessionTestSupport.configBuilder(loops, 3).hooks(Hooks.builder().tracer(tracer).build()).build();
             try (var f = new SessionTestSupport.Fixture(cfg)) {
                 var carrier = MemoryPipe.pair(Framing.BYTE_STREAM);
                 f.listener.adapter().handle(carrier[1], JoinHint.inBand(TestAddr.peer("hold")));
@@ -55,7 +55,7 @@ class PipeHoldApiTest {
 
     @Test void unnegotiatedSetAndClearRejectTheWholeUpdate() throws Exception {
         try (EventLoops loops = EventLoops.create(2);
-             var f = new SessionTestSupport.Fixture(ZmuxConfig.builder().eventLoops(loops).build())) {
+             var f = new SessionTestSupport.Fixture(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             ZmuxPipe p = f.client.pipes().getFirst();
             for (var update : new PipeUpdate[]{PipeUpdate.builder().hold(true).sendPriority(9).noQualityBand().build(),
                     PipeUpdate.builder().clearHold().build()}) {
@@ -65,9 +65,9 @@ class PipeHoldApiTest {
                 assertTrue(p.options().sendPriority().isEmpty());
                 assertFalse(p.options().qualityBandOff());
             }
-            // The host must see the feature error before the new carrier is dialled.
-            var unresolved = java.net.InetSocketAddress.createUnresolved("unused.invalid", 1);
-            assertThrows(NotNegotiatedException.class, () -> f.client.addPipe(unresolved, PipeOptions.builder().hold(true).build()));
+            // A prepared carrier cannot bypass Hold negotiation.
+            var pair = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM);
+            assertThrows(NotNegotiatedException.class, () -> f.client.addPipe(pair[0], PipeOptions.builder().hold(true).build()));
         }
     }
 }

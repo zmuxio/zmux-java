@@ -1,24 +1,25 @@
 package io.zmux;
 
-import java.time.Duration;
 import java.util.Objects;
-import java.util.OptionalInt;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Configuration of a {@link ZmuxListener}, immutable; {@link #defaults()}, {@link #of(ZmuxConfig)}
  * or {@link #builder()}.
+ *
+ * <p>Use {@link Builder#offerConfig} to select the first advertised transport parameters
+ * and {@link Builder#sessionConfig} to configure a newly admitted session. The offer hook
+ * runs before classification, including for joins, so keep it light and free of side
+ * effects. The session hook can raise the advertised stream limits and connection window
+ * and choose unadvertised settings. The listener supplies the clock and the arrival's
+ * handshake, first-record and pending-join timeouts. Use {@link Builder#onAbandon}
+ * to release application state for a new session that never reaches {@link ZmuxListener#accept()}.
  */
 public final class ListenerConfig {
     /** The longest instance ID. */
     public static final int MAX_INSTANCE_ID = 8;
-
-    /**
-     * The default {@link #firstRecordTimeout()}, 2 s; also what {@link Zmux#handleLane} gives a lane carrier to
-     * deliver its header, which is its first record (the session it belongs to is not known before it is read).
-     */
-    public static final Duration DEFAULT_FIRST_RECORD_TIMEOUT = Duration.ofSeconds(2);
 
     private static final ListenerConfig DEFAULTS = builder().build();
 
@@ -26,6 +27,8 @@ public final class ListenerConfig {
     private final TlsOptions tls;
     private final int backlog;
     private final ListenerLimits limits;
+    private final CarrierCredential outboundCredential;
+    public CarrierCredential outboundCredential() { return outboundCredential; }
     private final byte[] instanceId;
     private final java.util.function.Supplier<MemoryBudget> memoryBudget;
     private final Admission admission;
@@ -33,17 +36,30 @@ public final class ListenerConfig {
     private final InboundTransform inboundTransform;
     private final Consumer<RejectInfo> onReject;
     private final RejectInfo.Action rejection;
-    private final SessionConfigs sessionConfigs;
+    private final Function<OfferRequest, ZmuxConfig> offerConfig;
+    private final SessionSelector sessionConfig;
+    private final BiConsumer<CarrierIdentity, Throwable> onAbandon;
     private final LogSink logger;
     private final BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached;
 
     private ListenerConfig(Builder b) {
-        session = b.session; tls = b.tls; backlog = b.backlog;
-        limits = b.limits.build();
+        session = b.session; checkInbound(session); tls = b.tls; backlog = b.backlog;
+        limits = b.limits;
+        outboundCredential = b.outboundCredential;
         instanceId = b.instanceId.clone(); memoryBudget = b.memoryBudget;
         admission = b.admission; fallback = b.fallback;
         inboundTransform = b.inboundTransform; onReject = b.onReject; rejection = b.rejection;
-        sessionConfigs = b.sessionConfigs; logger = b.logger; onPipeAttached = b.onPipeAttached;
+        offerConfig = b.offerConfig; sessionConfig = b.sessionConfig; onAbandon = b.onAbandon; logger = b.logger; onPipeAttached = b.onPipeAttached;
+    }
+
+    /** A configuration of accepted sessions leaves the handshake timeout to the listener. */
+    static void checkInbound(ZmuxConfig session) {
+        if (session.memoryBudget != null) {
+            throw new IllegalArgumentException("listener.session.memoryBudget is set. Leave it unset and configure listener.memoryBudget instead.");
+        }
+        if (session.timeouts().handshakeTimeoutSet) {
+            throw new IllegalArgumentException("listener.session.timeouts.handshakeTimeout is set. Leave it unset and use listener.limits.handshakeTimeout.");
+        }
     }
 
     public static ListenerConfig defaults() { return DEFAULTS; }
@@ -57,11 +73,12 @@ public final class ListenerConfig {
     public Builder toBuilder() {
         Builder b = new Builder();
         b.session = session; b.tls = tls; b.backlog = backlog;
-        b.limits = limits.toBuilder();
+        b.limits = limits;
+        b.outboundCredential = outboundCredential;
         b.instanceId = instanceId.clone(); b.memoryBudget = memoryBudget;
         b.admission = admission; b.fallback = fallback;
         b.inboundTransform = inboundTransform; b.onReject = onReject; b.rejection = rejection;
-        b.sessionConfigs = sessionConfigs; b.logger = logger; b.onPipeAttached = onPipeAttached;
+        b.offerConfig = offerConfig; b.sessionConfig = sessionConfig; b.onAbandon = onAbandon; b.logger = logger; b.onPipeAttached = onPipeAttached;
         return b;
     }
 
@@ -75,29 +92,8 @@ public final class ListenerConfig {
     public BiConsumer<ZmuxSession, ZmuxPipe> onPipeAttached() { return onPipeAttached; }
     /** Shared budget or null for a private 1 GiB per listener. */
     public MemoryBudget memoryBudget() { return memoryBudget == null ? null : memoryBudget.get(); }
-    /**
-     * The bound of the listener's carriers before a session, from arrival through the outer
-     * handshake, the admission, the inbound transform, a split half's wait for its pair, the
-     * classification, a join's verification and the exchange of a new session's transport
-     * parameters, and through a stall; default 1024, empty ({@link Builder#noMaxPending()}) is
-     * unlimited. A carrier holds its slot as long as its slot of {@link #maxPendingPerSource()}.
-     * When every slot is taken, a new carrier closes the oldest stalled carrier; with none
-     * stalled it is closed at once, without a byte ({@link ListenerStats#rejected()}). Stalled
-     * carriers hold at most half of it (rounded down); a further stall is closed at once
-     * ({@link AdmissionStats#stallOverflow()}).
-     */
-    public OptionalInt maxPending() { return limits.maxPending(); }
-    /**
-     * Carriers of one source (as {@link ListenerLimits#sourcePrefixV4()} and {@link ListenerLimits#sourcePrefixV6()}
-     * aggregate it) before a session, over the same stages as {@link #maxPending()}; default 8.
-     */
-    public int maxPendingPerSource() { return limits.maxPendingPerSource(); }
-    /** How long a new carrier may take to send its first record; default {@link #DEFAULT_FIRST_RECORD_TIMEOUT}. */
-    public Duration firstRecordTimeout() { return limits.firstRecordTimeout(); }
     /** The leading bytes of every 16-byte session locator; random bytes fill the rest. */
     public byte[] instanceId() { return instanceId.clone(); }
-    /** Suspended session bound; zero permits none. */
-    public int maxSuspended() { return limits.maxSuspended(); }
     /**
      * The bounds of this configuration that {@link ZmuxListener#setLimits} changes later: the
      * listener's initial {@link ZmuxListener#limits()}.
@@ -124,32 +120,32 @@ public final class ListenerConfig {
     /** The silent refusal policy for an unauthenticated Establish or Join. */
     public RejectInfo.Action rejection() { return rejection; }
 
-    /** The chooser of each new session's configuration; null: {@link #session()} for all. */
-    public SessionConfigs sessionConfigs() { return sessionConfigs; }
+    /**
+     * Selects the configuration whose transport parameters the listener sends before it knows whether the carrier
+     * starts a session or joins one; null: {@link #session()}.
+     */
+    public Function<OfferRequest, ZmuxConfig> offerConfig() { return offerConfig; }
+
+    /** Selects each new session's configuration; null: the offered one, else {@link #session()}. */
+    public SessionSelector sessionConfig() { return sessionConfig; }
+
+    /** Releases what the host keeps for a new session that {@link ZmuxListener#accept()} never returns; null: nothing. */
+    public BiConsumer<CarrierIdentity, Throwable> onAbandon() { return onAbandon; }
 
     /** The listener's own logger; null: the logger of {@link #session()}. */
     public LogSink logger() { return logger; }
 
-    /**
-     * Chooses each new session's configuration, for example {@link PipeAuth#exporter()} where the
-     * process terminates TLS and {@link PipeAuth#deferred()} where an intermediary does, or
-     * per-session shaping limits. Called once per carrier that starts a session, never for a
-     * join, outside every lock, on the listener's event loop: it must not block, and it must
-     * return well before the carrier's handshake deadline, which keeps running while it does
-     * (a carrier whose deadline passes is closed). What belongs to
-     * the listener stays its own (its memory budget, its loops, the carrier-level bounds before a
-     * session is known): the returned configuration's values for those are not used.
-     */
+    /** Selects the configuration of one new session ({@link Builder#sessionConfig}). */
     @FunctionalInterface
-    public interface SessionConfigs {
+    public interface SessionSelector {
         /**
-         * The configuration of the session carrier starts; null keeps {@link #session()}. An
-         * exception, like an invalid configuration, closes the carrier without a byte, counted
-         * as rejected.
+         * The configuration of the session that request's carrier starts; null keeps the offered one, else
+         * {@link ListenerConfig#session()}.
          *
-         * @param admitted the admission's {@link Admission.Decision#value()}, or null
+         * @throws io.zmux.seal.RefusalException refuses the session with an application close
+         * @throws Exception refuses the session; an unchecked one is a failure of the callback
          */
-        ZmuxConfig choose(Admission.CarrierInfo info, Object admitted);
+        ZmuxConfig select(SessionRequest request) throws Exception;
     }
 
     /** Builds a {@link ListenerConfig}; every setter validates its value. */
@@ -164,7 +160,13 @@ public final class ListenerConfig {
             onPipeAttached = callback;
             return this;
         }
-        private ListenerLimits.Builder limits = ListenerLimits.builder();
+        private ListenerLimits limits = ListenerLimits.defaults();
+        private CarrierCredential outboundCredential = CarrierCredential.NONE;
+
+        public Builder outboundCredential(CarrierCredential credential) {
+            outboundCredential = Objects.requireNonNull(credential);
+            return this;
+        }
         private byte[] instanceId = new byte[0];
         private java.util.function.Supplier<MemoryBudget> memoryBudget;
         private Admission admission;
@@ -172,17 +174,60 @@ public final class ListenerConfig {
         private InboundTransform inboundTransform;
         private Consumer<RejectInfo> onReject;
         private RejectInfo.Action rejection = RejectInfo.Action.CLOSE;
-        private SessionConfigs sessionConfigs;
+        private Function<OfferRequest, ZmuxConfig> offerConfig;
+        private SessionSelector sessionConfig;
+        private BiConsumer<CarrierIdentity, Throwable> onAbandon;
         private LogSink logger;
 
         private Builder() {}
 
-        /** The chooser of each new session's configuration; null (the default): {@link ListenerConfig#session()}. */
-        public Builder sessionConfigs(SessionConfigs c) { sessionConfigs = c; return this; }
+        /**
+         * Selects the configuration whose transport parameters go out before the listener knows what the carrier is:
+         * on a carrier of both directions before its first record, and in message 2 of a secure carrier with a
+         * pre-shared key. Null (the default), or a null result, is {@link ListenerConfig#session()}.
+         *
+         * <p>It runs once for each such carrier, whether that becomes a session or a join, on the listener's event
+         * loop and outside every lock, and delays what the peer waits for: it must be light, must not block and must
+         * have no side effects. It runs even while draining. The result must leave
+         * {@link io.zmux.Timeouts#handshakeTimeout()} unset, and the clock unset or the listener's; the memory budget stays
+         * the listener's. An invalid result or an exception closes the carrier without a byte, counted in
+         * {@link ListenerStats#rejected()}.
+         *
+         * <p>The server name of the request's {@link CarrierIdentity#info()} is empty over QUIC, HTTP/3 and WebTransport
+         * unless the server learns it ({@link Admission.CarrierInfo#serverName()}).
+         */
+        public Builder offerConfig(Function<OfferRequest, ZmuxConfig> selector) { offerConfig = selector; return this; }
+
+        /**
+         * Selects each new session's configuration, for example {@link PipeAuth.Builder#exporter(boolean)} where the process
+         * terminates TLS, a peer's own pre-shared key, or shaping limits. Null (the default), or a null result, keeps
+         * the offered configuration, else {@link ListenerConfig#session()}.
+         *
+         * <p>It runs once for each new session the listener takes, when a secure carrier's client was committed or a first record
+         * shows one, never for a drain refusal or join, on the listener's event loop and outside every lock: it must not block. The
+         * result is held to what {@link #offerConfig} says of its own. It must also agree with the parameters already
+         * offered ({@link SessionRequest#offered()}): only more streams or a larger connection window may be asked
+         * for, every other advertised parameter stays, and settings that are not advertised are free. To give
+         * some clients more, offer little and raise it here. A session whose configuration is refused, invalid or
+         * in conflict closes after the parameters that went out, or without a byte when none did.
+         *
+         * <p>The server name of the request's {@link CarrierIdentity#info()} is empty over QUIC, HTTP/3 and WebTransport
+         * unless the server learns it ({@link Admission.CarrierInfo#serverName()}).
+         */
+        public Builder sessionConfig(SessionSelector selector) { sessionConfig = selector; return this; }
+
+        /**
+         * Runs once for each new session that {@link ZmuxListener#accept()} never returns: refused or failed while it
+         * was set up, or still waiting when the listener closes. It releases what the host registered for the session
+         * in its gate's commit, in {@link #sessionConfig} or before its first pipe became active. It gets the carrier
+         * and the cause, never runs for a join, runs outside every lock and must return promptly; an exception is
+         * logged.
+         */
+        public Builder onAbandon(BiConsumer<CarrierIdentity, Throwable> callback) { onAbandon = callback; return this; }
 
         /**
          * The logger of the listener's own warnings, failures of its host callbacks ({@link #onReject()},
-         * {@link #sessionConfigs()}) among them. It is called outside every lock and must not block. Null
+         * {@link #sessionConfig()}) among them. It is called outside every lock and must not block. Null
          * (the default): the logger of {@link #session()}. Sessions log to their own configuration's.
          */
         public Builder logger(LogSink l) { logger = l; return this; }
@@ -216,12 +261,12 @@ public final class ListenerConfig {
 
         /** Server TLS for socket carriers; null (the default) accepts plain TCP. */
         public Builder tls(TlsOptions options) {
-            if (options != null && options.serverName() != null) throw new IllegalArgumentException("server TLS has no server name");
+            if (options != null && options.serverName() != null) throw new IllegalArgumentException("listener.tls.serverName is set. Leave the server name unset for server TLS.");
             tls = options; return this;
         }
 
         public Builder backlog(int n) {
-            if (n < 1) throw new IllegalArgumentException("backlog below 1");
+            if (n < 1) throw ZmuxConfig.invalid("listener.backlog", n, "at least 1");
             backlog = n; return this;
         }
 
@@ -231,30 +276,15 @@ public final class ListenerConfig {
             return this;
         }
 
-        /** The bound of the listener's carriers before a session ({@link ListenerConfig#maxPending()}), default 1024; at least 1. */
-        public Builder maxPending(int n) { limits.maxPending(n); return this; }
-
-        /** No bound of the listener's carriers before a session; the per-source bound still applies. */
-        public Builder noMaxPending() { limits.noMaxPending(); return this; }
-
-        /** Carriers of one source before a session ({@link ListenerConfig#maxPendingPerSource()}), default 8; at least 2. */
-        public Builder maxPendingPerSource(int n) { limits.maxPendingPerSource(n); return this; }
-
-        /** How long a new carrier may take to send its first record, default {@link #DEFAULT_FIRST_RECORD_TIMEOUT}; positive. */
-        public Builder firstRecordTimeout(Duration d) { limits.firstRecordTimeout(d); return this; }
-
         /** At most {@link #MAX_INSTANCE_ID} bytes. */
         public Builder instanceId(byte[] id) {
             byte[] v = id == null ? new byte[0] : id.clone();
-            if (v.length > MAX_INSTANCE_ID) throw new IllegalArgumentException("instanceId is " + v.length + " bytes, at most " + MAX_INSTANCE_ID);
+            if (v.length > MAX_INSTANCE_ID) throw ZmuxConfig.invalid("listener.instanceId.length", v.length, "0.." + MAX_INSTANCE_ID + " bytes");
             instanceId = v; return this;
         }
 
-        /** The suspended session bound, default 1024; zero permits none. */
-        public Builder maxSuspended(int n) { limits.maxSuspended(n); return this; }
-
         /** All the bounds {@link ListenerLimits} holds at once, replacing those set before. */
-        public Builder limits(ListenerLimits l) { limits = l.toBuilder(); return this; }
+        public Builder limits(ListenerLimits l) { limits = Objects.requireNonNull(l); return this; }
 
         public ListenerConfig build() { return new ListenerConfig(this); }
     }

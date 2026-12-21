@@ -257,12 +257,19 @@ final class TraceFrames {
                 case "GOAWAY" -> FrameEncoder.goAway(b, getU(f, "max_bidi"), getU(f, "max_uni"), getU(f, "code"));
                 case "PRIORITY_UPDATE" -> FrameEncoder.priorityUpdate(b, getU(f, "id"), getU(f, "seq"), (int) getU(f, "urgency"), getB(f, "incremental"));
                 case "PIPE_QUALITY" -> {
+                    FrameEncoder.pipeQualityHeader(b, getU(f, "batch_sequence"));
                     var entries = list(f.get("entries"));
-                    FrameEncoder.pipeQualityHeader(b, getU(f, "batch_sequence"), entries.size());
+                    VarInt.put(b, entries.size());
                     for (Object entry : entries) {
                         var e = map(entry);
-                        FrameEncoder.pipeQualityEntry(b, getU(e, "pipe"), getU(e, "interval_us"), getU(e, "report_delay_us"),
-                                getU(e, "delivered"), getU(e, "load"), getU(e, "flags"), getU(e, "sent"), getU(e, "lost"));
+                        FrameEncoder.pipeQualityDelivery(b, getU(e, "pipe"), getU(e, "interval_us"), getU(e, "report_delay_us"),
+                                getU(e, "delivered"), getU(e, "load"));
+                    }
+                    var losses = f.containsKey("losses") ? list(f.get("losses")) : List.of();
+                    VarInt.put(b, losses.size());
+                    for (Object loss : losses) {
+                        var l = map(loss);
+                        FrameEncoder.pipeQualityLoss(b, getU(l, "pipe"), getU(l, "interval_us"), getU(l, "delay_us"), getU(l, "sent"), getU(l, "lost"));
                     }
                 }
                 case "PIPE_ACK" -> {
@@ -361,20 +368,26 @@ final class TraceFrames {
                 List<Object> entries = new ArrayList<>();
                 var it = new Frame.QualityEntries();
                 it.reset(f);
-                while (it.next()) {
+                while (it.nextDelivery()) {
                     Map<String, Object> e = new LinkedHashMap<>();
                     e.put("pipe", it.pipe);
                     e.put("interval_us", it.interval);
                     e.put("report_delay_us", it.delay);
                     e.put("delivered", it.delivered);
                     e.put("load", it.load);
-                    e.put("flags", it.flags);
-                    if (it.flags == 1) {
-                        e.put("sent", it.sent);
-                        e.put("lost", it.lost);
-                    }
                     entries.add(e);
                 }
+                List<Object> losses = new ArrayList<>();
+                while (it.nextLoss()) {
+                    Map<String, Object> l = new LinkedHashMap<>();
+                    l.put("pipe", it.pipe);
+                    l.put("interval_us", it.interval);
+                    l.put("delay_us", it.delay);
+                    l.put("sent", it.sent);
+                    l.put("lost", it.lost);
+                    losses.add(l);
+                }
+                o.put("losses", losses);
                 o.put("entries", entries);
             }
             case PIPE_ACK -> {

@@ -267,7 +267,7 @@ class PacketSendTest {
         l.open();
         l.trySend(0, 3000, DatagramMode.CAPSULE_ONLY);
         l.trySend(1, 3000, DatagramMode.CAPSULE_ONLY);
-        var soon = new DatagramSendOptions(new DatagramSendOptions.Deadline.After(Duration.ofMillis(10)), null, null, null, null);
+        var soon = DatagramSendOptions.builder().deadline(new DatagramSendOptions.Deadline.After(Duration.ofMillis(10))).build();
         l.send(2, 100, DatagramMode.CAPSULE_ONLY, true, soon);
         l.trySend(3, 100, DatagramMode.CAPSULE_ONLY);
         l.now += Duration.ofMillis(20).toNanos();
@@ -289,6 +289,7 @@ class PacketSendTest {
         assertEquals(Session.DatagramAdmission.WAITING, l.a.admitPacket(l.st, entry, l.maxPacket,
                 options, DatagramMode.CAPSULE_ONLY, false));
         assertFalse(entry.holdsBacking());
+        assertEquals(0, l.a.statsSnapshot().packetResourceRefusals());
         assertEquals(0, source.position());
         var error = assertThrows(CoreException.class, () -> l.trySend(4, 1024, DatagramMode.CAPSULE_ONLY));
         assertEquals(CoreException.Reason.MEMORY_BUDGET, error.reason());

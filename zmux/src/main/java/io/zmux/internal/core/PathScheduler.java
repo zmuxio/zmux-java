@@ -542,6 +542,30 @@ public final class PathScheduler {
         return a;
     }
 
+    /** The pipe an affinity direction is bound to (the one it is moving to), or -1 while it is not bound. */
+    long boundPipe(Stream st) {
+        PathStreamState m = st.snd.mps();
+        if (m == null || !m.sched.bindSet) return -1;
+        return m.sched.moving ? m.sched.moveTo : m.sched.bindPipe;
+    }
+
+    /** Where st counts while it awaits credit: on the pipe an affinity direction is bound to, else on every pipe. */
+    CreditHold creditHold(Stream st) {
+        Pipe p = policyOf(st) == CoreConfig.Policy.AFFINITY ? pipes.get(boundPipe(st)) : null;
+        return p == null || p.out() == null ? pipes.creditHold : p.out().creditHold;
+    }
+
+    /** Moves st's count after its binding or policy changed. */
+    void rebindCredit(Stream st) {
+        if (st.snd.creditHeld()) st.snd.holdCredit(creditHold(st));
+    }
+
+    /** Whether the direction is bound to p and not moving away from it. */
+    boolean boundSteadily(Stream st, Pipe p) {
+        PathStreamState m = st.snd.mps();
+        return m != null && m.sched.bindSet && !m.sched.moving && m.sched.bindPipe == p.id;
+    }
+
     boolean affinityIdle(Stream st) {
         PathStreamState m = st.snd.mps();
         return m == null || (m.ret.history.prefix() >= st.snd.sent() && m.ret.history.resendBytes() == 0);
@@ -614,6 +638,7 @@ public final class PathScheduler {
         m.sched.provisional = !sampled;
         m.sched.bindEpoch = affEpoch;
         if (!sampled) affProvisional = true;
+        rebindCredit(st);
     }
 
     /** Re-evaluates affinity bindings once per batch. */
@@ -660,6 +685,7 @@ public final class PathScheduler {
             if (target != null && target.id != b.sched.bindPipe) {
                 b.sched.moving = true;
                 b.sched.moveTo = target.id;
+                rebindCredit(st);
             }
         }
     }
@@ -726,6 +752,7 @@ public final class PathScheduler {
                 st.snd.mps().sched.clearBinding();
                 st.snd.mps().sched.clearPick();
             }
+            rebindCredit(st);
         }
     }
 

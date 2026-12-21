@@ -19,7 +19,23 @@ public final class PipeTable {
 
     /** Installs record shaping (the session, once). */
     void shaping(Shaping s) { shaping = s; }
+    /** The directions awaiting credit that may go on any pipe. */
+    final CreditHold creditHold = new CreditHold();
     private final LongMap<Pipe> byId = new LongMap<>(Pipe[]::new, 4);
+    // Publish structural changes only. No copying on the record or statistics paths.
+    private volatile List<Pipe> published = List.of();
+
+    java.util.Optional<io.zmux.MemberId> memberOf(io.zmux.PipeId id) {
+        var pipes = published;
+        for (int i = pipes.size() - 1; i >= 0; i--) {
+            var pipe = pipes.get(i);
+            if (pipe.id != id.value()) continue;
+            if (pipe.mp() != null && pipe.mp().retired()) break;
+            return java.util.Optional.of(pipe.member().id());
+        }
+        return java.util.Optional.empty();
+    }
+
     private final Outbox outbox;
 
     private final java.util.function.LongConsumer carrierReplaced;
@@ -69,6 +85,7 @@ public final class PipeTable {
             retireHistory(previous);
         }
         byId.put(p.id, p);
+        published = List.copyOf(list);
         if (shaping != null && p.out() != null) shaping.of(p);
     }
 
@@ -77,6 +94,7 @@ public final class PipeTable {
         version++;
         inputEpoch++;
         list.remove(p);
+        published = List.copyOf(list);
         retireHistory(p);
         if (byId.get(p.id) == p) byId.remove(p.id);
         if (!goneW.isEmpty()) goneW.wakeEvery(outbox);
@@ -86,6 +104,7 @@ public final class PipeTable {
         version++;
         for (Pipe pipe : list) retireHistory(pipe);
         list.clear();
+        published = List.of();
         byId.clear();
         if (!goneW.isEmpty()) goneW.wakeEvery(outbox);
     }
@@ -241,6 +260,13 @@ public final class PipeTable {
         return lane != null && lane.tx.tpSent();
     }
 
+    /** Every write that carries pipe 0's parameters record was made: none of the batch they went in is still held. */
+    boolean paramsWhole() {
+        Pipe p = get(0);
+        Pipe.OutLane lane = p == null || p.out() == null ? null : p.out().lane(0);
+        return lane != null && lane.tx.tpSent() && !lane.tx.hasParked();
+    }
+
     /** Records the admission value of the carrier that joined a pipe (opaque to zmux). */
     public void setAdmitted(long pipeId, Object v) {
         Pipe p = get(pipeId);
@@ -263,10 +289,25 @@ public final class PipeTable {
         p.conn(c);
     }
 
-    /** The physical carrier bindings of the two directions for loss accounting. */
-    public void setQualityCarriers(long pipeId, Object receive, Object send) {
+    /** The physical carrier a pipe receives on: reported loss applies to every pipe on it. */
+    public void setReceiveCarrier(long pipeId, Object connection) {
         Pipe pipe = get(pipeId);
-        if (pipe != null) pipe.qualityCarriers(receive, send);
+        if (pipe != null) pipe.receiveCarrier(connection);
+    }
+
+    /** The counters of the carrier a pipe sends on, whose loss is reported to the peer from this sample on; null: none. */
+    public void setCarrierCounters(long pipeId, CarrierCounters counters) {
+        Pipe pipe = get(pipeId);
+        if (pipe == null) return;
+        LossBaseline baseline = null;
+        if (counters != null) {
+            for (Pipe other : list) {
+                if (other.lossBaseline() != null && other.lossBaseline().counters() == counters) baseline = other.lossBaseline();
+            }
+            if (baseline == null) baseline = new LossBaseline(counters);
+            counters.request();
+        }
+        pipe.lossBaseline(baseline);
     }
 
     /** The kind of a pipe's carrier, null when undeclared or the pipe is gone. */
@@ -361,11 +402,20 @@ public final class PipeTable {
         return true;
     }
 
+    /** Only stream records still awaiting a carrier result matter to application drain. */
+    boolean reliableWritePending() {
+        for (Pipe p : list) {
+            if (p.out() == null) continue;
+            for (Pipe.OutLane lane : p.out().lanes) if (lane.tx.reliableWritePending()) return true;
+        }
+        return false;
+    }
+
     /** Releases carriers whose protocol linger ended, independently of the application read drain. */
     void endLingeringPipes() {
         for (Pipe p : list) {
             Pipe.InDir in = p.in();
-            // SPEC Section 6.5: EOF and CONNECTION_CLOSE both complete the inbound wait.
+            // EOF and CONNECTION_CLOSE both complete the inbound wait.
             if (in != null && !in.ended() && !in.closeRead()) continue;
             if (!closeComplete(p)) continue;
             if (in != null) in.end();

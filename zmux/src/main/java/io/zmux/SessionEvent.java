@@ -1,5 +1,10 @@
 package io.zmux;
 
+import io.zmux.control.AffinityBlocker;
+import io.zmux.control.AffinityCause;
+import io.zmux.control.SessionControl;
+import io.zmux.control.SessionController;
+
 /**
  * Events of a session, delivered by {@link ZmuxSession#nextEvent}; every zmux implementation has
  * these events under these names. The stream is a keyed queue that never drops an event: it holds
@@ -160,7 +165,7 @@ public sealed interface SessionEvent {
      * Follows {@link SessionSuspended} when the session can rejoin but nothing in the library
      * will dial for it: it has no active {@link SessionControl control binding}. It ends at the grace period unless the
      * application adds a pipe; one that resumes by its own {@link ZmuxSession#addPipe} calls
-     * can ignore this event. Also logged as a warning ({@link ZmuxConfig.Builder#logger(LogSink)}).
+     * can ignore this event. Also logged as a warning ({@link Hooks.Builder#logger(LogSink)}).
      */
     record ResumeUnattended() implements SessionEvent {}
 

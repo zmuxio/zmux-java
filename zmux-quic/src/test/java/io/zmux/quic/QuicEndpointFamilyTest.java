@@ -26,13 +26,13 @@ class QuicEndpointFamilyTest {
                         "IPv4 dials must not use an IPv6 wildcard socket");
                 try (var server6 = new QuicServer(ipv6(),TestTls.server,QuicOptions.defaults(),f.remote);
                      var v6 = QuicPool.builder(f.client, server6.address(), "localhost").build()) {
-                    var b = v6.openPipeAsync().get(5,TimeUnit.SECONDS);
+                    var b = v6.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
                     var udp6 = ((QuicChannel)b.carrierConn()).parent();
                     try {
                         assertInstanceOf(Inet6Address.class,((InetSocketAddress)udp6.localAddress()).getAddress());
                         assertNotSame(udp4,udp6); assertSame(udp4.eventLoop(),udp6.eventLoop());
                         assertEquals(2,f.client.connections().size());
-                        var session = f.local.open(b, Role.CLIENT);
+                        var session = f.local.start(b, Role.CLIENT);
                         var peer = f.remote.accept(Duration.ofSeconds(5)); assertNotNull(peer);
                         try { QuicTest.transfer(workers,session,peer,2,64<<10); QuicTest.transfer(workers,peer,session,2,64<<10); }
                         finally { QuicEndpointTest.closed(session,peer); }
@@ -61,7 +61,7 @@ class QuicEndpointFamilyTest {
             var futures = new ArrayList<CompletableFuture<PipeIo>>();
             var pipes = new ArrayList<PipeIo>();
             try {
-                for (int i=0;i<8;i++) futures.add(pool.openPipeAsync());
+                for (int i=0;i<8;i++) futures.add(pool.openPipeAsync(io.zmux.OpenRequest.bidi()));
                 for (var future : futures) pipes.add(future.get(5,TimeUnit.SECONDS));
                 var parents = new HashSet<io.netty.channel.Channel>();
                 for (var p : pipes) parents.add(((QuicChannel)p.carrierConn()).parent());

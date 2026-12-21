@@ -15,37 +15,39 @@ class DatagramMaxTest {
     interface Dial { ZmuxSession dial(InetSocketAddress a, ZmuxConfig c) throws Exception; }
 
     static void check(ListenerConfig.Builder listener, ZmuxConfig cfg, Dial dial) throws Exception {
-        try (ZmuxListener l = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), listener.session(cfg).build());
+        try (ZmuxListener l = Zmux.listener(listener.session(cfg).build()).serve(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
              ZmuxSession c = dial.dial(l.localAddress(), cfg); ZmuxSession s = l.accept(Duration.ofSeconds(5))) {
-            int max = c.datagrams().maxPayload();
+            int max = c.datagrams().maxDatagramPayload();
             assertTrue(max > 0);
-            c.datagrams().send(ByteBuffer.allocate(max));
-            assertEquals(max, s.datagrams().receive(Duration.ofSeconds(5)).length);
-            assertThrows(DatagramTooLargeException.class, () -> c.datagrams().send(ByteBuffer.allocate(max + 1)));
+            c.datagrams().trySendDatagram(ByteBuffer.allocate(max), DatagramSendOptions.INHERIT);
+            assertEquals(max, s.datagrams().receiveDatagram(Duration.ofSeconds(5)).length);
+            assertThrows(DatagramTooLargeException.class, () -> c.datagrams().trySendDatagram(ByteBuffer.allocate(max + 1), DatagramSendOptions.INHERIT));
 
-            ZmuxStream st = c.openStream(); st.flush();
-            ZmuxStream peer = s.acceptStream(Duration.ofSeconds(5));
+            ZmuxStream st = c.openBi(Preamble.EMPTY); st.flush();
+            ZmuxStream peer = s.acceptBi(Duration.ofSeconds(5));
             int smax = st.maxDatagramPayload(300);
-            st.sendDatagram(300, ByteBuffer.allocate(smax));
+            st.trySendDatagram(300, ByteBuffer.allocate(smax), DatagramSendOptions.INHERIT);
             StreamDatagram d = peer.receiveDatagram(Duration.ofSeconds(5));
             assertEquals(300, d.context()); assertEquals(smax, d.payload().length);
-            assertThrows(DatagramTooLargeException.class, () -> st.sendDatagram(300, ByteBuffer.allocate(smax + 1)));
-            c.datagrams().send(ByteBuffer.allocate(1));
-            assertEquals(1, s.datagrams().receive(Duration.ofSeconds(5)).length);
+            assertThrows(DatagramTooLargeException.class, () -> st.trySendDatagram(300, ByteBuffer.allocate(smax + 1), DatagramSendOptions.INHERIT));
+            c.datagrams().trySendDatagram(ByteBuffer.allocate(1), DatagramSendOptions.INHERIT);
+            assertEquals(1, s.datagrams().receiveDatagram(Duration.ofSeconds(5)).length);
             st.close(); peer.close();
         }
     }
 
     @Test void tcp() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            check(ListenerConfig.builder(), ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build(), Zmux::connect);
+            check(ListenerConfig.builder(), ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build(), (addr, config) -> Zmux.start(Zmux.dial(addr, DialOptions.from(config)), Role.CLIENT, config));
         }
     }
 
     @Test void tls() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            check(ListenerConfig.builder().tls(TlsOptions.server(TestTls.server())), ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build(),
-                    (a, c) -> Zmux.connectTls(a, TlsOptions.client(TestTls.client(), "localhost"), c));
+            check(ListenerConfig.builder().tls(TlsOptions.server(TestTls.server())), ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build(),
+                    (a, c) -> Zmux.start(Zmux.dialTls(a, TlsOptions.client(TestTls.client(), "localhost"), DialOptions.from(c)), Role.CLIENT, c));
         }
     }
 }

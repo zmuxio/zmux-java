@@ -25,6 +25,10 @@ public record CoreSessionPolicy(long revision, CapacityLimits limits,
 
     public CoreSessionPolicy(CapacityLimits limits) { this(0, limits, java.util.Map.of()); }
 
+    public static int carrierLimit(CapacityLimits limits, int envelope) {
+        return limits.localCarriers() == 0 ? Math.multiplyExact(2, envelope) : limits.localCarriers();
+    }
+
     public boolean allows(String candidate, int mask) {
         var allowed = topology.get(candidate);
         return allowed == null || (((mask & Action.DIR_IN) == 0 || allowed.receives())

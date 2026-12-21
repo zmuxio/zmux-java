@@ -15,7 +15,7 @@ import org.junit.jupiter.api.Timeout;
 class FlushWriteWaitTest {
     @Test void writerResumesAfterAFlushTimedOut() throws Exception {
         try (var loops = EventLoops.create(1); var pair = Pair.memory(NonBlockingCallsTest.small(loops))) {
-            var s = pair.client().openStream();
+            var s = pair.client().openBi(Preamble.EMPTY);
             // The send buffer holds more than the peer's window: the part beyond it can leave only on credit, which the
             // peer's reader gives, so a flush of the whole buffer cannot finish before that. (With no buffer the flush would
             // wait only for the congestion window's tail, which the peer's delayed acknowledgement, 25 ms, opens.)
@@ -34,7 +34,7 @@ class FlushWriteWaitTest {
             s.setWriteTimeout(Duration.ofMillis(20));
             assertThrows(SocketTimeoutException.class, s::flush);
             s.clearWriteTimeout();
-            var r = pair.server().acceptStream(Duration.ofSeconds(5));
+            var r = pair.server().acceptBi(Duration.ofSeconds(5));
             Thread reader = Thread.ofVirtual().start(() -> {
                 byte[] b = new byte[64 << 10];
                 try { while (r.read(b, 0, b.length) >= 0) { /* drain */ } } catch (IOException ignored) { /* the close below */ }

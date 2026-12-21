@@ -21,6 +21,22 @@ public final class SealTestAccess {
         return responder.readMessage(hello.message()).padding();
     }
 
+    /** A fresh client for an exchange over a test carrier. */
+    public static byte[] exchange(Profile profile, HandlePsk hp, StaticKey server, String failure,
+                                  java.util.function.Function<byte[], byte[]> reply, java.util.function.Consumer<byte[]> send)
+            throws Exception {
+        var peer = EstablishClient.create(profile, Mode.TRUSTED, io.zmux.internal.join.Framing.STREAM,
+                profile.isPskBased() ? hp.handle() : null, profile.isPskBased() ? hp.psk() : null, null, StaticKey.generate());
+        byte[] wire = reply.apply(peer.writeHello(EstablishPayload.padding(0, false)));
+        peer.readReply(wire, 0, wire.length);
+        peer.verify(new PinAnchor(KeyId.of(KeyAlg.X25519, server.publicKey())), null, false);
+        var credential = "proof".equals(failure) ? new Credential(7, new byte[]{1}) : null;
+        byte[] finish = peer.writeFinish(new EstablishPayload(credential, null, null, 0), null);
+        if ("finish".equals(failure)) finish[finish.length - 1] ^= 1;
+        send.accept(finish);
+        return peer.heldFirstBytes();
+    }
+
     private static EstablishClient client;
     private static Established done;
 

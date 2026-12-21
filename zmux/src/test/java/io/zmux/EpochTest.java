@@ -15,32 +15,36 @@ class EpochTest {
     private static final Duration WAIT = Duration.ofSeconds(5);
 
     private static ZmuxConfig config(EventLoops loops) {
-        return builder(loops).epochAfterFirstPipe(false).build();
+        return builder(loops).security(SecurityConfig.builder().epochPolicy(EpochPolicy.builder().afterFirstPipe(false).build()).build()).build();
     }
 
     private static ZmuxConfig.Builder builder(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd()).noProbation()
-                .resumeTimeout(Duration.ofSeconds(10));
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4)
+                        .pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(10)).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     /** A session keyed by a pre-shared key advances once its first Sealed pipe exists, unasked; turned off, it stays. */
     @Test void theFirstSecurePipeAdvances() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = builder(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
-                assertEquals(0, c.epoch());
-                c.addPipe(l.localAddress(), PipeOptions.defaults());
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                assertEquals(0, c.security().epoch());
+                c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 ListenerEntryTest.await(() -> epoch(c) == 1 && epoch(s) == 1);
                 assertEquals(new SessionEvent.EpochCommitted(1), nextEpochEvent(c));
             }
-            var off = builder(loops).epochAfterFirstPipe(false).noEpochPeriod().build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(off)); var c = Zmux.connect(l.localAddress(), off); var s = l.accept(WAIT)) {
-                var joined = c.addPipe(l.localAddress(), PipeOptions.defaults());
+            var off = builder(loops)
+                    .security(SecurityConfig.builder().epochPolicy(EpochPolicy.builder().afterFirstPipe(false).noPeriod().build()).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(off)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, off); var s = l.accept(WAIT)) {
+                var joined = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 ListenerEntryTest.await(() -> s.pipes().size() == 2);
                 assertTrue(joined.stats().orElseThrow().replaceBy().isEmpty());
-                c.ping(WAIT); // a round trip after the join: an exchange would have started by now
-                assertEquals(0, c.epoch());
-                assertEquals(0, s.epoch());
+                c.observation().ping(WAIT); // a round trip after the join: an exchange would have started by now
+                assertEquals(0, c.security().epoch());
+                assertEquals(0, s.security().epoch());
             }
         }
     }
@@ -49,11 +53,11 @@ class EpochTest {
     @Test void aResumptionAdvances() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops);
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                 c.pipes().getFirst().abort();
                 ResumeTest.event(c, SessionEvent.SessionSuspended.class);
-                assertEquals(0, c.epoch());
-                c.addPipe(l.localAddress(), PipeOptions.defaults());
+                assertEquals(0, c.security().epoch());
+                c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 ResumeTest.event(c, SessionEvent.SessionResumed.class);
                 ListenerEntryTest.await(() -> epoch(c) == 1 && epoch(s) == 1);
             }
@@ -63,17 +67,21 @@ class EpochTest {
     /** The period and the count have defaults and are turned off with their own methods; zero and negative values are rejected. */
     @Test void defaultsAndOffSettings() {
         var d = ZmuxConfig.defaults();
-        assertEquals(java.util.Optional.of(Duration.ofHours(1)), d.epochPeriod());
-        assertEquals(java.util.OptionalLong.of(65536), d.epochJoins());
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().epochPeriod(Duration.ZERO));
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().epochJoins(0));
-        var off = ZmuxConfig.builder().noEpochPeriod().noEpochJoins().epochAfterFirstPipe(false).epochAfterResume(false).build();
-        assertEquals(java.util.Optional.empty(), off.epochPeriod());
-        assertEquals(java.util.OptionalLong.empty(), off.epochJoins());
-        assertFalse(off.isEpochAfterFirstPipe());
-        assertFalse(off.isEpochAfterResume());
-        assertTrue(ZmuxConfig.builder().build().isEpochAfterFirstPipe());
-        assertTrue(ZmuxConfig.builder().build().isEpochAfterResume());
+        assertEquals(java.util.Optional.of(Duration.ofHours(1)), d.security().epochPolicy().period());
+        assertEquals(java.util.OptionalLong.of(65536), d.security().epochPolicy().joins());
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder()
+                .security(SecurityConfig.builder().epochPolicy(EpochPolicy.builder().period(Duration.ZERO).build()).build()));
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder()
+                .security(SecurityConfig.builder().epochPolicy(EpochPolicy.builder().joins(0).build()).build()));
+        var off = ZmuxConfig.builder()
+                .security(SecurityConfig.builder()
+                        .epochPolicy(EpochPolicy.builder().noPeriod().noJoins().afterFirstPipe(false).afterResume(false).build()).build()).build();
+        assertEquals(java.util.Optional.empty(), off.security().epochPolicy().period());
+        assertEquals(java.util.OptionalLong.empty(), off.security().epochPolicy().joins());
+        assertFalse(off.security().epochPolicy().afterFirstPipe());
+        assertFalse(off.security().epochPolicy().afterResume());
+        assertTrue(ZmuxConfig.builder().build().security().epochPolicy().afterFirstPipe());
+        assertTrue(ZmuxConfig.builder().build().security().epochPolicy().afterResume());
     }
 
     /**
@@ -83,34 +91,34 @@ class EpochTest {
     @Test void advanceThenJoin() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops);
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                 var bootstrap = c.pipes().getFirst().stats().orElseThrow();
                 assertEquals(0, bootstrap.epoch().orElseThrow());
-                var old = c.addPipe(l.localAddress(), PipeOptions.defaults());
+                var old = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 long replacement = old.stats().orElseThrow().replaceBy().orElseThrow();
                 ListenerEntryTest.await(() -> s.pipes().size() == 2);
                 long before = s.stats().joinAuthFailures();
-                c.advanceEpoch();
+                c.security().advanceEpoch();
                 ListenerEntryTest.await(() -> epoch(c) == 1 && epoch(s) == 1);
                 assertEquals(new SessionEvent.EpochCommitted(1), nextEpochEvent(c));
                 assertEquals(new SessionEvent.EpochCommitted(1), nextEpochEvent(s));
                 long beforeJoin = System.nanoTime();
-                var joined = c.addPipe(l.localAddress(), PipeOptions.defaults());
+                var joined = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 long afterJoin = System.nanoTime();
                 ListenerEntryTest.await(() -> s.pipes().size() == 3);
                 var nextStats = joined.stats().orElseThrow();
                 assertEquals(1, nextStats.epoch().orElseThrow());
-                var peerStats = s.pipeStats().stream().filter(p -> p.pipe().equals(joined.id())).findFirst().orElseThrow();
+                var peerStats = s.observation().pipeStats().stream().filter(p -> p.pipe().equals(joined.id())).findFirst().orElseThrow();
                 assertEquals(1, peerStats.epoch().orElseThrow());
                 assertEquals(0, old.stats().orElseThrow().epoch().orElseThrow());
                 assertEquals(replacement, old.stats().orElseThrow().replaceBy().orElseThrow());
                 long due = nextStats.replaceBy().orElseThrow() - Duration.ofHours(2).toNanos();
                 assertTrue(due - beforeJoin >= 0 && afterJoin - due >= 0);
                 assertEquals(before, s.stats().joinAuthFailures());
-                c.advanceEpoch();
-                c.addPipe(l.localAddress(), PipeOptions.defaults());
-                assertEquals(1, c.epoch());
-                assertEquals(1, s.epoch());
+                c.security().advanceEpoch();
+                c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
+                assertEquals(1, c.security().epoch());
+                assertEquals(1, s.security().epoch());
             }
         }
     }
@@ -125,9 +133,9 @@ class EpochTest {
         // Own loops for each end; three on the server, taken in turn, so the second join's carrier
         // is read on a loop other than the held session's.
         try (EventLoops server = EventLoops.create(3); EventLoops client = EventLoops.create(1)) {
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(server))); var c = Zmux.connect(l.localAddress(), config(client)); var s = l.accept(WAIT);
+            try (var l = Zmux.listener(ListenerConfig.of(config(server))).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config(client)); var s = l.accept(WAIT);
                  var ex = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
-                c.addPipe(l.localAddress(), PipeOptions.defaults());
+                c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 ListenerEntryTest.await(() -> s.pipes().size() == 2);
                 var held = new java.util.concurrent.CountDownLatch(1);
                 var installed = new java.util.concurrent.CompletableFuture<Void>();
@@ -142,9 +150,9 @@ class EpochTest {
                     installed.complete(null);
                 });
                 installed.get(WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
-                c.advanceEpoch(); // the client offers; it uses epoch 1 once the answer arrives
+                c.security().advanceEpoch(); // the client offers; it uses epoch 1 once the answer arrives
                 ListenerEntryTest.await(() -> epoch(c) == 1);
-                var joined = ex.submit(() -> c.addPipe(l.localAddress(), PipeOptions.defaults()));
+                var joined = ex.submit(() -> c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()));
                 joined.get(WAIT.toMillis() * 2, java.util.concurrent.TimeUnit.MILLISECONDS);
                 org.junit.jupiter.api.Assertions.assertTrue(held.await(0, java.util.concurrent.TimeUnit.MILLISECONDS));
                 assertEquals(0, l.stats().rejected());
@@ -155,16 +163,16 @@ class EpochTest {
 
     @Test void advanceNeedsMultipath() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var single = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(single)); var c = Zmux.connect(l.localAddress(), single); var _ = l.accept(WAIT)) {
-                assertThrows(NotNegotiatedException.class, c::advanceEpoch);
+            var single = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(single)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, single); var _ = l.accept(WAIT)) {
+                assertThrows(NotNegotiatedException.class, c.security()::advanceEpoch);
             }
         }
     }
 
     private static long epoch(ZmuxSession z) {
         try {
-            return z.epoch();
+            return z.security().epoch();
         } catch (java.io.IOException e) {
             throw new java.io.UncheckedIOException(e);
         }

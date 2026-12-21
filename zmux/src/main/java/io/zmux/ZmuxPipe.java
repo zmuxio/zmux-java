@@ -225,11 +225,11 @@ public final class ZmuxPipe {
 
     /**
      * Installs shaper on this pipe's outbound direction until the session's next
-     * {@link ZmuxSession#setShaper}; null: the pipe is not shaped. <b>Advanced:</b> most hosts set
-     * one factory with {@link ZmuxSession#setShaper}.
+     * {@link ZmuxSession.Shaping#setShaper}; null: the pipe is not shaped. <b>Advanced:</b> most hosts set
+     * one factory with {@link ZmuxSession.Shaping#setShaper}.
      *
      * @throws IllegalStateException when the pipe has no outbound direction, or when shaping is disabled
-     *         ({@link ZmuxSession#disableShaping}) and shaper is not null
+     *         ({@link ZmuxSession.Shaping#disable}) and shaper is not null
      * @throws PipeGoneException once the pipe is retired
      */
     public void setShaper(io.zmux.shaping.Shaper shaper) throws IOException {
@@ -240,54 +240,6 @@ public final class ZmuxPipe {
             set[0] = core.setPipeShaper(id, shaper);
         });
         if (!set[0]) throw new IllegalStateException("pipe " + id + " has no outbound direction");
-    }
-
-    /**
-     * Publishes final outcomes attributed by a provider to original datagrams on this pipe's outbound path, for
-     * records or the carrier's native channel.
-     *
-     * @return false if the sample is invalid or inapplicable
-     * @throws DatagramLossSourceExpiredException if the engine replaced this path and the provider is still
-     * reporting the expired source generation
-     * @throws PipeGoneException once the pipe is retired
-     */
-    public boolean reportDatagramLoss(DatagramPathFeedback.Channel channel, DatagramLossSample sample) throws IOException {
-        Objects.requireNonNull(channel, "channel");
-        Objects.requireNonNull(sample, "sample");
-        Session core = session.core;
-        Session.DatagramLossReport[] outcome = new Session.DatagramLossReport[1];
-        gone(() -> {
-            if (core.pipeState(id) == null) throw CoreException.of(CoreException.Reason.INVALID);
-            outcome[0] = core.reportDatagramLoss(id, channel == DatagramPathFeedback.Channel.NATIVE,
-                    io.zmux.internal.core.Time.fromNanoTime(sample.observedAt()), sample.sourceGeneration(),
-                    sample.finalized(), sample.lost());
-        });
-        return switch (outcome[0]) {
-            case ACCEPTED -> true;
-            case IGNORED -> false;
-            case SOURCE_EXPIRED -> throw new DatagramLossSourceExpiredException(sample.sourceGeneration());
-        };
-    }
-
-    /**
-     * Replaces the provider's datagram source of this pipe's outbound path, for records or the carrier's native
-     * channel, with a strictly higher generation. This clears the path's loss and timing evidence, also when it
-     * installs generation 1; a zero-count {@link #reportDatagramLoss} declares the first source and keeps
-     * existing evidence instead.
-     *
-     * @return false if nothing was replaced: the generation is not higher than the current one, or the pipe has no
-     * such path
-     * @throws PipeGoneException once the pipe is retired
-     */
-    public boolean setDatagramSourceGeneration(DatagramPathFeedback.Channel channel, long generation) throws IOException {
-        Objects.requireNonNull(channel, "channel");
-        Session core = session.core;
-        boolean[] replaced = new boolean[1];
-        gone(() -> {
-            if (core.pipeState(id) == null) throw CoreException.of(CoreException.Reason.INVALID);
-            replaced[0] = core.setDatagramSourceGeneration(id, channel == DatagramPathFeedback.Channel.NATIVE, generation);
-        });
-        return replaced[0];
     }
 
     /**
@@ -338,7 +290,7 @@ public final class ZmuxPipe {
     }
 
     /** Like {@link #awaitAttached()} without blocking; cancelling the future withdraws the wait. */
-    public ZmuxFuture<Void> attached() {
+    public ZmuxFuture<Void> waitAttached() {
         if (confirmation != null) return ZmuxFuture.of(confirmation.whenCompleteAsync((v, e) -> {}, session.driver::publishCompletion), null);
         return session.async(attachedStep(), session.core::cancelPeerAttachedWait, null, Long.MAX_VALUE, r -> {
             if (r == MISSING) throw gone();
@@ -363,10 +315,16 @@ public final class ZmuxPipe {
         });
     }
 
+    /** Waits until the current Hold is effective. */
+    public void awaitHeld() throws IOException { awaitHeldUntil(Long.MAX_VALUE); }
+
     /** {@link #waitHeld()} blocking for up to timeout: {@link java.net.SocketTimeoutException} after it, the hold unchanged. */
     public void awaitHeld(Duration timeout) throws IOException {
+        awaitHeldUntil(ZmuxSession.deadline(timeout));
+    }
+
+    private void awaitHeldUntil(long deadline) throws IOException {
         Session core = session.core;
-        long deadline = ZmuxSession.deadline(Objects.requireNonNull(timeout, "timeout"));
         Object r = session.call(heldStep(), self -> core.cancelHeldWait(id, self), deadline);
         if (r == MISSING) throw gone();
     }
@@ -498,7 +456,7 @@ public final class ZmuxPipe {
         session.driver.checkBlocking();
         var f = closed();
         try {
-            f.get(Math.max(1, Objects.requireNonNull(timeout, "timeout").toNanos()), java.util.concurrent.TimeUnit.NANOSECONDS);
+            f.get(Math.max(1, io.zmux.internal.core.Time.nanos(Objects.requireNonNull(timeout, "timeout"))), java.util.concurrent.TimeUnit.NANOSECONDS);
         } catch (java.util.concurrent.TimeoutException e) {
             f.cancel(false);
             throw new java.net.SocketTimeoutException("pipe " + id + " not removed within " + timeout);
@@ -559,4 +517,62 @@ public final class ZmuxPipe {
     public String toString() {
         return "ZmuxPipe[" + id + "]";
     }
+
+    private final Adapter adapter = new Adapter();
+
+    /** Carrier observations scoped to this attachment. */
+    public final class Adapter {
+        private Adapter() {}
+
+        /**
+         * Publishes final outcomes attributed by a provider to original datagrams on this pipe's outbound path, for
+         * records or the carrier's native channel.
+         *
+         * @return false if the sample is invalid or inapplicable
+         * @throws DatagramLossSourceExpiredException if the engine replaced this path and the provider is still
+         * reporting the expired source generation
+         * @throws PipeGoneException once the pipe is retired
+         */
+        public boolean reportDatagramLoss(DatagramPathFeedback.Channel channel, DatagramLossSample sample) throws IOException {
+            Objects.requireNonNull(channel, "channel");
+            Objects.requireNonNull(sample, "sample");
+            Session core = session.core;
+            Session.DatagramLossReport[] outcome = new Session.DatagramLossReport[1];
+            gone(() -> {
+                if (core.pipeState(id) == null) throw CoreException.of(CoreException.Reason.INVALID);
+                outcome[0] = core.reportDatagramLoss(id, channel == DatagramPathFeedback.Channel.NATIVE,
+                        io.zmux.internal.core.Time.fromNanoTime(sample.observedAt()), sample.sourceGeneration(),
+                        sample.finalized(), sample.lost());
+            });
+            return switch (outcome[0]) {
+                case ACCEPTED -> true;
+                case IGNORED -> false;
+                case SOURCE_EXPIRED -> throw new DatagramLossSourceExpiredException(sample.sourceGeneration());
+            };
+        }
+
+        /**
+         * Replaces the provider's datagram source of this pipe's outbound path, for records or the carrier's native
+         * channel, with a strictly higher generation. This clears the path's loss and timing evidence, also when it
+         * installs generation 1; a zero-count {@link #reportDatagramLoss} declares the first source and keeps
+         * existing evidence instead.
+         *
+         * @return false if nothing was replaced: the generation is not higher than the current one, or the pipe has no
+         * such path
+         * @throws PipeGoneException once the pipe is retired
+         */
+        public boolean setDatagramSourceGeneration(DatagramPathFeedback.Channel channel, long generation) throws IOException {
+            Objects.requireNonNull(channel, "channel");
+            Session core = session.core;
+            boolean[] replaced = new boolean[1];
+            gone(() -> {
+                if (core.pipeState(id) == null) throw CoreException.of(CoreException.Reason.INVALID);
+                replaced[0] = core.setDatagramSourceGeneration(id, channel == DatagramPathFeedback.Channel.NATIVE, generation);
+            });
+            return replaced[0];
+        }
+    }
+
+    /** Carrier evidence for this attachment. */
+    public Adapter adapter() { return adapter; }
 }

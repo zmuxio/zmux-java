@@ -32,12 +32,12 @@ class LaneStressTest {
     @RepeatedTest(3)
     void concurrentWritersKeepEachWriteWholeAndInOrderPerWriter() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (Pair p = Pair.memory(cfg)) {
-                ZmuxStream out = p.client().openStream();
+                ZmuxStream out = p.client().openBi(Preamble.EMPTY);
                 out.setSendBuffer(64 << 10);
-                out.id();
-                ZmuxStream in = p.server().acceptStream();
+                out.pinId();
+                ZmuxStream in = p.server().acceptBi();
                 List<Future<?>> writers = new ArrayList<>();
                 for (int w = 0; w < WRITERS; w++) {
                     int writer = w;
@@ -83,11 +83,11 @@ class LaneStressTest {
     @RepeatedTest(3)
     void concurrentReadersTakeEveryByteOnce() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (Pair p = Pair.memory(cfg)) {
-                ZmuxStream out = p.client().openStream();
-                out.id();
-                ZmuxStream in = p.server().acceptStream();
+                ZmuxStream out = p.client().openBi(Preamble.EMPTY);
+                out.pinId();
+                ZmuxStream in = p.server().acceptBi();
                 long total = 8L << 20;
                 AtomicLong sum = new AtomicLong(), count = new AtomicLong();
                 List<Future<?>> readers = new ArrayList<>();
@@ -134,12 +134,12 @@ class LaneStressTest {
     @RepeatedTest(3)
     void cancellationStormsAndASessionEndLeaveNothingWaitingOrHeld() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Pair p = Pair.memory(cfg);
-            ZmuxStream out = p.client().openStream();
+            ZmuxStream out = p.client().openBi(Preamble.EMPTY);
             out.setSendBuffer(16 << 10);
-            out.id();
-            ZmuxStream in = p.server().acceptStream();
+            out.pinId();
+            ZmuxStream in = p.server().acceptBi();
             in.setReceiveWindow(16 << 10, 16 << 10);
             List<Future<?>> tasks = new ArrayList<>();
             List<CompletableFuture<?>> pending = new CopyOnWriteArrayList<>();

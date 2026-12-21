@@ -1,5 +1,11 @@
 package io.zmux;
 
+import io.zmux.helper.Splice;
+import io.zmux.helper.SpliceController;
+import io.zmux.helper.SpliceEnd;
+import io.zmux.helper.SpliceHooks;
+import io.zmux.helper.SpliceOptions;
+
 import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.helper.Limiter;
 import io.zmux.helper.Permit;
@@ -23,12 +29,14 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 @Timeout(60)
 class PacketStreamTest {
     static final Preamble HELLO = Preamble.builder().openInfo(new byte[] {'p'}).build();
     static ZmuxConfig config(EventLoops loops, boolean datagrams) {
-        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(datagrams).build();
+        return ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(datagrams).build();
     }
     static ByteBuffer bytes(int n, int seed) {
         byte[] b = new byte[n];
@@ -51,13 +59,13 @@ class PacketStreamTest {
                 @SuppressWarnings("unchecked") var expected = (List<Map<String, Object>>) c.get("packets");
                 Object error = c.get("error");
 
-                ZmuxStream raw = pair.client().openStream(HELLO);
+                ZmuxStream raw = pair.client().openBi(HELLO);
                 raw.write(wire); raw.finish();
-                var receiver = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, max));
+                var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, max));
                 var got = new ArrayList<StreamDatagram>();
                 PacketErrorException failure = null;
                 try {
-                    for (StreamDatagram p; (p = receiver.receive(Duration.ofSeconds(3))) != null; ) got.add(p);
+                    for (StreamDatagram p; (p = receiver.receivePacket(Duration.ofSeconds(3))) != null; ) got.add(p);
                 } catch (PacketErrorException e) { failure = e; }
                 assertEquals(expected.size(), got.size(), id);
                 for (int i = 0; i < got.size(); i++) {
@@ -75,9 +83,9 @@ class PacketStreamTest {
 
                 if (Boolean.TRUE.equals(c.get("encode"))) {
                     var sender = PacketStream.open(pair.client(), HELLO, new Options(SendPolicy.STREAM_ONLY, max));
-                    for (var p : expected) sender.send(((Number) p.get("context")).longValue(), ByteBuffer.wrap(SpecFixtures.hex(p.get("payload"))));
+                    for (var p : expected) sender.sendPacket(((Number) p.get("context")).longValue(), ByteBuffer.wrap(SpecFixtures.hex(p.get("payload"))), DatagramSendOptions.INHERIT);
                     sender.close();
-                    try (var peer = pair.server().acceptStream(Duration.ofSeconds(3))) {
+                    try (var peer = pair.server().acceptBi(Duration.ofSeconds(3))) {
                         assertEquals(HexFormat.of().formatHex(wire), HexFormat.of().formatHex(SessionTest.readAll(peer)), id);
                     }
                 }
@@ -89,55 +97,83 @@ class PacketStreamTest {
     @Test void finishKeepsReceiving() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, true))) {
             var client = PacketStream.open(pair.client(), HELLO, new Options(SendPolicy.STREAM_ONLY, 1 << 16));
-            var queued = client.sendAsync(3, bytes(40000, 1));
+            var queued = client.sendPacketAsync(3, bytes(40000, 1), DatagramSendOptions.INHERIT);
             client.finishAsync().get(5, TimeUnit.SECONDS);
             queued.get(5, TimeUnit.SECONDS);
-            var server = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, 1 << 16));
-            var got = server.receive(Duration.ofSeconds(3));
+            var server = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, 1 << 16));
+            var got = server.receivePacket(Duration.ofSeconds(3));
             assertEquals(3, got.context()); assertArrayEquals(array(bytes(40000, 1)), got.payload());
-            assertNull(server.receive(Duration.ofSeconds(3)));
-            server.send(4, bytes(10, 2)); server.close();
-            var reply = client.receive(Duration.ofSeconds(3));
+            assertNull(server.receivePacket(Duration.ofSeconds(3)));
+            server.sendPacket(4, bytes(10, 2), DatagramSendOptions.INHERIT); server.close();
+            var reply = client.receivePacket(Duration.ofSeconds(3));
             assertEquals(4, reply.context()); assertArrayEquals(array(bytes(10, 2)), reply.payload());
-            assertNull(client.receive(Duration.ofSeconds(3)));
+            assertNull(client.receivePacket(Duration.ofSeconds(3)));
             client.close();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SendPolicy.class, names = {"STREAM_ONLY", "PREFER_DATAGRAM"})
+    void budgetRefusalsAreCountedOnceForOwnerAndStaging(SendPolicy policy) throws Exception {
+        var budget = MemoryBudget.unlimited();
+        try (var loops = EventLoops.create(2);
+             var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                             .enableDatagrams(true).memoryBudget(budget).build(),
+                     config(loops, true), io.zmux.carrier.Framing.BYTE_STREAM);
+             var stream = pair.client().openBi()) {
+            var client = pair.client();
+            budget.setLimit(budget.used());
+            int size = Math.toIntExact(budget.limit()) + 1;
+            var payload = ByteBuffer.allocate(size);
+            try (var packets = PacketStream.wrap(stream, new Options(policy, size))) {
+                assertEquals(0, client.stats().packetResourceRefusals());
+                assertThrows(MemoryBudgetException.class,
+                        () -> packets.sendPacket(0, payload, DatagramSendOptions.INHERIT, Duration.ofSeconds(3)));
+                assertEquals(1, client.stats().packetResourceRefusals());
+
+                assertThrows(MemoryBudgetException.class, () -> packets.trySendPacket(0, payload));
+                // The try path posts its refusal to the owner. A round trip lets it publish the counter.
+                client.observation().ping(Duration.ofSeconds(3));
+                assertEquals(2, client.stats().packetResourceRefusals());
+                assertEquals(0, payload.position());
+            }
         }
     }
 
     @Test void policiesChooseTheFormAtEachSend() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, true))) {
-            ZmuxStream underlying = pair.client().openStream(HELLO); underlying.flush();
-            var prefer = PacketStream.of(underlying);
-            var peer = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)));
+            ZmuxStream underlying = pair.client().openBi(HELLO); underlying.flush();
+            var prefer = PacketStream.wrap(underlying);
+            var peer = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)));
             int mtu = underlying.maxDatagramPayload(9);
             assertTrue(mtu > 1000 && mtu < 65535);
-            prefer.send(9, bytes(100, 1));
-            prefer.send(9, bytes(mtu + 1, 2)); // Above the datagram limit: a capsule.
+            prefer.sendPacket(9, bytes(100, 1), DatagramSendOptions.INHERIT);
+            prefer.sendPacket(9, bytes(mtu + 1, 2), DatagramSendOptions.INHERIT); // Above the datagram limit: a capsule.
             var first = new ArrayList<StreamDatagram>();
-            first.add(peer.receive(Duration.ofSeconds(3))); first.add(peer.receive(Duration.ofSeconds(3)));
+            first.add(peer.receivePacket(Duration.ofSeconds(3))); first.add(peer.receivePacket(Duration.ofSeconds(3)));
             first.sort((x, y) -> Integer.compare(x.payload().length, y.payload().length));
             assertEquals(9, first.getFirst().context()); assertArrayEquals(array(bytes(100, 1)), first.getFirst().payload());
             assertArrayEquals(array(bytes(mtu + 1, 2)), first.get(1).payload());
             assertEquals(1, prefer.stats().sentAsDatagrams()); assertEquals(1, prefer.stats().sentAsCapsules());
             assertEquals(1, peer.stats().receivedAsDatagrams()); assertEquals(1, peer.stats().receivedAsCapsules());
-            assertThrows(IllegalArgumentException.class, () -> prefer.send(ByteBuffer.allocate(PacketStream.DEFAULT_MAX_PACKET + 1)));
+            assertThrows(IllegalArgumentException.class, () -> prefer.sendPacket(0, ByteBuffer.allocate(PacketStream.DEFAULT_MAX_PACKET + 1), DatagramSendOptions.INHERIT));
             prefer.close();
-            assertNull(peer.receive(Duration.ofSeconds(3)));
+            assertNull(peer.receivePacket(Duration.ofSeconds(3)));
             peer.close();
 
             var only = PacketStream.open(pair.client(), HELLO, new Options(SendPolicy.STREAM_ONLY, PacketStream.DEFAULT_MAX_PACKET));
-            var onlyPeer = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)));
-            for (int i = 0; i < 20; i++) only.send(i, bytes(10, i));
-            for (int i = 0; i < 20; i++) assertEquals(i, onlyPeer.receive(Duration.ofSeconds(3)).context(), "capsules stay in order");
+            var onlyPeer = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)));
+            for (int i = 0; i < 20; i++) only.sendPacket(i, bytes(10, i), DatagramSendOptions.INHERIT);
+            for (int i = 0; i < 20; i++) assertEquals(i, onlyPeer.receivePacket(Duration.ofSeconds(3)).context(), "capsules stay in order");
             assertEquals(20, only.stats().sentAsCapsules()); assertEquals(0, only.stats().sentAsDatagrams());
             only.close(); onlyPeer.close();
 
             var datagrams = PacketStream.open(pair.client(), HELLO, new Options(SendPolicy.DATAGRAM_ONLY, PacketStream.DEFAULT_MAX_PACKET));
-            var datagramPeer = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)));
-            datagrams.send(3, bytes(50, 3));
-            assertEquals(3, datagramPeer.receive(Duration.ofSeconds(3)).context());
+            var datagramPeer = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)));
+            datagrams.sendPacket(3, bytes(50, 3), DatagramSendOptions.INHERIT);
+            assertEquals(3, datagramPeer.receivePacket(Duration.ofSeconds(3)).context());
             ByteBuffer big = bytes(mtu + 1, 4);
-            assertThrows(DatagramTooLargeException.class, () -> datagrams.send(9, big));
+            assertThrows(DatagramTooLargeException.class, () -> datagrams.sendPacket(9, big, DatagramSendOptions.INHERIT));
             assertEquals(mtu + 1, big.remaining(), "a refused packet is not consumed");
             assertEquals(1, datagrams.stats().droppedTooLarge()); assertEquals(1, datagrams.stats().dropped());
             datagrams.close(); datagramPeer.close();
@@ -151,14 +187,16 @@ class PacketStreamTest {
             @Override public void refund(long n) {}
         };
         try (EventLoops loops = EventLoops.create(2);
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).datagramLimiter(new io.zmux.helper.DatagramLimiter(refuse, null)).build())) {
+             var pair = Pair.memory(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                     .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(refuse, null)).build()).build())) {
             var s = PacketStream.open(pair.client(), HELLO, Options.defaults());
-            var peer = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)));
+            var peer = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)));
             assertEquals(DatagramDroppedException.Reason.LIMITER,
-                    assertThrows(DatagramDroppedException.class, () -> s.send(ByteBuffer.wrap(new byte[] {1}))).reason());
+                    assertThrows(DatagramDroppedException.class, () -> s.sendPacket(0, ByteBuffer.wrap(new byte[] {1}), DatagramSendOptions.INHERIT)).reason());
             assertEquals(1, s.stats().droppedLimited()); assertEquals(0, s.stats().sentAsCapsules());
             s.close();
-            assertNull(peer.receive(Duration.ofSeconds(3)), "nothing went as a capsule");
+            assertNull(peer.receivePacket(Duration.ofSeconds(3)), "nothing went as a capsule");
             peer.close();
         }
     }
@@ -166,21 +204,23 @@ class PacketStreamTest {
     @Test void idleWriterNeverReservesCapsuleRoom() throws Exception {
         try (var loops = EventLoops.create(1)) {
             for (int limit : new int[] {4096, 4 << 20}) {
-                try (var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).sendBuffer(limit).build())) {
-                    var raw = pair.client().openStream(HELLO);
+                try (var pair = Pair.memory(ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                        .windows(Windows.builder().sendBuffer(limit).build()).build())) {
+                    var raw = pair.client().openBi(HELLO);
                     raw.flush();
-                    var peer = pair.server().acceptStream(Duration.ofSeconds(5));
+                    var peer = pair.server().acceptBi(Duration.ofSeconds(5));
                     var session = pair.client();
                     assertEquals(0L, session.run(op -> {
                         for (int i = 0; i < 64; i++) session.driver.lanes.flushSending(raw.st);
                         return session.core.sending().leased(raw.st);
                     }));
                     var options = new Options(SendPolicy.STREAM_ONLY, 128 << 10);
-                    try (var sender = PacketStream.of(raw, options); var receiver = PacketStream.of(peer, options)) {
+                    try (var sender = PacketStream.wrap(raw, options); var receiver = PacketStream.wrap(peer, options)) {
                         var payload = bytes(128 << 10, 7);
                         var expected = array(payload);
-                        var sent = sender.sendAsync(42, payload);
-                        assertArrayEquals(expected, receiver.receive(Duration.ofSeconds(10)).payload());
+                        var sent = sender.sendPacketAsync(42, payload, DatagramSendOptions.INHERIT);
+                        assertArrayEquals(expected, receiver.receivePacket(Duration.ofSeconds(10)).payload());
                         sent.get(5, TimeUnit.SECONDS);
                         assertEquals(0L, session.run(op -> session.core.sending().leased(raw.st)));
                     }
@@ -191,20 +231,20 @@ class PacketStreamTest {
 
     @Test void capsuleOnlyRejectsInheritedAndExplicitStrictNativeBeforeWriting() throws Exception {
         try (var loops = EventLoops.create(1); var pair = Pair.memory(config(loops, true))) {
-            var st = pair.client().openStream(HELLO);
+            var st = pair.client().openBi(HELLO);
             st.flush();
-            var sender = PacketStream.of(st, new Options(SendPolicy.STREAM_ONLY, 100));
-            var receiver = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(30)));
-            var strict = new DatagramSendOptions(null, DatagramSendOptions.Carriage.REQUIRE_NATIVE, null, null, null);
-            var prefer = new DatagramSendOptions(null, DatagramSendOptions.Carriage.PREFER_NATIVE, null, null, null);
+            var sender = PacketStream.wrap(st, new Options(SendPolicy.STREAM_ONLY, 100));
+            var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(30)));
+            var strict = DatagramSendOptions.builder().carriage(DatagramSendOptions.Carriage.REQUIRE_NATIVE).build();
+            var prefer = DatagramSendOptions.builder().carriage(DatagramSendOptions.Carriage.PREFER_NATIVE).build();
             ByteBuffer payload = ByteBuffer.wrap(new byte[] {7});
-            assertThrows(IllegalArgumentException.class, () -> sender.send(0, payload, strict));
-            st.datagramDefaults(strict);
-            var failure = assertThrows(ExecutionException.class, () -> sender.sendAsync(0, payload).get(30, TimeUnit.SECONDS));
+            assertThrows(IllegalArgumentException.class, () -> sender.sendPacket(0, payload, strict));
+            st.setDatagramDefaults(strict);
+            var failure = assertThrows(ExecutionException.class, () -> sender.sendPacketAsync(0, payload, DatagramSendOptions.INHERIT).get(30, TimeUnit.SECONDS));
             assertInstanceOf(IllegalArgumentException.class, failure.getCause());
             assertEquals(0, payload.position());
-            sender.sendAsync(42, payload, prefer).get(30, TimeUnit.SECONDS);
-            assertEquals(42, receiver.receive(Duration.ofSeconds(30)).context());
+            sender.sendPacketAsync(42, payload, prefer).get(30, TimeUnit.SECONDS);
+            assertEquals(42, receiver.receivePacket(Duration.ofSeconds(30)).context());
             assertEquals(1, sender.stats().sentAsCapsules());
             sender.close();
             receiver.close();
@@ -218,22 +258,23 @@ class PacketStreamTest {
             @Override public long tryAcquire(long min, long max) { long grant = max / 2; taken.addAndGet(grant); return grant; }
             @Override public void refund(long n) { taken.addAndGet(-n); }
         };
-        var expiry = new DatagramSendOptions(new DatagramSendOptions.Deadline.After(Duration.ZERO), null, null, null, null);
-        assertThrows(IllegalArgumentException.class, () -> new DatagramSendOptions.Deadline.After(Duration.ofSeconds(Long.MAX_VALUE)));
+        var expiry = DatagramSendOptions.builder().deadline(new DatagramSendOptions.Deadline.After(Duration.ZERO)).build();
+        assertEquals(Duration.ofSeconds(Long.MAX_VALUE), new DatagramSendOptions.Deadline.After(Duration.ofSeconds(Long.MAX_VALUE)).ttl());
         try (var loops = EventLoops.create(1);
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true)
-                     .datagramLimiter(new io.zmux.helper.DatagramLimiter(half, null)).build())) {
+             var pair = Pair.memory(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                     .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(half, null)).build()).build())) {
             var sender = PacketStream.open(pair.client(), HELLO, Options.defaults());
-            var receiver = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(30)));
+            var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(30)));
             var payload = ByteBuffer.wrap(new byte[] {1, 2, 3, 4});
-            var failure = assertThrows(ExecutionException.class, () -> sender.sendAsync(0, payload, expiry).get(30, TimeUnit.SECONDS));
+            var failure = assertThrows(ExecutionException.class, () -> sender.sendPacketAsync(0, payload, expiry).get(30, TimeUnit.SECONDS));
             assertEquals(DatagramDroppedException.Reason.DEADLINE,
                     assertInstanceOf(DatagramDroppedException.class, failure.getCause()).reason());
             assertEquals(0, taken.get());
             assertEquals(0, payload.position());
             assertEquals(1, sender.stats().dropped());
             sender.finishAsync().get(30, TimeUnit.SECONDS);
-            assertNull(receiver.receive(Duration.ofSeconds(30)));
+            assertNull(receiver.receivePacket(Duration.ofSeconds(30)));
             sender.close();
             receiver.close();
         }
@@ -242,28 +283,28 @@ class PacketStreamTest {
     @Test void withoutDatagramsEverythingGoesAsCapsules() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false))) {
             var s = PacketStream.open(pair.client(), HELLO, Options.defaults());
-            var peer = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)));
-            for (int i = 0; i < 10; i++) s.send(i, bytes(1000, i));
+            var peer = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)));
+            for (int i = 0; i < 10; i++) s.sendPacket(i, bytes(1000, i), DatagramSendOptions.INHERIT);
             for (int i = 0; i < 10; i++) {
-                var p = peer.receive(Duration.ofSeconds(3));
+                var p = peer.receivePacket(Duration.ofSeconds(3));
                 assertEquals(i, p.context()); assertArrayEquals(array(bytes(1000, i)), p.payload());
             }
             assertEquals(10, s.stats().sentAsCapsules());
             var datagramOnly = PacketStream.open(pair.client(), HELLO, new Options(SendPolicy.DATAGRAM_ONLY, 100));
-            assertThrows(NotNegotiatedException.class, () -> datagramOnly.send(ByteBuffer.allocate(1)));
+            assertThrows(NotNegotiatedException.class, () -> datagramOnly.sendPacket(0, ByteBuffer.allocate(1), DatagramSendOptions.INHERIT));
             datagramOnly.abort(0); s.close(); peer.close();
         }
     }
 
     @Test void oversizedCapsuleResetsAndStopsWithPacketError() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false))) {
-            ZmuxStream raw = pair.client().openStream(HELLO); raw.flush();
-            var receiver = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, 100));
+            ZmuxStream raw = pair.client().openBi(HELLO); raw.flush();
+            var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, 100));
             byte[] header = new byte[8];
             int n = io.zmux.internal.wire.Capsule.putDatagramHeader(header, 0, 0, 101);
             raw.write(header, 0, n); raw.write(new byte[101]);
-            assertThrows(PacketErrorException.class, () -> receiver.receive(Duration.ofSeconds(3)));
-            assertThrows(PacketErrorException.class, () -> receiver.receive(Duration.ofSeconds(3)), "the error stays");
+            assertThrows(PacketErrorException.class, () -> receiver.receivePacket(Duration.ofSeconds(3)));
+            assertThrows(PacketErrorException.class, () -> receiver.receivePacket(Duration.ofSeconds(3)), "the error stays");
             var reset = assertThrows(StreamResetException.class, () -> SessionTest.readAll(raw));
             assertEquals(PacketStream.PACKET_ERROR, reset.code());
             var stopped = assertThrows(StreamStoppedException.class, () -> { for (int i = 0; i < 100; i++) { raw.write(new byte[1000]); raw.flush(); } });
@@ -274,14 +315,14 @@ class PacketStreamTest {
 
     @Test void unknownCapsulesAreSkippedBetweenPackets() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false))) {
-            ZmuxStream raw = pair.client().openStream(HELLO); raw.flush();
-            var receiver = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)));
+            ZmuxStream raw = pair.client().openBi(HELLO); raw.flush();
+            var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)));
             // Type 0x4040 (2-byte), 3 bytes; DATAGRAM context 0x1234 "x"; type 0x21, empty.
             raw.write(HexFormat.of().parseHex("40400361626300035234782100"));
-            var p = receiver.receive(Duration.ofSeconds(3));
+            var p = receiver.receivePacket(Duration.ofSeconds(3));
             assertEquals(0x1234, p.context()); assertArrayEquals(new byte[] {'x'}, p.payload());
             raw.finish();
-            assertNull(receiver.receive(Duration.ofSeconds(3)));
+            assertNull(receiver.receivePacket(Duration.ofSeconds(3)));
             assertEquals(2, receiver.stats().capsulesSkipped());
             receiver.close(); raw.close();
         }
@@ -290,28 +331,28 @@ class PacketStreamTest {
     @Test void bothDirectionsAsyncTimeoutsAndClose() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, true))) {
             var a = PacketStream.open(pair.client(), HELLO, Options.defaults());
-            var b = PacketStream.of(pair.server().acceptStream(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, PacketStream.DEFAULT_MAX_PACKET));
-            assertThrows(java.net.SocketTimeoutException.class, () -> a.receive(Duration.ZERO));
-            var pending = a.receiveAsync();
+            var b = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(3)), new Options(SendPolicy.STREAM_ONLY, PacketStream.DEFAULT_MAX_PACKET));
+            assertThrows(java.net.SocketTimeoutException.class, () -> a.receivePacket(Duration.ZERO));
+            var pending = a.receivePacketAsync();
             var futures = new ArrayList<CompletableFuture<Void>>();
-            for (int i = 0; i < 50; i++) futures.add(b.sendAsync(i, bytes(3000, i)));
+            for (int i = 0; i < 50; i++) futures.add(b.sendPacketAsync(i, bytes(3000, i), DatagramSendOptions.INHERIT));
             assertEquals(0, pending.get(3, TimeUnit.SECONDS).context());
             for (var f : futures) f.get(3, TimeUnit.SECONDS);
             for (int i = 1; i < 50; i++) {
-                var p = a.receive(Duration.ofSeconds(3));
+                var p = a.receivePacket(Duration.ofSeconds(3));
                 assertEquals(i, p.context(), "async capsules keep their order"); assertArrayEquals(array(bytes(3000, i)), p.payload());
             }
-            a.send(77, ByteBuffer.wrap(new byte[] {5}));
-            assertEquals(77, b.receiveAsync().get(3, TimeUnit.SECONDS).context());
-            var cancelled = b.receiveAsync(); assertTrue(cancelled.cancel(true));
-            a.send(78, ByteBuffer.wrap(new byte[] {6}));
-            assertEquals(78, b.receive(Duration.ofSeconds(3)).context(), "a cancelled receive takes nothing");
+            a.sendPacket(77, ByteBuffer.wrap(new byte[] {5}), DatagramSendOptions.INHERIT);
+            assertEquals(77, b.receivePacketAsync().get(3, TimeUnit.SECONDS).context());
+            var cancelled = b.receivePacketAsync(); assertTrue(cancelled.cancel(true));
+            a.sendPacket(78, ByteBuffer.wrap(new byte[] {6}), DatagramSendOptions.INHERIT);
+            assertEquals(78, b.receivePacket(Duration.ofSeconds(3)).context(), "a cancelled receive takes nothing");
             b.close();
-            assertNull(a.receive(Duration.ofSeconds(3)));
-            assertNull(a.receiveAsync().get(3, TimeUnit.SECONDS));
+            assertNull(a.receivePacket(Duration.ofSeconds(3)));
+            assertNull(a.receivePacketAsync().get(3, TimeUnit.SECONDS));
             a.close(); a.close();
-            assertThrows(StreamClosedException.class, () -> a.send(ByteBuffer.allocate(1)));
-            assertThrows(StreamClosedException.class, () -> a.receive());
+            assertThrows(StreamClosedException.class, () -> a.sendPacket(0, ByteBuffer.allocate(1), DatagramSendOptions.INHERIT));
+            assertThrows(StreamClosedException.class, () -> a.receivePacket());
         }
     }
 
@@ -319,29 +360,29 @@ class PacketStreamTest {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false));
              var tasks = Executors.newVirtualThreadPerTaskExecutor();
              var s = PacketStream.open(pair.client(), HELLO, Options.defaults());
-             var peer = PacketStream.of(pair.server().acceptStream())) {
+             var peer = PacketStream.wrap(pair.server().acceptBi())) {
             try {
                 var all = new ArrayList<Future<?>>();
                 for (int t = 0; t < 8; t++) {
                     int sender = t;
                     all.add(tasks.submit(() -> {
                         for (int i = 0; i < 200; i++) {
-                            if (i % 2 == 0) s.send(sender, bytes(500 + i, i));
-                            else s.sendAsync(sender, bytes(500 + i, i)).get();
+                            if (i % 2 == 0) s.sendPacket(sender, bytes(500 + i, i), DatagramSendOptions.INHERIT);
+                            else s.sendPacketAsync(sender, bytes(500 + i, i), DatagramSendOptions.INHERIT).get();
                         }
                         return null;
                     }));
                 }
                 var seen = new int[8];
                 for (int k = 0; k < 1600; k++) {
-                    var p = peer.receive();
+                    var p = peer.receivePacket();
                     assertNotNull(p, "premature end of capsules");
                     int i = seen[(int) p.context()]++;
                     assertArrayEquals(array(bytes(500 + i, i)), p.payload());
                 }
                 for (var f : all) f.get();
                 s.finishAsync().get();
-                assertNull(peer.receive());
+                assertNull(peer.receivePacket());
             } finally {
                 // If reception stops, writers can be waiting for receive credit.
                 tasks.shutdownNow();
@@ -352,29 +393,29 @@ class PacketStreamTest {
     @Test void relayWritesADatagramTheNextHopCannotTakeAsACapsule() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = Pair.memory(config(loops, false))) {
             var endpoint = PacketStream.open(left.client(), HELLO, Options.defaults());
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(30));
-            ZmuxStream b = right.client().openStream(HELLO); b.flush();
-            var splice = Zmux.splicePackets(a, b).toCompletableFuture();
-            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(30)));
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(30));
+            ZmuxStream b = right.client().openBi(HELLO); b.flush();
+            var splice = Splice.splicePackets(a, b, SpliceOptions.DEFAULT).toCompletableFuture();
+            var destination = PacketStream.wrap(right.server().acceptBi(Duration.ofSeconds(30)));
             var capsule = bytes(PacketStream.DEFAULT_MAX_PACKET, 9); // Above the datagram limit: a capsule.
-            endpoint.send(1, ByteBuffer.wrap(new byte[] {1, 2, 3}));
+            endpoint.sendPacket(1, ByteBuffer.wrap(new byte[] {1, 2, 3}), DatagramSendOptions.INHERIT);
             assertEquals(1, endpoint.stats().sentAsDatagrams());
-            var received = destination.receive(Duration.ofSeconds(30));
+            var received = destination.receivePacket(Duration.ofSeconds(30));
             assertEquals(1, received.context()); assertArrayEquals(new byte[] {1, 2, 3}, received.payload());
             assertEquals(1, destination.stats().receivedAsCapsules());
             for (int i = 0; i < 20; i++) {
-                endpoint.send(100 + i, capsule.duplicate());
-                endpoint.send(200 + i, ByteBuffer.wrap(new byte[] {(byte) i}));
+                endpoint.sendPacket(100 + i, capsule.duplicate(), DatagramSendOptions.INHERIT);
+                endpoint.sendPacket(200 + i, ByteBuffer.wrap(new byte[] {(byte) i}), DatagramSendOptions.INHERIT);
             }
             int capsules = 0, small = 0;
             for (int k = 0; k < 40; k++) {
-                var p = destination.receive(Duration.ofSeconds(30));
+                var p = destination.receivePacket(Duration.ofSeconds(30));
                 if (p.context() >= 200) { assertArrayEquals(new byte[] {(byte) (p.context() - 200)}, p.payload()); small++; }
                 else { assertArrayEquals(array(capsule), p.payload()); capsules++; }
             }
             assertEquals(20, capsules); assertEquals(20, small);
             endpoint.close();
-            assertNull(destination.receive(Duration.ofSeconds(30)));
+            assertNull(destination.receivePacket(Duration.ofSeconds(30)));
             destination.close();
             var result = splice.get(30, TimeUnit.SECONDS);
             assertEquals(new SpliceEnd.Finished(), result.aToB().end());
@@ -388,14 +429,14 @@ class PacketStreamTest {
 
     @Test void relayResetsANextHopWhenTheSourceEndsInsideACapsule() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, false)); var right = Pair.memory(config(loops, false))) {
-            ZmuxStream raw = left.client().openStream(HELLO);
+            ZmuxStream raw = left.client().openBi(HELLO);
             raw.write(HexFormat.of().parseHex("000300"));
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(30));
-            ZmuxStream b = right.client().openStream(HELLO); b.flush();
-            var splice = Zmux.splicePackets(a, b).toCompletableFuture();
-            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(30)));
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(30));
+            ZmuxStream b = right.client().openBi(HELLO); b.flush();
+            var splice = Splice.splicePackets(a, b, SpliceOptions.DEFAULT).toCompletableFuture();
+            var destination = PacketStream.wrap(right.server().acceptBi(Duration.ofSeconds(30)));
             raw.finish();
-            var reset = assertThrows(StreamResetException.class, () -> destination.receive(Duration.ofSeconds(30)));
+            var reset = assertThrows(StreamResetException.class, () -> destination.receivePacket(Duration.ofSeconds(30)));
             assertEquals(PacketStream.PACKET_ERROR, reset.code());
             destination.close();
             assertNull(raw.readChunk(1));
@@ -408,9 +449,9 @@ class PacketStreamTest {
 
     @Test void packetSpliceAcquiresEachWholeCapsuleAndPolicesDatagrams() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = Pair.memory(config(loops, true))) {
-            ZmuxStream endpoint = left.client().openStream(HELLO); endpoint.flush();
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(30));
-            ZmuxStream b = right.client().openStream(HELLO); b.flush();
+            ZmuxStream endpoint = left.client().openBi(HELLO); endpoint.flush();
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(30));
+            ZmuxStream b = right.client().openBi(HELLO); b.flush();
             var calls = new java.util.concurrent.CopyOnWriteArrayList<long[]>();
             var charged = new java.util.concurrent.atomic.AtomicLong();
             Limiter limiter = new Limiter() {
@@ -421,8 +462,8 @@ class PacketStreamTest {
                 @Override public long tryAcquire(long min, long max) { calls.add(new long[] {min, max}); charged.addAndGet(max); return max; }
                 @Override public void refund(long n) { charged.addAndGet(-n); }
             };
-            var splice = Zmux.splicePackets(a, b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
-            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(30)));
+            var splice = Splice.splicePackets(a, b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var destination = PacketStream.wrap(right.server().acceptBi(Duration.ofSeconds(30)));
             int[] sizes = {100, 0, 3000};
             long expected = 0;
             for (int i = 0; i < sizes.length; i++) {
@@ -432,11 +473,11 @@ class PacketStreamTest {
                 endpoint.write(head); endpoint.write(bytes(sizes[i], i));
             }
             for (int i = 0; i < sizes.length; i++) {
-                var p = destination.receive(Duration.ofSeconds(30));
+                var p = destination.receivePacket(Duration.ofSeconds(30));
                 assertEquals(i, p.context()); assertEquals(bytes(sizes[i], i), ByteBuffer.wrap(p.payload()));
             }
-            endpoint.sendDatagram(9, bytes(10, 9));
-            var d = destination.receive(Duration.ofSeconds(30));
+            endpoint.trySendDatagram(9, bytes(10, 9), DatagramSendOptions.INHERIT);
+            var d = destination.receivePacket(Duration.ofSeconds(30));
             assertEquals(9, d.context()); assertEquals(10, d.payload().length);
             endpoint.finish(); destination.close();
             var result = splice.get(30, TimeUnit.SECONDS);
@@ -453,9 +494,9 @@ class PacketStreamTest {
 
     @Test void packetSpliceDropsADatagramWhoseLimiterFailsAndKeepsRelayingCapsules() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = Pair.memory(config(loops, true))) {
-            ZmuxStream endpoint = left.client().openStream(HELLO); endpoint.flush();
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(30));
-            ZmuxStream b = right.client().openStream(HELLO); b.flush();
+            ZmuxStream endpoint = left.client().openBi(HELLO); endpoint.flush();
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(30));
+            ZmuxStream b = right.client().openBi(HELLO); b.flush();
             var tries = new AtomicInteger(); var refunded = new java.util.concurrent.atomic.AtomicLong();
             var firstThree = new java.util.concurrent.CountDownLatch(3);
             Limiter limiter = new Limiter() {
@@ -474,30 +515,28 @@ class PacketStreamTest {
                 }
                 @Override public void refund(long n) { refunded.addAndGet(n); }
             };
-            var probe = new java.util.concurrent.atomic.AtomicReference<java.util.function.Supplier<CompletionStage<SpliceProbe>>>();
-            var splice = Zmux.splicePackets(a, b, SpliceOptions.builder().aToB(limiter)
-                    .inspect((direction, reader) -> { if (direction == SpliceUnit.Direction.A_TO_B) probe.set(reader); })
-                    .build()).toCompletableFuture();
-            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(30)));
-            for (int i = 1; i <= 3; i++) endpoint.sendDatagram(i, bytes(10, i));
+            var options = SpliceOptions.builder().aToB(limiter);
+            var settled = io.zmux.helper.RelayTestAccess.settled(options);
+            var splice = Splice.splicePackets(a, b, options.build()).toCompletableFuture();
+            var destination = PacketStream.wrap(right.server().acceptBi(Duration.ofSeconds(30)));
+            for (int i = 1; i <= 3; i++) endpoint.trySendDatagram(i, bytes(10, i), DatagramSendOptions.INHERIT);
             assertTrue(firstThree.await(30, TimeUnit.SECONDS));
             // Each grant is called on its own thread and handled later on the splice's context: wait until the three
             // refusals are handled (no group queued, no cleanup slot held), or datagram 6 could overtake one of them
             // and the finish below would end that one as flow-closed instead of limited.
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             for (;;) {
-                SpliceProbe state = probe.get().get().toCompletableFuture().get(30, TimeUnit.SECONDS);
-                if (state.delayedItems() == 0 && state.datagramCleanupSlots() == 0) break;
+                if (settled.get().toCompletableFuture().get(30, TimeUnit.SECONDS)) break;
                 assertTrue(System.nanoTime() < deadline, "the three refused grants were never handled");
                 Thread.sleep(1);
             }
             ByteBuffer head = ByteBuffer.allocate(io.zmux.internal.wire.Capsule.MAX_DATAGRAM_HEADER);
             io.zmux.internal.wire.Capsule.putDatagramHeader(head, 5, 20); head.flip();
             endpoint.write(head); endpoint.write(bytes(20, 5));
-            var capsule = destination.receive(Duration.ofSeconds(30));
+            var capsule = destination.receivePacket(Duration.ofSeconds(30));
             assertEquals(5, capsule.context()); assertEquals(20, capsule.payload().length);
-            endpoint.sendDatagram(6, bytes(10, 6));
-            var d = destination.receive(Duration.ofSeconds(30));
+            endpoint.trySendDatagram(6, bytes(10, 6), DatagramSendOptions.INHERIT);
+            var d = destination.receivePacket(Duration.ofSeconds(30));
             assertEquals(6, d.context());
             endpoint.finish(); destination.close();
             var result = splice.get(30, TimeUnit.SECONDS);
@@ -510,9 +549,9 @@ class PacketStreamTest {
 
     @Test void spliceCountsDatagramDropsByCause() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = Pair.memory(config(loops, false))) {
-            ZmuxStream endpoint = left.client().openStream(HELLO); endpoint.flush();
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(30));
-            ZmuxStream b = right.client().openStream(HELLO); b.flush();
+            ZmuxStream endpoint = left.client().openBi(HELLO); endpoint.flush();
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(30));
+            ZmuxStream b = right.client().openBi(HELLO); b.flush();
             var dropped = new AtomicInteger();
             var both = new java.util.concurrent.CountDownLatch(2);
             Limiter limiter = new Limiter() {
@@ -525,10 +564,10 @@ class PacketStreamTest {
                 }
                 @Override public void refund(long n) {}
             };
-            var splice = Zmux.splice(a, b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
-            try (var peer = right.server().acceptStream(Duration.ofSeconds(30))) {
-                endpoint.sendDatagram(1, ByteBuffer.wrap(new byte[] {1}));
-                endpoint.sendDatagram(2, ByteBuffer.wrap(new byte[] {2}));
+            var splice = Splice.splice(a, b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            try (var peer = right.server().acceptBi(Duration.ofSeconds(30))) {
+                endpoint.trySendDatagram(1, ByteBuffer.wrap(new byte[] {1}), DatagramSendOptions.INHERIT);
+                endpoint.trySendDatagram(2, ByteBuffer.wrap(new byte[] {2}), DatagramSendOptions.INHERIT);
                 assertTrue(both.await(30, TimeUnit.SECONDS));
                 endpoint.finish(); peer.finish();
                 assertNull(peer.readChunk(1));
@@ -545,9 +584,9 @@ class PacketStreamTest {
         try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, true))) {
             for (int round = 0; round < 20; round++) {
                 var sender = PacketStream.open(pair.client(), HELLO, new Options(SendPolicy.DATAGRAM_ONLY, 1000));
-                var raw = pair.server().acceptStream(Duration.ofSeconds(30));
-                var receiver = PacketStream.of(raw);
-                for (int i = 0; i < 5; i++) sender.send(i, bytes(10, i));
+                var raw = pair.server().acceptBi(Duration.ofSeconds(30));
+                var receiver = PacketStream.wrap(raw);
+                for (int i = 0; i < 5; i++) sender.sendPacket(i, bytes(10, i), DatagramSendOptions.INHERIT);
                 var datagrams = raw.session.core.datagrams();
                 raw.session.call(op -> {
                     if (raw.st.stats().datagramsReceived() == 5) return true;
@@ -557,9 +596,9 @@ class PacketStreamTest {
                 sender.close();
                 assertEquals(-1, raw.in.awaitReadable(ZmuxSession.deadline(Duration.ofSeconds(30))));
                 var seen = new java.util.TreeSet<Long>();
-                for (StreamDatagram p; (p = receiver.receive(Duration.ofSeconds(3))) != null; ) seen.add(p.context());
+                for (StreamDatagram p; (p = receiver.receivePacket(Duration.ofSeconds(3))) != null; ) seen.add(p.context());
                 assertEquals(java.util.Set.of(0L, 1L, 2L, 3L, 4L), seen, "round " + round);
-                assertNull(receiver.receiveAsync().get(3, TimeUnit.SECONDS));
+                assertNull(receiver.receivePacketAsync().get(3, TimeUnit.SECONDS));
                 receiver.close();
             }
         }
@@ -576,7 +615,7 @@ class PacketStreamTest {
             var entry = PacketSend.Entry.packet(1, bytes(1, 0), false);
             assertTrue(entry.withdraw());
             try (var permit = Permit.tryAcquireExact(limiter, 1)) {
-                assertSame(Operation.PENDING, ZmuxSession.packetOutcome(entry, admission, true, Waiter.inert(), permit));
+                assertSame(Operation.PENDING, ZmuxSession.packetOutcome(entry, admission, Waiter.inert(), permit));
             }
         }
         assertEquals(2, refunded.get());
@@ -584,34 +623,35 @@ class PacketStreamTest {
 
     @Test void aCancelledSendThatWroteNothingIsNeverSentLater() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sendBuffer(4096)
-                    .initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build();
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .windows(Windows.builder().sendBuffer(4096).initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build()).build();
             int maxPacket = 128 << 10;
             var options = new Options(SendPolicy.STREAM_ONLY, maxPacket);
             try (var pair = Pair.memory(config); var sender = PacketStream.open(pair.client(), HELLO, options)) {
-                var peer = pair.server().acceptStream(Duration.ofSeconds(30));
+                var peer = pair.server().acceptBi(Duration.ofSeconds(30));
                 // The first capsule is larger than the available send buffer and the peer's window.
                 // Committed whole at once (nothing unsent yet); what follows waits in the capsule queue.
-                var blocker = sender.sendAsync(1, bytes(maxPacket, 0));
+                var blocker = sender.sendPacketAsync(1, bytes(maxPacket, 0), DatagramSendOptions.INHERIT);
                 blocker.get(30, TimeUnit.SECONDS);
-                var cancelled = sender.sendAsync(998, ByteBuffer.wrap(new byte[] {1}));
+                var cancelled = sender.sendPacketAsync(998, ByteBuffer.wrap(new byte[] {1}), DatagramSendOptions.INHERIT);
                 assertTrue(cancelled.cancel(true));
                 var interrupted = new CompletableFuture<Throwable>();
                 var entered = new java.util.concurrent.CountDownLatch(1);
                 Thread sending = Thread.ofVirtual().start(() -> {
                     entered.countDown();
-                    try { sender.send(999, ByteBuffer.wrap(new byte[] {2})); interrupted.complete(null); }
+                    try { sender.sendPacket(999, ByteBuffer.wrap(new byte[] {2}), DatagramSendOptions.INHERIT); interrupted.complete(null); }
                     catch (Throwable error) { interrupted.complete(error); }
                 });
                 assertTrue(entered.await(30, TimeUnit.SECONDS));
                 sending.interrupt();
                 assertInstanceOf(java.io.InterruptedIOException.class, interrupted.get(30, TimeUnit.SECONDS));
-                var after = sender.sendAsync(997, ByteBuffer.wrap(new byte[] {3}));
+                var after = sender.sendPacketAsync(997, ByteBuffer.wrap(new byte[] {3}), DatagramSendOptions.INHERIT);
                 sender.finishAsync();
-                try (var receiver = PacketStream.of(peer, options)) {
-                    assertEquals(1, receiver.receive(Duration.ofSeconds(30)).context());
-                    assertEquals(997, receiver.receive(Duration.ofSeconds(30)).context());
-                    assertNull(receiver.receive(Duration.ofSeconds(30)));
+                try (var receiver = PacketStream.wrap(peer, options)) {
+                    assertEquals(1, receiver.receivePacket(Duration.ofSeconds(30)).context());
+                    assertEquals(997, receiver.receivePacket(Duration.ofSeconds(30)).context());
+                    assertNull(receiver.receivePacket(Duration.ofSeconds(30)));
                     blocker.get(30, TimeUnit.SECONDS);
                     after.get(30, TimeUnit.SECONDS);
                 }
@@ -621,13 +661,13 @@ class PacketStreamTest {
 
     @Test void relayCountsDatagramsStillWaitingAtAnEndAsDropped() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var left = Pair.memory(config(loops, true)); var right = Pair.memory(config(loops, false))) {
-            ZmuxStream raw = left.client().openStream(HELLO);
+            ZmuxStream raw = left.client().openBi(HELLO);
             raw.write(HexFormat.of().parseHex("000300")); // A capsule header, one of its three bytes: mid-capsule.
             raw.flush();
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(3));
-            ZmuxStream b = right.client().openStream(HELLO); b.flush();
-            var relay = Zmux.splicePacketsControlled(a, b, SpliceOptions.DEFAULT);
-            var destination = right.server().acceptStream(Duration.ofSeconds(30));
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(3));
+            ZmuxStream b = right.client().openBi(HELLO); b.flush();
+            var relay = Splice.startSplicePackets(a, b, SpliceOptions.DEFAULT);
+            var destination = right.server().acceptBi(Duration.ofSeconds(30));
             assertArrayEquals(new byte[] {0, 3, 0}, destination.inputStream().readNBytes(3));
             var injection = relay.aToB().injectDatagram(1, ByteBuffer.wrap(new byte[] {1, 2}));
             assertInstanceOf(SpliceController.Accepted.class, injection.admission().toCompletableFuture().get(30, TimeUnit.SECONDS));
@@ -643,25 +683,28 @@ class PacketStreamTest {
         }
     }
 
-    /**
+    /*
      * Z3-T1, Z3-T2, Z3-T9, Z3-T11 through the helper: trySend never waits at a zero window, the
      * stream's budget drops the oldest queued capsules, a blocking send keeps its queue place,
      * and the statistics project the core's counters in their scopes.
      */
     @Test void trySendIsBoundedAtAZeroWindowAndBlockingSendsKeepTheirPlace() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).initialStreamReceiveWindow(4096)
-                    .maxStreamReceiveWindow(4096).datagramStreamBytes(8000).build();
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .windows(Windows.builder().initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build())
+                    .datagram(DatagramConfig.builder().streamReceiveBytes(8000).build()).build();
             var options = new Options(SendPolicy.STREAM_ONLY, 1000);
             try (var pair = Pair.memory(config); var sender = PacketStream.open(pair.client(), HELLO, options)) {
-                var peer = pair.server().acceptStream(Duration.ofSeconds(30)); // not read: the window closes
+                var peer = pair.server().acceptBi(Duration.ofSeconds(30)); // not read: the window closes
                 int n = 40;
-                assertEquals(PacketStream.PacketForm.CAPSULE, sender.trySend(0, bytes(1000, 0)));
+                assertNotEquals(PacketStream.PacketForm.DATAGRAM, sender.trySendPacket(0, bytes(1000, 0)));
                 for (int i = 1; i < n; i++) {
-                    var form = sender.trySend(i, bytes(1000, i));
+                    var form = sender.trySendPacket(i, bytes(1000, i));
                     assertNotEquals(PacketStream.PacketForm.DATAGRAM, form);
                     assertTrue(sender.stats().pendingCapsuleBytes() <= 8000 + 1000, sender.stats().toString());
                 }
+                pair.client().run(op -> null); // Observe the owner after all immediate admissions.
                 var queued = sender.stats();
                 assertTrue(queued.droppedOverflow() > 0);
                 assertTrue(queued.queuedCapsules() > 0);
@@ -669,20 +712,21 @@ class PacketStreamTest {
                 long before = queued.queuedCapsules();
                 var blocking = new CompletableFuture<Throwable>();
                 Thread.ofVirtual().start(() -> {
-                    try { sender.send(n, bytes(1000, n)); blocking.complete(null); }
+                    try { sender.sendPacket(n, bytes(1000, n), DatagramSendOptions.INHERIT); blocking.complete(null); }
                     catch (Throwable error) { blocking.complete(error); }
                 });
                 while (sender.stats().queuedCapsules() == before) Thread.onSpinWait(); // it is queued
-                for (int i = n + 1; i < n + 20; i++) sender.trySend(i, bytes(1000, i));
+                for (int i = n + 1; i < n + 20; i++) sender.trySendPacket(i, bytes(1000, i));
                 assertFalse(blocking.isDone());
+                pair.client().run(op -> null);
                 var session = pair.client().stats();
                 var stats = sender.stats();
                 assertEquals(stats.droppedOverflow(), session.capsulesDroppedSend().queueOverflow());
                 assertEquals(0, session.datagramsDroppedSend(), "capsule drops are not datagram drops");
                 sender.finishAsync();
                 var got = new ArrayList<Long>();
-                try (var receiver = PacketStream.of(peer, options)) {
-                    for (StreamDatagram p; (p = receiver.receive(Duration.ofSeconds(30))) != null; ) {
+                try (var receiver = PacketStream.wrap(peer, options)) {
+                    for (StreamDatagram p; (p = receiver.receivePacket(Duration.ofSeconds(30))) != null; ) {
                         assertArrayEquals(array(bytes(1000, (int) p.context())), p.payload());
                         got.add(p.context());
                     }

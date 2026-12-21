@@ -1,7 +1,15 @@
 package io.zmux.shaping.machine;
 
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.PipeId;
+import io.zmux.Preamble;
+import io.zmux.Role;
+import io.zmux.RuntimeConfig;
+import io.zmux.ShapingConfig;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxSession;
 import io.zmux.carrier.*;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -155,7 +163,7 @@ class SessionMachineTest {
         var out = new ByteArrayOutputStream();
         var on = new java.util.concurrent.atomic.AtomicBoolean();
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var m = MemoryPipe.pair(Framing.BYTE_STREAM);
             PipeWriter inner = m[0].writer();
             PipeWriter rec = new PipeWriter() {
@@ -166,10 +174,10 @@ class SessionMachineTest {
                 @Override public void close() { inner.close(); }
                 @Override public void abort(Throwable cause) { inner.abort(cause); }
             };
-            Future<ZmuxSession> sf = ex.submit(() -> Zmux.open(m[1], Role.SERVER, cfg));
-            try (var c = Zmux.open(new PipeIo(m[0].reader(), rec, Framing.BYTE_STREAM, "memory", null), Role.CLIENT, cfg);
+            Future<ZmuxSession> sf = ex.submit(() -> Zmux.start(m[1], Role.SERVER, cfg));
+            try (var c = Zmux.start(PipeIo.of(m[0].reader(), rec).withLabel("memory"), Role.CLIENT, cfg);
                  var s = sf.get(5, TimeUnit.SECONDS)) {
-                c.setShaper(pipe -> {
+                c.shaping().setShaper(pipe -> {
                     var shaper = f.create(pipe);
                     on.set(true);
                     return shaper;
@@ -179,10 +187,10 @@ class SessionMachineTest {
                     accounts.put("ongoing", io.zmux.shaping.Account.window(io.zmux.shaping.Account.Scope.DIRECTION, 10, 0, 8_192));
                     return new io.zmux.shaping.ShapingBudget(Duration.ZERO, true, accounts, lightweight.charges(), lightweight.defaults());
                 });
-                try (var st = c.openStream()) {
+                try (var st = c.openBi(Preamble.EMPTY)) {
                     st.write(new byte[10]);
                     st.finish();
-                    try (var in = s.acceptStream(Duration.ofSeconds(5))) { assertEquals(10, in.readAll(1 << 20).length); }
+                    try (var in = s.acceptBi(Duration.ofSeconds(5))) { assertEquals(10, in.readToEnd(1 << 20).length); }
                 }
             }
         }
@@ -216,15 +224,19 @@ class SessionMachineTest {
         defaults.put(io.zmux.shaping.UnitClass.COVER, "cover");
         var own = new io.zmux.shaping.ShapingBudget(lightweight.maxAddedDelay(), true, accounts, charges, defaults);
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var implied = ZmuxConfig.builder().eventLoops(loops).shaper(bundle.shaperFactory()).build();
-            var explicit = ZmuxConfig.builder().eventLoops(loops).shaper(bundle.shaperFactory()).shapingBudget(() -> own).build();
+            var implied = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .shaping(ShapingConfig.builder().shaper(bundle.shaperFactory()).build()).build();
+            var explicit = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .shaping(ShapingConfig.builder().shaper(bundle.shaperFactory()).budget(() -> own).build()).build();
             for (var cfg : java.util.List.of(implied, explicit)) {
                 var m = MemoryPipe.pair(Framing.BYTE_STREAM);
-                Future<ZmuxSession> sf = ex.submit(() -> Zmux.open(m[1], Role.SERVER, cfg));
-                try (var c = Zmux.open(m[0], Role.CLIENT, cfg); var s = sf.get(5, TimeUnit.SECONDS)) {
+                Future<ZmuxSession> sf = ex.submit(() -> Zmux.start(m[1], Role.SERVER, cfg));
+                try (var c = Zmux.start(m[0], Role.CLIENT, cfg); var s = sf.get(5, TimeUnit.SECONDS)) {
                     boolean mine = cfg == explicit;
-                    assertEquals(mine ? 41 : 23, c.shapingBudget().accounts().get("cover").ceiling(), "a client sends up");
-                    assertEquals(mine ? 41 : 29, s.shapingBudget().accounts().get("cover").ceiling(), "a server sends down");
+                    assertEquals(mine ? 41 : 23, c.shaping().budget().accounts().get("cover").ceiling(), "a client sends up");
+                    assertEquals(mine ? 41 : 29, s.shaping().budget().accounts().get("cover").ceiling(), "a server sends down");
                 }
             }
         }

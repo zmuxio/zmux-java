@@ -21,15 +21,17 @@ class LateTimerInputTest {
         var clock = new ManualClock();
         Duration idle = Duration.ofSeconds(10);
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
-             var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.builder()
-                     .session(ZmuxConfig.builder().eventLoops(serverLoops).build()).build())) {
+             var listener = Zmux.listener(ListenerConfig.builder()
+                     .session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(serverLoops).build()).build()).build()).serve(NetworkTest.any())) {
             var accepted = listener.acceptAsync();
-            var cfg = ZmuxConfig.builder().eventLoops(clientLoops).clockDomain(clock.domain()).maxIdleTimeout(idle).build();
-            try (var client = Zmux.connect(listener.localAddress(), cfg);
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(clientLoops).clockDomain(clock.domain()).build())
+                    .timeouts(Timeouts.builder().maxIdleTimeout(idle).build()).build();
+            try (var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                  var server = accepted.get(20, TimeUnit.SECONDS)) {
-                var stream = server.openStream();
+                var stream = server.openBi(Preamble.EMPTY);
                 stream.write(ByteBuffer.allocate(1));
-                var inbound = client.acceptStream();
+                var inbound = client.acceptBi();
                 assertEquals(1, inbound.read(ByteBuffer.allocate(1)));
                 // The client's loop stalls, as a suspended process does, while one large record reaches its socket:
                 // more than the first read after a quiet spell takes.
@@ -62,15 +64,16 @@ class LateTimerInputTest {
 
     @Test void aLateAcceptTimeoutSeesTheStreamAlreadyInTheSocket() throws Exception {
         try (var clientLoops = EventLoops.create(1); var serverLoops = EventLoops.create(1);
-             var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.builder()
-                     .session(ZmuxConfig.builder().eventLoops(serverLoops).build()).build())) {
+             var listener = Zmux.listener(ListenerConfig.builder()
+                     .session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(serverLoops).build()).build()).build()).serve(NetworkTest.any())) {
             var accepted = listener.acceptAsync();
-            try (var client = Zmux.connect(listener.localAddress(), ZmuxConfig.builder().eventLoops(clientLoops).build());
+            try (var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(clientLoops).build()).build());
                  var server = accepted.get(20, TimeUnit.SECONDS)) {
                 Duration timeout = Duration.ofMillis(50);
                 long acceptStarted = System.nanoTime();
                 var accepting = CompletableFuture.supplyAsync(() -> {
-                    try { return client.acceptStream(timeout); }
+                    try { return client.acceptBi(timeout); }
                     catch (java.io.IOException e) { throw new java.util.concurrent.CompletionException(e); }
                 }, r -> Thread.ofVirtual().start(r));
                 // The client's loop stalls past the accept's deadline while a stream opened with one large record
@@ -84,7 +87,7 @@ class LateTimerInputTest {
                 stalled.get(20, TimeUnit.SECONDS);
                 long written = server.stats().bytesWritten();
                 int size = 32 << 10;
-                server.openStream().write(ByteBuffer.allocate(size));
+                server.openBi(Preamble.EMPTY).write(ByteBuffer.allocate(size));
                 long guard = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
                 while (server.stats().bytesWritten() < written + size) {
                     assertTrue(System.nanoTime() < guard, "the server did not write the record");

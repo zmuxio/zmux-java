@@ -2,77 +2,57 @@ package io.zmux;
 
 /**
  * The secret sources of pipe joins: a pre-shared key (static or deferred), the exporter, or both.
- * Multipath and resume need a source; without one ({@link #none()}, or no {@code PipeAuth} at all) a
+ * Multipath and resume need a source; without one ({@link #builder()}, or no {@code PipeAuth} at all) a
  * session that enables them fails to start with {@link IllegalArgumentException}, before any byte,
  * unless its first pipe is on the secure carrier, whose Establish is then the only source: a key or
- * the exporter here is rejected for such a session, and {@link #none()}{@code .withEndToEnd()} is
+ * the exporter here is rejected for such a session, and {@link #builder()}{@code .endToEnd(true).build()} is
  * accepted without effect, so that one configuration serves both kinds of first pipe. A session whose
  * first pipe is not on the secure carrier also needs the proof that it is end to end: {@link
- * #withEndToEnd()} when known before the session starts, else {@link ZmuxSession#declareEndToEnd()};
+ * Builder#endToEnd(boolean)} when known before the session starts, else {@link ZmuxSession.Security#declareEndToEnd()};
  * neither is a source. What is configured is what is used: a source is never dropped because the
  * peer did not offer it.
  *
- * @param psk a pre-shared key of at least 16 bytes, or null
- * @param useExporter derives the secret from the exporter of the innermost end-to-end handshake of the
- *     bootstrap carrier ({@link io.zmux.carrier.PipeIo.Capabilities#exporter()}); a session on a
- *     carrier without one fails to start
- * @param deferredPsk offers a PSK the application supplies after establishment with
- *     {@link ZmuxSession#setJoinSecret}; until then local joins fail with
- *     {@link JoinPendingException}, the peer's are held and the session cannot resume. Combines
- *     with the exporter as a static PSK does; the peer may have the same bytes configured as a static one
- * @param endToEnd the host knows pipe 0 is end to end before the session starts
  */
-public record PipeAuth(byte[] psk, boolean useExporter, boolean deferredPsk, boolean endToEnd) {
-    public PipeAuth {
-        if (psk != null) {
-            if (psk.length < 16) throw new IllegalArgumentException("PSK shorter than 16 bytes");
-            psk = psk.clone();
-        }
+public final class PipeAuth {
+    private final byte[] psk;
+    private final boolean useExporter, deferredPsk, endToEnd;
+
+    private PipeAuth(Builder b) {
+        psk = b.psk;
+        useExporter = b.exporter;
+        deferredPsk = b.deferred;
+        endToEnd = b.endToEnd;
         if (deferredPsk && psk != null) throw new IllegalArgumentException("deferredPsk with a PSK");
     }
 
-    /** No source, for {@link #withEndToEnd()} alone: valid only where the first pipe is on the secure carrier. */
-    public static PipeAuth none() {
-        return new PipeAuth(null, false, false, false);
-    }
+    public static Builder builder() { return new Builder(); }
+    public boolean isConfigured() { return psk != null || useExporter || deferredPsk; }
+    public byte[] psk() { return psk == null ? null : psk.clone(); }
+    public boolean useExporter() { return useExporter; }
+    public boolean deferredPsk() { return deferredPsk; }
+    public boolean endToEnd() { return endToEnd; }
 
-    /** Whether this names a source: a pre-shared key (static or deferred) or the exporter. */
-    public boolean isConfigured() {
-        return psk != null || useExporter || deferredPsk;
-    }
+    /** Builds an immutable Join authentication configuration. */
+    public static final class Builder {
+        private byte[] psk;
+        private boolean exporter, deferred, endToEnd;
 
-    public static PipeAuth psk(byte[] key) {
-        return new PipeAuth(key, false, false, false);
-    }
+        private Builder() {}
 
-    /** The exporter of the innermost end-to-end handshake of the bootstrap carrier (E). */
-    public static PipeAuth exporter() {
-        return new PipeAuth(null, true, false, false);
-    }
+        /** A static Join key, mutually exclusive with deferredPsk. */
+        public Builder psk(byte[] key) {
+            if (key.length < 16) throw new IllegalArgumentException("PSK shorter than 16 bytes");
+            psk = key.clone();
+            return this;
+        }
 
-    /** A PSK supplied later with {@link ZmuxSession#setJoinSecret}. */
-    public static PipeAuth deferred() {
-        return new PipeAuth(null, false, true, false);
-    }
-
-    /** This source together with a static pre-shared key of at least 16 bytes. */
-    public PipeAuth withPsk(byte[] key) {
-        return new PipeAuth(java.util.Objects.requireNonNull(key, "key"), useExporter, deferredPsk, endToEnd);
-    }
-
-    /** This source together with the exporter. */
-    public PipeAuth withExporter() {
-        return new PipeAuth(psk, true, deferredPsk, endToEnd);
-    }
-
-    /** This source on a pipe 0 the host knows is end to end. */
-    public PipeAuth withEndToEnd() {
-        return new PipeAuth(psk, useExporter, deferredPsk, true);
-    }
-
-    @Override
-    public byte[] psk() {
-        return psk == null ? null : psk.clone();
+        /** Supply the key after establishment via {@link ZmuxSession.Security#setJoinSecret}. */
+        public Builder deferredPsk(boolean enabled) { deferred = enabled; return this; }
+        /** Include the exporter of the innermost end-to-end handshake. */
+        public Builder exporter(boolean enabled) { exporter = enabled; return this; }
+        /** Declare that pipe zero is end to end. */
+        public Builder endToEnd(boolean enabled) { endToEnd = enabled; return this; }
+        public PipeAuth build() { return new PipeAuth(this); }
     }
 
     @Override

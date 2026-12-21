@@ -28,20 +28,24 @@ class ShapedPipeTest {
     }
 
     static ZmuxConfig.Builder multipath(ZmuxConfig.Builder b) {
-        return b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return b
+                .multipath(b.multipath().toBuilder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     /** A server configured with a shaper pads its very first record and every one after. */
     @Test void aConfiguredServerIsShapedFromItsFirstRecord() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            var shaped = ZmuxConfig.builder().eventLoops(loops).shaper(ShapingTest.planShaper(p -> p.padMultiple(64))).build();
-            var plain = ZmuxConfig.builder().eventLoops(loops).build();
+            var shaped = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .shaping(ShapingConfig.builder().shaper(ShapingTest.planShaper(p -> p.padMultiple(64))).build()).build();
+            var plain = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var m = MemoryPipe.pair(Framing.BYTE_STREAM);
             var rec = new ShapingTest.Recorder(m[1].writer());
             rec.startNow();
-            PipeIo s = new PipeIo(m[1].reader(), rec, Framing.BYTE_STREAM, "memory", null);
-            Future<ZmuxSession> sf = ex.submit(() -> Zmux.open(s, Role.SERVER, shaped));
-            try (var client = Zmux.open(m[0], Role.CLIENT, plain); var server = sf.get(5, TimeUnit.SECONDS)) {
+            PipeIo s = PipeIo.of(m[1].reader(), rec).withLabel("memory");
+            Future<ZmuxSession> sf = ex.submit(() -> Zmux.start(s, Role.SERVER, shaped));
+            try (var client = Zmux.start(m[0], Role.CLIENT, plain); var server = sf.get(5, TimeUnit.SECONDS)) {
                 ShapingTest.transfer(server, client, 5000);
                 var recs = rec.records();
                 assertFalse(recs.isEmpty());
@@ -54,12 +58,16 @@ class ShapedPipeTest {
     @Test void factoriesSeeTheDeclaredKindOfEveryPipe() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var _ = Executors.newVirtualThreadPerTaskExecutor()) {
             Seen cs = new Seen(), ss = new Seen();
-            var ccfg = multipath(ZmuxConfig.builder().eventLoops(loops)).shaper(cs).build();
-            var scfg = multipath(ZmuxConfig.builder().eventLoops(loops)).shaper(ss).build();
+            var ccfg = multipath(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()))
+                    .shaping(ShapingConfig.builder().shaper(cs).build()).build();
+            var scfg = multipath(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()))
+                    .shaping(ShapingConfig.builder().shaper(ss).build()).build();
             try (var listener = Zmux.listener(ListenerConfig.of(scfg))) {
                 var first = MemoryPipe.pair(Framing.MESSAGES);
                 listener.adapter().handle(first[1].withCarrier(CarrierKind.WEBSOCKET), JoinHint.inBand(TestAddr.peer("peer")));
-                try (var client = Zmux.open(first[0].withCarrier(CarrierKind.WEBSOCKET), Role.CLIENT, ccfg);
+                try (var client = Zmux.start(first[0].withCarrier(CarrierKind.WEBSOCKET), Role.CLIENT, ccfg);
                      var server = listener.accept(Duration.ofSeconds(5))) {
                     ShapingTest.transfer(client, server, 100);
                     ShapingTest.transfer(server, client, 100);
@@ -87,10 +95,10 @@ class ShapedPipeTest {
     @Test void aRawTcpCarrierIsOfKindRaw() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             Seen cs = new Seen(), ss = new Seen();
-            var ccfg = ZmuxConfig.builder().eventLoops(loops).shaper(cs).build();
-            var scfg = ZmuxConfig.builder().eventLoops(loops).shaper(ss).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(scfg));
-                 var client = Zmux.connect(listener.localAddress(), ccfg);
+            var ccfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).shaping(ShapingConfig.builder().shaper(cs).build()).build();
+            var scfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).shaping(ShapingConfig.builder().shaper(ss).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(scfg)).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ccfg);
                  var server = listener.accept(Duration.ofSeconds(5))) {
                 ShapingTest.transfer(client, server, 100);
                 cs.await(1); ss.await(1);

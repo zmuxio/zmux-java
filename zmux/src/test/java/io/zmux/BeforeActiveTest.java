@@ -85,13 +85,14 @@ class BeforeActiveTest {
             listener = Zmux.listener(ListenerConfig.builder().session(serverConfig).admission(admission).build());
             PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
             listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-            client = Zmux.open(pair[0], Role.CLIENT, base(loops).build());
+            client = Zmux.start(pair[0], Role.CLIENT, base(loops).build());
             this.server = listener.accept(WAIT);
         }
 
         static ZmuxConfig.Builder base(EventLoops loops) {
-            return SessionTestSupport.configBuilder(loops, 4).joinTimeout(Duration.ofMinutes(1))
-                    .allowRecordMode((carrier, mode, peer) -> true);
+            return SessionTestSupport.configBuilder(loops, 4)
+                    .timeouts(Timeouts.builder().joinTimeout(Duration.ofMinutes(1)).build())
+                    .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build());
         }
 
         /** Hands the server half of a new carrier to the listener and joins it from the client. */
@@ -155,8 +156,7 @@ class BeforeActiveTest {
         var hook = new Hook(log);
         var results = new LinkedBlockingQueue<InboundJoin>();
         var requested = new AtomicReference<AuthorizeJoin.Request>();
-        try (var rig = new Rig(b -> b.beforeActive(hook).inboundJoin(results::add)
-                .sessionPolicy(SessionPolicy.defaults().withAuthorizeJoin(request -> { requested.set(request); return true; }).withLimits(CapacityLimits.defaults().withSteadyAttachments(4))))) {
+        try (var rig = new Rig(b -> b.hooks(b.hooks().toBuilder().beforeActive(hook).inboundJoin(results::add).build()).multipath(b.multipath().toBuilder().authorizeJoin(request -> { requested.set(request); return true; }).steadyAttachments(4).build()))) {
             rig.admittedValues.take();
             var joined = rig.join(log);
             var point = hook.entered.get(30, TimeUnit.SECONDS);
@@ -166,10 +166,10 @@ class BeforeActiveTest {
             assertFalse(point.bootstrap());
             assertEquals(rig.server.id(), point.session());
             // The rest of the session keeps working on its other pipe while the hook runs.
-            try (var stream = rig.client.openStream()) {
+            try (var stream = rig.client.openBi(Preamble.EMPTY)) {
                 stream.write(new byte[] {7});
                 stream.finish();
-                try (var peer = rig.server.acceptStream()) { assertArrayEquals(new byte[] {7}, peer.readAll(4)); }
+                try (var peer = rig.server.acceptBi()) { assertArrayEquals(new byte[] {7}, peer.readToEnd(4)); }
             }
             int mark = log.indexOf("MARK");
             assertEquals(log.entries.size() - 1, mark, "engine I/O on the held carrier: " + log.entries);
@@ -186,7 +186,7 @@ class BeforeActiveTest {
             assertSame(admitted, rig.serverPipe(pipe.id()).admitted().orElseThrow());
             SessionTestSupport.awaitCapacity(rig.server, c -> rig.serverPipe(pipe.id()) != null);
             // Engine output now flows on the released pipe.
-            rig.server.ping(WAIT);
+            rig.server.observation().ping(WAIT);
             log.writeAfterMark.get(30, TimeUnit.SECONDS);
         }
     }
@@ -197,7 +197,7 @@ class BeforeActiveTest {
         var hook = new Hook(log);
         hook.failure = new IOException("host marker failed");
         var results = new LinkedBlockingQueue<InboundJoin>();
-        try (var rig = new Rig(b -> b.beforeActive(hook).inboundJoin(results::add))) {
+        try (var rig = new Rig(b -> b.hooks(b.hooks().toBuilder().beforeActive(hook).inboundJoin(results::add).build()))) {
             rig.join(log);
             var point = hook.entered.get(30, TimeUnit.SECONDS);
             hook.release.complete(null);
@@ -224,7 +224,7 @@ class BeforeActiveTest {
         Tracer tracer = new Tracer() {
             @Override public void onPipeHold(SessionId session, SessionEvent.PipeHold change) { holds.add(change); }
         };
-        try (var rig = new Rig(b -> b.beforeActive(hook).inboundJoin(results::add).tracer(tracer))) {
+        try (var rig = new Rig(b -> b.hooks(b.hooks().toBuilder().beforeActive(hook).inboundJoin(results::add).tracer(tracer).build()))) {
             rig.join(null, PipeOptions.builder().hold(true).build());
             var point = hook.entered.get(30, TimeUnit.SECONDS);
             roundTrip(rig);
@@ -248,10 +248,10 @@ class BeforeActiveTest {
 
     /** One stream exchange over the bootstrap pipe: both loops have run past every earlier step. */
     private static void roundTrip(Rig rig) throws IOException {
-        try (var stream = rig.client.openStream()) {
+        try (var stream = rig.client.openBi(Preamble.EMPTY)) {
             stream.write(new byte[] {1});
             stream.finish();
-            try (var peer = rig.server.acceptStream()) { assertArrayEquals(new byte[] {1}, peer.readAll(4)); }
+            try (var peer = rig.server.acceptBi()) { assertArrayEquals(new byte[] {1}, peer.readToEnd(4)); }
         }
     }
 
@@ -267,8 +267,10 @@ class BeforeActiveTest {
             cancelled.join();
         };
         var clock = new ManualClock();
-        try (var rig = new Rig(b -> b.clockDomain(clock.domain()).joinTimeout(Duration.ofSeconds(5))
-                .beforeActive(hook).beforeActiveTimeout(Duration.ofSeconds(20)).inboundJoin(results::add))) {
+        try (var rig = new Rig(b -> b
+                .runtime(b.runtime().toBuilder().clockDomain(clock.domain()).build())
+                .timeouts(Timeouts.builder().joinTimeout(Duration.ofSeconds(5)).build())
+                .hooks(Hooks.builder().beforeActive(hook).beforeActiveTimeout(Duration.ofSeconds(20)).inboundJoin(results::add).build()))) {
             rig.join(null);
             var point = entered.get(30, TimeUnit.SECONDS);
             clock.advance(Duration.ofSeconds(10));
@@ -285,7 +287,7 @@ class BeforeActiveTest {
     @Test void listenerStopKeepsTheHeldPipe() throws Exception {
         var hook = new Hook(new Log());
         var results = new LinkedBlockingQueue<InboundJoin>();
-        try (var rig = new Rig(b -> b.beforeActive(hook).inboundJoin(results::add))) {
+        try (var rig = new Rig(b -> b.hooks(b.hooks().toBuilder().beforeActive(hook).inboundJoin(results::add).build()))) {
             var joined = rig.join(null);
             var point = hook.entered.get(30, TimeUnit.SECONDS);
             rig.listener.close();
@@ -294,7 +296,7 @@ class BeforeActiveTest {
             assertTrue(result(results).failure().isEmpty());
             var pipe = joined.get(30, TimeUnit.SECONDS);
             assertNotNull(rig.serverPipe(pipe.id()));
-            rig.server.ping(WAIT);
+            rig.server.observation().ping(WAIT);
         }
     }
 
@@ -317,7 +319,7 @@ class BeforeActiveTest {
                 throw e;
             }
         };
-        try (var rig = new Rig(b -> b.beforeActive(hook).inboundJoin(results::add))) {
+        try (var rig = new Rig(b -> b.hooks(b.hooks().toBuilder().beforeActive(hook).inboundJoin(results::add).build()))) {
             server.set(rig.server);
             rig.join(null);
             assertTrue(waited.get(40, TimeUnit.SECONDS), "awaitClosed timed out inside the hook");
@@ -332,8 +334,10 @@ class BeforeActiveTest {
         var asked = new AtomicInteger();
         var deny = new java.util.concurrent.atomic.AtomicBoolean(true);
         var allow = new java.util.concurrent.atomic.AtomicBoolean(false);
-        try (var rig = new Rig(b -> b.inboundJoin(results::add).allowRecordMode((carrier, mode, peer) -> allow.get())
-                .sessionPolicy(SessionPolicy.defaults().withAuthorizeJoin(request -> { asked.incrementAndGet(); return !deny.get(); }).withLimits(CapacityLimits.defaults().withSteadyAttachments(4))))) {
+        try (var rig = new Rig(b -> b
+                .hooks(b.hooks().toBuilder().inboundJoin(results::add).build())
+                .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> allow.get()).build())
+                .multipath(b.multipath().toBuilder().authorizeJoin(request -> { asked.incrementAndGet(); return !deny.get(); }).steadyAttachments(4).build()))) {
             assertThrows(Exception.class, () -> rig.join(null).get(30, TimeUnit.SECONDS));
             assertEquals(0, asked.get(), "the authorizer ran for a mode rejection");
             allow.set(true);
@@ -357,12 +361,11 @@ class BeforeActiveTest {
             answer.join();
             return true;
         };
-        try (var rig = new Rig(b -> b.inboundJoin(results::add)
-                .sessionPolicy(SessionPolicy.defaults().withAuthorizeJoin(authorizer).withLimits(CapacityLimits.defaults().withSteadyAttachments(4))))) {
+        try (var rig = new Rig(b -> b.hooks(b.hooks().toBuilder().inboundJoin(results::add).build()).multipath(b.multipath().toBuilder().authorizeJoin(authorizer).steadyAttachments(4).build()))) {
             var joined = rig.join(null);
             asked.get(30, TimeUnit.SECONDS);
-            var policy = rig.server.sessionPolicy();
-            rig.server.setSessionPolicy(policy.withRevision(1).withRevokeJoinAuthorization(true));
+            var policy = rig.server.membership().sessionPolicy();
+            rig.server.membership().setSessionPolicy(policy.withRevision(1).withRevokeJoinAuthorization(true));
             answer.complete(null);
             assertThrows(Exception.class, () -> joined.get(30, TimeUnit.SECONDS));
             var r = result(results);
@@ -390,13 +393,13 @@ class BeforeActiveTest {
         var admission = Admission.builder(1, Admission.Decider.immediate((info, prefix) ->
                 new Admission.Decision(AdmissionVerdict.ACCEPT, 0, value))).peekTimeout(WAIT).build();
         try (var loops = EventLoops.create(2);
-             var listener = Zmux.listener(ListenerConfig.builder().session(Rig.base(loops).beforeActive(hook).build())
+             var listener = Zmux.listener(ListenerConfig.builder().session(Rig.base(loops).hooks(Hooks.builder().beforeActive(hook).build()).build())
                      .admission(admission).build())) {
             PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
             listener.adapter().handle(log.observe(pair[1]), JoinHint.inBand(TestAddr.peer("bootstrap")));
             var opened = CompletableFuture.supplyAsync(() -> {
                 try {
-                    return Zmux.open(pair[0], Role.CLIENT, Rig.base(loops).build());
+                    return Zmux.start(pair[0], Role.CLIENT, Rig.base(loops).build());
                 } catch (IOException e) {
                     throw new java.util.concurrent.CompletionException(e);
                 }
@@ -410,7 +413,7 @@ class BeforeActiveTest {
             try (var client = opened.get(30, TimeUnit.SECONDS)) {
                 // The client's traffic reaches the held carrier, which neither reads nor writes it.
                 var ping = CompletableFuture.runAsync(() -> {
-                    try { client.ping(WAIT); } catch (IOException e) { throw new java.util.concurrent.CompletionException(e); }
+                    try { client.observation().ping(WAIT); } catch (IOException e) { throw new java.util.concurrent.CompletionException(e); }
                 });
                 assertEquals(log.entries.size() - 1, log.indexOf("MARK"), "engine I/O during the hold: " + log.entries);
                 if (fail) {
@@ -457,12 +460,13 @@ class BeforeActiveTest {
             var admission = Admission.builder(1, Admission.Decider.immediate((info, prefix) ->
                     new Admission.Decision(AdmissionVerdict.ACCEPT, 0, null))).peekTimeout(WAIT).build();
             try (var loops = EventLoops.create(2);
-                 var listener = Zmux.listener(ListenerConfig.builder().session(Rig.base(loops).beforeActive(hook)
-                         .beforeActiveTimeout(Duration.ofNanos(-1)).maxIdleTimeout(Duration.ofMillis(300)).build())
+                 var listener = Zmux.listener(ListenerConfig.builder().session(Rig.base(loops)
+                         .hooks(Hooks.builder().beforeActive(hook).beforeActiveTimeout(Duration.ofNanos(-1)).build())
+                         .timeouts(Timeouts.builder().maxIdleTimeout(Duration.ofMillis(300)).build()).build())
                          .admission(admission).build())) {
                 PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 listener.adapter().handle(log.observe(pair[1]), JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = Zmux.open(pair[0], Role.CLIENT, Rig.base(loops).build())) {
+                try (var client = Zmux.start(pair[0], Role.CLIENT, Rig.base(loops).build())) {
                     assertTrue(cancelledWhileClosing.get(30, TimeUnit.SECONDS), "the hook was not cancelled at Closing");
                     // Released: the close that became pending while the hook ran is written after the hook.
                     log.writeAfterMark.get(30, TimeUnit.SECONDS);
@@ -497,20 +501,20 @@ class BeforeActiveTest {
 
     @Test void presentingCloseEndsWithoutTheLinger() throws Exception {
         // close() returns once CONNECTION_CLOSE was handed to the carrier, behind the held write.
-        presentingEnd(s -> CompletableFuture.runAsync(s::close), true);
+        presentingEnd(s -> CompletableFuture.runAsync(s::close));
     }
-    @Test void presentingAbortEndsWithoutTheLinger() throws Exception { presentingEnd(s -> s.abort(0, ""), true); }
-    /** A shutdown drains first: the session is not Closing, so the hook may still run once the write completes. */
+    @Test void presentingAbortEndsWithoutTheLinger() throws Exception { presentingEnd(s -> s.abort(0, "")); }
+    /** Nothing can drain before establishment: a shutdown closes. */
     @Test void presentingShutdownEndsWithoutTheLinger() throws Exception {
         presentingEnd(s -> CompletableFuture.runAsync(() -> {
             try { s.shutdown(7, "DRAIN"); } catch (IOException ignored) { /* The session ends all the same. */ }
-        }), false);
+        }));
     }
 
     /**
      * A Presenting bootstrap whose parameters never leave (the peer does not read) is not established though the
-     * peer's parameters were processed (SPEC.md Section 6.1 step 3): the handshake timeout still ends it. Its input is
-     * paused meanwhile, so no peer close would.
+     * peer's parameters were processed: nothing that needs an established session starts and the handshake timeout
+     * still ends it. Its input is paused meanwhile, so no peer close would.
      */
     @Test void presentingWithUnwrittenParametersEndsAtTheHandshakeTimeout() throws Exception {
         var clock = ManualClock.host();
@@ -520,15 +524,17 @@ class BeforeActiveTest {
             var writer = new CloseHandOffTest.Stalling(pair[1].writer());
             writer.held.set(true);
             PipeIo stalled = pair[1].withHalves(pair[1].reader(), writer);
-            var server = open(stalled, Role.SERVER, ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                    .handshakeTimeout(timeout).beforeActive(point -> { }).build());
+            var serverRole = Zmux.core(Role.SERVER);
+            var held = Zmux.started(Zmux.startExternal(stalled, ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .timeouts(Timeouts.builder().handshakeTimeout(timeout).build())
+                    .hooks(Hooks.builder().beforeActive(point -> { }).build()).build(), serverRole, serverRole));
             var role = Zmux.core(Role.CLIENT);
-            try (var client = Zmux.started(Zmux.startExternal(pair[0], ZmuxConfig.builder().eventLoops(loops).build(), role, role), null)) {
-                // Open returns on the peer's parameters: they were processed, the local ones were not written.
-                var held = server.get(30, TimeUnit.SECONDS);
+            try (var client = Zmux.started(Zmux.startExternal(pair[0], ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(), role, role))) {
                 writer.pending.get(30, TimeUnit.SECONDS);
-                // The establishment waiter can wake before the owner finishes arming its timer.
-                SessionTestSupport.afterRound(held);
+                awaitPeerParams(held);
+                assertFalse(held.info().established(), "established with its own parameters unwritten");
                 clock.advance(timeout.toNanos());
                 assertInstanceOf(SessionError.HandshakeTimeout.class, held.awaitClosed(WAIT));
                 client.abort(0, "");
@@ -547,22 +553,22 @@ class BeforeActiveTest {
         }
     }
 
-    private static CompletableFuture<ZmuxSession> open(PipeIo io, Role role, ZmuxConfig config) {
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                return Zmux.open(io, role, config);
-            } catch (IOException e) {
-                throw new java.util.concurrent.CompletionException(e);
-            }
-        });
+    /** Waits until the session processed the peer's parameters and its round ended. */
+    private static void awaitPeerParams(ZmuxSession session) throws Exception {
+        long end = System.nanoTime() + WAIT.toNanos();
+        while (!(Boolean) session.run(op -> session.core.peerParams() != null)) {
+            if (System.nanoTime() - end > 0) throw new AssertionError("the peer's parameters never arrived");
+            Thread.sleep(5);
+        }
+        SessionTestSupport.afterRound(session);
     }
 
     /**
-     * A bootstrap session ended while Presenting (Established on the peer's parameters, its own not yet written out,
+     * A bootstrap session ended while Presenting (the peer's parameters processed, its own not yet written out,
      * so the hook is not yet due) never calls the hook, and its held input resumes: it reads the peer's end and
      * finishes long before the linger would.
      */
-    private static void presentingEnd(End end, boolean closing) throws Exception {
+    private static void presentingEnd(End end) throws Exception {
         io.zmux.internal.diag.Diagnostics.lingerForTests(Duration.ofMinutes(10));
         try {
             var called = new CompletableFuture<Void>();
@@ -570,17 +576,19 @@ class BeforeActiveTest {
             try (var loops = EventLoops.create(2)) {
                 PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var gate = new CompletableFuture<Void>();
-                // A single-pipe session: Zmux.open takes the responder's bootstrap carrier itself.
-                var server = open(gated(pair[1], () -> true, gate), Role.SERVER,
-                        ZmuxConfig.builder().eventLoops(loops).beforeActive(hook).build());
+                var serverRole = Zmux.core(Role.SERVER);
+                var held = Zmux.started(Zmux.startExternal(gated(pair[1], () -> true, gate),
+                        ZmuxConfig.builder()
+                                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                                .hooks(Hooks.builder().beforeActive(hook).build()).build(), serverRole, serverRole));
                 // The client is not awaited Established: that wait fails once the session ended, and the server's
                 // end may reach the client before its caller checks (ZmuxSession.awaitEstablished).
                 var role = Zmux.core(Role.CLIENT);
-                var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-                var client = Zmux.started(Zmux.startExternal(pair[0], cfg, role, role), null);
-                var held = server.get(30, TimeUnit.SECONDS);
+                var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+                var client = Zmux.started(Zmux.startExternal(pair[0], cfg, role, role));
+                awaitPeerParams(held);
                 end.apply(held);
-                awaitState(held, closing ? io.zmux.internal.core.SessionState.CLOSING : io.zmux.internal.core.SessionState.DRAINING);
+                awaitState(held, io.zmux.internal.core.SessionState.CLOSING);
                 // The parameters' write completes now, the close goes out behind it.
                 gate.complete(null);
                 try (client) {
@@ -588,7 +596,7 @@ class BeforeActiveTest {
                 }
                 // Finished on reading the peer's end, not at the ten-minute linger.
                 held.awaitClosed(WAIT);
-                if (closing) assertFalse(called.isDone(), "BeforeActive ran after the close");
+                assertFalse(called.isDone(), "BeforeActive ran after the close");
             }
         } finally {
             io.zmux.internal.diag.Diagnostics.lingerForTests(Duration.ZERO);
@@ -599,12 +607,15 @@ class BeforeActiveTest {
     @Test void timeoutConfiguration() {
         try (var loops = EventLoops.create(1)) {
             assertEquals(ZmuxConfig.DEFAULT_BEFORE_ACTIVE_TIMEOUT,
-                    ZmuxConfig.builder().eventLoops(loops).build().beforeActiveTimeout().orElseThrow());
-            assertEquals(Duration.ofSeconds(10), ZmuxConfig.builder().eventLoops(loops)
-                    .beforeActiveTimeout(Duration.ZERO).build().beforeActiveTimeout().orElseThrow());
-            assertTrue(ZmuxConfig.builder().eventLoops(loops).beforeActiveTimeout(Duration.ofNanos(-1)).build()
-                    .beforeActiveTimeout().isEmpty());
-            assertTrue(ZmuxConfig.builder().eventLoops(loops).build().beforeActive().isEmpty());
+                    ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build().hooks().beforeActiveTimeout().orElseThrow());
+            assertEquals(Duration.ofSeconds(10), ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .hooks(Hooks.builder().beforeActiveTimeout(Duration.ZERO).build()).build().hooks().beforeActiveTimeout().orElseThrow());
+            assertTrue(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .hooks(Hooks.builder().beforeActiveTimeout(Duration.ofNanos(-1)).build()).build()
+                    .hooks().beforeActiveTimeout().isEmpty());
+            assertTrue(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build().hooks().beforeActive().isEmpty());
         }
     }
 }

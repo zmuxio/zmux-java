@@ -1,6 +1,7 @@
 package io.zmux.quic;
 
-import io.zmux.internal.spi.Loops;
+import io.zmux.internal.spi.Dial;
+import io.zmux.internal.spi.Spi;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.*;
 import io.netty.channel.nio.NioIoHandler;
@@ -9,7 +10,6 @@ import io.netty.channel.socket.SocketProtocolFamily;
 import io.netty.handler.codec.quic.*;
 import io.netty.util.AttributeKey;
 import io.zmux.Zmux;
-import io.zmux.ZmuxConfig;
 import io.zmux.ZmuxListener;
 import io.zmux.Role;
 import io.zmux.ZmuxFuture;
@@ -33,7 +33,6 @@ public final class QuicClient implements AutoCloseable {
     /** The sessions of this endpoint's connections live on its one loop. */
     private final NettyHost host = new NettyHost(group.next());
     private final io.zmux.internal.loop.SerialCallbacks completions = new io.zmux.internal.loop.SerialCallbacks();
-    private final ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
     private final Set<QuicChannel> connections = ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
     private final Set<CompletableFuture<?>> pending = ConcurrentHashMap.newKeySet();
@@ -44,7 +43,15 @@ public final class QuicClient implements AutoCloseable {
     private final ConcurrentHashMap<SocketProtocolFamily, CompletableFuture<Channel>> datagrams = new ConcurrentHashMap<>();
 
     /** Binds incoming join/lane routing and session configuration to an application-owned listener. */
+    public QuicClient(QuicSslContextBuilder tlsBuilder, QuicOptions options) throws IOException {
+        this(null, options, tlsBuilder);
+    }
+
     public QuicClient(QuicSslContextBuilder tlsBuilder, QuicOptions options, ZmuxListener listener) throws IOException {
+        this(java.util.Objects.requireNonNull(listener), options, tlsBuilder);
+    }
+
+    private QuicClient(ZmuxListener listener, QuicOptions options, QuicSslContextBuilder tlsBuilder) throws IOException {
         this.options = options; this.listener = listener;
         try {
             tls = tlsBuilder.earlyData(false).endpointIdentificationAlgorithm("HTTPS").keylog(QuicExporter.KEYLOG).build();
@@ -52,50 +59,35 @@ public final class QuicClient implements AutoCloseable {
             Channel ipv4 = bindDatagram(SocketProtocolFamily.INET).sync().channel();
             datagrams.put(SocketProtocolFamily.INET, CompletableFuture.completedFuture(ipv4));
         } catch (InterruptedException | RuntimeException error) {
-            host.close(); group.shutdownGracefully(0, 0, TimeUnit.MILLISECONDS); workers.shutdownNow();
+            host.close(); group.shutdownGracefully(0, 0, TimeUnit.MILLISECONDS);
             if (error instanceof InterruptedException) Thread.currentThread().interrupt();
             throw new io.zmux.CarrierFailedException("could not bind QUIC endpoint", error);
         }
     }
 
-    /**
-     * Starts a zmux session on a fresh QUIC connection and its first bidirectional stream,
-     * which starts with the prefix of {@link ZmuxConfig#carrierCredential()}.
-     */
-    public ZmuxFuture<ZmuxSession> connectAsync(InetSocketAddress address, String serverName, ZmuxConfig config) {
-        if (listener != null) return future(CompletableFuture.failedFuture(new IllegalStateException("listener-backed clients use connect(address, serverName)")));
-        java.util.Objects.requireNonNull(config);
-        return future(start(address, serverName, config.carrierCredential().orElse(null), pipe -> Zmux.open(pipe, Role.CLIENT, config)));
-    }
-
-    /**
-     * Starts a joinable session using the bound listener's configuration and routing; the
-     * connection presents that configuration's {@link ZmuxConfig#carrierCredential()}.
-     */
-    public ZmuxFuture<ZmuxSession> connectAsync(InetSocketAddress address, String serverName) {
-        if (listener == null) return future(CompletableFuture.failedFuture(new IllegalStateException("no listener bound to QUIC client")));
-        return future(start(address, serverName, listener.config().carrierCredential().orElse(null), pipe -> listener.open(pipe, Role.CLIENT)));
-    }
-
     @FunctionalInterface private interface SessionFactory { ZmuxSession start(PipeIo pipe) throws IOException; }
-    /**
-     * As {@link #connect(InetSocketAddress, String, ZmuxConfig)} with a layer that runs on the first stream before the
-     * session does, such as an Establish ({@code p -> Seal.establish(p, cfg)}); the layer bounds its own time.
-     */
-    public ZmuxFuture<ZmuxSession> connectAsync(InetSocketAddress address, String serverName, ZmuxConfig config,
-                                                java.util.function.Function<PipeIo, CompletionStage<PipeIo>> layer) {
-        if (listener != null) return future(CompletableFuture.failedFuture(new IllegalStateException("listener-backed clients use connect(address, serverName)")));
-        java.util.Objects.requireNonNull(config);
-        java.util.Objects.requireNonNull(layer);
-        return future(start(address, serverName, config.carrierCredential().orElse(null), pipe -> {
-            try {
-                return Zmux.open(layer.apply(pipe).toCompletableFuture().get(), Role.CLIENT, config);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new java.io.InterruptedIOException();
-            } catch (java.util.concurrent.ExecutionException e) {
-                throw e.getCause() instanceof io.zmux.ZmuxException z ? z : new io.zmux.CarrierFailedException("QUIC session setup failed", e.getCause());
+
+    /** Connects on a private connection. The registration mode must match the client's routing. */
+    public ZmuxFuture<ZmuxSession> connectAsync(InetSocketAddress address, String serverName, ConnectOptions options) {
+        boolean registers = listener != null;
+        if (options.registered != registers) {
+            return future(CompletableFuture.failedFuture(new IllegalStateException("QUIC registration does not match client routing")));
+        }
+        var credential = options.credential != null ? options.credential
+                : listener == null ? io.zmux.CarrierCredential.NONE : listener.outboundCredential();
+        return future(start(address, serverName, credential, pipe -> {
+            PipeIo input = pipe;
+            if (options.layer != null) {
+                try {
+                    input = Spi.awaitDial(future(java.util.Objects.requireNonNull(options.layer.apply(pipe))));
+                } catch (java.util.concurrent.ExecutionException e) {
+                    throw e.getCause() instanceof io.zmux.ZmuxException z ? z : new io.zmux.CarrierFailedException("QUIC layer failed", e.getCause());
+                } catch (RuntimeException failure) {
+                    io.zmux.internal.loop.Bootstrap.discard(pipe, failure);
+                    throw failure;
+                }
             }
+            return listener == null ? Zmux.start(input, Role.CLIENT, options.config) : listener.start(input, Role.CLIENT);
         }));
     }
 
@@ -109,21 +101,21 @@ public final class QuicClient implements AutoCloseable {
         establishing.whenComplete((carrier, error) -> {
             if (error != null) { result.completeExceptionally(error); return; }
             result.whenComplete((value, failure) -> { if (failure != null) carrier.channel().close(); });
-            if (result.isDone()) { carrier.channel().close(); return; }
+            if (result.isDone()) return;
             carrier.openPipe().whenComplete((pipe, failure) -> {
-                if (failure != null) { carrier.channel().close(); result.completeExceptionally(failure); return; }
-                Loops.run(workers, () -> {
+                if (failure != null) { result.completeExceptionally(failure); return; }
+                Dial.start("zmux-quic-connect", result, () -> {
                     ZmuxSession session = null;
                     try {
-                        if (result.isDone()) { carrier.channel().close(); return; }
+                        if (result.isDone()) return;
                         session = factory.start(pipe);
                         carrier.bind(session);
                         if (!result.complete(session)) session.close();
                     } catch (IOException | RuntimeException cause) {
                         if (session != null) session.close();
-                        carrier.channel().close(); result.completeExceptionally(cause);
+                        result.completeExceptionally(cause);
                     }
-                }, () -> { carrier.channel().close(); result.completeExceptionally(new io.zmux.CarrierClientClosedException("QUIC endpoint closed")); });
+                });
             });
         });
         return notified;
@@ -131,7 +123,7 @@ public final class QuicClient implements AutoCloseable {
 
     /** Opens a pipe on a fresh connection for an existing session's addPipe call, without a credential. */
     public ZmuxFuture<PipeIo> dialAsync(InetSocketAddress address, String serverName, ZmuxSession owner) {
-        return dialAsync(address, serverName, owner, null);
+        return dialAsync(address, serverName, owner, io.zmux.DialOptions.DEFAULT);
     }
 
     /**
@@ -139,7 +131,8 @@ public final class QuicClient implements AutoCloseable {
      * connection's first stream, starts with credential's prefix (null: none).
      */
     public ZmuxFuture<PipeIo> dialAsync(InetSocketAddress address, String serverName, ZmuxSession owner,
-                                            io.zmux.CarrierCredential credential) {
+                                            io.zmux.DialOptions options) {
+        var credential = options.credential();
         CompletableFuture<PipeIo> result = track(new CompletableFuture<>());
         CompletableFuture<PipeIo> notified = ConnectionCarrier.offLoop(result, completions, pipe -> {
             if (pipe.reader() != null) pipe.reader().close();
@@ -151,12 +144,12 @@ public final class QuicClient implements AutoCloseable {
         establishing.whenComplete((carrier, failure) -> {
             if (failure != null) { result.completeExceptionally(failure); return; }
             result.whenComplete((value, error) -> { if (error != null) carrier.channel().close(); });
-            if (result.isDone()) { carrier.channel().close(); return; }
+            if (result.isDone()) return;
             try { carrier.bind(java.util.Objects.requireNonNull(owner, "owner")); }
-            catch (RuntimeException error) { carrier.channel().close(); result.completeExceptionally(error); return; }
+            catch (RuntimeException error) { result.completeExceptionally(error); return; }
             carrier.openPipe().whenComplete((pipe, error) -> {
                 if (error != null) result.completeExceptionally(error);
-                else if (!result.complete(pipe)) carrier.channel().close();
+                else if (!result.complete(pipe)) io.zmux.internal.loop.Bootstrap.discard(pipe, null);
             });
         });
         return future(notified);
@@ -177,9 +170,13 @@ public final class QuicClient implements AutoCloseable {
     CompletionStage<ConnectionCarrier> connectCarrier(InetSocketAddress address, String host, io.zmux.CarrierCredential credential, int closing) {
         CompletableFuture<ConnectionCarrier> result = track(new CompletableFuture<>());
         if (result.isDone()) return result;
-        InetSocketAddress target;
-        try { target = nativeAddress(address); }
-        catch (RuntimeException error) { result.completeExceptionally(error); return result; }
+        Dial.resolve(address, result,
+                (peer, failed) -> connectCarrier(nativeAddress(peer), host, credential, closing, result, failed));
+        return result;
+    }
+
+    private void connectCarrier(InetSocketAddress target, String host, io.zmux.CarrierCredential credential,
+                                int closing, CompletableFuture<ConnectionCarrier> result, java.util.function.Consumer<Throwable> failed) {
         ConnectionCarrier carrier = new ConnectionCarrier(options, listener, this.host, completions, credential,
                 literal(host) ? "" : host);
         carrier.closing(closing);
@@ -187,21 +184,21 @@ public final class QuicClient implements AutoCloseable {
         SocketProtocolFamily family = target.getAddress() instanceof java.net.Inet6Address
                 ? SocketProtocolFamily.INET6 : SocketProtocolFamily.INET;
         datagram(family).whenComplete((endpoint, bindError) -> {
-            if (bindError != null) { result.completeExceptionally(bindError); return; }
+            if (bindError != null) { carrier.dispose(); failed.accept(bindError); return; }
             if (result.isDone()) return;
             try { QuicChannel.newBootstrap(endpoint).attr(HOST, host).handler(carrier)
                     .streamHandler(new ChannelInitializer<QuicStreamChannel>() {
                         @Override protected void initChannel(QuicStreamChannel stream) { carrier.incoming(stream); }
                     }).remoteAddress(target).connect().addListener(done -> {
-                        if (!done.isSuccess()) result.completeExceptionally(done.cause());
+                        if (!done.isSuccess()) { carrier.dispose(); failed.accept(done.cause()); }
                         else {
                             QuicChannel connection = (QuicChannel) done.getNow(); connections.add(connection);
                             connection.closeFuture().addListener(ignored -> connections.remove(connection));
-                            if (closed.get() || !result.complete(carrier)) connection.close();
+                            if (closed.get()) result.completeExceptionally(new io.zmux.CarrierClientClosedException("QUIC endpoint closed"));
+                            else result.complete(carrier);
                         }
                     }); } catch (RuntimeException error) { result.completeExceptionally(error); }
         });
-        return result;
     }
 
     /** Whether name is an IP address literal, which TLS does not send as a server name. */
@@ -270,7 +267,6 @@ public final class QuicClient implements AutoCloseable {
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
         for (CompletableFuture<?> operation : pending) operation.completeExceptionally(new io.zmux.CarrierClientClosedException("QUIC endpoint closed"));
-        workers.shutdownNow();
         for (QuicChannel connection : connections) ConnectionCarrier.close(connection);
         for (var endpoint : datagrams.values()) endpoint.whenComplete((channel,error) -> { if (channel != null) channel.close(); });
         host.close();
@@ -281,17 +277,13 @@ public final class QuicClient implements AutoCloseable {
 
     /** stage as a ZmuxFuture; cancelling it cancels stage. */
     static <T> ZmuxFuture<T> future(CompletionStage<T> stage) {
-        return io.zmux.internal.spi.Spi.future(stage, () -> stage.toCompletableFuture().cancel(false));
+        return Spi.future(stage, () -> stage.toCompletableFuture().cancel(false));
     }
 
     /** f's result, waiting for it. */
     static <T> T await(ZmuxFuture<T> f) throws IOException {
         try {
-            return f.get();
-        } catch (InterruptedException e) {
-            f.cancel(false);
-            Thread.currentThread().interrupt();
-            throw new java.io.InterruptedIOException("interrupted");
+            return Spi.awaitDial(f);
         } catch (java.util.concurrent.ExecutionException e) {
             Throwable c = e.getCause();
             if (c instanceof io.zmux.ZmuxException z) throw z;
@@ -300,20 +292,9 @@ public final class QuicClient implements AutoCloseable {
         }
     }
 
-    /** {@link #connectAsync(InetSocketAddress, String, ZmuxConfig)}, waiting for the session. */
-    public ZmuxSession connect(InetSocketAddress address, String serverName, ZmuxConfig config) throws IOException {
-        return await(connectAsync(address, serverName, config));
-    }
-
-    /** {@link #connectAsync(InetSocketAddress, String)}, waiting for the session. */
-    public ZmuxSession connect(InetSocketAddress address, String serverName) throws IOException {
-        return await(connectAsync(address, serverName));
-    }
-
-    /** {@link #connectAsync(InetSocketAddress, String, ZmuxConfig, java.util.function.Function)}, waiting for the session. */
-    public ZmuxSession connect(InetSocketAddress address, String serverName, ZmuxConfig config,
-                               java.util.function.Function<PipeIo, CompletionStage<PipeIo>> layer) throws IOException {
-        return await(connectAsync(address, serverName, config, layer));
+    /** Waits for the private session to be established. */
+    public ZmuxSession connect(InetSocketAddress address, String serverName, ConnectOptions options) throws IOException {
+        return await(connectAsync(address, serverName, options));
     }
 
     /** {@link #dialAsync(InetSocketAddress, String, ZmuxSession)}, waiting for the pipe input. */
@@ -321,8 +302,8 @@ public final class QuicClient implements AutoCloseable {
         return await(dialAsync(address, serverName, owner));
     }
 
-    /** {@link #dialAsync(InetSocketAddress, String, ZmuxSession, io.zmux.CarrierCredential)}, waiting for the pipe input. */
-    public PipeIo dial(InetSocketAddress address, String serverName, ZmuxSession owner, io.zmux.CarrierCredential credential) throws IOException {
-        return await(dialAsync(address, serverName, owner, credential));
+    /** {@link #dialAsync(InetSocketAddress, String, ZmuxSession, io.zmux.DialOptions)}, waiting for the pipe input. */
+    public PipeIo dial(InetSocketAddress address, String serverName, ZmuxSession owner, io.zmux.DialOptions options) throws IOException {
+        return await(dialAsync(address, serverName, owner, options));
     }
 }

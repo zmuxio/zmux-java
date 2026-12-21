@@ -1,5 +1,8 @@
 package io.zmux;
 
+import io.zmux.control.CarrierCache;
+import io.zmux.control.SessionTarget;
+
 import io.zmux.internal.core.PathEvidence;
 import io.zmux.internal.core.SessionCapacity;
 import io.zmux.internal.loop.SessionRuntime;
@@ -45,7 +48,7 @@ final class CapacityViews {
             case APPLICATION_LIMITED, CREDIT_LIMITED, LOCALLY_LIMITED -> PathQuality.DeliveryLoad.LIMITED;
             case UNKNOWN -> PathQuality.DeliveryLoad.UNKNOWN;
         };
-        return new PathQuality.Delivery(sample.start(), sample.end(), sample.bytes(), sample.bytesPerSecond(),
+        return new PathQuality.Delivery(sample.start(), sample.end(), sample.interval(), sample.bytes(), sample.bytesPerSecond(),
                 sample.validUntil(), load);
     }
 

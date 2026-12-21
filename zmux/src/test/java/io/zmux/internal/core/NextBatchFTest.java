@@ -19,7 +19,7 @@ class NextBatchFTest {
         session.setWritable(0, 0, false, pair.now);
         long start = session.now();
         var after = new DatagramSendOptions.Deadline.After(Duration.ofMillis(5));
-        var options = new DatagramSendOptions(after, null, null, null, null);
+        var options = DatagramSendOptions.builder().deadline(after).build();
         session.sendDatagram(null, 0, new byte[] {1}, options, start);
         long deadline = start + 5 * Time.MILLISECOND;
         assertEquals(deadline, session.datagrams().sendDeadline());

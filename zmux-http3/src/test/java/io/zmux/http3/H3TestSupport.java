@@ -33,11 +33,11 @@ public final class H3TestSupport {
     public static void exchange(ZmuxSession from, ZmuxSession to, int size) throws Exception {
         byte[] data = new byte[size];
         new Random(size).nextBytes(data);
-        try (var executor = Executors.newVirtualThreadPerTaskExecutor(); var stream = from.openStream()) {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor(); var stream = from.openBi(io.zmux.Preamble.EMPTY)) {
             var written = executor.submit(() -> { stream.write(data); stream.finish(); return null; });
-            try (var in = to.acceptStream(Duration.ofSeconds(10))) {
+            try (var in = to.acceptBi(Duration.ofSeconds(10))) {
                 assertNotNull(in);
-                assertArrayEquals(data, in.readAll(1 << 24));
+                assertArrayEquals(data, in.readToEnd(1 << 24));
             }
             written.get(10, TimeUnit.SECONDS);
         }

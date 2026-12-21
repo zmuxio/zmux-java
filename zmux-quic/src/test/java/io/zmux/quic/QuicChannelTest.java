@@ -9,7 +9,22 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.quic.QuicChannel;
-import io.zmux.*;
+import io.zmux.DatagramConfig;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.ListenerLimits;
+import io.zmux.MultipathConfig;
+import io.zmux.NotNegotiatedException;
+import io.zmux.Preamble;
+import io.zmux.Role;
+import io.zmux.RuntimeConfig;
+import io.zmux.SessionError;
+import io.zmux.SessionStats;
+import io.zmux.Timeouts;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxSession;
+import io.zmux.ZmuxStream;
 import io.zmux.internal.core.Time;
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -35,7 +50,7 @@ class QuicChannelTest {
     @BeforeAll static void tls() throws Exception { TestTls.init(); }
 
     static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build();
+        return ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build();
     }
 
     /**
@@ -65,8 +80,8 @@ class QuicChannelTest {
         LossyRelay(SocketAddress server, Duration delay) throws Exception {
             this.server = server;
             this.delayNanos = delay.toNanos();
-            pumps.add(Thread.ofVirtual().start(() -> pump(true)));
-            pumps.add(Thread.ofVirtual().start(() -> pump(false)));
+            pumps.add(Thread.ofPlatform().daemon().start(() -> pump(true)));
+            pumps.add(Thread.ofPlatform().daemon().start(() -> pump(false)));
         }
 
         InetSocketAddress address() { return (InetSocketAddress) front.getLocalSocketAddress(); }
@@ -182,39 +197,39 @@ class QuicChannelTest {
      */
     static Run lossLatencies(Duration d, QuicOptions clientOptions, long lanes) throws Exception {
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var b = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true);
-            if (lanes > 0) b.maxLanes(lanes);
+            var b = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true);
+            if (lanes > 0) b.multipath(MultipathConfig.builder().maxLanes(lanes).build());
             var config = b.build();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), listener);
                  var relay = new LossyRelay(server.address(), d);
-                 var endpoint = new QuicClient(TestTls.client, clientOptions, null)) {
-                ZmuxSession c = endpoint.connectAsync(relay.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, clientOptions)) {
+                ZmuxSession c = endpoint.connectAsync(relay.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 ZmuxSession s = listener.accept(Duration.ofSeconds(10));
                 assertNotNull(s);
                 try {
-                    ZmuxStream st = c.openStream();
+                    ZmuxStream st = c.openBi(Preamble.EMPTY);
                     st.write(ByteBuffer.wrap("warm".getBytes(UTF_8)));
-                    ZmuxStream in = s.acceptStream();
+                    ZmuxStream in = s.acceptBi();
                     Future<byte[]> read = workers.submit(() -> QuicTest.read(in));
                     for (int i = 0; i < 5; i++) {
-                        c.datagrams().send(ByteBuffer.wrap(new byte[100]));
-                        assertNotNull(s.datagrams().receive(Duration.ofSeconds(5)));
+                        c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[100]), io.zmux.DatagramSendOptions.INHERIT);
+                        assertNotNull(s.datagrams().receiveDatagram(Duration.ofSeconds(5)));
                     }
                     relay.arm(2);
                     st.write(ByteBuffer.wrap(new byte[BURST]));
                     awaitDropped(relay, 2);
-                    for (int i = 0; i < 10; i++) c.datagrams().send(ByteBuffer.wrap(new byte[100]));
+                    for (int i = 0; i < 10; i++) c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[100]), io.zmux.DatagramSendOptions.INHERIT);
                     relay.barrier().get(10, TimeUnit.SECONDS);
                     int whileHeld = 0;
                     if (clientOptions.isDatagrams()) {
-                        for (; whileHeld < 5; whileHeld++) assertNotNull(s.datagrams().receive(Duration.ofSeconds(20)));
+                        for (; whileHeld < 5; whileHeld++) assertNotNull(s.datagrams().receiveDatagram(Duration.ofSeconds(20)));
                     } else {
                         whileHeld = (int) (s.stats().datagramsReceived() - 5);
                     }
                     relay.release();
                     if (!clientOptions.isDatagrams()) {
-                        for (int i = 0; i < 10; i++) assertNotNull(s.datagrams().receive(Duration.ofSeconds(20)));
+                        for (int i = 0; i < 10; i++) assertNotNull(s.datagrams().receiveDatagram(Duration.ofSeconds(20)));
                     }
                     st.finish();
                     assertEquals(BURST + 4, read.get(20, TimeUnit.SECONDS).length);
@@ -250,26 +265,28 @@ class QuicChannelTest {
     @Test void fallbackToRecords() throws Exception {
         try (var loops = EventLoops.create(2)) {
             // Exercise routing after both endpoints establish. The JUnit timeout guards the test.
-            var sessions = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout().noMaxIdleTimeout()
-                    .noDatagramQueueDelay();
-            var listenerConfig = ListenerConfig.builder().firstRecordTimeout(Duration.ofNanos(Time.NEVER));
+            var sessions = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                    .datagram(DatagramConfig.builder().noQueueDelay().build());
+            var listenerConfig = ListenerConfig.builder().limits(ListenerLimits.builder().noHandshakeTimeout().firstRecordTimeout(Duration.ofNanos(Time.NEVER)).build());
             var serverOptions = QuicOptions.builder().idleTimeout(Duration.ZERO).build();
             var none = sessions.build();
             var config = sessions.enableDatagrams(true).build();
             for (QuicOptions clientOptions : List.of(serverOptions, serverOptions.toBuilder().datagrams(false).build())) {
                 try (var listener = Zmux.listener(listenerConfig.session(config).build());
                      var server = new QuicServer(QuicTest.any(), TestTls.server, serverOptions, listener);
-                     var endpoint = new QuicClient(TestTls.client, clientOptions, null)) {
-                    ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", config).get();
+                     var endpoint = new QuicClient(TestTls.client, clientOptions)) {
+                    ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get();
                     ZmuxSession s = listener.accept();
                     try {
                         byte[] small = {1, 2, 3}, large = new byte[4000];
-                        c.datagrams().send(ByteBuffer.wrap(small));
-                        assertArrayEquals(small, s.datagrams().receive());
-                        c.datagrams().send(ByteBuffer.wrap(large));
-                        assertArrayEquals(large, s.datagrams().receive());
-                        s.datagrams().send(ByteBuffer.wrap(small));
-                        assertArrayEquals(small, c.datagrams().receive());
+                        c.datagrams().trySendDatagram(ByteBuffer.wrap(small), io.zmux.DatagramSendOptions.INHERIT);
+                        assertArrayEquals(small, s.datagrams().receiveDatagram());
+                        c.datagrams().trySendDatagram(ByteBuffer.wrap(large), io.zmux.DatagramSendOptions.INHERIT);
+                        assertArrayEquals(large, s.datagrams().receiveDatagram());
+                        s.datagrams().trySendDatagram(ByteBuffer.wrap(small), io.zmux.DatagramSendOptions.INHERIT);
+                        assertArrayEquals(small, c.datagrams().receiveDatagram());
                         var cs = c.stats();
                         assertEquals(2, cs.datagramsSent());
                         assertEquals(clientOptions.isDatagrams() ? 1 : 0, cs.datagramsSentChannel(), cs.toString());
@@ -282,11 +299,11 @@ class QuicChannelTest {
             }
             try (var listener = Zmux.listener(listenerConfig.session(none).build());
                  var server = new QuicServer(QuicTest.any(), TestTls.server, serverOptions, listener);
-                 var endpoint = new QuicClient(TestTls.client, serverOptions, null)) {
-                ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", none).get();
+                 var endpoint = new QuicClient(TestTls.client, serverOptions)) {
+                ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(none)).get();
                 ZmuxSession s = listener.accept();
                 try {
-                    assertThrows(NotNegotiatedException.class, () -> c.datagrams().send(ByteBuffer.wrap(new byte[1])));
+                    assertThrows(NotNegotiatedException.class, () -> c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[1]), io.zmux.DatagramSendOptions.INHERIT));
                 } finally {
                     QuicEndpointTest.closed(c, s);
                 }
@@ -320,11 +337,11 @@ class QuicChannelTest {
         void probe(int round) throws java.io.IOException {
             String payload = marker + "/" + round;
             assertTrue(outstanding.add(payload));
-            sender.datagrams().send(ByteBuffer.wrap(payload.getBytes(UTF_8)));
+            sender.datagrams().trySendDatagram(ByteBuffer.wrap(payload.getBytes(UTF_8)), io.zmux.DatagramSendOptions.INHERIT);
         }
 
         void receive(Duration wait) throws java.io.IOException {
-            String received = new String(receiver.datagrams().receive(wait), UTF_8);
+            String received = new String(receiver.datagrams().receiveDatagram(wait), UTF_8);
             assertTrue(outstanding.remove(received), () -> marker + " received a foreign or duplicate probe: " + received);
         }
     }
@@ -338,13 +355,13 @@ class QuicChannelTest {
                  var server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), remote);
                  var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults(), local);
                  var pool = QuicPool.builder(endpoint, server.address(), "localhost").build()) {
-                var p1 = pool.openPipeAsync().get(10, TimeUnit.SECONDS);
-                var p2 = pool.openPipeAsync().get(10, TimeUnit.SECONDS);
+                var p1 = pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(10, TimeUnit.SECONDS);
+                var p2 = pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(10, TimeUnit.SECONDS);
                 assertSame(p1.carrierConn(), p2.carrierConn());
-                ZmuxSession c1 = Zmux.open(p1, Role.CLIENT, config);
+                ZmuxSession c1 = Zmux.start(p1, Role.CLIENT, config);
                 ZmuxSession s1 = remote.accept(Duration.ofSeconds(10));
                 assertNotNull(s1);
-                ZmuxSession c2 = Zmux.open(p2, Role.CLIENT, config);
+                ZmuxSession c2 = Zmux.start(p2, Role.CLIENT, config);
                 ZmuxSession s2 = remote.accept(Duration.ofSeconds(10));
                 assertNotNull(s2);
                 try {
@@ -403,12 +420,12 @@ class QuicChannelTest {
             var config = config(loops);
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), listener);
-                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
-                ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+                ZmuxSession c = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 ZmuxSession s = listener.accept(Duration.ofSeconds(10));
                 try {
-                    c.datagrams().send(ByteBuffer.wrap(new byte[] {7}));
-                    assertArrayEquals(new byte[] {7}, s.datagrams().receive(Duration.ofSeconds(5)));
+                    c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {7}), io.zmux.DatagramSendOptions.INHERIT);
+                    assertArrayEquals(new byte[] {7}, s.datagrams().receiveDatagram(Duration.ofSeconds(5)));
                     QuicChannel qc = endpoint.connections().getFirst();
                     QuicChannel peer = server.connections().getFirst();
                     ConnectionCarrier sc = peer.attr(ConnectionCarrier.KEY).get();

@@ -59,6 +59,8 @@ public final class HttpTransport {
         Channel connection();
         InetSocketAddress peer();
         SSLEngine tls();
+        /** The server name that a server's client asked for; "" without one, and on a client. */
+        String serverName();
         io.zmux.Admission.OuterSecurity outerSecurity();
         PipeIo.Exporter exporter();
         void abort();
@@ -69,8 +71,11 @@ public final class HttpTransport {
     public interface Route extends ChannelHandler {
         void stop();
         void afterSetup(Runnable done);
-        Duration setupTimeout();
-        io.zmux.adapter.Handled admitUpgrade(HttpRequest head, PipeIo first, io.zmux.adapter.Upgrade upgrade,
+        /** Takes a slot of the source of an upgrade request before it can be decided; null when there is none. */
+        io.zmux.adapter.Slot reserve(HttpRequest head);
+        /** Counts an upgrade request in early data, which is refused without a slot. */
+        void earlyRefused();
+        io.zmux.adapter.Handled admitUpgrade(io.zmux.adapter.Slot slot, HttpRequest head, PipeIo first, io.zmux.adapter.Upgrade upgrade,
                 Function<BooleanSupplier, CompletionStage<Void>> fallback);
         io.zmux.adapter.Handled currentSetup();
     }

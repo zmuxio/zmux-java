@@ -26,9 +26,10 @@ final class WebTransportFirstPipe implements CarrierChannel {
     WebTransportFirstPipe(Runnable withdraw) { this.withdraw = withdraw; }
 
     PipeIo pipe(Object identity) {
-        return new PipeIo(new Input(), new Output(identity), Framing.BYTE_STREAM, "WebTransport", identity)
-                .withCarrier(CarrierKind.WEBTRANSPORT).withDatagramChannel(this)
-                .withLaneOpener(() -> first.thenCompose(io -> io.capabilities().laneOpener().open()));
+        var caps = PipeIo.Capabilities.builder().datagramChannel(this)
+                .laneOpener(() -> first.thenCompose(io -> io.capabilities().laneOpener().open())).build();
+        return PipeIo.of(new Input(), new Output(identity), Framing.BYTE_STREAM, "WebTransport", identity, caps)
+                .withCarrier(CarrierKind.WEBTRANSPORT);
     }
 
     private abstract class Half implements AdapterPorts.ReleasingHalf {

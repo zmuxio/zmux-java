@@ -1,8 +1,14 @@
 package io.zmux.quic;
+import io.zmux.OpenRequest;
 
 import java.io.IOException;
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.PipeOptions;
+import io.zmux.PipeStats;
+import io.zmux.Zmux;
+import io.zmux.ZmuxListener;
+import io.zmux.ZmuxSession;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
@@ -63,13 +69,13 @@ class QuicCapacityProbe {
                 try (var pair = connect(client, server, remote)) {
                     var a = pair.local(); var b = pair.remote();
                     for (int i = 0; i < pipes; i++) {
-                        var io = QuicEndpointTest.awaitPipe(topology.pool(i).openPipeAsync());
+                        var io = QuicEndpointTest.awaitPipe(topology.pool(i).openPipeAsync(OpenRequest.bidi()));
                         a.addPipe(io, PipeOptions.defaults());
                     }
                     // Exclude the separate bootstrap connection from every measured topology.
                     a.pipes().stream().filter(p -> p.id().value() == 0).findFirst().orElseThrow().abort();
-                    QuicPoolTest.until(() -> a.pipeStats().stream().filter(p -> p.pipe().value() != 0 && p.eligible()).count() == pipes
-                            && b.pipeStats().stream().filter(p -> p.pipe().value() != 0 && p.eligible()).count() == pipes);
+                    QuicPoolTest.until(() -> a.observation().pipeStats().stream().filter(p -> p.pipe().value() != 0 && p.eligible()).count() == pipes
+                            && b.observation().pipeStats().stream().filter(p -> p.pipe().value() != 0 && p.eligible()).count() == pipes);
                     int connections = topology.pools.stream().mapToInt(p -> p.connections().size()).sum();
                     assertEquals(mode >= 2 ? pipes : 1, connections);
                     for (int direction = 0; direction < 2; direction++) {
@@ -89,7 +95,7 @@ class QuicCapacityProbe {
                                 }
                             } finally { for (var path : paths) path.update(io.zmux.PipeUpdate.builder().sendStandby(false).build()); }
                             results.add(String.format(Locale.ROOT, "TRAINING_ESTIMATE,%d,%s,%s,%.3f", round, name,
-                                    direction == 0 ? "forward" : "reverse", sender.pipeStats().stream()
+                                    direction == 0 ? "forward" : "reverse", sender.observation().pipeStats().stream()
                                             .filter(p -> p.pipe().value() != 0 && p.eligible()).mapToDouble(p -> p.deliveryRate().orElse(0)).sum()));
                         }
                         System.out.printf("PROBE_PROGRESS,round=%d,mode=%s,direction=%d,phase=measure%n", round, name, direction);
@@ -129,7 +135,7 @@ class QuicCapacityProbe {
     private static Observed measureTransfers(ExecutorService workers, List<Traffic> traffic, int bytes) throws Exception {
         var samples = new ArrayList<Double>();
         var before = new ArrayList<List<PipeStats>>();
-        for (var flow : traffic) before.add(flow.sender().pipeStats());
+        for (var flow : traffic) before.add(flow.sender().observation().pipeStats());
         long acknowledged = 0;
         for (var flow : traffic) acknowledged += acknowledged(flow.sender());
         long begin = System.nanoTime();
@@ -162,7 +168,7 @@ class QuicCapacityProbe {
         var pipeTraffic = new ArrayList<String>();
         for (int i = 0; i < traffic.size(); i++) {
             var prior = before.get(i);
-            var after = traffic.get(i).sender().pipeStats();
+            var after = traffic.get(i).sender().observation().pipeStats();
             for (var old : prior) {
                 if (old.pipe().value() != 0 && after.stream().noneMatch(p -> p.pipe().value() == old.pipe().value()))
                     pipeTraffic.add(i + "," + old.pipe().value() + ",-1,-1");
@@ -181,7 +187,7 @@ class QuicCapacityProbe {
     }
 
     private static double rateSum(ZmuxSession session) throws Exception {
-        return session.pipeStats().stream().filter(p -> p.pipe().value() != 0 && p.eligible()).mapToDouble(p -> p.deliveryRate().orElse(0)).sum();
+        return session.observation().pipeStats().stream().filter(p -> p.pipe().value() != 0 && p.eligible()).mapToDouble(p -> p.deliveryRate().orElse(0)).sum();
     }
 
     private record Pair(ZmuxSession local, ZmuxSession remote) implements AutoCloseable {
@@ -191,7 +197,7 @@ class QuicCapacityProbe {
     }
 
     private static Pair connect(QuicClient client, QuicServer server, ZmuxListener listener) throws Exception {
-        var a = client.connectAsync(server.address(), "localhost").get(10, TimeUnit.SECONDS);
+        var a = client.connectAsync(server.address(), "localhost", ConnectOptions.registered()).get(10, TimeUnit.SECONDS);
         try {
             var b = listener.accept(Duration.ofSeconds(5)); assertNotNull(b); return new Pair(a, b);
         } catch (Exception | AssertionError error) { a.close(); throw error; }
@@ -215,14 +221,14 @@ class QuicCapacityProbe {
                 Object identity = null;
                 for (int i = 0; i < pairs.size(); i++) {
                     var pair = pairs.get(i);
-                    var io = QuicEndpointTest.awaitPipe(topology.pool(i).openPipeAsync());
+                    var io = QuicEndpointTest.awaitPipe(topology.pool(i).openPipeAsync(OpenRequest.bidi()));
                     if (i == 0) identity = io.carrierConn();
                     else if (mode == 1) assertSame(identity, io.carrierConn());
                     else assertNotSame(identity, io.carrierConn());
                     pair.local().addPipe(io, PipeOptions.defaults());
                     pair.local().pipes().stream().filter(p -> p.id().value() == 0).findFirst().orElseThrow().abort();
-                    QuicPoolTest.until(() -> pair.local().pipeStats().stream().anyMatch(p -> p.pipe().value() != 0 && p.eligible())
-                            && pair.remote().pipeStats().stream().anyMatch(p -> p.pipe().value() != 0 && p.eligible()));
+                    QuicPoolTest.until(() -> pair.local().observation().pipeStats().stream().anyMatch(p -> p.pipe().value() != 0 && p.eligible())
+                            && pair.remote().observation().pipeStats().stream().anyMatch(p -> p.pipe().value() != 0 && p.eligible()));
                 }
                 int connections = topology.pools.stream().mapToInt(p -> p.connections().size()).sum();
                 assertEquals(mode == 1 ? 1 : 2, connections);
@@ -303,6 +309,6 @@ class QuicCapacityProbe {
     }
 
     private static long acknowledged(ZmuxSession session) throws Exception {
-        return session.pipeStats().stream().filter(p -> p.pipe().value() != 0).mapToLong(p -> p.bytesAcked().orElse(0)).sum();
+        return session.observation().pipeStats().stream().filter(p -> p.pipe().value() != 0).mapToLong(p -> p.bytesAcked().orElse(0)).sum();
     }
 }

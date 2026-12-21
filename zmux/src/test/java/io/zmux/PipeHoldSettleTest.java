@@ -69,15 +69,15 @@ class PipeHoldSettleTest {
              var f = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).build())) {
             ZmuxPipe pipe = join(f, PipeOptions.defaults());
             pipe.awaitAttached(WAIT);
-            f.client.ping(WAIT);
+            f.client.observation().ping(WAIT);
             var stats = pipe.stats().orElseThrow();
             assertTrue(stats.member().isPresent());
-            assertEquals(stats.member().orElseThrow(), f.client.capacity().members().stream()
+            assertEquals(stats.member().orElseThrow(), f.client.membership().capacity().members().stream()
                     .filter(m -> m.pipes().contains(pipe.id())).findFirst().orElseThrow().id());
             // The sample arrives with the first acknowledgement of the pipe's own traffic.
             long end = System.nanoTime() + WAIT.toNanos();
             while (stats.latestRtt() == null && System.nanoTime() < end) {
-                f.client.ping(WAIT);
+                f.client.observation().ping(WAIT);
                 stats = pipe.stats().orElseThrow();
             }
             assertNotNull(stats.latestRtt());

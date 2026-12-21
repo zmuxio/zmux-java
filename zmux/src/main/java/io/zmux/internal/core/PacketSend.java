@@ -87,6 +87,9 @@ public final class PacketSend {
 
         public int length() { return payload; }
 
+        /** Release a funded entry that never reached the core queue. */
+        public void discard() { release(this); }
+
         /** Gives the entry up before the owner committed it; false once its fate was decided. */
         public boolean withdraw() {
             return state.compareAndSet(NEW, WITHDRAWN) || state.compareAndSet(QUEUED, WITHDRAWN);
@@ -103,7 +106,7 @@ public final class PacketSend {
         long order() { return order; }
 
         /** Whether the entry still holds its charged backing (queued, not committed or dropped). */
-        boolean holdsBacking() { return root != null; }
+        public boolean holdsBacking() { return root != null; }
 
         /** The operation to wake when the entry is committed or removed; owner-only. */
         public void waiter(Waiter w) { waiter = w; }
@@ -116,7 +119,7 @@ public final class PacketSend {
     }
 
     /** A packet stream's sending state; on its {@link Stream} from the first packet. */
-    static final class Flow {
+    static final class Flow extends Waiter {
         final PacketSend owner;
         final Stream st;
         final ArrayDeque<Entry> queue = new ArrayDeque<>();
@@ -127,6 +130,14 @@ public final class PacketSend {
         private int staged;
 
         boolean staging() { return staging != null; }
+        private boolean waitingRoom;
+
+        boolean waitingRoom() { return waitingRoom; }
+        void waitingRoom(boolean value) { waitingRoom = value; }
+
+        @Override public void wake() {
+            if (waitingRoom) progress();
+        }
         /** The largest capsule's encoded size: the bound of the committed, unsent bytes. */
         private int largest;
         private boolean dispatching;
@@ -302,14 +313,17 @@ public final class PacketSend {
     }
 
     /** A committed capsule owns the byte order until the entire suffix has been staged. */
-    private boolean stage(Flow f) {
+    private boolean stage(Flow f, int grant) {
         Entry entry = f.staging;
         int remaining = (entry.header + entry.payload) - f.staged;
-        int n = (int) Math.min(remaining, send.logicalRoom(f.st));
+        int n = grant > 0 ? grant : send.reserveCapsule(f, remaining, 1);
         if (n == 0) return false;
         send.stageCapsule(f.st, entry.root, f.staged, n);
         f.staged += n;
-        if (f.staged < (entry.header + entry.payload)) return false;
+        if (n < remaining) {
+            send.waitCapsule(f, remaining - n, 1);
+            return false;
+        }
         entry.root.unref();
         entry.root = null;
         f.staging = null;
@@ -329,7 +343,7 @@ public final class PacketSend {
                 return;
             }
             long now = clock.getAsLong();
-            if (f.staging != null && !stage(f)) return;
+            if (f.staging != null && !stage(f, 0)) return;
             for (Entry h; (h = f.queue.peekFirst()) != null; ) {
                 if (h.withdrawn()) { unlink(f, h); continue; }
                 if (h.finishMarker()) {
@@ -348,9 +362,16 @@ public final class PacketSend {
                 }
                 long unsent = st.unsent();
                 int length = h.header + h.payload;
-                long room = send.logicalRoom(st);
-                if (room == 0 || (unsent != 0 && (unsent + length > f.largest || room < length))) break;
-                if (!h.state.compareAndSet(Entry.QUEUED, Entry.COMMITTED)) continue;
+                if (unsent != 0 && unsent + length > f.largest) {
+                    send.cancelCapsuleWait(f);
+                    break;
+                }
+                int grant = send.reserveCapsule(f, length, unsent == 0 ? 1 : length);
+                if (grant == 0) break;
+                if (!h.state.compareAndSet(Entry.QUEUED, Entry.COMMITTED)) {
+                    send.settle(st, 0, grant, true);
+                    continue;
+                }
                 f.queue.pollFirst();
                 datagrams.protectCapsule(h);
                 f.queuedPayload -= h.payload;
@@ -361,9 +382,10 @@ public final class PacketSend {
                 f.count(SENT_CAPSULES);
                 stats.capsuleSent(h.payload);
                 outbox.wake(h.waiter);
-                if (!stage(f)) break;
+                if (!stage(f, grant)) break;
             }
         } finally {
+            if (f.staging == null && f.queue.isEmpty()) send.cancelCapsuleWait(f);
             f.dispatching = false;
             f.gauge();
         }
@@ -371,6 +393,7 @@ public final class PacketSend {
 
     /** Ends f's queue: try entries count as flow_closed, blocking ones report error. */
     private void close(Flow f, CoreException error) {
+        send.cancelCapsuleWait(f);
         for (Entry e; (e = f.queue.pollFirst()) != null; ) {
             if (!e.finishMarker()) datagrams.removeCapsule(e);
             f.queuedPayload -= e.payload;

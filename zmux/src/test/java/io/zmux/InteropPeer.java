@@ -54,18 +54,18 @@ public final class InteropPeer {
         if (!List.of("server", "client").contains(mode)) throw new IllegalArgumentException("unknown mode");
         var remote = address(args.length > 1 ? args[1] : "127.0.0.1:0");
         try (var loops = EventLoops.create(2)) {
-            var builder = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16);
-            if (mp) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(PSK).withEndToEnd());
+            var builder = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).maxIncomingUniStreams(16);
+            if (mp) builder.multipath(builder.multipath().toBuilder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build());
             var config = builder.build();
-            try (var endpoint = mode.equals("server") ? Zmux.listen(remote, ListenerConfig.of(config)) : Zmux.listener(ListenerConfig.of(config))) {
+            try (var endpoint = mode.equals("server") ? Zmux.listener(ListenerConfig.of(config)).serve(remote) : Zmux.listener(ListenerConfig.of(config))) {
                 ZmuxSession session;
                 if (mode.equals("server")) {
                     var bound = endpoint.localAddress(); System.out.println("LISTEN " + bound.getHostString() + ":" + bound.getPort());
                     session = endpoint.accept(Duration.ofSeconds(20));
                     if (session == null) throw new IOException("no session");
                 } else {
-                    session = endpoint.connect(remote);
-                    if (mp) session.addPipe(remote, PipeOptions.defaults());
+                    session = endpoint.open(DialOptions.tcp(remote), Role.CLIENT);
+                    if (mp) session.addPipe(Zmux.dial(remote, DialOptions.DEFAULT), PipeOptions.defaults());
                 }
                 serve(session, null);
             }
@@ -81,15 +81,15 @@ public final class InteropPeer {
             if (afterEstablished != null) afterEstablished.accept(session);
             var failure = new AtomicReference<Throwable>();
             submit(session, jobs, failure, () -> {
-                try { while (true) { var stream = session.acceptStream(); submit(session, jobs, failure, () -> handle(session, stream)); } }
+                try { while (true) { var stream = session.acceptBi(); submit(session, jobs, failure, () -> handle(session, stream)); } }
                 catch (IOException closed) { if (!(closed instanceof SessionClosedException)) throw closed; }
             });
             submit(session, jobs, failure, () -> {
                 try {
                     while (true) {
-                        var stream = session.acceptReceiveStream();
+                        var stream = session.acceptUni();
                         submit(session, jobs, failure, () -> {
-                            try (stream; var output = session.openSendStream(Preamble.EMPTY)) {
+                            try (stream; var output = session.openUni(Preamble.EMPTY)) {
                                 output.write(read(stream)); output.finish();
                             }
                         });
@@ -97,7 +97,7 @@ public final class InteropPeer {
                 } catch (IOException closed) { if (!(closed instanceof SessionClosedException)) throw closed; }
             });
             submit(session, jobs, failure, () -> {
-                try { while (true) session.datagrams().send(ByteBuffer.wrap(session.datagrams().receive())); }
+                try { while (true) session.datagrams().trySendDatagram(ByteBuffer.wrap(session.datagrams().receiveDatagram()), DatagramSendOptions.INHERIT); }
                 catch (IOException closed) { if (!(closed instanceof SessionClosedException)) throw closed; }
             });
             var error = session.awaitClosed(); System.out.println("CLOSED " + error.message());
@@ -143,25 +143,25 @@ public final class InteropPeer {
                 case "stop" -> { stream.stop(Long.parseLong(arg)); reply(stream, "stopped"); }
                 case "sendreset" -> { byte[] bytes = new byte[1000]; java.util.Arrays.fill(bytes, (byte) 7); stream.write(bytes); Thread.sleep(20); stream.reset(Long.parseLong(arg)); read(stream); }
                 case "open-bidi" -> {
-                    try (var back = session.openStream(Preamble.builder().openInfo("back".getBytes(StandardCharsets.UTF_8)).build())) {
+                    try (var back = session.openBi(Preamble.builder().openInfo("back".getBytes(StandardCharsets.UTF_8)).build())) {
                         back.write(arg.getBytes(StandardCharsets.UTF_8)); back.finish();
                         reply(stream, "opened=" + new String(read(back), StandardCharsets.UTF_8));
                     }
                 }
                 case "open-uni" -> {
-                    try (var back = session.openSendStream(Preamble.EMPTY)) { back.write(arg.getBytes(StandardCharsets.UTF_8)); back.finish(); }
+                    try (var back = session.openUni(Preamble.EMPTY)) { back.write(arg.getBytes(StandardCharsets.UTF_8)); back.finish(); }
                     reply(stream, "sent");
                 }
                 case "dgram" -> {
                     int count = Integer.parseInt(arg);
-                    for (int i = 0; i < count; i++) { var value = stream.receiveDatagram(); stream.sendDatagram(value.context() + 1, ByteBuffer.wrap(value.payload())); }
+                    for (int i = 0; i < count; i++) { var value = stream.receiveDatagram(); stream.trySendDatagram(value.context() + 1, ByteBuffer.wrap(value.payload()), DatagramSendOptions.INHERIT); }
                     read(stream); reply(stream, "dgram-done");
                 }
                 case "packets" -> {
                     var policy = arg.equals("stream") ? PacketStream.SendPolicy.STREAM_ONLY : PacketStream.SendPolicy.PREFER_DATAGRAM;
-                    var packets = PacketStream.of(stream, new PacketStream.Options(policy, 1 << 20));
+                    var packets = PacketStream.wrap(stream, new PacketStream.Options(policy, 1 << 20));
                     try {
-                        for (StreamDatagram packet; (packet = packets.receive()) != null;) packets.send(packet.context(), ByteBuffer.wrap(packet.payload()));
+                        for (StreamDatagram packet; (packet = packets.receivePacket()) != null;) packets.sendPacket(packet.context(), ByteBuffer.wrap(packet.payload()), DatagramSendOptions.INHERIT);
                         packets.finishAsync().get(10, TimeUnit.SECONDS);
                     } catch (PacketErrorException malformed) { /* the packet stream reset and stopped the stream */ }
                     finally { packets.close(); }
@@ -172,16 +172,16 @@ public final class InteropPeer {
                     String result;
                     try { read(stream); result = "fin"; }
                     catch (StreamResetException error) { result = Long.toString(error.code()); }
-                    try (var back = session.openSendStream(Preamble.EMPTY)) { back.write(("packet-error=" + result).getBytes(StandardCharsets.UTF_8)); back.finish(); }
+                    try (var back = session.openUni(Preamble.EMPTY)) { back.write(("packet-error=" + result).getBytes(StandardCharsets.UTF_8)); back.finish(); }
                 }
-                case "schedule" -> { if (!arg.equals("round-robin")) throw new IOException("unknown policy"); session.setScheduler(Scheduler.SPREAD_ROUND_ROBIN); reply(stream, "scheduled"); }
+                case "schedule" -> { if (!arg.equals("round-robin")) throw new IOException("unknown policy"); session.tuning().setScheduler(Direction.OUTBOUND, Scheduler.SPREAD_ROUND_ROBIN); reply(stream, "scheduled"); }
                 case "drop-bootstrap" -> { session.pipes().stream().filter(p -> p.id().value() == 0).findFirst().orElseThrow().abort(); reply(stream, "dropped"); }
                 case "goaway" -> { session.run(op -> { session.core.shutdown(Long.parseLong(arg), null); return true; }); read(stream); reply(stream, "draining"); }
                 case "tail" -> System.out.println("TAIL " + read(stream).length); // all before the peer's close
                 case "close-tail" -> {
                     // Writes the bytes on a new stream and closes with the code at once.
                     String[] close = arg.split(":", 2); read(stream);
-                    try (var tail = session.openStream()) {
+                    try (var tail = session.openBi(Preamble.EMPTY)) {
                         tail.write(new byte[close.length > 1 ? Integer.parseInt(close[1]) : 0]); tail.finish();
                         session.close(Long.parseLong(close[0]), "");
                     }

@@ -33,11 +33,11 @@ class StreamThreadsTest {
 
     private static void exchange(Pair pair, int streams) throws Exception {
         for (int i = 0; i < streams; i++) {
-            try (var out = pair.client().openStream()) {
+            try (var out = pair.client().openBi(Preamble.EMPTY)) {
                 out.write(new byte[] {(byte) i});
                 out.finish();
-                try (var in = pair.server().acceptStream(Duration.ofSeconds(5))) {
-                    assertArrayEquals(new byte[] {(byte) i}, in.readAll(16));
+                try (var in = pair.server().acceptBi(Duration.ofSeconds(5))) {
+                    assertArrayEquals(new byte[] {(byte) i}, in.readToEnd(16));
                 }
             }
         }

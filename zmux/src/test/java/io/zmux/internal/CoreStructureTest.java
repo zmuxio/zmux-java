@@ -53,7 +53,6 @@ class CoreStructureTest {
             Map.entry("Stream.id", "session loop: identity assigned by the stream table before publication"),
             Map.entry("Stream.idSet", "session loop: identity assigned by the stream table before publication"),
             Map.entry("Stream.incremental", "session loop: priority updates shared with the scheduler"),
-            Map.entry("Stream.keepDatagrams", "session loop: receive queue lifetime after stream termination"),
             Map.entry("Stream.offered", "session loop: open and accept transitions shared with StreamTable"),
             Map.entry("Stream.openWant", "session loop: open and accept transitions shared with StreamTable"),
             Map.entry("Stream.opened", "session loop: open and accept transitions shared with StreamTable"),
@@ -61,8 +60,6 @@ class CoreStructureTest {
             Map.entry("Stream.pre", "session loop: preamble shared by stream setup and framing"),
             Map.entry("Stream.prioApplied", "session loop: priority updates shared with the scheduler"),
             Map.entry("Stream.prioSeqApplied", "session loop: priority updates shared with the scheduler"),
-            Map.entry("Stream.releasedRecv", "session loop: per-direction terminal accounting"),
-            Map.entry("Stream.releasedSend", "session loop: per-direction terminal accounting"),
             Map.entry("Stream.sch", "session loop: intrusive membership in control and stream scheduling queues"),
             Map.entry("Stream.stackReject", "session loop: receive discard and rejection transitions"),
             Map.entry("Stream.urgency", "session loop: priority updates shared with the scheduler"),
@@ -78,13 +75,13 @@ class CoreStructureTest {
     private static final java.util.Set<String> CORE_VALUES = java.util.Set.of(
             "CapacityLimits", "CapacitySnapshot", "Directions", "MemberId", "DatagramSendOptions", "DatagramSendOptions.Carriage", "Direction", "DirectionHealth",
             "DirectionHealth.ProofKind", "DirectionHealth.Reason", "DirectionHealth.State", "JoinTimeoutException", "PipeHealth",
-            "PeerReceiveQuality", "PipeHealthChange", "PipeId", "QualityReference", "SessionTarget");
+            "PeerReceiveQuality", "PipeHealthChange", "PipeId", "DrainOutcome", "control.QualityReference", "control.SessionTarget");
 
     // Existing qualified dependencies outside the shared protocol value imports.
     private static final java.util.Set<String> QUALIFIED_CORE_VALUES = java.util.Set.of(
             "CarrierKind", "DatagramCopyPolicy", "Liveness", "PipeGoneException", "PipeState", "PipeStats",
-            "SessionTarget", "StreamStats", "ZmuxConfig");
-    private static final Pattern PUBLIC_TYPE = Pattern.compile("\\bio\\.zmux\\.([A-Z](?:[A-Za-z0-9_]|\\.[A-Z])*+)");
+            "StreamStats", "ZmuxConfig");
+    private static final Pattern PUBLIC_TYPE = Pattern.compile("\\bio\\.zmux\\.((?:control\\.)?[A-Z](?:[A-Za-z0-9_]|\\.[A-Z])*+)");
     private static final Pattern FORBIDDEN = Pattern.compile(
             "\\bio\\.zmux\\.internal\\.(loop|runtime|host|transport|listener)\\b"
                     + "|java\\.nio\\.channels|java\\.util\\.concurrent\\.locks|\\bsynchronized\\b|\\bnew Thread\\b");
@@ -94,7 +91,7 @@ class CoreStructureTest {
         return PUBLIC_TYPE.matcher(line).results().anyMatch(match -> {
             String type = match.group(1);
             if (line.startsWith("import ")) return !CORE_VALUES.contains(type);
-            int nested = type.indexOf('.');
+            int nested = type.indexOf('.', type.startsWith("control.") ? "control.".length() : 0);
             String owner = nested < 0 ? type : type.substring(0, nested);
             return !CORE_VALUES.contains(owner) && !QUALIFIED_CORE_VALUES.contains(owner);
         });
@@ -103,6 +100,7 @@ class CoreStructureTest {
     @Test
     void rejectsFullyQualifiedUpwardDependencies() {
         assertTrue(forbiddenDependency("return new io.zmux.DatagramPathFeedback("));
+        assertTrue(forbiddenDependency("import io.zmux.control.SessionController;"));
         assertTrue(forbiddenDependency("io.zmux.internal.runtime.Owner owner;"));
     }
 

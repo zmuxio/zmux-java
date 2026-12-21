@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.zmux.internal.wire.Frame;
+import io.zmux.internal.wire.FrameKind;
 import org.junit.jupiter.api.Test;
 
 class TunerStaleRttTest {
@@ -168,8 +169,25 @@ class TunerStaleRttTest {
             s.conn.maxDataSent(limit + 1, writer);
             writer.firstWrite().dispatched(0);
             if (!early) {
-                s.recv.onDataBlocked(blocked);
-                s.conn.onDataBlocked(blocked.value);
+                // Both updates are in flight. Only repeats cost a no-effect token.
+                for (FrameKind kind : new FrameKind[] {FrameKind.STREAM_DATA_BLOCKED, FrameKind.DATA_BLOCKED}) {
+                    blocked.kind = kind;
+                    long before = s.keepAlive().budgetTokens();
+                    blocked.value = 0;
+                    s.dispatch(null, blocked, null);
+                    assertEquals(before, s.keepAlive().budgetTokens());
+                    s.dispatch(null, blocked, null);
+                    assertEquals(before - 1, s.keepAlive().budgetTokens());
+                    blocked.value = limit;
+                    s.dispatch(null, blocked, null);
+                    assertEquals(before - 1, s.keepAlive().budgetTokens());
+                    for (long repeat : new long[] {limit, limit - 1, limit}) {
+                        long tokens = s.keepAlive().budgetTokens();
+                        blocked.value = repeat;
+                        s.dispatch(null, blocked, null);
+                        assertEquals(tokens - 1, s.keepAlive().budgetTokens());
+                    }
+                }
             }
             long delay = 5 * Time.MILLISECOND;
             assertTrue(s.conn.received(limit + 1 - s.conn.received()));

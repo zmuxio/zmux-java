@@ -1,5 +1,16 @@
 package io.zmux;
 
+import io.zmux.helper.Splice;
+import io.zmux.helper.SpliceController;
+import io.zmux.helper.SpliceDirection;
+import io.zmux.helper.SpliceEnd;
+import io.zmux.helper.SpliceHook;
+import io.zmux.helper.SpliceHooks;
+import io.zmux.helper.SpliceOptions;
+import io.zmux.helper.SpliceProgress;
+import io.zmux.helper.SpliceUnit;
+import io.zmux.helper.SpliceWait;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.helper.PacketStream;
@@ -56,13 +67,13 @@ class SpliceProgressTest {
         Boom() { super("observer error"); }
     }
 
-    static ZmuxConfig config(EventLoops loops) { return ZmuxConfig.builder().eventLoops(loops).build(); }
+    static ZmuxConfig config(EventLoops loops) { return ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(); }
 
     /** P-CHUNK, P-FINAL-ONCE (normal end): chunked progress, one final per direction, equal to the result. */
     @Test void chunksReportCumulativeProgressAndOneFinalPerDirection() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(config(loops))) {
             var seen = new Recorder();
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().chunk(4).progress(seen).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().chunk(4).progress(seen).build()).toCompletableFuture();
             var peer = relay.destination();
             relay.endpoint.write(new byte[4]); relay.endpoint.write(new byte[4]); relay.endpoint.write(new byte[3]);
             relay.endpoint.finish();
@@ -90,7 +101,7 @@ class SpliceProgressTest {
             var release = new CountDownLatch(1);
             var blocked = new CountDownLatch(1);
             var seen = new Recorder();
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().progress(p -> {
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().progress(p -> {
                 if (p.direction() == SpliceUnit.Direction.A_TO_B) {
                     blocked.countDown();
                     try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -105,9 +116,9 @@ class SpliceProgressTest {
             assertEquals(reply.length, SessionTest.readAll(relay.endpoint).length);
             replying.get(GUARD, TimeUnit.SECONDS);
             // The sessions go on: another stream of the same sessions.
-            var other = relay.left.client().openStream();
+            var other = relay.left.client().openBi(Preamble.EMPTY);
             other.write(new byte[] {1, 2, 3}); other.finish();
-            var otherPeer = relay.left.server().acceptStream(Duration.ofSeconds(GUARD));
+            var otherPeer = relay.left.server().acceptBi(Duration.ofSeconds(GUARD));
             assertEquals(3, SessionTest.readAll(otherPeer).length);
             relay.endpoint.finish();
             while (seen.bToA.stream().noneMatch(SpliceProgress::last)) Thread.onSpinWait();
@@ -127,7 +138,7 @@ class SpliceProgressTest {
         try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(config(loops))) {
             var calls = new AtomicInteger();
             var seen = new Recorder();
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().chunk(1000).progress(p -> {
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().chunk(1000).progress(p -> {
                 if (p.direction() == SpliceUnit.Direction.A_TO_B) {
                     calls.incrementAndGet();
                     throw new IllegalStateException("observer failure");
@@ -151,7 +162,7 @@ class SpliceProgressTest {
     @Test void anErrorFromTheObserverIsRethrownAfterTheSpliceEnded() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(config(loops))) {
             var calls = new AtomicInteger();
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().progress(p -> {
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().progress(p -> {
                 if (p.direction() == SpliceUnit.Direction.A_TO_B && calls.getAndIncrement() == 0) throw new Boom();
             }).build()).toCompletableFuture();
             var peer = relay.destination();
@@ -174,7 +185,7 @@ class SpliceProgressTest {
                     .progress(p -> { if (p.last()) order.add(p.direction() + " final"); })
                     .events((d, e) -> { if (e instanceof SpliceController.DirectionFinished) order.add(d + " finished"); })
                     .build();
-            var controller = Zmux.spliceControlled(relay.a, relay.b, options);
+            var controller = Splice.startSplice(relay.a, relay.b, options);
             var peer = relay.destination();
             assertEquals(1, peer.read(new byte[1], 0, 1));
             controller.abort(5);
@@ -197,7 +208,7 @@ class SpliceProgressTest {
         for (String cause : List.of("reset", "stop", "abort")) {
             try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(config(loops))) {
                 var seen = new Recorder();
-                var controller = Zmux.spliceControlled(relay.a, relay.b, SpliceOptions.builder().progress(seen).build());
+                var controller = Splice.startSplice(relay.a, relay.b, SpliceOptions.builder().progress(seen).build());
                 var peer = relay.destination();
                 relay.endpoint.write(new byte[3000]);
                 byte[] got = new byte[3001];
@@ -241,7 +252,7 @@ class SpliceProgressTest {
                 new Case("hook_failed", c -> SpliceOptions.builder().hooksAToB(new SpliceHooks(List.of(unit -> {
                     throw new IllegalStateException("hook down");
                 }), List.of(), List.of())), SpliceEnd.HookFailed.class),
-                new Case("wait_timeout", c -> SpliceOptions.builder().clock(c).hooksAToB(new SpliceHooks(List.of(unit ->
+                new Case("wait_timeout", c -> io.zmux.helper.RelayTestAccess.options(c).hooksAToB(new SpliceHooks(List.of(unit ->
                         new SpliceHook.Pass(SpliceWait.after(Duration.ofDays(1), timeout))), List.of(), List.of())),
                         SpliceEnd.WaitTimeout.class));
         for (var c : cases) {
@@ -251,7 +262,7 @@ class SpliceProgressTest {
                 var peer = relay.destination();
                 var seen = new Recorder();
                 // The byte Relay sent to open the stream is already available to the splice.
-                var controller = Zmux.spliceControlled(relay.a, relay.b, c.options().apply(clock).progress(seen).build());
+                var controller = Splice.startSplice(relay.a, relay.b, c.options().apply(clock).progress(seen).build());
                 if (c.end() == SpliceEnd.WaitTimeout.class) {
                     clock.whenDueBy(timeout.toNanos()).get(GUARD, TimeUnit.SECONDS);
                     clock.advance(timeout);
@@ -270,10 +281,12 @@ class SpliceProgressTest {
     /** P-PARTIAL: a target window smaller than the chunk gives partial writes; progress stays monotonic and ends at the result. */
     @Test void partialWritesReportMonotonicProgress() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var small = ZmuxConfig.builder().eventLoops(loops).initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build();
+            var small = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .windows(Windows.builder().initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build()).build();
             try (var relay = new SpliceTest.Relay(config(loops), small)) {
                 var seen = new Recorder();
-                var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
+                var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
                 var peer = relay.destination();
                 relay.endpoint.write(new byte[50_000]); relay.endpoint.finish();
                 assertEquals(50_001, SessionTest.readAll(peer).length);
@@ -290,14 +303,14 @@ class SpliceProgressTest {
     /** P-CUT-CAPSULE: a DATAGRAM capsule cut by a reset before its last byte counts in neither field. */
     @Test void aCapsuleCutByAResetCountsNowhere() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var left = Pair.memory(config(loops)); var right = Pair.memory(config(loops))) {
-            ZmuxStream raw = left.client().openStream(PacketStreamTest.HELLO);
+            ZmuxStream raw = left.client().openBi(PacketStreamTest.HELLO);
             raw.flush();
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
-            ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO);
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(GUARD));
+            ZmuxStream b = right.client().openBi(PacketStreamTest.HELLO);
             b.flush();
             var seen = new Recorder();
-            var splice = Zmux.splicePackets(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
-            var peer = right.server().acceptStream(Duration.ofSeconds(GUARD));
+            var splice = Splice.splicePackets(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
+            var peer = right.server().acceptBi(Duration.ofSeconds(GUARD));
             var head = io.zmux.internal.wire.Capsule.encodeHeader(io.zmux.internal.wire.Capsule.DATAGRAM, 1, 1000);
             int headLength = head.remaining();
             raw.write(head); raw.write(ByteBuffer.wrap(new byte[400])); raw.flush();
@@ -313,31 +326,6 @@ class SpliceProgressTest {
         }
     }
 
-    /**
-     * Calling context (contract): a full backlog pauses the direction and never drops, reorders or
-     * coalesces; the final is delivered after every earlier call; delivery resumes the splice once.
-     */
-    @Test void aFullBacklogPausesTheDirectionWithoutDroppingAnything() {
-        var queued = new java.util.ArrayDeque<Runnable>();
-        var resumed = new AtomicInteger();
-        var seen = new ArrayList<SpliceProgress>();
-        var tap = new SpliceProgressTap(SpliceUnit.Direction.B_TO_A, seen::add, queued::add, resumed::incrementAndGet);
-        for (int i = 0; i < SpliceProgressTap.BACKLOG - 1; i++) tap.bytes(1);
-        assertFalse(tap.backlogged());
-        tap.bytes(1);
-        assertTrue(tap.backlogged(), "the direction pauses at a full backlog");
-        tap.datagram(5); // completions already under way still count and queue
-        tap.finish();
-        assertFalse(tap.delivered().isDone(), "not before every earlier call returned");
-        while (!queued.isEmpty()) queued.poll().run();
-        assertTrue(tap.delivered().isDone());
-        assertFalse(tap.backlogged());
-        assertEquals(1, resumed.get(), "the paused direction is woken once");
-        assertEquals(SpliceProgressTap.BACKLOG + 2, seen.size(), "nothing dropped or coalesced");
-        for (int i = 0; i < SpliceProgressTap.BACKLOG; i++) assertEquals(i + 1, seen.get(i).bytes(), "in issue order");
-        assertEquals(new SpliceProgress(SpliceUnit.Direction.B_TO_A, SpliceProgressTap.BACKLOG, 5, true), seen.getLast());
-    }
-
     /** P-ZERO-IMPACT: the observer selects no other path and changes no copy counter. */
     @Test void anObserverChangesNoPathOrCopyCounter() throws Exception {
         SpliceDirection[] results = new SpliceDirection[2];
@@ -345,7 +333,7 @@ class SpliceProgressTest {
             try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(config(loops))) {
                 var builder = SpliceOptions.builder();
                 if (run == 1) builder.progress(p -> {});
-                var splice = Zmux.splice(relay.a, relay.b, builder.build()).toCompletableFuture();
+                var splice = Splice.splice(relay.a, relay.b, builder.build()).toCompletableFuture();
                 var peer = relay.destination();
                 relay.endpoint.write(new byte[100_000]); relay.endpoint.finish();
                 assertEquals(100_001, SessionTest.readAll(peer).length);
@@ -367,20 +355,20 @@ class SpliceProgressTest {
      */
     @Test void aPacketRelayCountsCapsulePayloadsNotHeaders() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var left = Pair.memory(config(loops)); var right = Pair.memory(config(loops))) {
-            ZmuxStream raw = left.client().openStream(PacketStreamTest.HELLO);
+            ZmuxStream raw = left.client().openBi(PacketStreamTest.HELLO);
             raw.flush();
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
-            ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO);
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(GUARD));
+            ZmuxStream b = right.client().openBi(PacketStreamTest.HELLO);
             b.flush();
             var seen = new Recorder();
-            var splice = Zmux.splicePackets(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
+            var splice = Splice.splicePackets(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
             var capsule = io.zmux.internal.wire.Capsule.encodeHeader(io.zmux.internal.wire.Capsule.DATAGRAM, 300, 1000);
             var opaque = io.zmux.internal.wire.Capsule.encodeHeader(0x29, 0, 700);
             var wire = ByteBuffer.allocate(capsule.remaining() + 1000 + opaque.remaining() + 700);
             wire.put(capsule).put(new byte[1000]).put(opaque).put(new byte[700]);
             byte[] bytes = wire.array();
             raw.write(bytes); raw.finish();
-            var peer = right.server().acceptStream(Duration.ofSeconds(GUARD));
+            var peer = right.server().acceptBi(Duration.ofSeconds(GUARD));
             assertArrayEquals(bytes, SessionTest.readAll(peer));
             peer.finish();
             var result = splice.get(GUARD, TimeUnit.SECONDS).aToB();
@@ -391,46 +379,32 @@ class SpliceProgressTest {
         }
     }
 
-    @Test void lateCompletionsLeaveFinalCountsAndNotificationIntact() {
-        var seen = new java.util.ArrayList<SpliceProgress>();
-        var tap = new SpliceProgressTap(SpliceUnit.Direction.A_TO_B, seen::add, Runnable::run, () -> {});
-        tap.bytes(3);
-        tap.datagram(5);
-        tap.finish();
-        tap.bytes(1);
-        tap.datagram(2);
-        tap.finish();
-        assertTrue(tap.delivered().isDone());
-        assertEquals(3, tap.bytes());
-        assertEquals(5, tap.datagramBytes());
-        assertEquals(3, seen.size());
-        assertEquals(new SpliceProgress(SpliceUnit.Direction.A_TO_B, 3, 5, true), seen.getLast());
-    }
-
     /**
      * Completion is target acceptance: copies the target session sends again on another pipe
      * (redundant copies, the same layer as reinjection) arrive once and count once.
      */
     @Test void copiesSentAgainBelowTheTargetCountOnce() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            ZmuxConfig mp = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
-                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
-            try (var left = Pair.memory(config(loops)); ZmuxListener l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(mp))) {
+            ZmuxConfig mp = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .scheduling(Scheduling.builder().noProbation().build()).build();
+            try (var left = Pair.memory(config(loops)); ZmuxListener l = Zmux.listener(ListenerConfig.of(mp)).serve(NetworkTest.any())) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), mp);
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, mp);
                 ZmuxSession s = sf.get(GUARD, TimeUnit.SECONDS);
-                c.addPipe(l.localAddress(), PipeOptions.defaults());
+                c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 SessionTestSupport.await(c, () -> c.stats().pipesActive() == 2);
-                var endpoint = left.client().openStream();
+                var endpoint = left.client().openBi(Preamble.EMPTY);
                 endpoint.write(new byte[] {7});
-                var a = left.server().acceptStream(Duration.ofSeconds(GUARD));
-                var b = c.openStream();
+                var a = left.server().acceptBi(Duration.ofSeconds(GUARD));
+                var b = c.openBi(Preamble.EMPTY);
                 b.setRedundant(true);
                 var seen = new Recorder();
-                var splice = Zmux.splice(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
+                var splice = Splice.splice(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
                 byte[] data = new byte[1 << 20];
                 Future<Integer> in = ex.submit(() -> {
-                    ZmuxStream r = s.acceptStream();
+                    ZmuxStream r = s.acceptBi();
                     int n = SessionTest.readAll(r).length;
                     r.finish();
                     return n;
@@ -451,18 +425,18 @@ class SpliceProgressTest {
     /** P-CAPSULE-FALLBACK, P-DROP: converted datagrams count their payload when the capsule is written, a dropped one never. */
     @Test void fallbackCapsulesCountTheirPayloadOnly() throws Exception {
         try (EventLoops loops = EventLoops.create(3);
-             var left = Pair.memory(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build());
+             var left = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build());
              var right = Pair.memory(config(loops))) {
             var endpoint = PacketStream.open(left.client(), PacketStreamTest.HELLO, PacketStream.Options.defaults());
-            ZmuxStream a = left.server().acceptStream(Duration.ofSeconds(GUARD));
-            ZmuxStream b = right.client().openStream(PacketStreamTest.HELLO); b.flush();
+            ZmuxStream a = left.server().acceptBi(Duration.ofSeconds(GUARD));
+            ZmuxStream b = right.client().openBi(PacketStreamTest.HELLO); b.flush();
             var seen = new Recorder();
-            var splice = Zmux.splicePackets(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
-            var destination = PacketStream.of(right.server().acceptStream(Duration.ofSeconds(GUARD)));
-            for (int i = 0; i < 3; i++) endpoint.send(i, ByteBuffer.wrap(new byte[] {1, 2, 3, 4, 5}));
-            for (int i = 0; i < 3; i++) assertNotNull(destination.receive(Duration.ofSeconds(GUARD)));
+            var splice = Splice.splicePackets(a, b, SpliceOptions.builder().progress(seen).build()).toCompletableFuture();
+            var destination = PacketStream.wrap(right.server().acceptBi(Duration.ofSeconds(GUARD)));
+            for (int i = 0; i < 3; i++) endpoint.sendPacket(i, ByteBuffer.wrap(new byte[] {1, 2, 3, 4, 5}), DatagramSendOptions.INHERIT);
+            for (int i = 0; i < 3; i++) assertNotNull(destination.receivePacket(Duration.ofSeconds(GUARD)));
             endpoint.close();
-            assertNull(destination.receive(Duration.ofSeconds(GUARD)));
+            assertNull(destination.receivePacket(Duration.ofSeconds(GUARD)));
             destination.close();
             var result = splice.get(GUARD, TimeUnit.SECONDS).aToB();
             assertEquals(15, result.datagramBytes());

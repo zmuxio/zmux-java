@@ -12,8 +12,8 @@ import java.util.concurrent.CompletionStage;
  * TLS carriers, those given to {@link io.zmux.adapter.ListenerAdapter} (the HTTP, WebSocket and exchange
  * carriers of an HTTP endpoint, the connections of a QUIC server), joins and resumptions
  * included. A carrier first takes a slot of its source ({@link
- * ListenerConfig#maxPendingPerSource()}) and one of the listener ({@link
- * ListenerConfig#maxPending()}), then completes its outer handshake (TLS), then the
+ * ListenerLimits#maxPendingPerSource()}) and one of the listener ({@link
+ * ListenerLimits#maxPending()}), then completes its outer handshake (TLS), then the
  * listener reads up to {@code peek} bytes of a byte stream, or the first message of a
  * message-framed carrier (at most {@link #maxMessage()} bytes), never more, and asks the
  * decider; nothing is sent before the decision and nothing is consumed except what an accept
@@ -86,7 +86,7 @@ public final class Admission {
 
     /**
      * The peek timeout, configured or drawn when this admission was built; empty after {@link Builder#noPeekTimeout()}:
-     * the prefix read then waits for the carrier, bounded only by {@link ListenerConfig#maxPending()}.
+     * the prefix read then waits for the carrier, bounded only by {@link ListenerLimits#maxPending()}.
      */
     public java.util.Optional<Duration> peekTimeout() { return java.util.Optional.ofNullable(peekTimeout); }
 
@@ -148,7 +148,7 @@ public final class Admission {
 
         /**
          * No peek timeout: the prefix read and the decision wait for the carrier, bounded only by
-         * {@link ListenerConfig#maxPending()} and {@link ListenerConfig#maxPendingPerSource()}. A later
+         * {@link ListenerLimits#maxPending()} and {@link ListenerLimits#maxPendingPerSource()}. A later
          * {@link #peekTimeout(Duration)} sets one again.
          */
         public Builder noPeekTimeout() {
@@ -224,26 +224,48 @@ public final class Admission {
         }
     }
 
-    /** When a decision is due, in the listener's monotonic clock domain. */
-    public record Deadline(ClockDomain clockDomain, long due, java.util.function.BooleanSupplier cancellation) {
-        public Deadline {
-            Objects.requireNonNull(clockDomain, "clockDomain");
-            Objects.requireNonNull(cancellation, "cancellation");
+    /**
+     * When a decision or a transform is due, in the listener's monotonic clock domain. The listener may move the time
+     * while the carrier's setup goes on: ask for it when it matters.
+     */
+    public static final class Deadline {
+        private final ClockDomain clockDomain;
+        private final java.util.function.LongSupplier due;
+        private final java.util.function.BooleanSupplier cancellation;
+
+        /** A fixed time; {@link Long#MAX_VALUE} is none. */
+        public Deadline(ClockDomain clockDomain, long due, java.util.function.BooleanSupplier cancellation) {
+            this(clockDomain, () -> due, cancellation);
         }
+
+        /** A time that due tells, which any thread may ask. */
+        public Deadline(ClockDomain clockDomain, java.util.function.LongSupplier due, java.util.function.BooleanSupplier cancellation) {
+            this.clockDomain = Objects.requireNonNull(clockDomain, "clockDomain");
+            this.due = Objects.requireNonNull(due, "due");
+            this.cancellation = Objects.requireNonNull(cancellation, "cancellation");
+        }
+
+        /** The clock the time is in. */
+        public ClockDomain clockDomain() { return clockDomain; }
+
+        /** The time as it stands now; {@link Long#MAX_VALUE} for none. */
+        public long due() { return due.getAsLong(); }
 
         /** Whether the listener withdrew the carrier. */
         public boolean cancelled() { return cancellation.getAsBoolean(); }
 
         /** The time left, zero once passed. */
         public Duration remaining() {
-            long left = io.zmux.internal.core.Time.sub(due, clockDomain.now());
+            long left = io.zmux.internal.core.Time.sub(due(), clockDomain.now());
             return left > 0 ? Duration.ofNanos(left) : Duration.ZERO;
         }
 
-        /** Whether the deadline passed. */
-        public boolean expired() { return due != Long.MAX_VALUE && clockDomain.now() >= due; }
+        /** Whether the time passed. */
+        public boolean expired() {
+            long at = due();
+            return at != Long.MAX_VALUE && clockDomain.now() >= at;
+        }
     }
-
 
     /**
      * A verdict; skip applies to {@link AdmissionVerdict#ACCEPT} only, value to {@link AdmissionVerdict#ACCEPT} and
@@ -347,20 +369,19 @@ public final class Admission {
         private final Stage stage;
         private final io.zmux.carrier.Framing framing;
         private final OuterSecurity outerSecurity;
-        private final byte[] sealPskIdentity;
 
         /** Creates metadata for a carrier adapter. */
         public CarrierInfo(InetSocketAddress source, InetSocketAddress peer, String applicationProtocol, String serverName,
                            io.zmux.carrier.PipeIo.Exporter exporter, RequestHead request, boolean terminatedTls,
                            Stage stage, io.zmux.carrier.Framing framing, boolean upgrade, OuterSecurity outerSecurity) {
             this(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity, false, null);
+                    upgrade, outerSecurity, false);
         }
 
         private CarrierInfo(InetSocketAddress source, InetSocketAddress peer, String applicationProtocol, String serverName,
                             io.zmux.carrier.PipeIo.Exporter exporter, RequestHead request, boolean terminatedTls,
                             Stage stage, io.zmux.carrier.Framing framing, boolean upgrade, OuterSecurity outerSecurity,
-                            boolean authenticatedEnvelope, byte[] sealPskIdentity) {
+                            boolean authenticatedEnvelope) {
             this.source = source;
             this.peer = peer;
             this.applicationProtocol = Objects.requireNonNull(applicationProtocol, "applicationProtocol");
@@ -373,7 +394,6 @@ public final class Admission {
             this.upgrade = upgrade;
             this.outerSecurity = Objects.requireNonNull(outerSecurity, "outerSecurity");
             this.authenticatedEnvelope = authenticatedEnvelope;
-            this.sealPskIdentity = sealPskIdentity;
         }
 
         /** Source used for per-source limits, which may be reported by a trusted intermediary. */
@@ -382,7 +402,11 @@ public final class Admission {
         public InetSocketAddress peer() { return peer; }
         /** The negotiated ALPN, or an empty string without one. */
         public String applicationProtocol() { return applicationProtocol; }
-        /** The server name sent by the client, or an empty string without one. */
+        /**
+         * The server name sent by the client, or an empty string without one. Over QUIC, HTTP/3 and WebTransport it is
+         * empty whatever the client sent, unless the server was told to learn it: {@code QuicOptions.Builder.serverNames}
+         * (default off) or a TLS context with an SNI mapping of its own.
+         */
         public String serverName() { return serverName; }
         /** The exporter of the completed handshake on the connection carrying this input. */
         public io.zmux.carrier.PipeIo.Exporter exporter() { return exporter; }
@@ -399,37 +423,23 @@ public final class Admission {
         /** The adapter's evidence of encryption, version and early data. */
         public OuterSecurity outerSecurity() { return outerSecurity; }
 
-        /**
-         * The PSK identity (Handle) of a secure-carrier Establish on the carrier, known once its
-         * message 1 is read (Profiles 1 and 3); empty without a pre-shared key or an Establish.
-         */
-        public java.util.Optional<byte[]> sealPskIdentity() {
-            return sealPskIdentity == null ? java.util.Optional.empty() : java.util.Optional.of(sealPskIdentity.clone());
-        }
-
-        /** This metadata with the PSK identity of the carrier's Establish ({@link #sealPskIdentity()}). */
-        public CarrierInfo withSealPskIdentity(byte[] identity) {
-            return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity, authenticatedEnvelope, identity == null ? null : identity.clone());
-        }
-
         boolean authenticatedEnvelope() { return authenticatedEnvelope; }
 
         private CarrierInfo verifiedExchange() {
             return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity, true, sealPskIdentity);
+                    upgrade, outerSecurity, true);
         }
 
         /** This metadata at stage, of a carrier of framing, upgrade as {@link #upgrade()}. */
         public CarrierInfo at(Stage stage, io.zmux.carrier.Framing framing, boolean upgrade) {
             return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, outerSecurity, authenticatedEnvelope, sealPskIdentity);
+                    upgrade, outerSecurity, authenticatedEnvelope);
         }
 
         /** This metadata with explicit evidence from the adapter's actual outer connection. */
         public CarrierInfo withOuterSecurity(OuterSecurity security) {
             return new CarrierInfo(source, peer, applicationProtocol, serverName, exporter, request, terminatedTls, stage, framing,
-                    upgrade, security, authenticatedEnvelope, sealPskIdentity);
+                    upgrade, security, authenticatedEnvelope);
         }
 
         /** Whether this process terminated the carrier's completed TLS or QUIC handshake. */

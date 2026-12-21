@@ -9,6 +9,12 @@ import java.util.Objects;
  * that follows the peer's tier requests and the session's defaults. The runtime settings are
  * the fields of {@link PipeUpdate} with the same builder methods, where keeping a setting and
  * clearing it both mean its default; the others are fixed when the pipe is added. Immutable.
+ *
+ * <p>A join's local send override takes precedence over the peer's request.
+ * Lower priority values are preferred and standby pipes provide failover.
+ * Use {@link PipeUpdate} to change settings together after attachment. Clear an
+ * override to follow the peer again. When returning at a verified Reply, use
+ * {@link ZmuxPipe#awaitAttached()} to wait for confirmation.
  */
 public final class PipeOptions {
     /** The directions of a pipe from the local endpoint. */
@@ -267,7 +273,7 @@ public final class PipeOptions {
             return this;
         }
 
-        /** The carrier's record mode; not calling it: the configuration's {@link ZmuxConfig.Builder#recordPolicy(RecordPolicy)}, else Sealed. */
+        /** The carrier's record mode; not calling it: the configuration's {@link io.zmux.SecurityConfig.Builder#recordPolicy(RecordPolicy)}, else Sealed. */
         public Builder recordMode(RecordMode m) {
             if (Objects.requireNonNull(m, "recordMode") == RecordMode.UNMANAGED) throw new IllegalArgumentException("a join has no Unmanaged record mode");
             recordMode = m;

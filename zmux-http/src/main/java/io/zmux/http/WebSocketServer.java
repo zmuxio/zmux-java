@@ -69,7 +69,7 @@ final class WebSocketServer {
         ZmuxListener l = ep.listener;
         List<String> offered = offered(r);
         String protocol = offered.isEmpty() && none ? ""
-                : select(protocols.isEmpty() && !none ? l.config().alpn() : protocols, offered);
+                : select(protocols.isEmpty() && !none ? l.config().runtime().protocols() : protocols, offered);
         if (protocol == null) return null;
         // A request for one of the listener's subprotocols that is no valid upgrade is a failed upgrade.
         if (!HttpClass.hasToken(r.headers().getAll(HttpHeaderNames.CONNECTION), "upgrade")
@@ -104,8 +104,8 @@ final class WebSocketServer {
         // A WebSocket carrier is never half of a pair.
         JoinHint hint = new JoinHint("", false, null, Requests.peer(ch), RequestHead.of(Requests.fields(r.headers())))
                 .withSource(Requests.source(ch, r, ep.trusted));
-        PipeIo io = Requests.pipe(new PipeIo(c.reader(), c.writer(), Framing.MESSAGES, "websocket", Requests.connection(ch)), ch)
-                .withProtocol(protocol).withCarrier(CarrierKind.WEBSOCKET);
+        PipeIo io = Requests.pipe(PipeIo.of(c.reader(), c.writer(), Framing.MESSAGES, "websocket", Requests.connection(ch), PipeIo.Capabilities.NONE), ch)
+                .withCapabilities(caps -> caps.applicationProtocol(protocol)).withCarrier(CarrierKind.WEBSOCKET);
         // The upgrade (the 101) goes out once the admission accepted the head or deferred its decision to the
         // first message; a head it gives back is the host's request, nothing answered yet.
         var handled = l.adapter().admitFirst(io, hint, c.opening(), router.requestFallback(handoff -> {

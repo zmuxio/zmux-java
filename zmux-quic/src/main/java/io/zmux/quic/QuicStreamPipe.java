@@ -43,11 +43,11 @@ public final class QuicStreamPipe {
         var carrier = new StreamCarrier(stream, QuicServer.hostOf(getBorrowedEventLoop(stream)),
                 both || !stream.isLocalCreated(), both || stream.isLocalCreated(), security);
         stream.pipeline().addLast(carrier);
-        var pipe = carrier.halves().withCarrier(CarrierKind.QUIC).withCarrierConn(parent)
-                .withExporter((label, context, length) -> QuicExporter.export(tls, label, context, length))
-                .withProtocol(ConnectionCarrier.applicationProtocol(tls))
-                .withTerminatedTls(security == OuterSecurity.QUIC).withOuterSecurity(security);
-        return security == OuterSecurity.QUIC ? pipe.withCarrierSecure() : pipe;
+        return carrier.halves().withCarrier(CarrierKind.QUIC).withCarrierConn(parent)
+                .withCapabilities(caps -> caps.exporter((label, context, length) -> QuicExporter.export(tls, label, context, length))
+                        .applicationProtocol(ConnectionCarrier.applicationProtocol(tls))
+                        .terminatedTls(security == OuterSecurity.QUIC).outerSecurity(security)
+                        .carrierSecure(security == OuterSecurity.QUIC));
     }
 
     /**

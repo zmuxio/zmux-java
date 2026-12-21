@@ -241,11 +241,11 @@ final class TraceRunner {
         if (datagram.containsKey("window")) cfg.datagramWindow((int) num(datagram.get("window")));
         cfg.datagramHold((int) num(datagram.getOrDefault("hold_packets", (long) Integer.MAX_VALUE)),
                 datagram.containsKey("hold_ms") ? ms(datagram.get("hold_ms")) : -1);
-        cfg.datagramDefaults(new io.zmux.DatagramSendOptions(
-                datagram.containsKey("ttl_ms") ? new io.zmux.DatagramSendOptions.Deadline.After(java.time.Duration.ofMillis(num(datagram.get("ttl_ms")))) : null,
-                null, datagram.containsKey("copies") ? new io.zmux.DatagramSendOptions.Copies.Duplicate((int) num(datagram.get("copies"))) : null,
-                null, null));
-        cfg.sessionPolicy(new CoreSessionPolicy(new CapacityLimits(steadyAttachments, null, 0, pendingLimit)));
+        var datagramOptions = io.zmux.DatagramSendOptions.builder();
+        if (datagram.containsKey("ttl_ms")) datagramOptions.deadline(new io.zmux.DatagramSendOptions.Deadline.After(java.time.Duration.ofMillis(num(datagram.get("ttl_ms")))));
+        if (datagram.containsKey("copies")) datagramOptions.copies(new io.zmux.DatagramSendOptions.Copies.Duplicate((int) num(datagram.get("copies"))));
+        cfg.datagramDefaults(datagramOptions.build());
+        cfg.sessionPolicy(new CoreSessionPolicy(CapacityLimits.builder().steadyAttachments(steadyAttachments).joinHeadroom(CapacityLimits.DEFAULT_JOIN_HEADROOM).localCarriers(0).pendingPeerJoins(pendingLimit).build()));
         config = cfg.build();
         s = new Session(config, 0);
         if (datagram.containsKey("next_sequence")) Poke.set(s.datagrams(), "nextSequence", num(datagram.get("next_sequence")));
@@ -613,7 +613,7 @@ final class TraceRunner {
                 return;
             }
             c.source = a;
-            c.deadline = Time.add(now, io.zmux.ListenerConfig.DEFAULT_FIRST_RECORD_TIMEOUT.toNanos());
+            c.deadline = Time.add(now, io.zmux.ListenerLimits.DEFAULT_FIRST_RECORD_TIMEOUT.toNanos());
         }
     }
 

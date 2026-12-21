@@ -79,7 +79,7 @@ final class CarrierInteropPeer {
 
     private static void printKeys(ZmuxSession session) {
         try {
-            System.out.println("KEYS " + HexFormat.of().formatHex(session.exportKeyingMaterial(APP_LABEL, new byte[0], 16)));
+            System.out.println("KEYS " + HexFormat.of().formatHex(session.security().exportKeyingMaterial(APP_LABEL, new byte[0], 16)));
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
@@ -89,8 +89,10 @@ final class CarrierInteropPeer {
 
     /** Multipath whose join secret is the exporter; a join may be Bound. */
     private static ZmuxConfig tlsConfig(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
-                .pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true).build();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).maxIncomingUniStreams(16)
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
+                .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build()).build();
     }
 
     private static void tlsServer(EventLoops loops) throws Exception {
@@ -140,7 +142,7 @@ final class CarrierInteropPeer {
         } else {
             boot = pipe(dial(addr, 'B'), true, true);
         }
-        ZmuxSession session = Zmux.open(boot, Role.CLIENT, config);
+        ZmuxSession session = Zmux.start(boot, Role.CLIENT, config);
         printKeys(session);
         var join = session.addPipe(pipe(dial(addr, 'J'), true, true), PipeOptions.builder().recordMode(RecordMode.BOUND).build());
         if (join.state().isEmpty()) throw new IOException("the join has no state");
@@ -219,7 +221,7 @@ final class CarrierInteropPeer {
                 return null;
             }
         };
-        return PipeIo.of(receive ? reader : null, send ? writer : null).withExporter(exporter).withCarrierSecure();
+        return PipeIo.of(receive ? reader : PipeIo.NO_READER, send ? writer : PipeIo.NO_WRITER).withCapabilities(caps -> caps.exporter(exporter).carrierSecure(true));
     }
 
     // ---- secure carrier ----
@@ -240,7 +242,7 @@ final class CarrierInteropPeer {
 
     /** The secure carrier gives the session its secret: no pipe authentication. */
     private static ZmuxConfig sealConfig(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).build();
+        return ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).maxIncomingUniStreams(16).build();
     }
 
     private static void sealServer(EventLoops loops, String profiles, String addr) throws Exception {
@@ -250,9 +252,9 @@ final class CarrierInteropPeer {
             @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "committed"; }
         };
         Profile[] accepted = Arrays.stream(profiles.split(",")).map(p -> Profile.of(Long.parseLong(p))).toArray(Profile[]::new);
-        var server = ServerConfig.builder(gate, NODE).acceptedProfiles(accepted).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
+        var server = ServerConfig.builder(gate).staticKey(NODE).acceptedProfiles(accepted).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
         var lc = ListenerConfig.builder().session(sealConfig(loops)).inboundTransform(Seal.server(server)).build();
-        try (var listener = Zmux.listen(address(addr), lc)) {
+        try (var listener = Zmux.listener(lc).serve(address(addr))) {
             var bound = listener.localAddress();
             System.out.println("LISTEN " + bound.getHostString() + ":" + bound.getPort());
             ZmuxSession session = listener.accept(Duration.ofSeconds(20));
@@ -269,6 +271,6 @@ final class CarrierInteropPeer {
         PipeIo carrier = io.zmux.carrier.PipeChannel.pipe(channel, channel, io.zmux.carrier.Framing.BYTE_STREAM, 1 << 16);
         PipeIo established = Seal.establish(carrier, cfg.build()).toCompletableFuture().get(10, TimeUnit.SECONDS);
         System.out.println("PROFILE " + Seal.peerOf(established).orElseThrow().profile().value());
-        InteropPeer.serve(Zmux.open(established, Role.CLIENT, sealConfig(loops)), CarrierInteropPeer::printKeys);
+        InteropPeer.serve(Zmux.start(established, Role.CLIENT, sealConfig(loops)), CarrierInteropPeer::printKeys);
     }
 }

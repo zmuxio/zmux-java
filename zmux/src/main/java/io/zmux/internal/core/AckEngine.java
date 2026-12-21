@@ -6,7 +6,6 @@ import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameKind;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.TransportParams;
-import io.zmux.internal.wire.VarInt;
 import io.zmux.internal.wire.WireException;
 import java.util.ArrayList;
 import java.util.List;
@@ -30,10 +29,20 @@ final class AckEngine {
         /** A lane's acknowledged position advanced; cum is whether the pipe's cumulative point moved. */
         void advanced(Pipe p, Pipe.OutLane ol, boolean cum);
 
-        /** A fresh raw interval is available for classification by the session owner. */
-        default void deliverySampled(Pipe pipe, long start, long end, boolean constrained) {}
+        /** A delivery window of the pipe closed and its measurement was published. */
+        default void deliveryClosed(Pipe pipe) {}
 
-        default PathEvidence.Loss loss(long pipe) { return null; }
+        /** Whether the peer holds the pipe's attachment (a pipe without multipath always is). */
+        default boolean peerAttached(Pipe pipe) { return true; }
+
+        /** Counts the changes of the multipath topology a delivery window must not span; 0 without multipath. */
+        default long deliveryTopology() { return 0; }
+
+        /** Whether the session's credit holds back data: the connection limit is reached and data waits for it. */
+        default boolean connCreditHolds() { return false; }
+
+        /** Whether any stream holds written data that is not sent yet. */
+        default boolean unsentData() { return false; }
 
         /** Whether the multipath session is quiet: its RTT samples stay out of min_rtt. */
         boolean quiet();
@@ -356,28 +365,48 @@ final class AckEngine {
         for (int i = 0; i < w.deliveryEnds.size(); i++) {
             ps.deliveryEnds.addBounded(so + w.deliveryEnds.get(i), capacity);
         }
-        if (p.mp() != null && (w.constrained() || Pacer.paced(p) || ps.re.bound() > 0
-                || (p.shape() != null && p.shape().active()))) ps.constrain(so, ps.so, capacity);
         if (w.elicitEnd() != 0) {
             long end = so + w.elicitEnd();
             if (ps.samples.isEmpty()) {
+                // Nothing was in flight: the pipe was idle, and a delivery window never spans a gap.
                 ps.deliveredAt = now;
                 ps.firstSentAt = now;
+                ps.delivery.discard();
             }
             ps.elicitEnd = Math.max(ps.elicitEnd, end);
             boolean bubble = ps.re.bubbleInFlight(ps.cum);
             var sample = new Pipe.Sample(end, now, ps.delivered, ps.deliveredAt, ps.firstSentAt,
                     ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspicion(), end - so, ps.so - end, 0, 0, 0,
-                    w.streamData(), p.mp() == null ? 0 : p.out().queuedBytes());
+                    w.streamData(), p.mp() == null ? 0 : p.out().queuedBytes(), sentLimits(p, ps, w), false);
             // Reserve the oldest unacknowledged samples for stall timing. Emergency
-            // control may replace the last estimator sample while data stays held.
-            if (ps.samples.size() >= capacity) ps.samples.set(ps.samples.size() - 1, sample);
+            // control may replace the last estimator sample while data stays held; it keeps that sample's limits.
+            if (ps.samples.size() >= capacity) ps.samples.set(ps.samples.size() - 1, sample.absorbing(Seq.last(ps.samples)));
             else ps.samples.add(sample);
         } else if (n != 0 && !ps.samples.isEmpty()) {
             int newest = ps.samples.size() - 1;
             ps.samples.set(newest, ps.samples.get(newest).withTail(so, ps.so, now));
         }
     }
+
+    /**
+     * What keeps the bytes of the batch just written from proving a backlog: an application-limited moment or a credit
+     * block observed at a write opportunity whose bytes are still in flight (not the bubble a new pipe starts with),
+     * and a share or a local limit the pipe does not unrestrictedly have.
+     */
+    private int sentLimits(Pipe p, Send ps, WriteHandoff w) {
+        int limits = 0;
+        if (ps.cum < ps.appBubble) limits = DeliveryWindow.BUBBLE;
+        if (ps.cum < ps.creditBubble) limits |= DeliveryWindow.CREDIT;
+        if (w.constrained() || !deliveryUnrestricted(p, ps)) limits |= DeliveryWindow.RESTRICTED;
+        return limits;
+    }
+
+    private boolean deliveryUnrestricted(Pipe p, Send ps) {
+        return !shaped(p) && ps.re.bound() == 0 && !Pacer.paced(p)
+                && (p.mp() == null || (port.peerAttached(p) && FrameClass.DATA.maySend(p)));
+    }
+
+    private static boolean shaped(Pipe p) { return p.shape() != null && p.shape().active(); }
 
     /**
      * The send time of the byte before send-order number top, from the samples in flight: the byte whose arrival the
@@ -391,7 +420,7 @@ final class AckEngine {
             Pipe.Sample g = samples.get(k);
             if (top > g.end() + g.rest()) continue;
             // Byte end - 1 is always the batch's own.
-            if (top + Math.max(g.lead(), 1) > g.end()) return OptionalLong.of(g.sent());
+            if (g.containsTop(top)) return OptionalLong.of(g.sent());
             return k > 0 ? tailSent(samples.get(k - 1), top) : OptionalLong.empty();
         }
         return samples.isEmpty() ? OptionalLong.empty() : tailSent(Seq.last(samples), top);
@@ -450,6 +479,92 @@ final class AckEngine {
         }
     }
 
+    // ---- delivery windows ----
+
+    /**
+     * Examines an advance of p's cumulative acknowledgement point for its delivery window: it opens the window,
+     * closes it, or only moves the due time. roundEnd: the advance ended a round trip of R_p.
+     */
+    private void deliveryAdvance(Pipe p, long delayMicros, long now, boolean roundEnd) {
+        Send ps = p.out().snd;
+        DeliveryWindow w = ps.delivery;
+        // A window neither opens nor closes outside ACTIVE: one open when the pipe turned suspect spans the stall, and
+        // the advance that recovers the pipe is examined before the recovery.
+        if (p.mp() != null && p.mp().health.out() != Attach.OUT_ACTIVE) {
+            w.discard();
+            return;
+        }
+        // The receipt of the acknowledged bytes: the arrival less the entry's ACK Delay (at most the peer's maximum),
+        // and with ACK Time the peer's own clock, free of the acknowledgement's return trip.
+        long at = now - Math.min(Time.mul(delayMicros, Time.MICROSECOND), peerDelay);
+        boolean timed = rxHasAckTime && rxAckTime >= delayMicros;
+        long peer = rxAckTime - delayMicros;
+        // The floor keeps a window clear of the peer's acknowledgement batching.
+        long floor = Math.max(peerDelay, Time.MICROSECOND);
+        if (!w.isOpen()) {
+            openDelivery(p, at, now, peer, timed, roundEnd, false);
+            return;
+        }
+        if (!w.spans(port.deliveryTopology(), sendGeneration(p))) {
+            openDelivery(p, at, now, peer, timed, roundEnd, false);
+            return;
+        }
+        long d = w.duration(at, peer, timed);
+        if (w.closes(d, floor, ps.re.round(), now)) {
+            publishDelivery(p, w.start(), at, d, w.bytes(ps.cum), w.chained());
+            openDelivery(p, at, now, peer, timed, roundEnd, true);
+        }
+    }
+
+    private static long sendGeneration(Pipe p) { return p.mp() == null ? 0 : p.mp().projection.sendGeneration(); }
+
+    /** Opens p's window at an advance received at, arriving now. */
+    void openDelivery(Pipe p, long at, long now, long peer, boolean timed, boolean roundEnd, boolean chained) {
+        Send ps = p.out().snd;
+        ps.delivery.open(at, now, peer, timed, ps.re.round() + (roundEnd ? 0 : 1), ps.cum, port.deliveryTopology(), sendGeneration(p), chained);
+    }
+
+    /**
+     * Classifies a closing window: peer credit and local limits blocking at its end, else Backlogged when it
+     * acknowledges stream data and no batch it acknowledges was limited, CreditLimited when one was sent behind a
+     * credit block, and ApplicationLimited when one was sent in a bubble and nothing waits now.
+     */
+    private io.zmux.PeerReceiveQuality.Load deliveryLoad(Pipe p, int limits, boolean carried) {
+        var load = io.zmux.PeerReceiveQuality.Load.UNKNOWN;
+        if (port.connCreditHolds()) return io.zmux.PeerReceiveQuality.Load.CREDIT_LIMITED;
+        if (shaped(p) || p.out().snd.re.bound() > 0 || Pacer.paced(p)) return io.zmux.PeerReceiveQuality.Load.LOCALLY_LIMITED;
+        if (limits == 0 && carried) return io.zmux.PeerReceiveQuality.Load.BACKLOGGED;
+        if ((limits & DeliveryWindow.CREDIT) != 0) return io.zmux.PeerReceiveQuality.Load.CREDIT_LIMITED;
+        if ((limits & DeliveryWindow.BUBBLE) != 0 && !port.unsentData()) return io.zmux.PeerReceiveQuality.Load.APPLICATION_LIMITED;
+        return load;
+    }
+
+    /** Publishes a closed window to the peer report and the direction's measurement; chained: it follows the previous. */
+    private void publishDelivery(Pipe p, long start, long end, long interval, long bytes, boolean chained) {
+        Send ps = p.out().snd;
+        var load = deliveryLoad(p, ps.delivery.limits(), ps.delivery.carried());
+        publishDelivery(p, start, end, interval, bytes, load, chained);
+    }
+
+    /** Test seam: publishes a scripted window classified by the session's present state, as a window without limited batches. */
+    void publishScripted(Pipe p, long start, long end, long bytes) {
+        publishDelivery(p, start, end, end - start, bytes, deliveryLoad(p, 0, false), false);
+    }
+
+    void publishDelivery(Pipe p, long start, long end, long interval, long bytes, io.zmux.PeerReceiveQuality.Load load,
+                         boolean chained) {
+        Send ps = p.out().snd;
+        if (reportQuality) {
+            ps.ensurePeerReport().observe(start, end, interval, bytes, load, chained);
+        }
+        ps.deliveryStart = start;
+        ps.deliveryEnd = end;
+        ps.deliveryInterval = interval;
+        ps.deliveryBytes = bytes;
+        ps.deliveryLoad = load;
+        port.deliveryClosed(p);
+    }
+
     /** RTT samples and idle-timer evidence from a lane's advance; estimates move with the cumulative point only. */
     void advanced(Pipe p, Pipe.OutLane ol, long position, long delayMicros, long now) {
         int j = 0;
@@ -458,6 +573,7 @@ final class AckEngine {
             ol.activity.removeFirst(j);
             port.activity();
         }
+        if (reportQuality && p.lossBaseline() != null) p.lossBaseline().acknowledged(now);
         AckEngine.Send ps = p.out().snd;
         // The entry's ACK Delay counts from its own lane's newest byte, top - 1 in send order: the RTT sample is that
         // byte's (MULTIPATH.md Section 6.2). Without lanes it is the last byte below the cumulative point.
@@ -483,12 +599,27 @@ final class AckEngine {
         double sampleRate = 0;
         Pipe.Sample last = null;
         int i = 0;
-        while (i < ps.samples.size() && ps.samples.get(i).end() <= cum) last = ps.samples.get(i++);
-        boolean complete = last != null;
-        if (!complete && covered > 0 && !ps.samples.isEmpty()) {
+        int limits = 0;
+        boolean carried = false;
+        while (i < ps.samples.size() && ps.samples.get(i).end() <= cum) {
+            last = ps.samples.get(i++);
+            limits |= last.limits();
+            carried |= last.streamData();
+        }
+        // The delivery window takes the limits of every batch the advance reaches, a partly acknowledged one
+        // included. Where the batches absorbed into a sample begin is not kept: it counts as reached.
+        if (i < ps.samples.size()) {
+            var next = ps.samples.get(i);
+            boolean reached = next.end() - next.lead() < cum;
+            if (reached || next.merged()) limits |= next.limits();
+            carried |= reached && next.streamData();
+        }
+        ps.delivery.acknowledged(limits, carried);
+        Pipe.Sample complete = last;
+        if (covered > 0 && i < ps.samples.size()) {
             // A prompt ACK can cover an eliciting record before the end of its write.
             // The range already has the write's delivery state, and stays in flight for its remaining bytes.
-            var prefix = Seq.first(ps.samples);
+            var prefix = ps.samples.get(i);
             if (ps.ackedElicitEnd > prefix.end() - prefix.lead()) last = prefix;
         }
         if (last != null) {
@@ -510,11 +641,14 @@ final class AckEngine {
             // interval would replace R_p with a few hundred bytes a second.
             // A zero minimum provides no positive lower bound for the queue proof.
             ps.re.expire(now);
-            boolean proven = known && r.severe(Time.sub(rtt, Math.min(ad, peerDelay)))
+            // A tail timed in a separate write can give an RTT, but its delay cannot prove this write queued.
+            boolean sameWrite = known && last.containsTop(top);
+            boolean proven = sameWrite && r.severe(Time.sub(rtt, Math.min(ad, peerDelay)))
                     && last.backlog() * 1e9 / ps.re.value() >= 4.0 * r.min();
             boolean sampleOk = p.mp() == null || p.mp().sampleOk(last.sent());
             boolean rateOk = sampleOk || (proven && p.mp().health.out() != Attach.OUT_FAILED);
-            if (complete && known && rtt >= 0 && !late && (sampleOk || (last.probe() && ps.paced(i, last, now)))) {
+            if (complete != null && known && rtt >= 0 && !late && (p.mp() == null || p.mp().sampleOk(complete.sent())
+                    || (complete.probe() && ps.paced(i, complete, now)))) {
                 boolean first = !r.has();
                 sampleRtt = r.update(rtt, Math.min(ad, peerDelay), peerDelay, now, p.mp() != null && port.quiet());
                 sampleSentAt = sent;
@@ -526,45 +660,27 @@ final class AckEngine {
                     hasFwd = true;
                 }
                 if (first && r.has()) p.firstRtt.settle(null);
-                ps.rttSampleEnd = last.end();
+                ps.rttSampleEnd = complete.end();
                 port.rttSampled(p, r.min());
             }
             long iv = Math.max(Time.sub(last.sent(), last.firstSentAt()), Time.sub(now, last.deliveredAt()));
             if (iv > 0 && rateOk) {
-                if (last.deliveredAt() < now) {
-                    ps.deliveryStart = last.deliveredAt();
-                    ps.deliveryEnd = now;
-                    ps.deliveryBytes = ps.delivered - last.delivered();
-                    boolean constrained = ps.constrained(last.delivered(), cum);
-                    ps.deliveryLoad = constrained ? io.zmux.PeerReceiveQuality.Load.LOCALLY_LIMITED
-                            : last.bubble() && !proven ? io.zmux.PeerReceiveQuality.Load.APPLICATION_LIMITED
-                            : io.zmux.PeerReceiveQuality.Load.UNKNOWN;
-                    port.deliverySampled(p, ps.deliveryStart, now, constrained);
-                    if (reportQuality) {
-                        var loss = port.loss(p.id);
-                        var counts = loss != null && loss.start() == ps.deliveryStart && loss.sampledAt() == now
-                                && loss.sent() >= 0 && loss.sent() <= VarInt.MAX && loss.lost() >= 0 && loss.lost() <= loss.sent()
-                                ? new PeerQuality.Counts(loss.sent(), loss.lost(), loss.connection(), loss.counterGeneration(), loss.source())
-                                : null;
-                        ps.ensurePeerReport().observe(new PeerQuality.Interval(ps.deliveryStart, now, ps.deliveryBytes, ps.deliveryLoad, counts));
-                    }
-                }
                 ps.re.bind(quality);
                 double rate = (ps.delivered - last.delivered()) * 1e9 / iv;
                 sampleRate = p.mp() == null ? ps.re.sample(rate, last.bubble(), last.epoch(), proven, now)
-                        : ps.re.acknowledge(rate, last, proven, r, sampleRtt, hasRtt && ad <= peerDelay, now);
+                        : ps.re.acknowledge(rate, last, proven, r, sampleRtt, sameWrite && hasRtt && ad <= peerDelay, now);
             }
-            if (complete) {
-                ps.firstSentAt = last.sent();
-                ps.prevSent = last.sent();
+            ps.firstSentAt = last.sent();
+            if (complete != null) {
+                ps.prevSent = complete.sent();
                 ps.prevAckAt = now;
                 ps.prevOk = true;
             }
         }
+        // Delivery evidence: the window is examined at R_p's round end and once its due time has passed; other
+        // advances only move the cumulative point it reads.
+        if ((roundEnd || ps.delivery.due(now)) && (reportQuality || p.mp() != null)) deliveryAdvance(p, delayMicros, now, roundEnd);
         ps.samples.discard(i);
-        long oldest = ps.samples.isEmpty() ? ps.delivered : Seq.first(ps.samples).delivered();
-        while (ps.constrained != null && !ps.constrained.isEmpty() && ps.constrained.getFirst().end() <= oldest)
-            ps.constrained.discard(1);
         ps.deliveredAt = now;
         pacer.onAck(p, sampleRtt, hasRtt, sampleSentAt, sampleFwd, hasFwd, sampleRate, roundEnd, now);
         port.advanced(p, ol, true);
@@ -623,41 +739,30 @@ final class AckEngine {
         private long cum;
         private PagedQueue<Pipe.Sample> samples = new PagedQueue<>();
         private long delivered;
-        private record Constrained(long start, long end) {}
-        private PagedQueue<Constrained> constrained;
         final QualityEvidence qualityEvidence = new QualityEvidence();
-        private Session.DeliveryBacklog deliveryBacklog;
+        /** The open delivery window. */
+        final DeliveryWindow delivery = new DeliveryWindow();
+        /** The send-order positions of the last application-limited moment and of the last block by peer credit. */
+        private long appBubble, creditBubble;
 
-        Session.DeliveryBacklog deliveryBacklog() { return deliveryBacklog; }
-        void deliveryBacklog(Session.DeliveryBacklog next) { deliveryBacklog = next; }
+        void appMoment(long position) { appBubble = position; }
+        void creditMoment(long position) { creditBubble = position; }
+        long appBubble() { return appBubble; }
+        long creditBubble() { return creditBubble; }
+
         int historySize() {
-            int ranges = constrained == null ? 0 : constrained.size();
-            return Math.max(ranges, Math.max(samples.size(), deliveryEnds.size()));
+            return Math.max(samples.size(), deliveryEnds.size());
         }
 
-        private void constrain(long start, long end, int capacity) {
-            if (constrained == null) constrained = new PagedQueue<>();
-            int last = constrained.size() - 1;
-            // Without room for another observation, conservatively classify
-            // the intervening bytes as limited. ACK progress stays exact.
-            if (last >= 0 && (constrained.get(last).end() == start || constrained.size() >= capacity)) {
-                constrained.set(last, new Constrained(constrained.get(last).start(), end));
-            } else {
-                constrained.add(new Constrained(start, end));
-            }
-        }
-
-        private boolean constrained(long start, long end) {
-            if (constrained == null) return false;
-            for (var range : constrained) {
-                if (range.start() >= end) break;
-                if (range.end() > start) return true;
-            }
-            return false;
-        }
-
-        private long deliveryStart, deliveryEnd, deliveryBytes;
+        private long deliveryStart, deliveryEnd, deliveryInterval, deliveryBytes;
         private io.zmux.PeerReceiveQuality.Load deliveryLoad = io.zmux.PeerReceiveQuality.Load.UNKNOWN;
+
+        /** The newest published delivery window: its start and end on the local clock, its duration, bytes and load. */
+        long deliveryStart() { return deliveryStart; }
+        long deliveryEnd() { return deliveryEnd; }
+        long deliveryInterval() { return deliveryInterval; }
+        long deliveryBytes() { return deliveryBytes; }
+        io.zmux.PeerReceiveQuality.Load deliveryLoad() { return deliveryLoad; }
         private PeerQuality.Send peerReport;
 
         PeerQuality.Send peerReport() { return peerReport; }
@@ -667,16 +772,6 @@ final class AckEngine {
             return peerReport;
         }
 
-        /** Test seam: takes a scripted ACK interval as the acknowledgement path takes a measured one. */
-        void recordDelivery(long start, long end, long bytes) {
-            deliveryStart = start;
-            deliveryEnd = end;
-            deliveryBytes = bytes;
-            deliveryLoad = io.zmux.PeerReceiveQuality.Load.UNKNOWN;
-        }
-
-        void backlogged() { deliveryLoad = io.zmux.PeerReceiveQuality.Load.BACKLOGGED; }
-        void creditLimited() { deliveryLoad = io.zmux.PeerReceiveQuality.Load.CREDIT_LIMITED; }
         private long deliveredAt;
         private long firstSentAt;
         private RttEstimator rtt = new RttEstimator();
@@ -716,7 +811,7 @@ final class AckEngine {
 
         void clearHistory() {
             re.clearWindow();
-            constrained = null;
+            delivery.discard();
             samples = new PagedQueue<>();
             deliveryEnds.release();
         }
@@ -737,10 +832,9 @@ final class AckEngine {
             var current = timing(rtt.sampledAt(), rtt.smoothed(), config.rttEvidenceValidity(), stableSince, now);
             var baseline = timing(rtt.minAt(), rtt.min(), config.minRttEvidenceValidity(), stableSince, now);
             long expires = Time.add(deliveryEnd, RateEstimator.WINDOW);
-            var delivery = deliveryStart >= stableSince && deliveryStart < deliveryEnd && now < expires
-                    ? java.util.Optional.of(new PathEvidence.Delivery(deliveryStart, deliveryEnd, deliveryBytes,
-                            deliveryBytes * 1e9 / (deliveryEnd - deliveryStart), expires,
-                            deliveryLoad))
+            var delivery = deliveryStart >= stableSince && deliveryInterval > 0 && now < expires
+                    ? java.util.Optional.of(new PathEvidence.Delivery(deliveryStart, deliveryEnd, deliveryInterval, deliveryBytes,
+                            deliveryBytes * 1e9 / deliveryInterval, expires, deliveryLoad))
                     : java.util.Optional.<PathEvidence.Delivery>empty();
             return new PathEvidence(health.evidenceGeneration(), current, baseline, delivery);
         }

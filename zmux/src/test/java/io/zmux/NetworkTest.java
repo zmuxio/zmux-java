@@ -36,7 +36,7 @@ class NetworkTest {
             List<Future<?>> fs = new ArrayList<>();
             fs.add(ex.submit(() -> {
                 for (int i = 0; i < streams; i++) {
-                    ZmuxStream st = s.acceptStream();
+                    ZmuxStream st = s.acceptBi();
                     fs.add(ex.submit(() -> {
                         byte[] got = SessionTest.readAll(st);
                         st.write(MessageDigest.getInstance("SHA-256").digest(got));
@@ -53,7 +53,7 @@ class NetworkTest {
                 cs.add(ex.submit(() -> {
                     byte[] data = new byte[size];
                     new Random(seed).nextBytes(data);
-                    ZmuxStream st = c.openStream();
+                    ZmuxStream st = c.openBi(Preamble.EMPTY);
                     st.write(data);
                     st.finish();
                     assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(data), SessionTest.readAll(st));
@@ -73,16 +73,16 @@ class NetworkTest {
         // HS-08.
         var context = javax.net.ssl.SSLContext.getInstance("TLSv1.3");
         try (var loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var listener = Zmux.listen(any(), ListenerConfig.builder().session(cfg).maxPendingPerSource(2)
-                    .tls(TlsOptions.server(context)).build())) {
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().maxPendingPerSource(2).build())
+                    .tls(TlsOptions.server(context)).build()).serve(any())) {
                 try (var socket = new java.net.Socket()) {
                     socket.connect(listener.localAddress(), 5000);
                     socket.setSoTimeout(5000);
                     assertEquals(-1, socket.getInputStream().read());
                 }
                 TestTls.initializeServer(context);
-                try (var client = Zmux.connectTls(listener.localAddress(), TlsOptions.client(TestTls.client(), "localhost"), cfg);
+                try (var client = Zmux.start(Zmux.dialTls(listener.localAddress(), TlsOptions.client(TestTls.client(), "localhost"), DialOptions.from(cfg)), Role.CLIENT, cfg);
                      var server = listener.accept(java.time.Duration.ofSeconds(5))) {
                     org.junit.jupiter.api.Assertions.assertNotNull(server);
                     assertEquals(1, client.pipes().size());
@@ -94,9 +94,9 @@ class NetworkTest {
     @Test
     void tcp() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (ZmuxListener l = Zmux.listen(any(), ListenerConfig.of(cfg))) {
-                exchange(l, cfg, Zmux::connect, 16, 4 << 20);
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.of(cfg)).serve(any())) {
+                exchange(l, cfg, (addr, config) -> Zmux.start(Zmux.dial(addr, DialOptions.from(config)), Role.CLIENT, config), 16, 4 << 20);
             }
             Leaks.none(loops, "read buffers leaked");
         }
@@ -105,10 +105,10 @@ class NetworkTest {
     @Test
     void tls() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (ZmuxListener l = Zmux.listen(any(), ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build())) {
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build()).serve(any())) {
                 exchange(l, cfg, (a, c) -> {
-                    ZmuxSession s = Zmux.connectTls(a, TlsOptions.client(TestTls.client(), "localhost"), c);
+                    ZmuxSession s = Zmux.start(Zmux.dialTls(a, TlsOptions.client(TestTls.client(), "localhost"), DialOptions.from(c)), Role.CLIENT, c);
                     assertEquals("qmux-02", s.info().applicationProtocol());
                     return s;
                 }, 8, 2 << 20);
@@ -124,13 +124,13 @@ class NetworkTest {
     @Test
     void tlsCloseFollowedByABadRecordIsStillApplicationClosed() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (ZmuxListener l = Zmux.listen(any(), ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build());
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build()).serve(any());
                  var relay = java.nio.channels.ServerSocketChannel.open().bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))) {
                 var spoil = new java.util.concurrent.atomic.AtomicBoolean();
-                Thread.ofVirtual().start(() -> {
+                Thread.ofPlatform().daemon().start(() -> {
                     try (var in = relay.accept(); var out = java.nio.channels.SocketChannel.open(l.localAddress())) {
-                        Thread.ofVirtual().start(() -> copy(out, in));
+                        Thread.ofPlatform().daemon().start(() -> copy(out, in));
                         java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(1 << 17);
                         while (in.read(b) >= 0) {
                             if (spoil.get()) {
@@ -146,10 +146,10 @@ class NetworkTest {
                         }
                     } catch (Exception ended) { /* The test is over. */ }
                 });
-                ZmuxSession c = Zmux.connectTls((InetSocketAddress) relay.getLocalAddress(), TlsOptions.client(TestTls.client(), "localhost"), cfg);
+                ZmuxSession c = Zmux.start(Zmux.dialTls((InetSocketAddress) relay.getLocalAddress(), TlsOptions.client(TestTls.client(), "localhost"), DialOptions.from(cfg)), Role.CLIENT, cfg);
                 try (ZmuxSession s = l.accept(java.time.Duration.ofSeconds(10))) {
-                    c.openStream().write(new byte[] {1});
-                    s.acceptStream().close();
+                    c.openBi(Preamble.EMPTY).write(new byte[] {1});
+                    s.acceptBi().close();
                     Thread.sleep(100); // Nothing else is in flight.
                     spoil.set(true);
                     c.abort(7, "bye");
@@ -172,10 +172,10 @@ class NetworkTest {
     @Test
     void tlsWithoutCommonAlpnFails() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig server = ZmuxConfig.builder().eventLoops(loops).alpn(List.of("other-02")).build();
-            ZmuxConfig client = ZmuxConfig.builder().eventLoops(loops).build();
-            try (ZmuxListener l = Zmux.listen(any(), ListenerConfig.builder().session(server).tls(TlsOptions.server(TestTls.server())).build())) {
-                assertThrows(Exception.class, () -> Zmux.connectTls(l.localAddress(), TlsOptions.client(TestTls.client(), "localhost"), client));
+            ZmuxConfig server = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).protocols(List.of("other-02")).build()).build();
+            ZmuxConfig client = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(server).tls(TlsOptions.server(TestTls.server())).build()).serve(any())) {
+                assertThrows(Exception.class, () -> Zmux.start(Zmux.dialTls(l.localAddress(), TlsOptions.client(TestTls.client(), "localhost"), DialOptions.from(client)), Role.CLIENT, client));
             }
         }
     }
@@ -183,15 +183,15 @@ class NetworkTest {
     @Test
     void peerProcessExitIsPipesLost() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (ZmuxListener l = Zmux.listen(any(), ListenerConfig.of(cfg));
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.of(cfg)).serve(any());
                  var ex = Executors.newVirtualThreadPerTaskExecutor()) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), cfg);
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                 ZmuxSession s = sf.get();
-                ZmuxStream st = c.openStream();
+                ZmuxStream st = c.openBi(Preamble.EMPTY);
                 st.write(new byte[10]);
-                ZmuxStream peer = s.acceptStream();
+                ZmuxStream peer = s.acceptBi();
                 // Abrupt end of the server's carrier, as when its process exits.
                 s.driver.post(() -> s.core.forceClose(new RuntimeException("test")));
                 SessionError e = c.awaitClosed();
@@ -211,12 +211,12 @@ class NetworkTest {
     @Test
     void anAbortedSessionReleasesItsReadBuffersAtItsEnd() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var listener = Zmux.listen(any(), ListenerConfig.of(cfg)); var relay = new TcpRelay(listener.localAddress());
-                 var client = Zmux.connect(relay.address(), cfg); var server = listener.accept(java.time.Duration.ofSeconds(5))) {
-                var out = client.openStream();
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(any()); var relay = new TcpRelay(listener.localAddress());
+                 var client = Zmux.start(Zmux.dial(relay.address(), DialOptions.DEFAULT), Role.CLIENT, cfg); var server = listener.accept(java.time.Duration.ofSeconds(5))) {
+                var out = client.openBi(Preamble.EMPTY);
                 out.write(new byte[64 << 10]);
-                var in = server.acceptStream();
+                var in = server.acceptBi();
                 // Pushed to the stream's lane without copying: the rest of the piece references a read buffer.
                 try (Chunk first = in.readChunk(1)) { assertEquals(1, first.remaining()); }
                 assertTrue(loops.outstandingBuffers() > 0, "the queued rest holds no read buffer");

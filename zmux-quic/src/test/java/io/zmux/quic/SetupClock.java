@@ -56,6 +56,11 @@ final class SetupClock implements ClockDomain.Source {
         for (var alarm : due) alarm.task.run();
     }
 
+    synchronized void pause() {
+        now = nanoTime();
+        started = null;
+    }
+
     synchronized void resume() {
         started = ClockDomain.system().now();
         for (var alarm : pending)

@@ -30,8 +30,8 @@ class NextBatchE3Test {
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         var pair = new IndependentPair(PipeId.of(first.id), PipeId.of(second.id));
-        var adaptive = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, false, false);
-        var urgent = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, true, false);
+        var adaptive = DatagramSendOptions.builder().copies(DatagramSendOptions.Copies.Adaptive.INSTANCE).urgent(false).distinct(false).build();
+        var urgent = DatagramSendOptions.builder().copies(DatagramSendOptions.Copies.Adaptive.INSTANCE).urgent(true).distinct(false).build();
         var connection = new Object();
         session.pipes().setCarrierConn(first.id, connection);
         session.pipes().setCarrierConn(second.id, connection);
@@ -73,7 +73,7 @@ class NextBatchE3Test {
             var writer = new RecordWriter();
             writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
             for (int count : new int[]{1, 2, 2}) {
-                var opts = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(count), null, false);
+                var opts = DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(count)).distinct(false).build();
                 datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
                 assertTrue(datagrams.write(writer, first, 7));
                 datagrams.write(writer, second, 7);
@@ -95,7 +95,7 @@ class NextBatchE3Test {
         var alternate = new DatagramFeedback.Path(second.id, false);
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(primary, 0, 1, 100, 5, 0));
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(alternate, 0, 1, 100, 0, 0));
-        var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, false, false);
+        var opts = DatagramSendOptions.builder().copies(DatagramSendOptions.Copies.Adaptive.INSTANCE).urgent(false).distinct(false).build();
         datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
@@ -117,7 +117,7 @@ class NextBatchE3Test {
         var alternate = new DatagramFeedback.Path(second.id, false);
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(primary, 0, 1, 100, 5, 0));
         assertEquals(Session.DatagramLossReport.ACCEPTED, datagrams.feedback().reportLoss(alternate, 0, 1, 100, 0, 0));
-        var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, false, false);
+        var opts = DatagramSendOptions.builder().copies(DatagramSendOptions.Copies.Adaptive.INSTANCE).urgent(false).distinct(false).build();
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
 
@@ -147,7 +147,7 @@ class NextBatchE3Test {
         session.datagramIndependence(Set.of(new IndependentPair(PipeId.of(first.id), PipeId.of(second.id))));
         var datagrams = session.datagrams();
         datagrams.peer(4, 65535, true);
-        var opts = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, true);
+        var opts = DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(2)).distinct(true).build();
         datagrams.enqueueSingle(null, 0, new byte[0], Time.NEVER, opts, null);
         var writer = new RecordWriter();
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
@@ -166,8 +166,8 @@ class NextBatchE3Test {
         Pipe second = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
         session.setWritable(0, 0, false, 0);
         var lane = second.out().lane(0).tx;
-        Poke.set(lane, "writing", true);
-        var options = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, false);
+        Poke.set(lane, "active", new Batch());
+        var options = DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(2)).distinct(false).build();
         var datagrams = session.datagrams();
         datagrams.peer(65535, 65535, true);
         datagrams.enqueueSingle(null, 0, new byte[3], Time.NEVER, options, null);
@@ -175,7 +175,7 @@ class NextBatchE3Test {
         writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
         assertTrue(datagrams.write(writer, first, 7));
         assertTrue(datagrams.queued(), "the copy remains pending while its carrier finishes a write");
-        Poke.set(lane, "writing", false);
+        Poke.set(lane, "active", null);
         assertTrue(datagrams.write(writer, second, 7));
         assertEquals(2, session.stats().datagramsSent());
     }
@@ -185,7 +185,7 @@ class NextBatchE3Test {
         Pipe first = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
         Pipe second = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
         var pair = new IndependentPair(PipeId.of(first.id), PipeId.of(second.id));
-        var options = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, true);
+        var options = DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(2)).distinct(true).build();
         var datagrams = session.datagrams();
         datagrams.peer(65535, 65535, true);
 

@@ -4,7 +4,7 @@ import java.util.ArrayList;
 
 /** Protocol evidence belonging to one physical write, published when that write is dispatched. */
 final class WriteHandoff {
-    private long position, elicitEnd, epochAnswer;
+    private long position, paced, elicitEnd, epochAnswer;
     private int records, pingRequests;
     private boolean activity, traffic, nonPing, constrained, ping, suspicion, revalidation;
     final LongList deliveryEnds = new LongList();
@@ -20,6 +20,10 @@ final class WriteHandoff {
     }
 
     int recordOf(int frame) { return recordsByFrame[frame]; }
+
+    long paced() { return paced; }
+
+    void addPaced(long bytes) { paced += bytes; }
 
     long position() { return position; }
     long elicitEnd() { return elicitEnd; }
@@ -56,7 +60,7 @@ final class WriteHandoff {
     boolean streamData() { return streamData; }
 
     void addFrame(FrameDesc desc) {
-        if (desc.kind() == FrameDesc.Kind.STREAM && desc.n() > 0) streamData = true;
+        if (desc.kind() == FrameDesc.Kind.STREAM && desc.n() > 0 && !desc.copy()) streamData = true;
         int n = descs.size();
         if (recordsByFrame == null) {
             recordsByFrame = new int[4];
@@ -100,7 +104,7 @@ final class WriteHandoff {
     void clear() {
         if (observations != null) observations.clear();
         streamData = false;
-        position = elicitEnd = epochAnswer = 0;
+        position = paced = elicitEnd = epochAnswer = 0;
         records = pingRequests = 0;
         activity = traffic = nonPing = constrained = ping = suspicion = revalidation = false;
         deliveryEnds.clear();

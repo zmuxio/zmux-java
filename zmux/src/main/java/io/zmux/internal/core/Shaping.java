@@ -48,8 +48,8 @@ final class Shaping {
         boolean coverEligible(Pipe p);
         /**
          * When a shaping delay of p's next record ends because the record carries a pending PIPE_ACK: the
-         * acknowledgement's deadline, zmux_max_ack_delay after the first ack-eliciting byte it reports
-         * (MULTIPATH.md Section 6.3). The peer's PTO and so its T_suspect count on that bound; held longer, the
+         * acknowledgement's deadline, zmux_max_ack_delay after the first ack-eliciting byte it
+         * reports. The peer's PTO and so its T_suspect count on that bound; held longer, the
          * peer's working pipe turns suspect at every exchange. {@link Time#NEVER} when p carries none.
          */
         long ackRelease(Pipe p);
@@ -418,64 +418,63 @@ final class Shaping {
     }
 
     /**
-     * Admits the Establish receipts of a carrier for the attachment that output observes, or for a new one when
-     * output is null, as one unit: each receipt keeps within the delay bounds and pays its optional bytes in full
-     * under its charge, after the receipts before it. Null when one does not, and then none of them holds anything.
+     * Admits what a carrier brings to a new attachment as one unit: every message and the offered record keep within the
+     * delay bound and the local limits, and are paid in full by the accounts that paid them first, each after those
+     * before it. Null when one is not, and then nothing is held and no reading shows the attachment.
      */
-    HandshakeAdmission admitHandshake(OutputObservation output, io.zmux.carrier.HandshakeCost cost) {
-        var units = cost.units();
-        for (var unit : units) {
-            if (output != null && output.transferred(unit)) continue;
-            if (unit.addedDelayNanos() > maxDelay || (noPause && unit.addedDelayNanos() != 0)
-                    || (noPadding && unit.extraBytes() != 0)) return null;
+    HandshakeAdmission admitHandshake(HandshakeReceipts receipts, OfferReceipt offer, long observedNanoTime) {
+        var messages = receipts.messages();
+        long[] dispatched = new long[messages.size() + 1];
+        for (int i = 0; i < messages.size(); i++) {
+            var message = messages.get(i);
+            if (forbids(message.extraBytes(), message.delayNanos())) return null;
+            dispatched[i] = us(Time.sub(port.now(), Math.max(0, observedNanoTime - message.dispatchNanoTime())));
         }
-        Accounts.Scope scope = output == null ? null : output.accounts();
-        boolean fresh = scope == null;
-        if (fresh) scope = accounts.prepareAttachment();
-        long[] payments = accounts.admitHandshake(scope, units, output);
+        if (forbids(offer.extra(), offer.delay())) return null;
+        dispatched[messages.size()] = offer.dispatchedAt() == Time.NEVER ? us(port.now()) : us(offer.dispatchedAt());
+        Accounts.Scope scope = accounts.prepareAttachment();
+        long[] payments = accounts.redeem(scope, receipts, offer);
         if (payments == null) {
-            if (fresh) scope.end();
+            scope.end();
             return null;
         }
-        if (fresh && output != null) output.accounts(scope);
-        return new HandshakeAdmission(scope, fresh, units, payments);
+        return new HandshakeAdmission(this, offer, receipts, scope, payments, dispatched);
+    }
+
+    private boolean forbids(int extra, long delay) {
+        return delay > maxDelay || (noPause && delay != 0) || (noPadding && extra != 0);
     }
 
     /**
-     * The admitted receipts move to the attachment that output observes: the ordinary bytes to their dispatch bins,
-     * and each part to its account.
+     * The attachment that output observes takes the admitted payments over: the ordinary bytes go to their dispatch
+     * bins, and each part to its account.
      */
-    void transferHandshake(HandshakeAdmission admitted, OutputObservation output, long observedNanoTime) {
-        if (!admitted.take()) return;
-        if (output.accounts() == null) output.accounts(admitted.scope());
-        else if (output.accounts() != admitted.scope()) throw new IllegalStateException("handshake admitted for another attachment");
+    void transferHandshake(HandshakeAdmission admitted, OutputObservation output) {
+        if (output.accounts() != admitted.scope()) throw new IllegalStateException("handshake admitted for another attachment");
         admitted.scope().publish();
-        var units = admitted.units();
-        for (int i = 0; i < units.size(); i++) {
-            long payment = admitted.payment(i);
-            if (payment == Accounts.NONE) continue;
-            var unit = units.get(i);
-            if (!output.transfer(unit)) {
-                accounts.release(payment);
-                continue;
-            }
-            long age = Math.max(0, observedNanoTime - unit.dispatchNanoTime());
-            accounts.commit(payment);
-            accounts.dispatchedAt(payment, us(Time.sub(port.now(), age)));
-            accounts.settle(payment, unit.baselineBytes(), unit.extraBytes(), false);
-            addStall(unit.addedDelayNanos());
-            maxAddedDelay = Math.max(maxAddedDelay, unit.addedDelayNanos());
+        var messages = admitted.receipts().messages();
+        for (int i = 0; i < messages.size(); i++) {
+            var message = messages.get(i);
+            settle(output, admitted.payments()[i], admitted.dispatched()[i], message.ordinaryBytes(), message.extraBytes(), message.delayNanos());
         }
+        var offer = admitted.offer();
+        settle(output, admitted.payments()[messages.size()], admitted.dispatched()[messages.size()], offer.ordinary(), offer.extra(), offer.delay());
     }
 
-    /** Admitted receipts that are not transferred give everything back; a scope started for them leaves no reading. */
+    private void settle(OutputObservation output, long payment, long dispatchedUs, long ordinary, long extra, long delay) {
+        accounts.commit(payment);
+        accounts.dispatchedAt(payment, dispatchedUs);
+        accounts.settle(payment, ordinary, extra, false);
+        output.handshake(BalanceMeter.addSat(ordinary, extra));
+        addStall(delay);
+        maxAddedDelay = Math.max(maxAddedDelay, delay);
+    }
+
+    /** The reservations of an admission return, newest first; accounts that nothing opened but it leave no reading. */
     void cancelHandshake(HandshakeAdmission admitted) {
-        if (!admitted.take()) return;
-        for (int i = admitted.units().size() - 1; i >= 0; i--) {
-            long payment = admitted.payment(i);
-            if (payment != Accounts.NONE) accounts.release(payment);
-        }
-        if (admitted.fresh()) admitted.scope().end();
+        long[] payments = admitted.payments();
+        for (int i = payments.length - 1; i >= 0; i--) accounts.release(payments[i]);
+        admitted.scope().end();
     }
 
     /** What the charge of this name, or the default of handshake messages, admits for a message of output's attachment. */
@@ -503,7 +502,7 @@ final class Shaping {
 
     /** A submitted Join message: its optional bytes are one span, paid like any other increment. */
     final class HandshakeWrite {
-        private final int size, fixed;
+        private final int size;
         private final HandshakePlans.Padding padding;
         private final boolean atomic;
         private final long payment;
@@ -511,17 +510,19 @@ final class Shaping {
         private int prefix, covered;
         private boolean closed;
 
-        HandshakeWrite(int size, int fixed, HandshakePlans.Padding padding, boolean atomic, OutputObservation observation) {
-            if (padding.offset() > size - padding.length() || fixed < 0) throw new IllegalArgumentException("invalid handshake layout");
+        HandshakeWrite(int size, HandshakePlans.Padding padding, boolean atomic, OutputObservation observation) {
+            if (padding.offset() > size - padding.length()) throw new IllegalArgumentException("invalid handshake layout");
             this.size = size;
-            this.fixed = fixed;
             this.padding = padding;
             this.atomic = atomic;
+            // The readings of an attachment's accounts start with the first message it sends.
+            var scope = scope(observation);
+            if (scope != null) scope.publish();
             // The encoder reserved the padding as it laid the message out; a message without any carries its ordinary bytes.
-            payment = padding.payment() != Accounts.NONE ? padding.payment() : accounts.open(scope(observation));
+            payment = padding.payment() != Accounts.NONE ? padding.payment() : accounts.open(scope);
             if (accounts.amount(payment) != padding.length()) throw new IllegalStateException("handshake padding is not reserved");
             accounts.commit(payment);
-            output = observation == null ? null : observation.submit((long) size + fixed);
+            output = observation == null ? null : observation.submit(size);
         }
 
         void report(int confirmed, boolean terminal, boolean unknown) {
@@ -533,7 +534,7 @@ final class Shaping {
             int proved = Math.max(prefix, confirmed);
             int extra = Num.clamp(proved - padding.offset(), 0, padding.length());
             int delta = extra - covered;
-            long base = proved - prefix - delta + (proved == size && prefix < size ? (long) fixed : 0);
+            int base = proved - prefix - delta;
             if (output != null) output.progress(base + delta, terminal);
             prefix = proved;
             covered = extra;
@@ -546,9 +547,8 @@ final class Shaping {
         }
     }
 
-    HandshakeWrite submitHandshake(int size, int fixed, HandshakePlans.Padding padding, boolean atomic,
-                                   OutputObservation output) {
-        return new HandshakeWrite(size, fixed, padding, atomic, output);
+    HandshakeWrite submitHandshake(int size, HandshakePlans.Padding padding, boolean atomic, OutputObservation output) {
+        return new HandshakeWrite(size, padding, atomic, output);
     }
 
     long generation() { return gen; }

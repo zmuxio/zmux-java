@@ -75,6 +75,8 @@ final class Http3Streams {
 
         @Override public SSLEngine tls() { return stream.parent().sslEngine(); }
 
+        @Override public String serverName() { return QuicHandshake.serverName(stream.parent()); }
+
         @Override public PipeIo.Exporter exporter() {
             SSLEngine engine = tls();
             return (label, context, length) -> QuicExporter.export(engine, label, context, length);

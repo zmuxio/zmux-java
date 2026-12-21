@@ -29,7 +29,7 @@ class DatagramSendQueueTest {
     }
 
     private static DatagramSendOptions duplicate(int n) {
-        return new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(n), null, false);
+        return DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(n)).distinct(false).build();
     }
 
     private static final DatagramSendOptions SINGLE = DatagramSendOptions.INHERIT;
@@ -165,7 +165,7 @@ class DatagramSendQueueTest {
         dg.enqueueSingle(null, 0, new byte[1], Time.NEVER, duplicate(3), null);
         assertTrue(dg.write(writer(), only, 7));
         assertEquals(2, stats.datagramCopyPathDropped());
-        var adaptive = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, null, false);
+        var adaptive = DatagramSendOptions.builder().copies(DatagramSendOptions.Copies.Adaptive.INSTANCE).distinct(false).build();
         dg.enqueueSingle(null, 0, new byte[1], Time.NEVER, adaptive, null);
         assertTrue(dg.write(writer(), only, 7));
         assertEquals(2, stats.datagramCopyPathDropped());
@@ -196,7 +196,7 @@ class DatagramSendQueueTest {
             var alternate = new DatagramFeedback.Path(second.id, false);
             assertEquals(Session.DatagramLossReport.ACCEPTED, dg.feedback().reportLoss(primary, 0, 1, 100, 5, 0));
             assertEquals(Session.DatagramLossReport.ACCEPTED, dg.feedback().reportLoss(alternate, 0, 1, 100, 0, 0));
-            var opts = new DatagramSendOptions(null, null, DatagramSendOptions.Copies.Adaptive.INSTANCE, urgent, false);
+            var opts = DatagramSendOptions.builder().copies(DatagramSendOptions.Copies.Adaptive.INSTANCE).urgent(urgent).distinct(false).build();
             dg.enqueueSingle(null, 0, new byte[1], Time.NEVER, opts, null);
             assertTrue(dg.write(writer(), first, 7));
             assertTrue(dg.queued(), "a copy is planned for the second pipe");

@@ -165,8 +165,8 @@ final class ExchangeClient {
     }
 
     PipeIo pipe() {
-        return new PipeIo(new Reader(), new Writer(), Framing.BYTE_STREAM, "http exchange", this)
-                .withReceiveMemory(receiveMemory()).withCarrier(CarrierKind.EXCHANGE);
+        return PipeIo.of(new Reader(), new Writer(), Framing.BYTE_STREAM, "http exchange", this, PipeIo.Capabilities.NONE)
+                .withCapabilities(caps -> caps.receiveMemory(receiveMemory())).withCarrier(CarrierKind.EXCHANGE);
     }
 
     private long receiveMemory() { return 2L * cfg.downLimit(); }

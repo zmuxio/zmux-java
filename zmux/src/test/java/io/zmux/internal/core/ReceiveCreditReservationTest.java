@@ -154,6 +154,52 @@ class ReceiveCreditReservationTest {
         assertEquals(0, budget.used());
     }
 
+    @Test void retainedHandleKeepsItsOutcomeAcrossTheFinalAck() throws Exception {
+        var ends = CounterSemanticsTest.establishedPair(builder -> builder.local().maxStreamsBidi = 1);
+        var peer = ends[0];
+        var session = ends[1];
+        try {
+            var request = peer.streams.openStream(true);
+            peer.send.finish(request);
+            var batch = new Batch();
+            assertTrue(peer.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 0));
+            var wire = ByteBuffer.wrap(BatchFixture.flat(batch));
+            peer.writeDone(batch, null, 0);
+            session.receive(0, 0, new ReadBuf(wire, null), wire, 0, wire.limit(), 0);
+            var reply = session.streams.acceptStream(true);
+            assertNotNull(reply);
+            assertTrue(session.recv.read(reply, ByteBuffer.allocate(1)).fin());
+            assertEquals(1, session.send.write(reply, ByteBuffer.allocate(1), true));
+            assertTrue(session.pollTransmit(0, 0, batch, Session.DEFAULT_BATCH, 0));
+            session.writeDone(batch, null, 0);
+            var retention = session.mp().retention;
+            retention.acked(FrameDesc.stream(reply.id, 0, 1, false));
+            assertSame(reply, session.streams.get(reply.id));
+            assertEquals(1, session.streams.remoteLimit(0));
+            assertTrue(reply.datagramsEnded());
+            var error = session.send.writeError(reply).streamError();
+            session.send.finish(reply);
+
+            retention.acked(FrameDesc.stream(reply.id, 1, 0, true));
+            assertNull(session.streams.get(reply.id));
+            assertEquals(2, session.streams.remoteLimit(0));
+            assertEquals(1, reply.released().bytesAcknowledged());
+            assertEquals(error, session.send.writeError(reply).streamError());
+            assertTrue(session.recv.read(reply, ByteBuffer.allocate(1)).fin());
+            session.send.finish(reply);
+            session.streams.release(reply);
+            assertEquals(2, session.streams.remoteLimit(0));
+        } finally {
+            for (var end : ends) end.finishClose();
+        }
+    }
+
+    private static void acceptAndDrain(Session session, Stream opened) {
+        assertSame(opened, session.streams().acceptStream(true));
+        Poke.set(opened.rcv, "state", Stream.RECV_DATA_READ);
+        session.send.sendTerminal(opened, Stream.SEND_DATA_RECVD);
+    }
+
     @Test void idleStreamCreditStartsSmallGrowsWhenHalfUsedAndReturnsRetiredSlots() throws Exception {
         var builder = CoreConfig.builder().role(CoreConfig.Role.RESPONDER);
         var budget = new MemoryBudget(1L << 30, null).register(0);
@@ -172,9 +218,7 @@ class ReceiveCreditReservationTest {
             session.streams().lookup((half - 1) << 2, true);
             assertEquals(2 * batch, session.streams().remoteLimit(0));
             assertEquals(idle + batch * slot, budget.used());
-            Poke.set(opened.snd, "state", Stream.SEND_DATA_RECVD);
-            Poke.set(opened.rcv, "state", Stream.RECV_DATA_READ);
-            session.streams().release(opened);
+            acceptAndDrain(session, opened);
             assertEquals(2 * batch, session.streams().remoteLimit(0), "an issued cumulative limit cannot be withdrawn");
             assertEquals(idle + (batch - 1) * slot, budget.used());
         } finally {
@@ -215,9 +259,7 @@ class ReceiveCreditReservationTest {
             assertEquals(64, session.streams().remoteLimit(0));
             for (long i = 0; i < 16; i++) {
                 var opened = session.streams().lookup(i << 2, true);
-                Poke.set(opened.snd, "state", Stream.SEND_DATA_RECVD);
-                Poke.set(opened.rcv, "state", Stream.RECV_DATA_READ);
-                session.streams().release(opened);
+                acceptAndDrain(session, opened);
                 assertEquals(65 + i, session.streams().remoteLimit(0));
             }
         } finally {
@@ -247,9 +289,7 @@ class ReceiveCreditReservationTest {
             long raised = idle + 4 * bidiSlot + 4 * uniSlot;
             assertEquals(raised, budget.used());
             var opened = session.streams().lookup(0, true);
-            Poke.set(opened.snd, "state", Stream.SEND_DATA_RECVD);
-            Poke.set(opened.rcv, "state", Stream.RECV_DATA_READ);
-            session.streams().release(opened);
+            acceptAndDrain(session, opened);
             assertEquals(9, session.streams().remoteLimit(0));
             assertEquals(raised, budget.used(), "a raised limit keeps its slots as streams drain");
         } finally {
@@ -504,14 +544,14 @@ class ReceiveCreditReservationTest {
 
         var calls = new AtomicInteger();
         Object key = new Object();
-        second.await(key, block, calls::incrementAndGet);
+        second.register(key, block, block, 0, false, calls::incrementAndGet);
         assertEquals(0, calls.get());
         first.releaseView(block);
         assertEquals(1, calls.get());
         assertTrue(second.claim(key, block, io.zmux.internal.memory.SharedMemory.Receive.Use.VIEW));
         assertEquals(block, second.reservedBytes() - receive);
         assertTrue(budget.tryCharge(limit - budget.used()));
-        second.await(key, block, calls::incrementAndGet);
+        second.register(key, block, block, 0, false, calls::incrementAndGet);
         second.withdraw(key);
         second.releaseView(block);
         assertEquals(1, calls.get());
@@ -527,7 +567,8 @@ class ReceiveCreditReservationTest {
         var calls = new AtomicInteger();
         Object key = new Object();
         assertTrue(budget.tryCharge(1024));
-        account.await(key, budget.limit() - budget.used() + 1, calls::incrementAndGet);
+        long need = budget.limit() - budget.used() + 1;
+        account.register(key, need, need, 0, false, calls::incrementAndGet);
         account.withdraw(key);
         budget.release(1024);
         budget.limit(4L << 20);

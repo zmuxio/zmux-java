@@ -1,7 +1,9 @@
 package io.zmux;
 
-import static io.zmux.CacheHostSupport.RECEIVE;
-import static io.zmux.CacheHostSupport.SEND;
+import io.zmux.control.RedialHostContractTest;
+
+import static io.zmux.control.CacheHostSupport.RECEIVE;
+import static io.zmux.control.CacheHostSupport.SEND;
 import static io.zmux.SessionTestSupport.add;
 import static io.zmux.SessionTestSupport.awaitCapacity;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -19,8 +21,10 @@ import org.junit.jupiter.api.Test;
 /** {@link RedialHostContractTest.Split}'s wait after aborting pipe 0, when pipe 0 retires before the wait begins. */
 class SplitBootstrapAbortTest {
     private static ZmuxConfig config(EventLoops loops, ManualClock clock) {
-        return SessionTestSupport.configBuilder(loops, 4).clockDomain(clock.domain()).noMaxIdleTimeout()
-                .resumeTimeout(Duration.ofMinutes(2)).build();
+        return SessionTestSupport.configBuilder(loops, 4)
+                .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                .multipath(SessionTestSupport.paths(4).resumeTimeout(Duration.ofMinutes(2)).build()).build();
     }
 
     /**
@@ -44,7 +48,7 @@ class SplitBootstrapAbortTest {
             }));
             assertTrue(held.await(Watchdog.DURATION.toNanos(), TimeUnit.NANOSECONDS));
             RedialHostContractTest.Split.abortBootstrap(fixture.client, () -> {
-                fixture.client.capacity(); // after the abort round that wrote PIPE_ABANDON
+                fixture.client.membership().capacity(); // after the abort round that wrote PIPE_ABANDON
                 // Closing the writer runs separately. Keep the server held until its end is enqueued too.
                 AdapterPorts.releasedHalf(bootstrap[0].writer()).get(Watchdog.DURATION.toNanos(), TimeUnit.NANOSECONDS);
                 assertTrue(release.complete(null), "server hold expired before writer release");

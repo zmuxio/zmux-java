@@ -54,6 +54,19 @@ final class IdleAdmissionTest {
         assertTrue(noWork.completion().isDone());
     }
 
+    @Test void aShortHeaderReturnsTheBulkFrameOnPark() {
+        var pool = new BufferPool(0);
+        var reader = new ChannelReader(pool, true);
+        reader.room().putInt(0, 123);
+        reader.lim = 4;
+        reader.parkSocket();
+        assertEquals(BufferPool.IDLE_SIZE, reader.capacity());
+        assertEquals(123, reader.room().getInt(0));
+        assertEquals(1, pool.outstanding());
+        reader.consumed(4, true);
+        assertEquals(0, pool.outstanding());
+    }
+
     @Test void partialTcpRecordCompactsInTheOnlyFundedFrame() {
         var pool = new BufferPool(0);
         var reader = new ChannelReader(pool, true);
@@ -99,7 +112,7 @@ final class IdleAdmissionTest {
                 assertEquals(ledger.limit(), ledger.used());
                 assertNull(ledger.acquireCarrier(new Object(), 0, carrier));
             } finally {
-                sessions.forEach(Session::finishUnstarted);
+                sessions.forEach(Session::abandon);
                 releases.forEach(Runnable::run);
             }
             assertEquals(0, ledger.used());

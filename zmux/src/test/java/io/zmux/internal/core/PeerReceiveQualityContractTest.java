@@ -4,8 +4,8 @@ import static io.zmux.internal.core.TraceFrames.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.PeerReceiveQuality;
-import io.zmux.QualityReference;
-import io.zmux.SessionTarget;
+import io.zmux.control.QualityReference;
+import io.zmux.control.SessionTarget;
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameDecoder;
@@ -29,6 +29,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 @Timeout(20)
 public final class PeerReceiveQualityContractTest {
     private static final long US = Time.MICROSECOND;
+    /** The bytes of a record with nothing but its one-entry PIPE_ACK. */
+    private static final int ACK_RECORD = 10;
     private static final CarrierInfo IO = new CarrierInfo(Framing.BYTES, false, false, false, true);
 
     public static void execute(Map<String, Object> test) throws Exception {
@@ -42,7 +44,7 @@ public final class PeerReceiveQualityContractTest {
 
     private static Map<String, Object> report(long sequence, long delivered) {
         var entry = Map.<String, Object>of("pipe", 3, "interval_us", 250_000, "report_delay_us", 50_000, "delivered", delivered,
-                "load", 4, "flags", 0);
+                "load", 4);
         return Map.of("type", "PIPE_QUALITY", "batch_sequence", sequence, "entries", List.of(entry));
     }
 
@@ -119,6 +121,8 @@ public final class PeerReceiveQualityContractTest {
         var from = test.reportPath;
         long position = from.out().lanes.getFirst().tx.pos();
         test.now = 50_000 * US;
+        // The acknowledgement closes the delivery window that opened with the pipe's first advance, 50 ms before.
+        ((AckEngine) Poke.get(test.s, "ack")).openDelivery(from, 0, 0, 0, false, true, false);
         test.deliver(from, out -> {
             FrameEncoder.pipeAckHeader(out, 1);
             FrameEncoder.ackEntry(out, 0, 0, position, 0);
@@ -149,7 +153,7 @@ public final class PeerReceiveQualityContractTest {
     @Test void aReportIsAcceptedWithAnAckAfterItOrWithNoAck() throws Exception {
         var test = new Case(Map.of("attachments", List.of(3), "measured_srtt_us", 100_000));
         var entries = List.of(Map.of("pipe", 3, "interval_us", 250_000, "report_delay_us", 50_000,
-                "delivered", 30_000, "load", 4, "flags", 0));
+                "delivered", 30_000, "load", 4));
         test.now = Time.SECOND;
         test.deliverReport("carrier", Map.of("batch_sequence", 1, "entries", entries, "ack_placement", "after"));
         test.now = 2 * Time.SECOND;
@@ -170,7 +174,7 @@ public final class PeerReceiveQualityContractTest {
         var pipe = test.reportPath;
         test.now = 250_000 * US;
         test.s.setNow(test.now);
-        Case.seed(pipe, 0, test.now);
+        test.seed(pipe, 0, test.now);
         var report = test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE);
         assertNotNull(report);
         var budget = io.zmux.TestBudgets.window(10, 0, 100, Duration.ZERO);
@@ -200,7 +204,7 @@ public final class PeerReceiveQualityContractTest {
         var pipe = test.reportPath;
         test.now = 250_000 * US;
         test.s.setNow(test.now);
-        Case.seed(pipe, 0, test.now);
+        test.seed(pipe, 0, test.now);
         assertNotNull(test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE));
         test.s.setShaper(null, io.zmux.TestBudgets.window(10, 0, 0, Duration.ZERO));
         for (boolean disabled : new boolean[] {false, true}) {
@@ -220,6 +224,51 @@ public final class PeerReceiveQualityContractTest {
         }
     }
 
+    private static long pipeId(String target) { return Long.parseLong(target.substring("pipe-".length())); }
+
+    private static Map<String, Object> lossReport(long sequence, long pipe, long sent) {
+        return Map.of("type", "PIPE_QUALITY", "batch_sequence", sequence, "entries", List.of(), "losses",
+                List.of(Map.of("pipe", pipe, "interval_us", 1_000_000, "delay_us", 0, "sent", sent, "lost", 0)));
+    }
+
+    /** The loss entries of a carrier have a sequence of their own, whichever pipe names them. */
+    @Test void lossEntriesAreOrderedByTheirCarrier() throws Exception {
+        var test = new Case(Map.of("attachments", List.of(3, 5), "share_carrier", List.of(List.of(3, 5)), "measured_srtt_us", 100_000));
+        test.now = 10 * Time.SECOND;
+        Pipe a = test.path(3), b = test.path(5);
+        long[][] steps = {{2, 5, 20, 20}, {1, 3, 10, 20}, {2, 3, 11, 20}, {3, 3, 30, 30}}; // sequence, pipe, sent, sent in view
+        for (long[] step : steps) {
+            test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, lossReport(step[0], step[1], step[2])));
+            for (Pipe pipe : List.of(a, b)) assertEquals(step[3], test.view(pipe).physicalLoss().orElseThrow().sent());
+        }
+        assertEquals(0, PeerQuality.incoming(a).sequence());
+        test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, report(1, 100)));
+        assertEquals(100, PeerQuality.incoming(a).accepted(), "loss entries leave the delivery sequence alone");
+        Pipe later = test.path(7);
+        test.s.pipes().setCarrierConn(7, a.receiveCarrier());
+        assertEquals(30, test.view(later).physicalLoss().orElseThrow().sent(), "a pipe that joins the carrier shares its loss");
+    }
+
+    /** Pipes whose carrier has no known identity keep their losses and sequences apart, and leave nothing behind. */
+    @Test void aPipeWithoutCarrierIdentityHasItsLossToItself() throws Exception {
+        var test = new Case(Map.of("attachments", List.of(3, 5), "unidentified_carriers", List.of(3, 5), "measured_srtt_us", 100_000));
+        test.now = 10 * Time.SECOND;
+        Pipe a = test.path(3), b = test.path(5);
+        long[][] steps = {{5, 3, 50, 50, 0}, {2, 5, 20, 50, 20}, {4, 3, 40, 50, 20}, {4, 5, 41, 50, 41}}; // sequence, pipe, sent, views of 3 and 5
+        for (long[] step : steps) {
+            test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, lossReport(step[0], step[1], step[2])));
+            assertEquals(step[3], test.view(a).physicalLoss().orElseThrow().sent());
+            assertEquals(step[4], test.view(b).physicalLoss().map(PeerReceiveQuality.PhysicalLoss::sent).orElse(0L));
+        }
+        assertEquals(5, test.view(b).physicalLoss().orElseThrow().carrierScope().value());
+        test.s.pipes().remove(test.paths.remove("pipe-5"));
+        Pipe later = test.path(9);
+        assertTrue(test.view(later).physicalLoss().isEmpty());
+        test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, lossReport(1, 9, 90)));
+        assertEquals(90, test.view(later).physicalLoss().orElseThrow().sent(), "a new pipe starts a sequence of its own");
+        assertEquals(50, test.view(a).physicalLoss().orElseThrow().sent());
+    }
+
     private record Ref(Pipe pipe, QualityReference reference) {
         boolean valid(Session session) {
             SessionTarget.QualityInput input = reference.replacementInput(1, 1, pipe.member().id());
@@ -234,6 +283,9 @@ public final class PeerReceiveQualityContractTest {
         final PeerQuality quality;
         final boolean timed, multipath;
         final Map<String, Pipe> paths = new HashMap<>();
+        /** The scripted counters by pipe, one object for the pipes of a carrier. */
+        final Map<Long, TestCounters> counters = new HashMap<>();
+        final Map<Long, List<Long>> shared = new HashMap<>();
         final Map<String, Ref> refs = new HashMap<>();
         final Map<String, Map<String, Object>> outcomes = new HashMap<>();
         final Map<String, Integer> acks = new HashMap<>(), batches = new HashMap<>();
@@ -278,8 +330,15 @@ public final class PeerReceiveQualityContractTest {
             if (setup.containsKey("share_carrier")) {
                 for (Object group : list(setup.get("share_carrier"))) {
                     Object connection = new Object();
-                    for (Object id : list(group)) s.pipes().setCarrierConn(num(id), connection);
+                    var ids = list(group).stream().map(TraceFrames::num).toList();
+                    for (long id : ids) {
+                        s.pipes().setCarrierConn(id, connection);
+                        shared.put(id, ids);
+                    }
                 }
+            }
+            if (setup.containsKey("unidentified_carriers")) {
+                for (Object id : list(setup.get("unidentified_carriers"))) assertSame(path(num(id)), path(num(id)).receiveCarrier());
             }
             if (setup.containsKey("received_zmux_bytes")) {
                 for (var entry : map(setup.get("received_zmux_bytes")).entrySet()) {
@@ -299,7 +358,6 @@ public final class PeerReceiveQualityContractTest {
                 for (Object id : list(setup.get("pending_observations"))) seed(path(num(id)), 0, 250_000 * US);
             }
             shaping = getB(setup, "shaping");
-            if (shaping) installShaper();
         }
 
         Pipe path(long id) {
@@ -380,7 +438,8 @@ public final class PeerReceiveQualityContractTest {
                 }
                 case "offer_existing_ack_record" -> offer(target, args);
                 case "offer_existing_data_record" -> offerData(target, getU(args, "stream_data_bytes"));
-                case "observe_ack_delivery" -> observe(path(Long.parseLong(target.substring("pipe-".length()))), args, now);
+                case "publish_counter_sample" -> publishCounters(pipeId(target), args);
+                case "observe_ack_delivery" -> observe(path(pipeId(target)), args, now);
                 case "queue_quality_entries" -> {
                     for (Object raw : list(args.get("entries"))) {
                         var e = map(raw);
@@ -457,7 +516,7 @@ public final class PeerReceiveQualityContractTest {
                 else FrameEncoder.pipeAckHeader(out, 1);
                 FrameEncoder.ackEntry(out, 0, 0, position, 0);
             };
-            deliver(carrier, out -> {
+            receive(carrier, out -> {
                 if ("before".equals(placement)) accompanying.accept(out);
                 new Encoder((_, _) -> 0L).frame(out, report);
                 if ("after".equals(placement)) accompanying.accept(out);
@@ -470,6 +529,12 @@ public final class PeerReceiveQualityContractTest {
         }
 
         private void deliver(Pipe pipe, Consumer<ByteBuffer> record) {
+            receive(pipe, record);
+            assertNull(s.error());
+        }
+
+        /** Receives a record that may end the session. */
+        private void receive(Pipe pipe, Consumer<ByteBuffer> record) {
             wire.clear().position(2);
             record.accept(wire);
             int end = wire.position();
@@ -479,21 +544,39 @@ public final class PeerReceiveQualityContractTest {
             wire.position(start);
             VarInt.put(wire, payload);
             wire.limit(end).position(start);
-            assertEquals(end - start, s.receive(pipe.id, 0, new ReadBuf(wire, null), wire, start, end, now));
-            assertNull(s.error());
+            int read = s.receive(pipe.id, 0, new ReadBuf(wire, null), wire, start, end, now);
+            if (s.error() == null) assertEquals(end - start, read);
         }
 
-        private static void seed(Pipe pipe, long start, long end) {
+        /** The first sample of a carrier attaches its pipes to the counters. */
+        private void publishCounters(long pipe, Map<String, Object> args) {
+            var source = counters.get(pipe);
+            boolean attach = source == null;
+            if (attach) source = new TestCounters();
+            source.publish(now, (String) args.getOrDefault("source", "quic"), getU(args, "sent"), getU(args, "lost"));
+            if (!attach) return;
+            for (long id : shared.getOrDefault(pipe, List.of(pipe))) {
+                path(id);
+                s.pipes().setCarrierCounters(id, source);
+                counters.put(id, source);
+            }
+        }
+
+        private void seed(Pipe pipe, long start, long end) {
             observe(pipe, Map.of("start_us", start / US, "delivered", 1200, "load", "unknown"), end);
         }
 
-        private static void observe(Pipe pipe, Map<String, Object> args, long end) {
+        private final java.util.IdentityHashMap<Pipe, Long> lastEnd = new java.util.IdentityHashMap<>();
+
+        private void observe(Pipe pipe, Map<String, Object> args, long end) {
             var send = pipe.out().snd;
             var load = args.get("load") instanceof String text ? PeerReceiveQuality.Load.valueOf(text.toUpperCase(Locale.ROOT))
                     : PeerReceiveQuality.Load.fromWire(getU(args, "load"));
-            PeerQuality.Counts counts = args.containsKey("sent")
-                    ? new PeerQuality.Counts(getU(args, "sent"), getU(args, "lost"), pipe, 1, "test") : null;
-            send.ensurePeerReport().observe(new PeerQuality.Interval(getU(args, "start_us") * US, end, getU(args, "delivered"), load, counts));
+            long start = getU(args, "start_us") * US;
+            // A window that starts where the pipe's previous one ended continues it.
+            boolean chained = lastEnd.get(pipe) != null && lastEnd.get(pipe) == start;
+            lastEnd.put(pipe, end);
+            send.ensurePeerReport().observe(start, end, end - start, getU(args, "delivered"), load, chained);
         }
 
         private void excluded(Map<String, Object> args) {
@@ -512,7 +595,10 @@ public final class PeerReceiveQualityContractTest {
         }
 
         private void offer(String target, Map<String, Object> args) {
-            plannedPadding = (int) getU(args, "planned_padding_bytes");
+            plannedPadding = args.containsKey("planned_padding_bytes") ? (int) getU(args, "planned_padding_bytes") : 0;
+            // A record of 64 bytes or more has one more length byte, which the padding target covers as well.
+            if (ACK_RECORD - 1 + plannedPadding >= 64) plannedPadding++;
+            if (shaping) installShaper();
             manualRecord(target, false, true, true);
         }
 
@@ -550,10 +636,10 @@ public final class PeerReceiveQualityContractTest {
                     return java.util.Set.of(io.zmux.shaping.Capability.PLAN);
                 }
                 @Override public io.zmux.shaping.RecordCursor beginRecords() {
-                    return _ -> new io.zmux.shaping.RecordPlan().padTo(10 + plannedPadding);
+                    return _ -> new io.zmux.shaping.RecordPlan().padTo(ACK_RECORD + plannedPadding);
                 }
                 @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
-            }, io.zmux.TestBudgets.window(10, 0, 49, Duration.ZERO));
+            }, io.zmux.TestBudgets.window(10, 0, plannedPadding, Duration.ZERO));
         }
 
         private void drain(String target) {
@@ -621,6 +707,7 @@ public final class PeerReceiveQualityContractTest {
             if ("session".equals(target)) {
                 values.put("quality_batches", batches.values().stream().mapToInt(Integer::intValue).sum());
                 values.put("open", !s.isClosing());
+                values.put("close_code", s.error() == null ? "" : io.zmux.internal.wire.TransportError.name(s.error().code()));
                 values.put("accompanying_acks_processed", reportPath.out().snd.cum());
                 var loss = paths.values().stream().map(this::view).flatMap(v -> v.physicalLoss().stream())
                         .collect(java.util.stream.Collectors.toMap(PeerReceiveQuality.PhysicalLoss::carrierScope,
@@ -646,8 +733,9 @@ public final class PeerReceiveQualityContractTest {
                         "valid_until_us", x.reference().validUntil() / US)).orElse(null));
                 values.put("load", view.load().map(x -> Map.of("source", "peer", "evidence",
                         x.evidence().name().toLowerCase(Locale.ROOT))).orElse(null));
-                values.put("physical_loss", view.physicalLoss().map(x -> Map.of("source", "peer", "sent", x.sent(),
-                        "lost", x.lost(), "rate", x.rate().orElse(0))).orElse(null));
+                values.put("physical_loss", view.physicalLoss().map(x -> Map.of("source", "peer", "start_us", x.start() / US,
+                        "at_us", x.end() / US, "valid_until_us", x.reference().validUntil() / US,
+                        "sent", x.sent(), "lost", x.lost(), "rate", x.rate().orElse(0))).orElse(null));
                 var timing = p.in().first().timing();
                 var estimate = timing == null ? null : timing.estimate(now, quality.window());
                 values.put("queue_delay", view.queueDelay().map(x -> Map.of("source", "local", "us", x.delay().toNanos() / US)).orElse(null));
@@ -667,10 +755,13 @@ public final class PeerReceiveQualityContractTest {
                     if (!"PIPE_QUALITY".equals(frame.get("type"))) continue;
                     var entries = list(frame.get("entries"));
                     values.put("batch_sequence", frame.get("batch_sequence"));
+                    var losses = list(frame.get("losses"));
                     values.put("report_pipes", entries.stream().map(e -> map(e).get("pipe")).toList());
-                    values.put("entry", entries.getFirst());
+                    values.put("loss_pipes", losses.stream().map(l -> map(l).get("pipe")).toList());
+                    values.put("entry", entries.isEmpty() ? null : entries.getFirst());
+                    values.put("loss", losses.isEmpty() ? null : losses.getFirst());
                     values.put("quality_frame_bytes", encodedSize(frame));
-                    values.put("record_growth_bytes", lastRecordBytes - (10 + 49));
+                    values.put("record_growth_bytes", lastRecordBytes - (ACK_RECORD + plannedPadding));
                     values.put("cover_budget_added", shaping ? s.shapingStats().injection().injectionAcceptedRequests() : 0);
                 }
             }
@@ -684,7 +775,7 @@ public final class PeerReceiveQualityContractTest {
         return b.position();
     }
 
-    private static Map<String, Object> decode(ByteBuffer data, boolean timed) {
+    static Map<String, Object> decode(ByteBuffer data, boolean timed) {
         var decoder = new FrameDecoder();
         decoder.ackTime(timed);
         var frame = new Frame();

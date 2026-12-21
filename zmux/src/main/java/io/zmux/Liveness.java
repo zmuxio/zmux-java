@@ -6,12 +6,12 @@ import java.util.Optional;
 
 /**
  * The settings that judge whether a session and its pipes are alive, the one place of the
- * session's keep-alive and probe settings ({@link ZmuxConfig.Builder#liveness(Liveness)}); a pipe's own are
+ * session's keep-alive and probe settings ({@link io.zmux.Scheduling.Builder#liveness(Liveness)}); a pipe's own are
  * a {@link PipeLiveness}. {@link #defaults()} or {@link #builder()}: not calling a builder method
  * keeps the default; a setting that is off has a {@code noX()} method of its own. Replaced while
- * the session runs with {@link ZmuxSession#setLiveness}, which takes the whole object: a setting
+ * the session runs with {@link ZmuxSession.Tuning#setLiveness}, which takes the whole object: a setting
  * left at its default is the default, not the value the session started with.
- * {@link ZmuxSession#liveness()} returns the settings in effect, so that passing them back
+ * {@link ZmuxSession.Tuning#liveness()} returns the settings in effect, so that passing them back
  * changes nothing. Immutable.
  */
 public final class Liveness {
@@ -106,7 +106,7 @@ public final class Liveness {
          * is capped at half the effective idle timeout, and each wait is drawn from [k x (1 - j), k]
          * with j the probe jitter.
          */
-        public Builder keepAlivePeriod(Duration d) { keepAlivePeriod = atLeast(d, Duration.ofSeconds(1), "keepAlivePeriod"); return this; }
+        public Builder keepAlivePeriod(Duration d) { keepAlivePeriod = atLeast(d, Duration.ofSeconds(1), "scheduling.liveness.keepAlivePeriod"); return this; }
 
         /** Keep-alive off, which makes the idle timeout a limit on application inactivity. */
         public Builder noKeepAlivePeriod() { keepAlivePeriod = null; return this; }
@@ -117,7 +117,7 @@ public final class Liveness {
         /**
          * How long a suspect pipe stays suspect before it fails, at least 1 s; not calling it: derived from the RTT and
          * the idle timeout. Any larger value is safe (deadlines saturate). A pipe whose carrier reports its own failure
-         * ({@link io.zmux.carrier.PipeIo#withReportsFailure}) has stall-based failure off unless its own
+         * ({@link io.zmux.carrier.PipeIo.Capabilities.Builder#reportsFailure}) has stall-based failure off unless its own
          * {@link PipeLiveness.Builder#deadTimeout} is set.
          */
         public Builder deadTimeout(Duration d) { deadTimeout = checkDeadTimeout(d); noDeadTimeout = false; return this; }
@@ -130,7 +130,7 @@ public final class Liveness {
         public Builder noDeadTimeout() { deadTimeout = null; noDeadTimeout = true; return this; }
 
         /** The probe interval of held attachments and of standby and less-preferred pipes while busy. Defaults to 1 s, with a minimum of 1 s. */
-        public Builder standbyProbe(Duration d) { standbyProbe = atLeast(d, Duration.ofSeconds(1), "standbyProbe"); return this; }
+        public Builder standbyProbe(Duration d) { standbyProbe = atLeast(d, Duration.ofSeconds(1), "scheduling.liveness.standbyProbe"); return this; }
 
         /** Disables busy-session standby probes. Held attachments continue to probe at the default interval. */
         public Builder noStandbyProbe() { standbyProbe = null; return this; }
@@ -148,28 +148,28 @@ public final class Liveness {
          * The probe jitter j, at least 0 and below 1 (default 0.25): each probe waits a uniform draw
          * from [k x (1 - j), k]; 0 gives a fixed schedule. It also spreads the keep-alive waits.
          */
-        public Builder probeJitter(double j) { probeJitter = jitter(j, "probeJitter"); return this; }
+        public Builder probeJitter(double j) { probeJitter = jitter(j, "scheduling.liveness.probeJitter"); return this; }
 
         public Liveness build() { return new Liveness(this); }
     }
 
-    static Duration checkSuspectFloor(Duration d) { return atLeast(d, Duration.ofMillis(50), "suspectFloor"); }
+    static Duration checkSuspectFloor(Duration d) { return atLeast(d, Duration.ofMillis(50), "scheduling.liveness.suspectFloor"); }
 
-    static Duration checkDeadTimeout(Duration d) { return atLeast(d, Duration.ofSeconds(1), "deadTimeout"); }
+    static Duration checkDeadTimeout(Duration d) { return atLeast(d, Duration.ofSeconds(1), "scheduling.liveness.deadTimeout"); }
 
-    static Duration checkProbeInterval(Duration d) { return atLeast(d, Duration.ofSeconds(1), "probeInterval"); }
+    static Duration checkProbeInterval(Duration d) { return atLeast(d, Duration.ofSeconds(1), "scheduling.liveness.probeInterval"); }
 
     static long deadTimeoutNanos(Duration timeout, boolean disabled) {
         return disabled ? -1 : timeout == null ? 0 : ZmuxConfig.nanos(timeout);
     }
 
     static Duration atLeast(Duration d, Duration min, String what) {
-        if (Objects.requireNonNull(d, what).compareTo(min) < 0) throw new IllegalArgumentException(what + " below " + min);
+        if (Objects.requireNonNull(d, what).compareTo(min) < 0) throw ZmuxConfig.invalid(what, d, "at least " + min);
         return d;
     }
 
     static double jitter(double j, String what) {
-        if (!(j >= 0 && j < 1)) throw new IllegalArgumentException(what + " outside [0, 1)");
+        if (!(j >= 0 && j < 1)) throw ZmuxConfig.invalid(what, j, "a fraction in [0, 1)");
         return j;
     }
 }

@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.CarrierCache;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.carrier.Framing;
@@ -35,14 +37,14 @@ class CarrierHooksTest {
         }
     }
 
-    private static String str(SnapshotJson.Obj o, String k) { return ((SnapshotJson.Str) o.get(k)).value(); }
-    private static long num(SnapshotJson.Obj o, String k) { return ((SnapshotJson.Int) o.get(k)).value(); }
-    private static List<SnapshotJson.Value> arr(SnapshotJson.Obj o, String k) { return ((SnapshotJson.Arr) o.get(k)).values(); }
+    private static String str(io.zmux.internal.json.SnapshotJson.Obj o, String k) { return ((io.zmux.internal.json.SnapshotJson.Str) o.get(k)).value(); }
+    private static long num(io.zmux.internal.json.SnapshotJson.Obj o, String k) { return ((io.zmux.internal.json.SnapshotJson.Int) o.get(k)).value(); }
+    private static List<io.zmux.internal.json.SnapshotJson.Value> arr(io.zmux.internal.json.SnapshotJson.Obj o, String k) { return ((io.zmux.internal.json.SnapshotJson.Arr) o.get(k)).values(); }
 
     @Test void firstBytesVectors() throws Exception {
-        var top = (SnapshotJson.Obj) SnapshotJson.parse(resource("firstbytes.json"));
+        var top = (io.zmux.internal.json.SnapshotJson.Obj) io.zmux.internal.json.SnapshotJson.parse(resource("firstbytes.json"));
         for (var v : arr(top, "vectors")) {
-            var o = (SnapshotJson.Obj) v;
+            var o = (io.zmux.internal.json.SnapshotJson.Obj) v;
             var got = FirstBytes.classify(HexFormat.of().parseHex(str(o, "hex")),
                     str(o, "framing").equals("records") ? Framing.MESSAGES : Framing.BYTE_STREAM);
             String want = str(o, "class");
@@ -59,14 +61,14 @@ class CarrierHooksTest {
     }
 
     @Test void replayVectors() throws Exception {
-        var top = (SnapshotJson.Obj) SnapshotJson.parse(resource("replay.json"));
+        var top = (io.zmux.internal.json.SnapshotJson.Obj) io.zmux.internal.json.SnapshotJson.parse(resource("replay.json"));
         for (var v : arr(top, "cases")) {
-            var o = (SnapshotJson.Obj) v;
+            var o = (io.zmux.internal.json.SnapshotJson.Obj) v;
             var clock = new SetClock();
             long nb = num(o, "not_before_ms");
             var f = new ReplayFilter(Duration.ofMillis(num(o, "window_ms")), (int) num(o, "max"), nb == 0 ? null : Instant.ofEpochMilli(nb), clock);
             for (var sv : arr(o, "steps")) {
-                var s = (SnapshotJson.Obj) sv;
+                var s = (io.zmux.internal.json.SnapshotJson.Obj) sv;
                 clock.ms = num(s, "now_ms");
                 var got = f.check(HexFormat.of().parseHex(str(s, "key_hex")), num(s, "t_ms"));
                 assertEquals(str(s, "verdict"), got.name().toLowerCase(java.util.Locale.ROOT), str(o, "name"));
@@ -112,12 +114,16 @@ class CarrierHooksTest {
     }
 
     private static Pair pair(EventLoops loops, PipeAuth clientM, PipeAuth serverM, java.util.function.UnaryOperator<PipeIo> side) throws IOException {
-        var s = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(serverM).build();
-        var c = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(clientM).build();
+        var s = ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(serverM).build()).build();
+        var c = ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(clientM).build()).build();
         var l = Zmux.listener(ListenerConfig.of(s));
         var p = MemoryPipe.pair(Framing.BYTE_STREAM);
         l.adapter().handle(side.apply(p[1]), JoinHint.inBand(TestAddr.peer("peer")));
-        var client = Zmux.open(side.apply(p[0]), Role.CLIENT, c);
+        var client = Zmux.start(side.apply(p[0]), Role.CLIENT, c);
         var server = l.accept(WAIT);
         assertNotNull(server);
         return new Pair(client, server, l);
@@ -133,12 +139,12 @@ class CarrierHooksTest {
 
     @Test void deferredPskOpensJoinsOnceSupplied() throws Exception {
         try (EventLoops loops = EventLoops.create(1);
-             var p = pair(loops, mp(PipeAuth.deferred().withEndToEnd()), mp(PipeAuth.deferred().withEndToEnd()), x -> x)) {
+             var p = pair(loops, mp(PipeAuth.builder().deferredPsk(true).endToEnd(true).build()), mp(PipeAuth.builder().deferredPsk(true).endToEnd(true).build()), x -> x)) {
             SessionTestSupport.await(p.client, () -> p.client.info().joinPending());
             assertThrows(JoinPendingException.class, () -> join(p));
-            assertThrows(IllegalArgumentException.class, () -> p.client.setJoinSecret(new byte[4]));
-            p.client.setJoinSecret(PSK);
-            assertThrows(JoinSecretSetException.class, () -> p.client.setJoinSecret(PSK));
+            assertThrows(IllegalArgumentException.class, () -> p.client.security().setJoinSecret(new byte[4]));
+            p.client.security().setJoinSecret(PSK);
+            assertThrows(JoinSecretSetException.class, () -> p.client.security().setJoinSecret(PSK));
             var j = MemoryPipe.pair(Framing.BYTE_STREAM);
             p.listener.adapter().handle(j[1], JoinHint.inBand(TestAddr.peer("peer")));
             try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
@@ -146,7 +152,7 @@ class CarrierHooksTest {
                 SessionTestSupport.await(p.server, () -> p.server.stats().joinPending() == 1);
                 assertFalse(pipe.isDone(), "the peer is still waiting for authorization to start");
                 assertEquals(0, p.server.stats().joinAuthFailures());
-                p.server.setJoinSecret(PSK);
+                p.server.security().setJoinSecret(PSK);
                 var attached = pipe.get(20, java.util.concurrent.TimeUnit.SECONDS);
                 assertTrue(PeerAttachedTest.held(p.server, attached));
                 assertFalse(p.server.info().joinPending());
@@ -166,13 +172,13 @@ class CarrierHooksTest {
     @Test void exporterIsReadLateAndOnce() throws Exception {
         var reads = new AtomicInteger();
         try (EventLoops loops = EventLoops.create(1);
-             var p = pair(loops, mp(PipeAuth.exporter().withEndToEnd()), mp(PipeAuth.exporter().withEndToEnd()), x -> x.withExporter(counting(reads, (byte) 7)))) {
+             var p = pair(loops, mp(PipeAuth.builder().exporter(true).endToEnd(true).build()), mp(PipeAuth.builder().exporter(true).endToEnd(true).build()), x -> x.withCapabilities(caps -> caps.exporter(counting(reads, (byte) 7))))) {
             assertEquals(2, reads.get(), "each session reads its exporter once, at the peer's parameters");
-            assertArrayEquals(new byte[] {7, 7, 7}, p.client.exportKeyingMaterial("app", null, 3));
-            assertEquals(0, p.client.exportKeyingMaterial("app", null, 0).length);
-            assertThrows(IllegalArgumentException.class, () -> p.client.exportKeyingMaterial("EXPORTER-zmux-session", null, 32));
-            assertThrows(IllegalArgumentException.class, () -> p.client.exportKeyingMaterial("app", null, -1));
-            byte[] a = p.client.sessionBinding().orElseThrow(), b = p.server.sessionBinding().orElseThrow();
+            assertArrayEquals(new byte[] {7, 7, 7}, p.client.security().exportKeyingMaterial("app", null, 3));
+            assertEquals(0, p.client.security().exportKeyingMaterial("app", null, 0).length);
+            assertThrows(IllegalArgumentException.class, () -> p.client.security().exportKeyingMaterial("EXPORTER-zmux-session", null, 32));
+            assertThrows(IllegalArgumentException.class, () -> p.client.security().exportKeyingMaterial("app", null, -1));
+            byte[] a = p.client.security().sessionBinding().orElseThrow(), b = p.server.security().sessionBinding().orElseThrow();
             assertEquals(32, a.length);
             assertArrayEquals(a, b, "the same at both ends");
         }
@@ -180,13 +186,17 @@ class CarrierHooksTest {
 
     @Test void failedExporterReadClosesWithInternalError() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var bad = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.exporter().withEndToEnd())).build();
-            var good = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.exporter().withEndToEnd())).build();
+            var bad = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(mp(PipeAuth.builder().exporter(true).endToEnd(true).build())).build()).build();
+            var good = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(mp(PipeAuth.builder().exporter(true).endToEnd(true).build())).build()).build();
             try (var l = Zmux.listener(ListenerConfig.of(good))) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
-                l.adapter().handle(p[1].withExporter((x, y, z) -> new byte[z]), JoinHint.inBand(TestAddr.peer("peer")));
+                l.adapter().handle(p[1].withCapabilities(caps -> caps.exporter((x, y, z) -> new byte[z])), JoinHint.inBand(TestAddr.peer("peer")));
                 // The read fails in the step that establishes the session: open never returns it.
-                var thrown = assertThrows(SessionClosedException.class, () -> Zmux.open(p[0].withExporter((x, y, z) -> null), Role.CLIENT, bad));
+                var thrown = assertThrows(SessionClosedException.class, () -> Zmux.start(p[0].withCapabilities(caps -> caps.exporter((x, y, z) -> null)), Role.CLIENT, bad));
                 var e = thrown.error();
                 assertInstanceOf(SessionError.TransportClosed.class, e);
                 assertEquals("INTERNAL_ERROR", ((SessionError.TransportClosed) e).name());
@@ -196,9 +206,11 @@ class CarrierHooksTest {
 
     @Test void exporterOnACarrierWithoutOneIsAConfigurationError() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.exporter().withEndToEnd())).build();
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(mp(PipeAuth.builder().exporter(true).endToEnd(true).build())).build()).build();
             var p = MemoryPipe.pair(Framing.BYTE_STREAM);
-            assertThrows(IllegalArgumentException.class, () -> Zmux.open(p[0], Role.CLIENT, cfg));
+            assertThrows(IllegalArgumentException.class, () -> Zmux.start(p[0], Role.CLIENT, cfg));
             p[1].reader().close();
             p[1].writer().close();
         }
@@ -208,50 +220,50 @@ class CarrierHooksTest {
         var up = MemoryPipe.pair(Framing.BYTE_STREAM);
         var down = MemoryPipe.pair(Framing.BYTE_STREAM);
         var reads = new AtomicInteger();
-        var split = PipeIo.split(new PipeIo(null, up[0].writer(), Framing.BYTE_STREAM, null, null).withExporter(counting(reads, (byte) 1)),
-                new PipeIo(down[0].reader(), null, Framing.BYTE_STREAM, null, null).withExporter(counting(reads, (byte) 2)));
+        var split = PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()).withCapabilities(caps -> caps.exporter(counting(reads, (byte) 1))),
+                PipeIo.of(down[0].reader(), PipeIo.NO_WRITER).withCapabilities(caps -> caps.exporter(counting(reads, (byte) 2))));
         assertArrayEquals(new byte[] {1, 1, 2, 2}, split.capabilities().exporter().export("x", null, 2));
-        var same = PipeIo.split(new PipeIo(null, up[0].writer(), Framing.BYTE_STREAM, null, null).withExporter(counting(reads, (byte) 1)),
-                new PipeIo(down[0].reader(), null, Framing.BYTE_STREAM, null, null).withExporter(counting(reads, (byte) 1)));
+        var same = PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()).withCapabilities(caps -> caps.exporter(counting(reads, (byte) 1))),
+                PipeIo.of(down[0].reader(), PipeIo.NO_WRITER).withCapabilities(caps -> caps.exporter(counting(reads, (byte) 1))));
         assertArrayEquals(new byte[] {1, 1}, same.capabilities().exporter().export("x", null, 2), "one connection, one value");
     }
 
     @Test void noExporter() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()), x -> x)) {
-            assertThrows(NoExporterException.class, () -> p.client.exportKeyingMaterial("app", null, 8));
-            assertThrows(IllegalArgumentException.class, () -> p.client.setJoinSecret(PSK), "without a deferred PSK");
-            try (var st = p.client.openStream()) { st.write(new byte[] {1}); } // The session lives on.
+        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), x -> x)) {
+            assertThrows(NoExporterException.class, () -> p.client.security().exportKeyingMaterial("app", null, 8));
+            assertThrows(IllegalArgumentException.class, () -> p.client.security().setJoinSecret(PSK), "without a deferred PSK");
+            try (var st = p.client.openBi(Preamble.EMPTY)) { st.write(new byte[] {1}); } // The session lives on.
         }
     }
 
     @Test void flushOpensAStreamOnTheWire() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()), x -> x)) {
-            try (var st = p.client.openStream()) {
+        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), x -> x)) {
+            try (var st = p.client.openBi(Preamble.EMPTY)) {
                 st.flush();
-                try (var in = p.server.acceptStream(WAIT)) {
+                try (var in = p.server.acceptBi(WAIT)) {
                     assertNotNull(in, "the peer sees the stream without a byte");
                     in.write(new byte[] {4});
                     in.finish();
-                    assertArrayEquals(new byte[] {4}, st.readAll(4));
+                    assertArrayEquals(new byte[] {4}, st.readToEnd(4));
                 }
             }
         }
     }
 
     @Test void livenessRoundTrips() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()), x -> x)) {
+        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), x -> x)) {
             var want = Liveness.builder().keepAlivePeriod(Duration.ofSeconds(3)).suspectFloor(Duration.ofMillis(60)).deadTimeout(Duration.ofSeconds(2))
                     .noStandbyProbe().probeInterval(Duration.ofSeconds(5)).probeJitter(0.5).build();
-            p.client.setLiveness(want);
-            assertEquals(want, p.client.liveness());
-            p.client.setLiveness(p.client.liveness());
-            assertEquals(want, p.client.liveness(), "setting what it returns changes nothing");
-            p.client.setLiveness(Liveness.defaults());
-            assertEquals(Liveness.defaults(), p.client.liveness(), "not written is the default, not the start value");
+            p.client.tuning().setLiveness(want);
+            assertEquals(want, p.client.tuning().liveness());
+            p.client.tuning().setLiveness(p.client.tuning().liveness());
+            assertEquals(want, p.client.tuning().liveness(), "setting what it returns changes nothing");
+            p.client.tuning().setLiveness(Liveness.defaults());
+            assertEquals(Liveness.defaults(), p.client.tuning().liveness(), "not written is the default, not the start value");
             var off = Liveness.builder().noKeepAlivePeriod().noProbeInterval().probeJitter(0).build();
-            p.client.setLiveness(off);
-            assertEquals(off, p.client.liveness());
-            assertTrue(p.client.liveness().keepAlivePeriod().isEmpty());
+            p.client.tuning().setLiveness(off);
+            assertEquals(off, p.client.tuning().liveness());
+            assertTrue(p.client.tuning().liveness().keepAlivePeriod().isEmpty());
             assertThrows(IllegalArgumentException.class, () -> Liveness.builder().keepAlivePeriod(Duration.ofMillis(1)));
             assertThrows(IllegalArgumentException.class, () -> Liveness.builder().probeJitter(-1));
             var pipe0 = p.client.pipes().getFirst();
@@ -264,27 +276,27 @@ class CarrierHooksTest {
 
     @Test void raisingTheStreamLimitGrantsCredit() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var s = ZmuxConfig.builder().eventLoops(loops).maxIncomingStreams(4).build();
-            var c = ZmuxConfig.builder().eventLoops(loops).build();
+            var s = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).maxIncomingStreams(4).build();
+            var c = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var l = Zmux.listener(ListenerConfig.of(s))) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var client = Zmux.open(p[0], Role.CLIENT, c); var server = l.accept(WAIT)) {
-                    for (int i = 0; i < 4; i++) client.openStream().flush();
-                    assertThrows(java.io.InterruptedIOException.class, () -> client.openStream(Duration.ofMillis(100)));
-                    assertThrows(IllegalArgumentException.class, () -> server.raiseIncomingStreams(-1, 0));
-                    server.raiseIncomingStreams(6, 0);
-                    client.openStream(WAIT).flush();
+                try (var client = Zmux.start(p[0], Role.CLIENT, c); var server = l.accept(WAIT)) {
+                    for (int i = 0; i < 4; i++) client.openBi(Preamble.EMPTY).flush();
+                    assertThrows(java.io.InterruptedIOException.class, () -> client.openBi(Preamble.EMPTY, Duration.ofMillis(100)));
+                    assertThrows(IllegalArgumentException.class, () -> server.tuning().raiseIncomingStreams(-1, 0));
+                    server.tuning().raiseIncomingStreams(6, 0);
+                    client.openBi(Preamble.EMPTY, WAIT).flush();
                 }
             }
         }
     }
 
     @Test void shapingLimitsAreReplacedAtRuntime() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()), x -> x)) {
+        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), x -> x)) {
             var l = ShapingLimits.defaults().withRequired("cap", io.zmux.shaping.Account.balance(io.zmux.shaping.Account.Scope.DIRECTION, 5, 5, 0, 0));
-            p.client.setShapingLimits(l);
-            assertEquals(l, p.client.shapingLimits());
+            p.client.shaping().setLimits(l);
+            assertEquals(l, p.client.shaping().limits());
         }
     }
 
@@ -293,7 +305,7 @@ class CarrierHooksTest {
         var seen = new CopyOnWriteArrayList<Integer>();
         var more = new java.util.concurrent.CompletableFuture<Void>();
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(2, Admission.Decider.immediate((info, prefix) -> {
                 seen.add(prefix.remaining());
                 if (prefix.remaining() == 2) { more.complete(null); return Admission.Decision.more(6); }
@@ -309,7 +321,7 @@ class CarrierHooksTest {
                 write(p[0], new byte[] {2});
                 more.get(5, java.util.concurrent.TimeUnit.SECONDS);
                 write(p[0], new byte[] {3, 4, 5, 6});
-                try (var _ = Zmux.open(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var _ = Zmux.start(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     assertNotNull(s);
                     assertEquals("v", s.admitted().orElse(null));
                     assertEquals(List.of(2, 6), seen);
@@ -326,13 +338,19 @@ class CarrierHooksTest {
     /** A join held for the deferred PSK keeps its source's slot until it has its result. */
     @Test void heldJoinKeepsItsSourceSlot() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var s = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.deferred().withEndToEnd())).build();
-            var c = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.deferred().withEndToEnd())).build();
-            try (var l = Zmux.listener(ListenerConfig.builder().session(s).maxPendingPerSource(2).build())) {
+            var s = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4)
+                            .pipeAuth(mp(PipeAuth.builder().deferredPsk(true).endToEnd(true).build())).build()).build();
+            var c = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4)
+                            .pipeAuth(mp(PipeAuth.builder().deferredPsk(true).endToEnd(true).build())).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(s).limits(ListenerLimits.builder().maxPendingPerSource(2).build()).build())) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("boot")));
-                try (var client = Zmux.open(boot[0], Role.CLIENT, c); var server = l.accept(WAIT)) {
-                    client.setJoinSecret(PSK);
+                try (var client = Zmux.start(boot[0], Role.CLIENT, c); var server = l.accept(WAIT)) {
+                    client.security().setJoinSecret(PSK);
                     var source = TestAddr.peer("joiner");
                     var j = MemoryPipe.pair(Framing.BYTE_STREAM);
                     l.adapter().handle(j[1], JoinHint.inBand(source));
@@ -343,7 +361,7 @@ class CarrierHooksTest {
                         assertNotNull(held);
                         try {
                             assertNull(l.adapter().reserve(source, source), "the deferred Join owns the other slot");
-                            server.setJoinSecret(PSK);
+                            server.security().setJoinSecret(PSK);
                             assertTrue(PeerAttachedTest.held(server, pipe.get(20, java.util.concurrent.TimeUnit.SECONDS)));
                             var returned = l.adapter().reserve(source, source);
                             assertNotNull(returned, "the confirmed Join returned its admission slot");
@@ -361,7 +379,7 @@ class CarrierHooksTest {
         var clock = new ManualClock();
         var timeout = Duration.ofMillis(100);
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((i, b) -> {
                 calls.incrementAndGet();
                 return b.remaining() < 8 ? Admission.Decision.more(8) : Admission.Decision.CLOSE;
@@ -394,7 +412,7 @@ class CarrierHooksTest {
             })).maxPeek(max).build();
             assertThrows(IllegalArgumentException.class, () -> Admission.builder(4, adm.decider()).maxPeek(3));
             try (var loops = EventLoops.create(1);
-                 var l = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
+                 var l = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
                          .admission(adm).fallback(t -> null).build())) {
                 for (int n : new int[] {limit + 1, limit}) {
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
@@ -412,7 +430,7 @@ class CarrierHooksTest {
 
     @Test void aTransformCanReplaceOrInheritTheAdmissionVariantOnTheSameCarrier() throws Exception {
         try (var loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var admission = Admission.builder(0, Admission.Decider.immediate((i, p) ->
                     new Admission.Decision(AdmissionVerdict.ACCEPT, 0, null, 0, "admitted"))).build();
             for (String result : List.of("", "wrapped")) {
@@ -423,7 +441,7 @@ class CarrierHooksTest {
                         }).build())) {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     l.adapter().handle(pair[1].withVariant("arrival"), JoinHint.inBand(TestAddr.peer("label")));
-                    try (var _ = Zmux.open(pair[0], Role.CLIENT, cfg); var server = l.accept(WAIT)) {
+                    try (var _ = Zmux.start(pair[0], Role.CLIENT, cfg); var server = l.accept(WAIT)) {
                         assertEquals(result.isEmpty() ? "admitted" : result, server.pipes().getFirst().stats().orElseThrow().variant());
                         assertEquals("admitted", l.variantStats().getFirst().name());
                     }
@@ -438,7 +456,7 @@ class CarrierHooksTest {
         var admission = Admission.builder(0, Admission.Decider.immediate((i, p) ->
                 new Admission.Decision(AdmissionVerdict.CLOSE, 0, null, 0, Integer.toString(label.getAndDecrement())))).build();
         try (var loops = EventLoops.create(1);
-             var l = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
+             var l = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
                      .admission(admission).build())) {
             for (int i = 0; i < count; i++) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -460,7 +478,7 @@ class CarrierHooksTest {
 
     @Test void moreBeyondTheBoundCloses() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((i, b) -> Admission.Decision.more(99))).maxPeek(8).peekTimeout(WAIT).build();
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -476,7 +494,7 @@ class CarrierHooksTest {
     @Test void firstMessageIsThePrefix() throws Exception {
         var prefix = new java.util.concurrent.atomic.AtomicReference<byte[]>();
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((i, b) -> {
                 byte[] copy = new byte[b.remaining()];
                 b.duplicate().get(copy);
@@ -487,7 +505,7 @@ class CarrierHooksTest {
                 var p = MemoryPipe.pair(Framing.MESSAGES);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
                 write(p[0], new byte[] {9, 8, 7});
-                try (var _ = Zmux.open(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var _ = Zmux.start(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     assertNotNull(s, "the session's records follow the skipped message");
                     assertArrayEquals(new byte[] {9, 8, 7}, prefix.get());
                 }
@@ -497,7 +515,7 @@ class CarrierHooksTest {
 
     @Test void aFirstMessageAboveTheLimitIsClosed() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((i, b) -> Admission.Decision.accept(0))).maxPeek(8).maxMessage(4).peekTimeout(WAIT).build();
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
                 var p = MemoryPipe.pair(Framing.MESSAGES);
@@ -519,49 +537,64 @@ class CarrierHooksTest {
         done.get(5, java.util.concurrent.TimeUnit.SECONDS);
     }
 
-    /** A chosen configuration's credential is the session's, not the listener's. */
-    @Test void sessionConfigsChooseTheCredential() throws Exception {
+    /** Outbound credentials belong to the listener and survive session selection. */
+    @Test void listenerOwnsOutboundCredential() throws Exception {
         CarrierCredential chosenCredential = new CarrierCredential() {
             @Override public byte[] prefix(Admission.CarrierInfo info) { return new byte[0]; }
             @Override public HeaderField header(Admission.CarrierInfo info) { return new HeaderField("x", "y"); }
         };
         try (EventLoops loops = EventLoops.create(1)) {
-            var base = ZmuxConfig.builder().eventLoops(loops).build();
-            var chosen = ZmuxConfig.builder().eventLoops(loops).carrierCredential(chosenCredential).build();
-            try (var l = Zmux.listener(ListenerConfig.builder().session(base).sessionConfigs((info, admitted) -> chosen).build())) {
+            var base = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var chosen = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(base).outboundCredential(chosenCredential).sessionConfig(request -> chosen).build())) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var _ = Zmux.open(p[0], Role.CLIENT, base); var s = l.accept(WAIT)) {
-                    assertSame(chosenCredential, s.credential());
+                try (var _ = Zmux.start(p[0], Role.CLIENT, base); var s = l.accept(WAIT)) {
+                    assertSame(chosenCredential, l.outboundCredential());
+                    assertFalse(s.isClosed());
                 }
             }
         }
     }
 
-    @Test void sessionConfigsChooseEachSession() throws Exception {
+    @Test void sessionConfigChoosesEachSession() throws Exception {
         var infos = new AtomicInteger();
         try (EventLoops loops = EventLoops.create(1)) {
-            var base = ZmuxConfig.builder().eventLoops(loops).build();
-            var chosen = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.deferred().withEndToEnd())).build();
-            var c = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(mp(PipeAuth.deferred().withEndToEnd())).build();
-            var lc = ListenerConfig.builder().session(base).sessionConfigs((info, admitted) -> { infos.incrementAndGet(); return chosen; }).build();
+            var base = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var chosen = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4)
+                            .pipeAuth(mp(PipeAuth.builder().deferredPsk(true).endToEnd(true).build())).build()).build();
+            var c = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4)
+                            .pipeAuth(mp(PipeAuth.builder().deferredPsk(true).endToEnd(true).build())).build()).build();
+            var lc = ListenerConfig.builder().session(base).offerConfig(request -> chosen)
+                    .sessionConfig(request -> { infos.incrementAndGet(); return request.offered().orElseThrow(); }).build();
             try (var l = Zmux.listener(lc)) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var _ = Zmux.open(p[0], Role.CLIENT, c); var s = l.accept(WAIT)) {
+                try (var _ = Zmux.start(p[0], Role.CLIENT, c); var s = l.accept(WAIT)) {
                     assertNotNull(s);
                     assertEquals(1, infos.get());
                     SessionTestSupport.await(s, () -> s.info().joinPending());
                 }
             }
-            var failing = ListenerConfig.builder().session(base).sessionConfigs((info, a) -> { throw new IllegalStateException("no"); }).build();
+            var failing = ListenerConfig.builder().session(base).sessionConfig(request -> { throw new IllegalStateException("no"); }).build();
             try (var l = Zmux.listener(failing)) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var h = l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
                 var ended = new java.util.concurrent.CompletableFuture<Void>();
                 Thread.ofVirtual().start(() -> {
-                    try { Zmux.open(p[0], Role.CLIENT, base).close(); }
-                    catch (IOException expected) { ended.complete(null); }
+                    // The parameters went out before the choice failed: the client may hold a session, which then ends.
+                    try (var s = Zmux.start(p[0], Role.CLIENT, base)) {
+                        assertInstanceOf(SessionError.TransportClosed.class, s.awaitClosed());
+                        ended.complete(null);
+                    } catch (IOException refused) {
+                        ended.complete(null);
+                    } catch (Throwable other) {
+                        ended.completeExceptionally(other);
+                    }
                 });
                 h.closed().toCompletableFuture().get(5, java.util.concurrent.TimeUnit.SECONDS);
                 ended.get(5, java.util.concurrent.TimeUnit.SECONDS);
@@ -573,13 +606,13 @@ class CarrierHooksTest {
     @Test void variantReachesShapingAndEvents() throws Exception {
         var shaped = new CopyOnWriteArrayList<String>();
         try (EventLoops loops = EventLoops.create(1)) {
-            var c = ZmuxConfig.builder().eventLoops(loops).build();
+            var c = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var l = Zmux.listener(ListenerConfig.of(c))) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var client = Zmux.open(p[0].withVariant("w"), Role.CLIENT, c); var _ = l.accept(WAIT)) {
-                    client.setShaper(pipe -> { shaped.add(pipe.variant()); return null; });
-                    try (var st = client.openStream()) {
+                try (var client = Zmux.start(p[0].withVariant("w"), Role.CLIENT, c); var _ = l.accept(WAIT)) {
+                    client.shaping().setShaper(pipe -> { shaped.add(pipe.variant()); return null; }, null);
+                    try (var st = client.openBi(Preamble.EMPTY)) {
                         st.write(new byte[] {1});
                         st.flush();
                     }
@@ -593,7 +626,7 @@ class CarrierHooksTest {
     /** A failure inside the endpoint sends the peer CONNECTION_CLOSE with INTERNAL_ERROR, for an Error too. */
     @Test void aFailureOnTheLoopSendsInternalError() throws Exception {
         for (Throwable t : List.of(new IllegalStateException("bug"), new AssertionError("bug"), new StackOverflowError())) {
-            try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()), x -> x)) {
+            try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), x -> x)) {
                 p.client.driver.post(() -> {
                     if (t instanceof Error e) throw e;
                     throw (RuntimeException) t;
@@ -641,13 +674,13 @@ class CarrierHooksTest {
     /** The CONNECTION_CLOSE of a failure waits for a write still in flight on the carrier, and then goes out. */
     @Test void aFailureWithAWriteInFlightStillSendsInternalError() throws Exception {
         var gate = new Gate();
-        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.psk(new byte[32]).withEndToEnd()), mp(PipeAuth.psk(new byte[32]).withEndToEnd()),
+        try (EventLoops loops = EventLoops.create(1); var p = pair(loops, mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()), mp(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()),
                 new java.util.function.UnaryOperator<>() {
                     int n;
                     @Override public PipeIo apply(PipeIo io) { return n++ == 1 ? gate.wrap(io) : io; } // the server side comes first, then the client
                 })) {
             gate.close();
-            p.client.openStream().write(ByteBuffer.wrap(new byte[] {1})); // in flight until the gate opens
+            p.client.openBi(Preamble.EMPTY).write(ByteBuffer.wrap(new byte[] {1})); // in flight until the gate opens
             p.client.driver.post(() -> { throw new IllegalStateException("bug"); });
             gate.open();
             var e = p.server.awaitClosed();

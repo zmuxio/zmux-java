@@ -63,10 +63,10 @@ class WebSocketHandshakeOrderTest {
         var handshake = new java.util.concurrent.CompletableFuture<io.zmux.carrier.PipeIo>();
         var channel = new java.util.concurrent.CompletableFuture<Channel>();
         WebSocketClient.connectedForTests = channel::complete;
-        try (var f = new Fixture(b -> b.noHandshakeTimeout(), b -> b.maxPendingPerSource(2)
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().noHandshakeTimeout().maxPendingPerSource(2).build())
                 .inboundTransform((io, context) -> { entered.countDown(); return handshake; }), b -> b.webSocket(), false, null);
              var c = f.client(b -> b)) {
-            c.webSocketPipe(WebSocketTest.ws(f.base), Map.of(), List.of(), null);
+            c.dial(WebSocketTest.ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of()));
             assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
             var ws = channel.get(5, java.util.concurrent.TimeUnit.SECONDS);
             if (closeFrame) ws.writeAndFlush(new io.netty.handler.codec.http.websocketx.CloseWebSocketFrame()).sync();
@@ -78,12 +78,12 @@ class WebSocketHandshakeOrderTest {
     @Test void writesAfterAnUpgradeWhoseRequestWriteCompletesLateStillGoThroughTheEncoder() throws Exception {
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket(), false, null); var c = f.client(b -> b)) {
             WebSocketClient.connectedForTests = (Channel ch) -> ch.pipeline().addFirst("late-write", new LateWriteCompletion(false));
-            var p = c.webSocketPipe(WebSocketTest.ws(f.base), Map.of(), List.of(), null);
-            try (var client = Zmux.open(p, Role.CLIENT, f.config); var server = f.listener.accept(Duration.ofSeconds(5))) {
+            var p = c.dial(WebSocketTest.ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of()));
+            try (var client = Zmux.start(p, Role.CLIENT, f.config); var server = f.listener.accept(Duration.ofSeconds(5))) {
                 assertNotNull(server);
-                var out = client.openStream();
+                var out = client.openBi(io.zmux.Preamble.EMPTY);
                 out.write(new byte[] {1, 2, 3});
-                var in = server.acceptStream(Duration.ofSeconds(5));
+                var in = server.acceptBi(Duration.ofSeconds(5));
                 assertNotNull(in);
                 byte[] b = new byte[3];
                 for (int n = 0, r; n < 3; n += r) { r = in.read(b, n, 3 - n); assertTrue(r > 0); }
@@ -97,7 +97,7 @@ class WebSocketHandshakeOrderTest {
              var away = new RedirectTest.Front(f.base, 302, u -> "http://other.example/z")) {
             WebSocketClient.connectedForTests = (Channel ch) -> ch.pipeline().addFirst("late-write", new LateWriteCompletion(true));
             var e = assertThrows(io.zmux.HttpRedirectException.class,
-                    () -> c.webSocketPipe(WebSocketTest.ws(away.base), Map.of(), List.of(), null));
+                    () -> c.dial(WebSocketTest.ws(away.base), HttpDialOptions.webSocket(Map.of(), List.of())));
             assertEquals("another host", e.reason());
         }
     }

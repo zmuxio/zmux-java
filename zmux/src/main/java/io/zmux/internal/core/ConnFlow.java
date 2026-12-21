@@ -34,7 +34,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     private boolean growthPaused;
     private long settled;
     private long held; // Unread positions without paid replacement, whatever the blocking condition.
-    private long blockSeen;
+    private long blockSeen = -1;
     private boolean peerBlock;
     private long pendingRelease; // Earned on consumption or discard, independent of the buffer cap.
     private boolean memoryPressure;
@@ -45,6 +45,8 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     private long sent;
     private long blocked;
     private long creditAt;
+    /** The stream directions with unsent data. */
+    private int unsentStreams;
 
     ConnFlow(long initialWindow, Runnable creditDue, SharedMemory.Receive budget, boolean multipath, Runnable historyRoom) {
         super(budget);
@@ -147,7 +149,9 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     boolean growOptional(long bytes) { return budget == null || budget.grow(bytes); }
 
     void waitOpen(boolean bidi, Object request, Runnable wake) {
-        if (budget != null) budget.await(request, slotMetadata(bidi, true, multipath) + sendFloor, wake);
+        if (budget == null) return;
+        long charge = slotMetadata(bidi, true, multipath) + sendFloor;
+        budget.register(request, charge, charge, 0, false, wake);
     }
     void withdraw(Waiter request) { if (budget != null) request.removeMemoryWait(budget); }
 
@@ -164,7 +168,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     void waitHistory(SendHistory history, boolean waiting) {
         if (waiting) {
             historyWaiters.add(history.roomLink);
-            if (roomReady != null) budget.await(history, SendHistory.PAGE_CHARGE, roomReady);
+            if (roomReady != null) budget.register(history, SendHistory.PAGE_CHARGE, SendHistory.PAGE_CHARGE, 0, false, roomReady);
         } else {
             history.roomLink.remove();
             budget.withdraw(history);
@@ -198,7 +202,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
         for (var link = historyWaiters.first(); link != null; ) {
             var history = link.value();
             link = link.next();
-            budget.await(history, SendHistory.PAGE_CHARGE, ready);
+            budget.register(history, SendHistory.PAGE_CHARGE, SendHistory.PAGE_CHARGE, 0, false, ready);
         }
     }
 
@@ -347,7 +351,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
 
     /** A DATA_BLOCKED at v (v ≤ the advertised limit, checked by the caller); true when it repeats an older one. */
     boolean onDataBlocked(long v) {
-        boolean stale = v <= blockSeen && blockSeen > 0;
+        boolean stale = v <= blockSeen;
         blockSeen = Math.max(blockSeen, v);
         if (v == adv) {
             peerBlock = true;
@@ -471,9 +475,20 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
 
     SharedMemory.Receive receiveAccount() { return budget; }
 
+    /** Follows every change of st's unsent bytes and the end of its sending part. */
     void refresh(Stream st) {
         refresh(st.snd, st.unsent(), st.snd.wwait(), 0, st.discarded || st.snd.cancelled());
+        unsentStreams += st.snd.syncUnsent();
     }
+
+    /** {@link #refresh(Stream)} once n leased bytes left the lane for the queue. */
+    void drained(Stream st, int n) {
+        refresh(st.snd, st.unsent(), st.snd.wwait(), n, false);
+        unsentStreams += st.snd.syncUnsent();
+    }
+
+    /** Whether the session's credit holds unsent data back. */
+    boolean holdsUnsent() { return sent >= sendMax && unsentStreams != 0; }
 
     /** CLOSED: no buffer remains. */
     void clearBuffers() {

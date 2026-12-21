@@ -48,7 +48,7 @@ final class HealthProjection {
         OptionalLong stableSince() { return running ? OptionalLong.of(stableSince) : OptionalLong.empty(); }
         long settledAt(long settleFor) {
             assert proven() && running : "proof belongs to an ongoing healthy interval";
-            return Time.add(stableSince, settleFor);
+            return settleFor == Time.NEVER ? Time.NEVER : Time.add(stableSince, settleFor);
         }
         boolean proven() { return proof != ProofKind.NONE; }
         boolean needsProbe() { return running() && !proven() && probeEnd == 0; }

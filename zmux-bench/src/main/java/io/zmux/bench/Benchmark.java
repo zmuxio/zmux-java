@@ -1,6 +1,25 @@
 package io.zmux.bench;
 
-import io.zmux.*;
+import io.zmux.helper.Splice;
+import io.zmux.helper.SpliceOptions;
+
+import io.zmux.Chunk;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.MultipathConfig;
+import io.zmux.PipeAuth;
+import io.zmux.PipeOptions;
+import io.zmux.Preamble;
+import io.zmux.Priority;
+import io.zmux.Role;
+import io.zmux.RuntimeConfig;
+import io.zmux.Scheduler;
+import io.zmux.Scheduling;
+import io.zmux.SessionError;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxSession;
+import io.zmux.ZmuxStream;
 import io.zmux.carrier.*;
 import java.io.IOException;
 import java.lang.management.*;
@@ -32,8 +51,8 @@ public final class Benchmark {
         }
     }
     private static Pair openPair(PipeIo[] pipes, ZmuxConfig config, ExecutorService workers) throws Exception {
-        var accepting = workers.submit(() -> Zmux.open(pipes[1], Role.SERVER, config));
-        var client = Zmux.open(pipes[0], Role.CLIENT, config);
+        var accepting = workers.submit(() -> Zmux.start(pipes[1], Role.SERVER, config));
+        var client = Zmux.start(pipes[0], Role.CLIENT, config);
         return new Pair(client, accepting.get(10, TimeUnit.SECONDS));
     }
     private static void control(ZmuxSession session) throws Exception {
@@ -51,7 +70,7 @@ public final class Benchmark {
     }
     private static void carrierStats(ZmuxSession session) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (session.pipeStats().getFirst().carrierSample().isEmpty()) {
+        while (session.observation().pipeStats().getFirst().carrierSample().isEmpty()) {
             if (System.nanoTime() - deadline >= 0) throw new IllegalStateException("no TCP carrier observation");
             // The first carrier sample has no completion signal; this bounded setup poll waits for it.
             //noinspection BusyWait
@@ -60,12 +79,12 @@ public final class Benchmark {
         int warmup = quick ? 2000 : 20000;
         int count = quick ? 5000 : 50000;
         for (int i = 0; i < warmup; i++) {
-            if (session.pipeStats().getFirst().carrierSample().isEmpty()) throw new IllegalStateException("TCP carrier observation disappeared");
+            if (session.observation().pipeStats().getFirst().carrierSample().isEmpty()) throw new IllegalStateException("TCP carrier observation disappeared");
         }
         long[] ns = new long[count];
         for (int i = 0; i < count; i++) {
             long start = System.nanoTime();
-            if (session.pipeStats().getFirst().carrierSample().isEmpty()) throw new IllegalStateException("TCP carrier observation disappeared");
+            if (session.observation().pipeStats().getFirst().carrierSample().isEmpty()) throw new IllegalStateException("TCP carrier observation disappeared");
             ns[i] = System.nanoTime() - start;
         }
         Arrays.sort(ns);
@@ -75,7 +94,7 @@ public final class Benchmark {
     }
     private static long transfer(Pair pair, ExecutorService workers, int chunk, long bytes, boolean owned) throws Exception {
         var received = workers.submit(() -> {
-            try (var stream = pair.server.acceptStream(Duration.ofSeconds(10))) {
+            try (var stream = pair.server.acceptBi(Duration.ofSeconds(10))) {
                 long count = 0;
                 for (Chunk data; (data = stream.readChunk(1 << 20)) != null;) {
                     try (Chunk receivedChunk = data) { count += receivedChunk.remaining(); }
@@ -85,7 +104,7 @@ public final class Benchmark {
         });
         byte[] payload = new byte[chunk]; Arrays.fill(payload, (byte) 17);
         long start = System.nanoTime();
-        try (var stream = pair.client.openStream()) {
+        try (var stream = pair.client.openBi(Preamble.EMPTY)) {
             for (long sent = 0; sent < bytes;) {
                 int n = (int)Math.min(chunk, bytes - sent);
                 if (owned) stream.writeChunk(Chunk.of(ByteBuffer.wrap(payload, 0, n)));
@@ -98,9 +117,9 @@ public final class Benchmark {
         return System.nanoTime() - start;
     }
     private static void bulk(EventLoops loops, ExecutorService workers) throws Exception {
-        var config = ZmuxConfig.builder().eventLoops(loops).build();
-        try (var listener = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ListenerConfig.of(config));
-             var pair = new Pair(Zmux.connect(listener.localAddress(), config), listener.accept(Duration.ofSeconds(10)))) {
+        var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+        try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+             var pair = new Pair(Zmux.start(Zmux.dial(listener.localAddress(), io.zmux.DialOptions.DEFAULT), Role.CLIENT, config), listener.accept(Duration.ofSeconds(10)))) {
             carrierStats(pair.client);
             for (int chunk : new int[] {4096, 65536, 1048576}) {
                 for (boolean owned : new boolean[] {false, true}) {
@@ -123,17 +142,17 @@ public final class Benchmark {
 
     /** A splice between two memory sessions: endpoint -> (a spliced to b) -> destination. */
     private static void splice(EventLoops loops, ExecutorService workers) throws Exception {
-        var config = ZmuxConfig.builder().eventLoops(loops).build();
+        var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
         try (var left = openPair(MemoryPipe.pair(Framing.BYTE_STREAM), config, workers);
              var right = openPair(MemoryPipe.pair(Framing.BYTE_STREAM), config, workers)) {
             long bytes = quick ? 8L << 20 : 128L << 20;
-            var endpoint = left.client.openStream();
+            var endpoint = left.client.openBi(Preamble.EMPTY);
             endpoint.write(new byte[] {1});
-            var a = left.server.acceptStream(Duration.ofSeconds(10));
+            var a = left.server.acceptBi(Duration.ofSeconds(10));
             if (a.read(ByteBuffer.allocate(1)) != 1) throw new AssertionError("no first byte");
-            var b = right.client.openStream();
-            var spliced = Zmux.splice(a, b);
-            var destination = workers.submit(() -> right.server.acceptStream(Duration.ofSeconds(10)));
+            var b = right.client.openBi(Preamble.EMPTY);
+            var spliced = Splice.splice(a, b, SpliceOptions.DEFAULT);
+            var destination = workers.submit(() -> right.server.acceptBi(Duration.ofSeconds(10)));
             // The destination is accepted once the first relayed bytes opened b.
             long ns, start = System.nanoTime();
             var sender = workers.submit(() -> relayedSend(endpoint, bytes));
@@ -168,7 +187,7 @@ public final class Benchmark {
     private static void exchange(EventLoops loops, ExecutorService workers) throws Exception {
         byte[] psk = new byte[32]; Arrays.fill(psk, (byte) 9);
         var exchange = io.zmux.http.ExchangeConfig.builder(psk).upPieceSize(256 << 10).downPieceSize(256 << 10).build();
-        var config = ZmuxConfig.builder().eventLoops(loops).build();
+        var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
         var group = new io.netty.channel.MultiThreadIoEventLoopGroup(2, io.netty.channel.nio.NioIoHandler.newFactory());
         try (var listener = Zmux.listener(ListenerConfig.of(config))) {
             var endpoint = io.zmux.http.HttpEndpoint.builder(listener).exchange(exchange).build();
@@ -176,7 +195,7 @@ public final class Benchmark {
                     .childHandler(endpoint.initializer(null, null)).bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0)).sync().channel();
             String base = "http://localhost:" + ((InetSocketAddress) server.localAddress()).getPort() + "/z";
             try (var http = io.zmux.http.HttpCarrierClient.builder().group(group).timeout(Duration.ofSeconds(10)).build();
-                 var pair = new Pair(Zmux.open(http.exchangePipe(base, exchange), Role.CLIENT, config), listener.accept(Duration.ofSeconds(10)))) {
+                 var pair = new Pair(Zmux.start(http.dial(base, exchange), Role.CLIENT, config), listener.accept(Duration.ofSeconds(10)))) {
                 transfer(pair, workers, 65536, 1L << 20, false);
                 long bytes = quick ? 4L << 20 : 64L << 20;
                 throughput("exchange_http", bytes, transfer(pair, workers, 65536, bytes, false));
@@ -208,7 +227,7 @@ public final class Benchmark {
     private static long[] roundTrips(Pair pair, ExecutorService workers, int count) throws Exception {
         var echo = workers.submit(() -> {
             for (int i = 0; i < count; i++) {
-                try (var stream = pair.server.acceptStream(Duration.ofSeconds(10))) {
+                try (var stream = pair.server.acceptBi(Duration.ofSeconds(10))) {
                     ioTimeouts(stream);
                     byte[] b = new byte[32]; readExactly(stream, b);
                     if (!Arrays.equals(b, request(i))) throw new AssertionError("request mismatch");
@@ -222,7 +241,7 @@ public final class Benchmark {
             for (int i = 0; i < count; i++) {
                 byte[] sent = request(i), got = new byte[32];
                 long start = System.nanoTime();
-                try (var stream = pair.client.openStream()) {
+                try (var stream = pair.client.openBi(Preamble.EMPTY)) {
                     ioTimeouts(stream); stream.setPriority(new Priority(0, false));
                     stream.write(ByteBuffer.wrap(sent)); stream.finish(); readExactly(stream, got);
                     if (!Arrays.equals(sent, got)) throw new AssertionError("response mismatch");
@@ -254,7 +273,7 @@ public final class Benchmark {
     }
 
     private static void closeExchange(EventLoops loops, ExecutorService workers) throws Exception {
-        var config = ZmuxConfig.builder().eventLoops(loops).build();
+        var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
         var timeout = Duration.ofSeconds(20);
         var remote = new SessionError.ApplicationClosed(42, "benchmark", true);
         var local = new SessionError.ApplicationClosed(42, "benchmark", false);
@@ -292,15 +311,17 @@ public final class Benchmark {
 
     private static void loadedCase(EventLoops loops, ExecutorService workers, int pipes,
                                    Scheduler scheduler, int round, boolean reverse) throws Exception {
-        var builder = ZmuxConfig.builder().eventLoops(loops).scheduler(scheduler);
-        if (pipes > 1) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(pipes))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        var builder = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).scheduling(Scheduling.builder().scheduler(scheduler).build());
+        if (pipes > 1) builder
+                .multipath(MultipathConfig.builder().steadyAttachments(pipes).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
         var config = builder.build();
         String key = "rr_tcp" + pipes + "_" + scheduler + (reverse ? "_reverse" : "_forward") + "_round" + round;
         System.out.println("BENCH_PROGRESS," + key);
-        try (var listener = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ListenerConfig.of(config));
-             var connected = new Pair(Zmux.connect(listener.localAddress(), config), listener.accept(Duration.ofSeconds(10)))) {
+        try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+             var connected = new Pair(Zmux.start(Zmux.dial(listener.localAddress(), io.zmux.DialOptions.DEFAULT), Role.CLIENT, config), listener.accept(Duration.ofSeconds(10)))) {
             var pair = reverse ? new Pair(/* client= */ connected.server, /* server= */ connected.client) : connected;
-            for (int i = 1; i < pipes; i++) connected.client.addPipe(listener.localAddress(), PipeOptions.defaults());
+            for (int i = 1; i < pipes; i++) connected.client.addPipe(Zmux.dial(listener.localAddress(), io.zmux.DialOptions.DEFAULT), PipeOptions.defaults());
             long readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
             while (pipes > 1 && (eligible(pair.client) != pipes || eligible(pair.server) != pipes)) {
                 if (System.nanoTime() >= readyDeadline) throw new AssertionError("pipes not eligible");
@@ -314,7 +335,7 @@ public final class Benchmark {
             var receiving = new CountDownLatch(1);
             var progress = new java.util.concurrent.atomic.AtomicLong();
             var received = workers.submit(() -> {
-                try (var stream = pair.server.acceptStream(Duration.ofSeconds(10))) {
+                try (var stream = pair.server.acceptBi(Duration.ofSeconds(10))) {
                     ioTimeouts(stream);
                     var crc = new java.util.zip.CRC32(); long bytes = 0;
                     for (Chunk data; (data = stream.readChunk(1 << 20)) != null;) {
@@ -329,7 +350,7 @@ public final class Benchmark {
                 }
             });
             var sent = workers.submit(() -> {
-                try (var stream = pair.client.openStream()) {
+                try (var stream = pair.client.openBi(Preamble.EMPTY)) {
                     ioTimeouts(stream); stream.setPriority(new Priority(7, true));
                     byte[] b = new byte[65536]; new Random(17).nextBytes(b);
                     var crc = new java.util.zip.CRC32(); long bytes = 0;
@@ -342,12 +363,12 @@ public final class Benchmark {
             try {
                 if (!receiving.await(10, TimeUnit.SECONDS)) throw new AssertionError("bulk never became active");
                 roundTrips(pair, workers, warmup);
-                var before = pair.client.pipeStats();
+                var before = pair.client.observation().pipeStats();
                 long bulkBefore = progress.get();
                 long start = System.nanoTime();
                 latencySamples(key + "_loaded", roundTrips(pair, workers, count));
                 long elapsed = System.nanoTime() - start;
-                var after = pair.client.pipeStats();
+                var after = pair.client.observation().pipeStats();
                 long bytes = 0;
                 for (var a : after) {
                     var b = before.stream().filter(x -> x.pipe().equals(a.pipe())).findFirst().orElseThrow();
@@ -372,7 +393,7 @@ public final class Benchmark {
     }
     private static int eligible(ZmuxSession s) {
         int n = 0;
-        for (var p : s.pipeStats()) if (p.eligible()) n++;
+        for (var p : s.observation().pipeStats()) if (p.eligible()) n++;
         return n;
     }
     private static void loaded(EventLoops loops, ExecutorService workers) throws Exception {
@@ -405,18 +426,18 @@ public final class Benchmark {
     // Match IdleFootprint. Provisional streams consume credit but cannot trigger MAX_STREAMS.
     private static void openAccepted(Pair pair, ArrayList<ZmuxStream> streams, int count) throws Exception {
         for (int i = 0; i < count; i++) {
-            var writer = pair.client.openStream();
-            writer.id();
+            var writer = pair.client.openBi(Preamble.EMPTY);
+            writer.pinId();
             writer.flush();
             streams.add(writer);
-            streams.add(pair.server.acceptStream());
+            streams.add(pair.server.acceptBi());
         }
     }
 
     private static void footprint(EventLoops loops, ExecutorService workers, boolean multipath) throws Exception {
         int count = quick ? 20 : 200;
-        var builder = ZmuxConfig.builder().eventLoops(loops);
-        if (multipath) builder.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd());
+        var builder = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build());
+        if (multipath) builder.multipath(MultipathConfig.builder().steadyAttachments(8).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build());
         var config = builder.build();
         warmFootprint(workers, config);
         String prefix = multipath ? "mp_bootstrap_" : "";
@@ -473,7 +494,7 @@ public final class Benchmark {
                         footprint(loops, workers, true);
                     }
                     case STANDARD -> {
-                        var config = ZmuxConfig.builder().eventLoops(loops).build();
+                        var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
                         try (var pair = openPair(MemoryPipe.pair(Framing.BYTE_STREAM), config, workers)) { control(pair.client); }
                         bulk(loops, workers);
                         splice(loops, workers);

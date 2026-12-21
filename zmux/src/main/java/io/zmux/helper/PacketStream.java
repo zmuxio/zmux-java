@@ -3,7 +3,7 @@ package io.zmux.helper;
 import io.zmux.Chunk;
 import io.zmux.DatagramSendOptions;
 import io.zmux.DatagramDroppedException;
-import io.zmux.internal.core.PacketSend;
+import io.zmux.internal.loop.PacketQueue;
 import io.zmux.internal.core.Session.DatagramMode;
 import io.zmux.DatagramTooLargeException;
 import io.zmux.NotNegotiatedException;
@@ -17,7 +17,7 @@ import io.zmux.ZmuxStream;
 import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.Spi;
 import io.zmux.internal.util.Futures;
-import io.zmux.internal.util.Num;
+import io.zmux.internal.core.Time;
 import io.zmux.internal.wire.Capsule;
 import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.VarInt;
@@ -38,7 +38,7 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * A packet stream (EXTENSIONS.md Section 12): a bidirectional stream that carries packets, each
+ * A packet stream: a bidirectional stream that carries packets, each
  * a context ID and a payload, sent either as a datagram of the stream's flow or as a DATAGRAM
  * capsule in the stream's bytes. Both endpoints agree by their own convention (for example the
  * stream's preamble) that the stream is one; nothing on the wire announces it.
@@ -47,7 +47,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * datagrams may be lost or overtake them. A packet is never fragmented. Received capsules of
  * other types are skipped. A capsule above {@link Options#maxPacket()} (plus its context ID), or
  * the stream ending inside a capsule, fails the stream: it is stopped and reset with
- * {@link #PACKET_ERROR} and {@link #receive()} throws {@link PacketErrorException}.
+ * {@link #PACKET_ERROR} and {@link #receivePacket()} throws {@link PacketErrorException}.
  *
  * <p>The wrapped stream belongs to the packet stream: do not read, write or close it directly.
  * Received packets are read by background virtual threads, started at the first receive, into a
@@ -55,12 +55,17 @@ import java.util.concurrent.locks.ReentrantLock;
  * datagrams then wait in, or are dropped from, the session's queues. {@link #close()} or
  * {@link #abort(long)} a packet stream to end those threads.
  *
- * <p>Thread-safe: sends and receives may run concurrently. Every capsule, from {@link #send} and
- * {@link #trySend} alike, enters the stream's one capsule queue in the session core and is
+ * <p>Thread-safe: sends and receives may run concurrently. Every capsule, from {@link #sendPacket} and
+ * {@link #trySendPacket} alike, enters the stream's one capsule queue in the session core and is
  * committed whole, in queue order.
+ *
+ * <p>Use a context ID to distinguish application packet types. A sender can select reliable
+ * capsules or prefer datagrams with fallback. Keep borrowed packet data unchanged until
+ * asynchronous send completion. A splice can relay packets in either form using the
+ * outbound peer's flow and datagram limits.
  */
 public final class PacketStream implements AutoCloseable {
-    /** ZMUX_PACKET_ERROR (EXTENSIONS.md Section 7.1): the bytes of a packet stream were malformed. */
+    /** ZMUX_PACKET_ERROR: the bytes of a packet stream were malformed. */
     public static final long PACKET_ERROR = TransportError.PACKET_ERROR;
     /** The default {@link Options#maxPacket()}: 65535 payload bytes. */
     public static final int DEFAULT_MAX_PACKET = Capsule.DEFAULT_MAX_DATAGRAM_PAYLOAD;
@@ -82,7 +87,7 @@ public final class PacketStream implements AutoCloseable {
         DATAGRAM_ONLY
     }
 
-    /** The form {@link #trySend} gave a packet. */
+    /** The form {@link #trySendPacket} gave a packet. */
     public enum PacketForm {
         /** Admitted as a datagram. */
         DATAGRAM,
@@ -139,6 +144,7 @@ public final class PacketStream implements AutoCloseable {
     private static final int READ = 64 << 10;
     private static final Object END = new Object();
 
+    private final PacketQueue pending = new PacketQueue();
     private final ZmuxStream stream;
     private final SendPolicy policy;
     private final int maxPacket;
@@ -165,13 +171,15 @@ public final class PacketStream implements AutoCloseable {
     }
 
     /** Wraps an open bidirectional stream, opened or accepted, with {@link Options#defaults()}. */
-    public static PacketStream of(ZmuxStream stream) { return of(stream, Options.defaults()); }
+    public static PacketStream wrap(ZmuxStream stream) { return wrap(stream, Options.defaults()); }
 
     /** Wraps an open bidirectional stream, opened or accepted. */
-    public static PacketStream of(ZmuxStream stream, Options options) { return new PacketStream(stream, Objects.requireNonNull(options)); }
+    public static PacketStream wrap(ZmuxStream stream, Options options) { return new PacketStream(stream, Objects.requireNonNull(options)); }
 
-    /** Opens a stream of session as a packet stream with {@link Options#defaults()}. */
-    public static PacketStream open(ZmuxSession session) throws IOException { return open(session, Preamble.EMPTY, Options.defaults()); }
+    /** Opens a packet stream with an empty preamble and the default packet policy. */
+    public static PacketStream open(ZmuxSession session) throws IOException {
+        return open(session, Preamble.EMPTY, Options.defaults());
+    }
 
     /**
      * Opens a stream of session with preamble as a packet stream, and opens it at the peer at
@@ -180,7 +188,7 @@ public final class PacketStream implements AutoCloseable {
      */
     public static PacketStream open(ZmuxSession session, Preamble preamble, Options options) throws IOException {
         Objects.requireNonNull(options);
-        ZmuxStream stream = session.openStream(preamble);
+        ZmuxStream stream = session.openBi(preamble);
         try {
             stream.flush();
         } catch (IOException | RuntimeException error) {
@@ -192,12 +200,9 @@ public final class PacketStream implements AutoCloseable {
 
     // ---- sending ----
 
-    /** {@link #send(long, ByteBuffer)} with context ID 0. */
-    public void send(ByteBuffer payload) throws IOException { send(0, payload); }
-
     /**
      * Sends the payload's remaining bytes as one packet with context, by the send policy, and
-     * consumes them. A capsule enters the stream's capsule queue, shared with {@link #trySend},
+     * consumes them. A capsule enters the stream's capsule queue, shared with {@link #trySendPacket},
      * and the call waits until the capsule is committed whole to the stream (bounded by the
      * stream's write timeout); a datagram never waits. A local drop throws
      * {@link DatagramDroppedException}. A timeout or interruption before the commit removes the
@@ -208,29 +213,37 @@ public final class PacketStream implements AutoCloseable {
      * @throws DatagramTooLargeException the packet does not fit as a datagram (see {@link SendPolicy})
      * @throws NotNegotiatedException {@link SendPolicy#DATAGRAM_ONLY} without datagrams
      */
-    public void send(long context, ByteBuffer payload) throws IOException {
-        send(context, payload, DatagramSendOptions.INHERIT);
+    public void sendPacket(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
+        sendUntil(context, payload, options, Spi.sendDeadline(stream));
     }
 
-    /** Submits one packet with local-hop datagram options. */
-    public void send(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
+    /** Sends a packet with inherited options. */
+    public void sendPacket(long context, ByteBuffer payload) throws IOException {
+        sendPacket(context, payload, DatagramSendOptions.INHERIT);
+    }
+
+    /** The stream write timeout and the operation bound both apply. */
+    public void sendPacket(long context, ByteBuffer payload, DatagramSendOptions options, Duration timeout) throws IOException {
+        sendUntil(context, payload, options, Math.min(Spi.sendDeadline(stream), Time.deadline(timeout)));
+    }
+
+    private void sendUntil(long context, ByteBuffer payload, DatagramSendOptions options, long deadline) throws IOException {
         checkSend(context, payload);
         Spi.checkBlocking(stream);
-        long deadline = Spi.sendDeadline(stream);
-        await(Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode(), false, true), deadline);
+        await(Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode()), deadline);
         payload.position(payload.limit());
     }
 
-    /** {@link #trySend(long, ByteBuffer, DatagramSendOptions)} with inherited options. */
-    public PacketForm trySend(long context, ByteBuffer payload) throws IOException {
-        return trySend(context, payload, DatagramSendOptions.INHERIT);
+    /** {@link #trySendPacket(long, ByteBuffer, DatagramSendOptions)} with inherited options. */
+    public PacketForm trySendPacket(long context, ByteBuffer payload) throws IOException {
+        return trySendPacket(context, payload, DatagramSendOptions.INHERIT);
     }
 
     /**
      * Sends the payload's remaining bytes as one packet without waiting for stream window, a
      * deadline or other writers, and consumes them. A capsule that cannot be committed now is
      * queued behind the stream's earlier packets: when the stream's budget
-     * ({@link io.zmux.ZmuxConfig#datagramStreamBytes()} and {@link io.zmux.ZmuxConfig#datagramStreamQueue()},
+     * ({@link io.zmux.DatagramConfig#streamReceiveBytes()} and {@link io.zmux.DatagramConfig#streamQueue()},
      * shared with its queued datagrams) is full, the oldest queued packets are dropped first,
      * never the bytes already handed to the stream. Never throws {@link InterruptedIOException}.
      *
@@ -238,32 +251,31 @@ public final class PacketStream implements AutoCloseable {
      * @throws DatagramDroppedException a synchronous local drop (limiter, deadline)
      * @throws DatagramTooLargeException the packet does not fit as a datagram (see {@link SendPolicy})
      */
-    public PacketForm trySend(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
+    public PacketForm trySendPacket(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
         checkSend(context, payload);
-        Spi.checkBlocking(stream);
-        Object outcome = join(Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode(), true, false));
+        var entry = Spi.access().trySendPacket(stream, pending, maxPacket, context, payload, options, datagramMode());
         payload.position(payload.limit());
-        if (outcome instanceof PacketSend.Entry entry) return entry.committed() ? PacketForm.CAPSULE : PacketForm.CAPSULE_QUEUED;
+        if (entry != null) return entry.committed() ? PacketForm.CAPSULE : PacketForm.CAPSULE_QUEUED;
         return PacketForm.DATAGRAM;
     }
 
-    /** Asynchronously submits a packet; the payload is borrowed until completion and consumed on success. */
-    public ZmuxFuture<Void> sendAsync(long context, ByteBuffer payload) {
-        return sendAsync(context, payload, DatagramSendOptions.INHERIT);
+    /** Submits a packet with inherited options. */
+    public ZmuxFuture<Void> sendPacketAsync(long context, ByteBuffer payload) {
+        return sendPacketAsync(context, payload, DatagramSendOptions.INHERIT);
     }
 
     /**
      * Asynchronously submits a packet with local-hop datagram options; it completes as
-     * {@link #send(long, ByteBuffer, DatagramSendOptions)} returns. Cancelling it before the
+     * {@link #sendPacket(long, ByteBuffer, DatagramSendOptions)} returns. Cancelling it before the
      * capsule is committed removes the capsule, which is then never sent. Keep the payload unchanged until completion.
      */
-    public ZmuxFuture<Void> sendAsync(long context, ByteBuffer payload, DatagramSendOptions options) {
+    public ZmuxFuture<Void> sendPacketAsync(long context, ByteBuffer payload, DatagramSendOptions options) {
         try {
             checkSend(context, payload);
         } catch (IOException | RuntimeException error) {
             return Spi.future(Futures.failed(error), null);
         }
-        var sent = Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode(), false, true);
+        var sent = Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode());
         return Spi.future(sent.thenApply(ignored -> {
             payload.position(payload.limit());
             return null;
@@ -330,15 +342,15 @@ public final class PacketStream implements AutoCloseable {
     // ---- receiving ----
 
     /** Waits for the next packet; null once the peer finished the stream at a capsule boundary. */
-    public StreamDatagram receive() throws IOException { return receive(Long.MAX_VALUE); }
+    public StreamDatagram receivePacket() throws IOException { return receivePacket(Long.MAX_VALUE); }
 
     /** Waits at most timeout for the next packet; {@link SocketTimeoutException} after it, the stream staying usable. */
-    public StreamDatagram receive(Duration timeout) throws IOException {
-        return receive(Num.clamp(timeout.toNanos(), 0, Long.MAX_VALUE - 1));
+    public StreamDatagram receivePacket(Duration timeout) throws IOException {
+        return receivePacket(Time.nanos(timeout));
     }
 
     /** Waits at most nanos; Long.MAX_VALUE: no bound. */
-    private StreamDatagram receive(long nanos) throws IOException {
+    private StreamDatagram receivePacket(long nanos) throws IOException {
         lock.lock();
         try {
             start();
@@ -361,8 +373,8 @@ public final class PacketStream implements AutoCloseable {
         }
     }
 
-    /** {@link #receive()} without blocking; cancelling the future leaves the stream usable. */
-    public ZmuxFuture<StreamDatagram> receiveAsync() {
+    /** {@link #receivePacket()} without blocking; cancelling the future leaves the stream usable. */
+    public ZmuxFuture<StreamDatagram> receivePacketAsync() {
         var waiter = new CompletableFuture<StreamDatagram>();
         lock.lock();
         try {
@@ -545,7 +557,7 @@ public final class PacketStream implements AutoCloseable {
         stream.stop(PACKET_ERROR);
         stream.reset(PACKET_ERROR);
         long id;
-        try { id = stream.id(); } catch (IOException e) { id = -1; }
+        try { id = stream.pinId(); } catch (IOException e) { id = -1; }
         end(new PacketErrorException(id, why));
     }
 

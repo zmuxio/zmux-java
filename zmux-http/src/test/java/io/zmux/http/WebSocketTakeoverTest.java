@@ -158,8 +158,8 @@ class WebSocketTakeoverTest {
                 .fallback(t -> { taken.complete(t); return finished; }), b -> b.webSocket(), false, null); var c = f.client(b -> b)) {
             var uri = WebSocketTest.ws(f.base);
             // Accepted on its first record: a working session.
-            PipeIo p = c.webSocketPipe(uri, Map.of(), List.of(), null);
-            try (var s = Zmux.open(p, Role.CLIENT, f.config)) {
+            PipeIo p = c.dial(uri, HttpDialOptions.webSocket(Map.of(), List.of()));
+            try (var s = Zmux.start(p, Role.CLIENT, f.config)) {
                 f.echo(s);
             }
             assertEquals("HEAD true", stages.take());

@@ -80,7 +80,7 @@ class CloseWaitTest {
             synchronized (ends) {
                 ends.add(d);
             }
-            return new PipeIo(d, io.writer(), Framing.BYTE_STREAM, "memory", null);
+            return PipeIo.of(d, io.writer()).withLabel("memory");
         }
 
         /** From now on what reaches the client end waits until {@link #release}. */
@@ -172,15 +172,17 @@ class CloseWaitTest {
     /** A client and a server joined over n delayed pipes. */
     private record Mesh(ZmuxListener listener, ZmuxSession client, ZmuxSession server, List<Link> links) {
         static Mesh open(EventLoops loops, ScheduledExecutorService timer, long delayMs, int n) throws Exception {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                    .noProbation().scheduler(Scheduler.SPREAD_ETA).build();
+            ZmuxConfig cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .scheduling(Scheduling.builder().noProbation().scheduler(Scheduler.SPREAD_ETA).build()).build();
             ZmuxListener l = Zmux.listener(ListenerConfig.of(cfg));
             List<Link> links = new ArrayList<>();
             Link boot = new Link(timer, delayMs);
             links.add(boot);
             PipeIo[] b = boot.pipe();
             l.adapter().handle(b[1], JoinHint.inBand(TestAddr.peer("peer")));
-            ZmuxSession c = Zmux.open(b[0], Role.CLIENT, cfg);
+            ZmuxSession c = Zmux.start(b[0], Role.CLIENT, cfg);
             ZmuxSession s = l.accept(Duration.ofSeconds(10));
             for (int i = 1; i < n; i++) {
                 Link k = new Link(timer, delayMs);
@@ -228,8 +230,8 @@ class CloseWaitTest {
         try (EventLoops loops = EventLoops.create(2); ExecutorService ex = Executors.newVirtualThreadPerTaskExecutor()) {
             Mesh m = Mesh.open(loops, timer, 50, 3);
             try {
-                ZmuxStream out = m.server().openStream();
-                Future<Integer> got = ex.submit(() -> drain(m.client().acceptStream()));
+                ZmuxStream out = m.server().openBi(Preamble.EMPTY);
+                Future<Integer> got = ex.submit(() -> drain(m.client().acceptBi()));
                 for (Link k : m.links()) k.hold();
                 out.write(new byte[size]);
                 // The close covers what was sent; nothing toward the client is delivered while held, so this only

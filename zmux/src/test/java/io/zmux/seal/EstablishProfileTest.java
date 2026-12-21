@@ -2,11 +2,12 @@ package io.zmux.seal;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.carrier.HandshakeCost;
 import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeWriter;
 import io.zmux.internal.core.CoreConfig;
+import io.zmux.internal.core.HandshakePayer;
+import io.zmux.internal.core.OfferReceipt;
 import io.zmux.internal.core.Session;
 import java.time.Duration;
 import java.util.List;
@@ -39,29 +40,31 @@ class EstablishProfileTest {
             @Override public void close() {}
         });
         HandshakeShaper shaper = view -> new HandshakeShaper.UnitPlan(4000, 0, 0, null);
-        var cost = new Seal.ShapeCost();
+        var payer = new HandshakePayer(budget, limits);
         var writes = new HandshakeIo(carrier);
         int paid = 0;
         for (String message : List.of("hello", "finish")) {
-            Seal.shape(shaper, limits, budget, carrier, message, 128, 128, cost, nanos -> { });
-            assertTrue(cost.extra <= 300 - paid, message + " pads " + cost.extra + " after " + paid);
-            paid += cost.extra;
-            cost.write(writes, new byte[128 + cost.extra], 0);
+            Seal.shape(shaper, payer, carrier, message, 128, 128, nanos -> { });
+            int extra = payer.extra();
+            assertTrue(extra <= 300 - paid, message + " pads " + extra + " after " + paid);
+            paid += extra;
+            writes.write(new byte[128 + extra]);
+            payer.written(System.nanoTime(), 128 + extra);
         }
         assertTrue(paid > 0);
-        var receipts = new HandshakeCost(cost.units);
+        var receipts = payer.receipts();
 
         var poorer = new Session(CoreConfig.builder().shapingBudget(io.zmux.TestBudgets.handshake(paid - 1)).build(), 0);
-        assertNull(poorer.admitHandshake(-1, receipts));
+        assertNull(poorer.admitHandshake(receipts, OfferReceipt.NONE, System.nanoTime()));
         var stats = io.zmux.TestBudgets.account(poorer.shapingStats(), "handshake");
         assertEquals(0, stats.reservedBytes());
         assertEquals(paid - 1, stats.left().orElseThrow());
 
         var session = new Session(CoreConfig.builder().shapingBudget(budget).build(), 0);
-        var admitted = session.admitHandshake(-1, receipts);
+        var admitted = session.admitHandshake(receipts, OfferReceipt.NONE, System.nanoTime());
         assertNotNull(admitted);
         assertEquals(paid, io.zmux.TestBudgets.account(session.shapingStats(), "handshake").reservedBytes());
-        session.cancelHandshake(admitted);
+        admitted.cancel();
         assertEquals(300, io.zmux.TestBudgets.left(session.shapingStats(), "handshake"));
     }
 
@@ -74,10 +77,10 @@ class EstablishProfileTest {
         for (long micros : new long[] {500, 4000}) {
             var budget = io.zmux.TestBudgets.window(10, 50_000, 540, Duration.ofNanos(micros * 1000));
             var client = ClientConfig.builder().shapingBudget(budget).build();
-            var server = ServerConfig.builder(gate, key).shapingBudget(budget).build();
+            var server = ServerConfig.builder(gate).staticKey(key).shapingBudget(budget).build();
             var session = new Session(CoreConfig.builder()
                     .shapingBudget(budget.withInjection(false)).build(), 0);
-            var carrier = PipeIo.of(null, new PipeWriter() {
+            var carrier = PipeIo.of(PipeIo.NO_READER, new PipeWriter() {
                 @Override public void write(io.zmux.carrier.OutboundBatch batch, Completion completed) {
                     completed.completed();
                 }
@@ -88,15 +91,15 @@ class EstablishProfileTest {
             for (String message : List.of("hello", "reply", "finish")) {
                 var limits = message.equals("reply") ? server.shapingLimits() : client.shapingLimits();
                 var under = message.equals("reply") ? server.shapingBudget() : client.shapingBudget();
-                var cost = new Seal.ShapeCost();
+                var payer = new HandshakePayer(under, limits);
                 long before = clock.get();
-                Seal.shape(shaper, limits, under, carrier, message, 128, 128, cost, clock::addAndGet);
+                Seal.shape(shaper, payer, carrier, message, 128, 128, clock::addAndGet);
                 assertEquals(micros * 1000, clock.get() - before);
-                assertEquals(clock.get() - before, cost.delay);
-                var admitted = session.admitHandshake(-1, new HandshakeCost(List.of(
-                        new HandshakeCost.Unit(clock.get(), 128, cost.extra, cost.charge, cost.delay))));
+                payer.written(clock.get(), 128);
+                assertEquals(clock.get() - before, payer.receipts().messages().getFirst().delayNanos());
+                var admitted = session.admitHandshake(payer.receipts(), OfferReceipt.NONE, clock.get());
                 assertNotNull(admitted);
-                session.cancelHandshake(admitted);
+                admitted.cancel();
             }
         }
     }

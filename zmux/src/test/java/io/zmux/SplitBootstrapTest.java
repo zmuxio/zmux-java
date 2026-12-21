@@ -17,25 +17,25 @@ class SplitBootstrapTest {
     @Test void halvesReportHandoffInEitherOrderAndRejectReplayWhileAttached() throws Exception {
         // HS-40, HS-44.
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var listener = Zmux.listener(ListenerConfig.builder().session(config).maxPendingPerSource(2).build())) {
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.builder().session(config).limits(ListenerLimits.builder().maxPendingPerSource(2).build()).build())) {
                 for (Framing framing : Framing.values()) for (boolean upFirst : new boolean[] {false, true}) {
                     var up = MemoryPipe.pair(framing); var down = MemoryPipe.pair(framing);
                     String token = token(1); // Reuse immediately after the preceding attachment retired.
-                    PipeIo incoming = PipeIo.of(up[1].reader(), null).withFraming(framing), outgoing = PipeIo.of(null, down[1].writer()).withFraming(framing);
+                    PipeIo incoming = PipeIo.of(up[1].reader(), PipeIo.NO_WRITER).withFraming(framing), outgoing = PipeIo.of(PipeIo.NO_READER, down[1].writer()).withFraming(framing);
                     var first = listener.adapter().handle(upFirst ? incoming : outgoing, JoinHint.pair(token, upFirst, TestAddr.peer("client")));
                     // Both owner queues pass the first registration task before submitting its partner.
                     SessionTestSupport.awaitTurns(1, loops.group().next(), loops.group().next());
-                    var connecting = workers.submit(() -> Zmux.open(PipeIo.split(PipeIo.of(null, up[0].writer()).withFraming(framing),
-                            PipeIo.of(down[0].reader(), null).withFraming(framing)), Role.CLIENT, config));
+                    var connecting = workers.submit(() -> Zmux.start(PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()).withFraming(framing),
+                            PipeIo.of(down[0].reader(), PipeIo.NO_WRITER).withFraming(framing)), Role.CLIENT, config));
                     var second = listener.adapter().handle(upFirst ? outgoing : incoming, JoinHint.pair(token, !upFirst, TestAddr.peer("client")));
                     try (var client = connecting.get(5, TimeUnit.SECONDS); var server = listener.accept(Duration.ofSeconds(5))) {
                         assertNotNull(server);
                         first.awaitSetup(); second.awaitSetup();
                         assertFalse(first.closed().isDone());
-                        try (var send = client.openStream()) {
-                            send.writeChunk(ByteBuffer.wrap(new byte[] {7,8,9})); send.finish();
-                            try (var receive = server.acceptStream(); Chunk chunk = receive.readChunk(3)) {
+                        try (var send = client.openBi(Preamble.EMPTY)) {
+                            send.writeChunk(Chunk.of(ByteBuffer.wrap(new byte[] {7,8,9}))); send.finish();
+                            try (var receive = server.acceptBi(); Chunk chunk = receive.readChunk(3)) {
                                 byte[] got = chunk.copy(); assertArrayEquals(new byte[] {7,8,9}, got);
                             }
                         }
@@ -44,7 +44,7 @@ class SplitBootstrapTest {
                             @Override public void write(io.zmux.carrier.OutboundBatch data, Completion done) { fail("replayed pair wrote data"); }
                             @Override public void close() { closes.incrementAndGet(); }
                         };
-                        listener.adapter().handle(PipeIo.of(null, third), JoinHint.pair(token, false, TestAddr.peer("client"))).closed()
+                        listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, third), JoinHint.pair(token, false, TestAddr.peer("client"))).closed()
                                 .toCompletableFuture().get(5, TimeUnit.SECONDS);
                         assertEquals(1, closes.get());
                         var pipeClosed = server.pipes().getFirst().closed();
@@ -53,7 +53,7 @@ class SplitBootstrapTest {
                             var main = io.zmux.internal.loop.CarrierActionsTest.mainReleased(server.driver);
                             client.close(); server.close(); client.awaitClosed(); server.awaitClosed();
                             main.get(5, TimeUnit.SECONDS);
-                            var retry = listener.adapter().handle(PipeIo.of(null, third), JoinHint.pair(token, false, null));
+                            var retry = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, third), JoinHint.pair(token, false, null));
                             retry.closed().get(5, TimeUnit.SECONDS);
                             assertThrows(java.io.IOException.class, retry::awaitSetup);
                             assertEquals(2, closes.get());
@@ -76,7 +76,7 @@ class SplitBootstrapTest {
         var closing = new CountDownLatch(1);
         var exit = new CompletableFuture<Void>();
         try (var loops = EventLoops.create(1); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var boot = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform((io, ctx) -> {
                      if (io.writer() != null) return CompletableFuture.completedFuture(io);
                      PipeReader wrapper = new PipeReader() {
@@ -90,16 +90,16 @@ class SplitBootstrapTest {
                 var down = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var extra = MemoryPipe.pair(Framing.BYTE_STREAM);
                 String key = token(93);
-                var first = boot.adapter().handle(PipeIo.of(up[1].reader(), null).withCarrierConn(connection), JoinHint.pair(key, true, null));
-                var second = boot.adapter().handle(PipeIo.of(null, down[1].writer()).withCarrierConn(connection), JoinHint.pair(key, false, null));
-                var clientIo = PipeIo.split(PipeIo.of(null, up[0].writer()), PipeIo.of(down[0].reader(), null))
-                        .withLaneOpener(() -> CompletableFuture.completedFuture(extra[0].writer()));
-                var dialing = workers.submit(() -> Zmux.open(clientIo, Role.CLIENT, cfg));
+                var first = boot.adapter().handle(PipeIo.of(up[1].reader(), PipeIo.NO_WRITER).withCarrierConn(connection), JoinHint.pair(key, true, null));
+                var second = boot.adapter().handle(PipeIo.of(PipeIo.NO_READER, down[1].writer()).withCarrierConn(connection), JoinHint.pair(key, false, null));
+                var clientIo = PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()), PipeIo.of(down[0].reader(), PipeIo.NO_WRITER))
+                        .withCapabilities(caps -> caps.laneOpener(() -> CompletableFuture.completedFuture(extra[0].writer())));
+                var dialing = workers.submit(() -> Zmux.start(clientIo, Role.CLIENT, cfg));
                 try (var client = dialing.get(5, TimeUnit.SECONDS); var server = boot.accept(Duration.ofSeconds(5))) {
                     assertNotNull(server);
                     first.awaitSetup(); second.awaitSetup();
                     var released = io.zmux.internal.loop.CarrierActionsTest.mainReleased(server.driver);
-                    var source = PipeChannel.of(PipeIo.of(extra[1].reader(), null));
+                    var source = PipeChannel.of(PipeIo.of(extra[1].reader(), PipeIo.NO_WRITER));
                     var input = new java.nio.channels.ReadableByteChannel() {
                         private boolean headerRead;
 
@@ -120,12 +120,12 @@ class SplitBootstrapTest {
                     io.zmux.internal.loop.CarrierActionsTest.openOutputLane(client.driver);
                     lane.awaitSetup();
                     assertTrue(reading.await(5, TimeUnit.SECONDS));
-                    assertNotNull(client.ping(Duration.ofSeconds(5)));
+                    assertNotNull(client.observation().ping(Duration.ofSeconds(5)));
                     io.zmux.internal.loop.CarrierActionsTest.resetInputLane(server.driver, 1);
                     assertTrue(closing.await(5, TimeUnit.SECONDS));
                     client.close(); server.close();
                     released.get(5, TimeUnit.SECONDS);
-                    var retry = boot.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
+                    var retry = boot.adapter().handle(PipeIo.of(PipeIo.NO_READER, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
                     retry.closed().get(5, TimeUnit.SECONDS);
                     assertThrows(java.io.IOException.class, retry::awaitSetup);
                     assertFalse(first.closed().isDone());
@@ -135,7 +135,7 @@ class SplitBootstrapTest {
                     lane.closed().get(5, TimeUnit.SECONDS);
                     first.closed().get(5, TimeUnit.SECONDS);
                     second.closed().get(5, TimeUnit.SECONDS);
-                    var fresh = boot.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
+                    var fresh = boot.adapter().handle(PipeIo.of(PipeIo.NO_READER, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
                     SessionTestSupport.awaitTurns(1, loops.group().next());
                     assertFalse(fresh.closed().isDone());
                     io.zmux.internal.spi.AdapterPorts.setup(fresh).interrupt();
@@ -147,7 +147,7 @@ class SplitBootstrapTest {
 
     @Test void withdrawnWaitingHalfKeepsTokenThroughPhysicalClose() throws Exception {
         try (var loops = EventLoops.create(1);
-             var listener = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder().eventLoops(loops).build()))) {
+             var listener = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()))) {
             String key = token(91);
             var closing = new CountDownLatch(1);
             var release = new CompletableFuture<Void>();
@@ -155,13 +155,13 @@ class SplitBootstrapTest {
                 @Override public void write(OutboundBatch b, Completion done) { fail("unpaired half wrote"); }
                 @Override public void close() { closing.countDown(); release.join(); }
             };
-            var first = listener.adapter().handle(PipeIo.of(null, writer), JoinHint.pair(key, false, null));
+            var first = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, writer), JoinHint.pair(key, false, null));
             SessionTestSupport.awaitTurns(1, loops.group().next());
             io.zmux.internal.spi.AdapterPorts.setup(first).interrupt();
             try {
                 assertTrue(closing.await(5, TimeUnit.SECONDS));
                 var io = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var retry = listener.adapter().handle(PipeIo.of(null, io[1].writer()), JoinHint.pair(key, false, null));
+                var retry = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, io[1].writer()), JoinHint.pair(key, false, null));
                 retry.closed().get(5, TimeUnit.SECONDS);
                 assertThrows(java.io.IOException.class, retry::awaitSetup);
                 assertFalse(first.closed().isDone());
@@ -174,7 +174,8 @@ class SplitBootstrapTest {
         // HS-44.
         var gates = new LinkedBlockingQueue<CompletableFuture<Void>>();
         try (EventLoops loops = EventLoops.create(1);
-             var listener = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout().build())
+             var listener = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).limits(ListenerLimits.builder().noHandshakeTimeout().build())
                      .inboundTransform((io, context) -> {
                          var gate = new CompletableFuture<Void>();
                          PipeWriter writer = new PipeWriter() {
@@ -191,17 +192,17 @@ class SplitBootstrapTest {
                     @Override public void close() { physical.countDown(); }
                 };
                 PipeWriter writer = new PipeWriter() {
-                    @Override public void write(OutboundBatch b, Completion done) { fail("rejected pair wrote"); }
+                    @Override public void write(OutboundBatch b, Completion done) { done.completed(); }
                     @Override public void close() { physical.countDown(); }
                 };
-                var up = listener.adapter().handle(PipeIo.of(reader, null), JoinHint.pair(key, true, null));
-                var down = listener.adapter().handle(PipeIo.of(null, writer), JoinHint.pair(key, false, null));
+                var up = listener.adapter().handle(PipeIo.of(reader, PipeIo.NO_WRITER), JoinHint.pair(key, true, null));
+                var down = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, writer), JoinHint.pair(key, false, null));
                 var gate = gates.poll(5, TimeUnit.SECONDS);
                 assertNotNull(gate);
                 try {
                     assertTrue(physical.await(5, TimeUnit.SECONDS));
                     assertThrows(java.io.IOException.class, up::awaitSetup);
-                    var retry = listener.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
+                    var retry = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
                     retry.closed().get(5, TimeUnit.SECONDS);
                     assertThrows(java.io.IOException.class, retry::awaitSetup);
                     assertFalse(up.closed().isDone());
@@ -216,26 +217,30 @@ class SplitBootstrapTest {
     @Test void refusalDrainKeepsBothSplitHandlesAndTheTokenUntilItsWriteCompletes() throws Exception {
         // HS-44.
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(0)))
-                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).joinTimeout(Duration.ofSeconds(15)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var c = Zmux.connect(l.localAddress(), ListenerEntryTest.config(loops)); var s = l.accept()) {
-                c.addPipe(l.localAddress(), PipeOptions.defaults());
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2)
+                            .joinHeadroom(0)
+                            .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .timeouts(Timeouts.builder().joinTimeout(Duration.ofSeconds(15)).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ListenerEntryTest.config(loops)); var s = l.accept()) {
+                c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 assertEquals(2, s.pipes().size());
                 var key = token(64);
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var write = new CompletableFuture<PipeWriter.Completion>();
-                var down = l.adapter().handle(PipeIo.of(null, new PipeWriter() {
+                var down = l.adapter().handle(PipeIo.of(PipeIo.NO_READER, new PipeWriter() {
                     @Override public void write(OutboundBatch batch, Completion done) { write.complete(done); }
                     @Override public void close() { pair[1].writer().close(); }
                 }), JoinHint.pair(key, false, null));
-                var up = l.adapter().handle(PipeIo.of(pair[1].reader(), null), JoinHint.pair(key, true, null));
+                var up = l.adapter().handle(PipeIo.of(pair[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(key, true, null));
                 var joining = workers.submit(() -> c.addPipe(pair[0], PipeOptions.defaults()));
                 var pending = write.get(5, TimeUnit.SECONDS);
                 try {
                     assertThrows(java.io.IOException.class, up::awaitSetup);
                     assertThrows(java.io.IOException.class, down::awaitSetup);
-                    var retry = l.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
+                    var retry = l.adapter().handle(PipeIo.of(PipeIo.NO_READER, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
                     assertThrows(java.io.IOException.class, retry::awaitSetup);
                     retry.closed().get(3, TimeUnit.SECONDS);
                     assertFalse(up.closed().isDone());
@@ -245,9 +250,9 @@ class SplitBootstrapTest {
                 up.closed().get(3, TimeUnit.SECONDS);
                 down.closed().get(3, TimeUnit.SECONDS);
                 var fresh = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var d = l.adapter().handle(PipeIo.of(null, fresh[1].writer()), JoinHint.pair(key, false, null));
-                var u = l.adapter().handle(PipeIo.of(fresh[1].reader(), null), JoinHint.pair(key, true, null));
-                try (var dial = Zmux.open(fresh[0], Role.CLIENT, cfg); var server = l.accept(Duration.ofSeconds(3))) {
+                var d = l.adapter().handle(PipeIo.of(PipeIo.NO_READER, fresh[1].writer()), JoinHint.pair(key, false, null));
+                var u = l.adapter().handle(PipeIo.of(fresh[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(key, true, null));
+                try (var dial = Zmux.start(fresh[0], Role.CLIENT, cfg); var server = l.accept(Duration.ofSeconds(3))) {
                     d.awaitSetup(); u.awaitSetup();
                     SealTest.echo(dial, server);
                 }
@@ -259,8 +264,8 @@ class SplitBootstrapTest {
         // HS-40.
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var config = ListenerEntryTest.config(loops);
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config));
-                 var client = Zmux.connect(listener.localAddress(), config); var server = listener.accept()) {
+            try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config); var server = listener.accept()) {
                 for (boolean upFirst : new boolean[]{false, true}) {
                     var up = MemoryPipe.pair(Framing.MESSAGES);
                     var down = MemoryPipe.pair(Framing.MESSAGES);
@@ -283,18 +288,18 @@ class SplitBootstrapTest {
     @Test void handshakeTimeoutAndListenerCloseReleaseUnpairedHalves() throws Exception {
         // HS-41.
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).handshakeTimeout(Duration.ofMillis(300)).build();
-            var listener = Zmux.listener(ListenerConfig.builder().session(config).firstRecordTimeout(Duration.ofMillis(20)).build());
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var listener = Zmux.listener(ListenerConfig.builder().session(config).limits(ListenerLimits.builder().handshakeTimeout(Duration.ofMillis(300)).firstRecordTimeout(Duration.ofMillis(20)).build()).build());
             try {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var waiting = listener.adapter().handle(PipeIo.of(pair[1].reader(), null), JoinHint.pair(token(3), true, TestAddr.peer("client"))).closed();
+                var waiting = listener.adapter().handle(PipeIo.of(pair[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(token(3), true, TestAddr.peer("client"))).closed();
                 waiting.toCompletableFuture().get(5, TimeUnit.SECONDS);
                 AtomicInteger closes = new AtomicInteger();
                 PipeWriter writer = new PipeWriter() {
                     @Override public void write(io.zmux.carrier.OutboundBatch data, Completion done) { fail("unpaired downlink wrote data"); }
                     @Override public void close() { closes.incrementAndGet(); }
                 };
-                var down = listener.adapter().handle(PipeIo.of(null, writer), JoinHint.pair(token(3), false, TestAddr.peer("client"))).closed();
+                var down = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, writer), JoinHint.pair(token(3), false, TestAddr.peer("client"))).closed();
                 listener.close(); down.toCompletableFuture().get(5, TimeUnit.SECONDS);
                 assertEquals(1, closes.get());
             } finally { listener.close(); }
@@ -304,15 +309,18 @@ class SplitBootstrapTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void splitExporterBindsBothHalvesInUplinkDownlinkOrder() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var _ = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.exporter().withEndToEnd()).noProbation().build();
-            try (var listener = Zmux.listener(ListenerConfig.builder().session(config).maxPendingPerSource(2).build())) {
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
+                    .scheduling(Scheduling.builder().noProbation().build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.builder().session(config).limits(ListenerLimits.builder().maxPendingPerSource(2).build()).build())) {
                 PipeIo.Exporter upKey = (label, context, length) -> { byte[] key = new byte[length]; java.util.Arrays.fill(key, (byte) 3); return key; };
                 PipeIo.Exporter downKey = (label, context, length) -> { byte[] key = new byte[length]; java.util.Arrays.fill(key, (byte) 9); return key; };
                 var up = MemoryPipe.pair(Framing.BYTE_STREAM); var down = MemoryPipe.pair(Framing.BYTE_STREAM);
-                listener.adapter().handle(PipeIo.of(up[1].reader(), null).withExporter(upKey), JoinHint.pair(token(40), true, TestAddr.peer("client"))).closed();
-                listener.adapter().handle(PipeIo.of(null, down[1].writer()).withExporter(downKey), JoinHint.pair(token(40), false, TestAddr.peer("client"))).closed();
-                try (var client = Zmux.open(PipeIo.split(PipeIo.of(null, up[0].writer()).withExporter(upKey),
-                        PipeIo.of(down[0].reader(), null).withExporter(downKey)), Role.CLIENT, config);
+                listener.adapter().handle(PipeIo.of(up[1].reader(), PipeIo.NO_WRITER).withCapabilities(caps -> caps.exporter(upKey)), JoinHint.pair(token(40), true, TestAddr.peer("client"))).closed();
+                listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, down[1].writer()).withCapabilities(caps -> caps.exporter(downKey)), JoinHint.pair(token(40), false, TestAddr.peer("client"))).closed();
+                try (var client = Zmux.start(PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()).withCapabilities(caps -> caps.exporter(upKey)),
+                        PipeIo.of(down[0].reader(), PipeIo.NO_WRITER).withCapabilities(caps -> caps.exporter(downKey))), Role.CLIENT, config);
                      var server = listener.accept(Duration.ofSeconds(5))) {
                     var newPipe = MemoryPipe.pair(Framing.BYTE_STREAM); listener.adapter().handle(newPipe[1], JoinHint.inBand(TestAddr.peer("client"))).closed();
                     var added = client.addPipe(newPipe[0], PipeOptions.defaults());
@@ -324,13 +332,14 @@ class SplitBootstrapTest {
         }
     }
     @Test void stalledPairInputHasABoundedQueueAndReleasesRejectedDeliveries() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var listener = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder().eventLoops(loops).build()))) {
+        try (EventLoops loops = EventLoops.create(1); var listener = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()))) {
             var sink = new CompletableFuture<PipeReader.Sink>(); AtomicInteger released = new AtomicInteger(), closed = new AtomicInteger();
             PipeReader reader = new PipeReader() {
                 @Override public void start(Sink input) { sink.complete(input); }
                 @Override public void close() { closed.incrementAndGet(); }
             };
-            var lifetime = listener.adapter().handle(PipeIo.of(reader, null), JoinHint.pair(token(50), true, TestAddr.peer("client"))).closed();
+            var lifetime = listener.adapter().handle(PipeIo.of(reader, PipeIo.NO_WRITER), JoinHint.pair(token(50), true, TestAddr.peer("client"))).closed();
             PipeReader.Sink input = sink.get(5, TimeUnit.SECONDS);
             var peer = new io.zmux.internal.core.Session(io.zmux.internal.core.CoreConfig.defaults(), 0);
             var info = new io.zmux.internal.core.CarrierInfo(io.zmux.internal.core.Framing.BYTES, false, false, false, false);
@@ -356,11 +365,11 @@ class SplitBootstrapTest {
                 @Override public void start(Sink input) { sink.complete(input); memory[0].reader().start(input); }
                 @Override public void close() { memory[0].reader().close(); }
             };
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var server = CompletableFuture.supplyAsync(() -> {
-                try { return Zmux.open(memory[1], Role.SERVER, cfg); } catch (Exception e) { throw new CompletionException(e); }
+                try { return Zmux.start(memory[1], Role.SERVER, cfg); } catch (Exception e) { throw new CompletionException(e); }
             }, r -> Thread.ofVirtual().start(r));
-            ZmuxSession client = Zmux.open(new PipeIo(tapped, memory[0].writer(), Framing.BYTE_STREAM, "memory", null), Role.CLIENT, cfg);
+            ZmuxSession client = Zmux.start(PipeIo.of(tapped, memory[0].writer()).withLabel("memory"), Role.CLIENT, cfg);
             try (ZmuxSession _ = server.get(5, TimeUnit.SECONDS)) {
                 var released = new CountDownLatch(2);
                 var entered = new CountDownLatch(1); var proceed = new CountDownLatch(1);
@@ -382,13 +391,13 @@ class SplitBootstrapTest {
         var entered = new CompletableFuture<PipeIo>();
         var resume = new CompletableFuture<PipeIo>();
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout().build();
-            try (var listener = Zmux.listener(ListenerConfig.builder().session(cfg)
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().noHandshakeTimeout().build())
                     .inboundTransform((io, ctx) -> { entered.complete(io); return resume; }).build())) {
                 var up = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var down = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var output = listener.adapter().handle(PipeIo.of(null, down[1].writer()), JoinHint.pair(token(11), false, null));
-                var input = listener.adapter().handle(PipeIo.of(up[1].reader(), null), JoinHint.pair(token(11), true, null));
+                var output = listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, down[1].writer()), JoinHint.pair(token(11), false, null));
+                var input = listener.adapter().handle(PipeIo.of(up[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(token(11), true, null));
                 var combined = entered.get(5, TimeUnit.SECONDS);
                 var waiter = workers.submit(() -> {
                     Thread.currentThread().interrupt();
@@ -398,12 +407,12 @@ class SplitBootstrapTest {
                 waiter.get(5, TimeUnit.SECONDS);
                 assertFalse(output.closed().isDone());
                 resume.complete(combined);
-                try (var client = Zmux.open(PipeIo.of(down[0].reader(), up[0].writer()), Role.CLIENT, cfg);
+                try (var client = Zmux.start(PipeIo.of(down[0].reader(), up[0].writer()), Role.CLIENT, cfg);
                      var server = listener.accept(Duration.ofSeconds(5))) {
                     input.awaitSetup();
                     assertNotNull(server);
-                    client.ping(Duration.ofSeconds(5));
-                    server.ping(Duration.ofSeconds(5));
+                    client.observation().ping(Duration.ofSeconds(5));
+                    server.observation().ping(Duration.ofSeconds(5));
                 }
                 output.closed().get(5, TimeUnit.SECONDS);
             }

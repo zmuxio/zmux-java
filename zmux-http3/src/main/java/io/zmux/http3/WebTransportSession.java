@@ -8,7 +8,6 @@ import io.netty.handler.codec.http3.Http3ErrorCode;
 import io.netty.handler.codec.quic.QuicStreamChannel;
 import io.netty.handler.codec.quic.QuicStreamType;
 import io.zmux.CarrierKind;
-import io.zmux.Zmux;
 import io.zmux.ZmuxFuture;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.spi.CarrierBudget;
@@ -27,7 +26,16 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
-/** Owns one Extended CONNECT and its WebTransport data streams. */
+/**
+ * Owns one Extended CONNECT and its WebTransport data streams.
+ *
+ * <p>Enable WebTransport on the HTTP endpoint. The listener decides admission on
+ * the CONNECT before writing its success response. Both the QUIC and HTTP/3 datagram
+ * settings must be negotiated. Use {@link #draining} to observe drain or connection
+ * GOAWAY, and {@link #drainAsync} to request drain. The closed notification reports the
+ * peer-visible code, reason and initiating side. A stream closed normally delivers FIN;
+ * cancellation can prevent a stream's opening header from reaching its peer.
+ */
 public final class WebTransportSession implements AutoCloseable {
     /** Unsigned 32-bit session close code, UTF-8 reason and initiating endpoint. */
     public record Close(long code, String reason, boolean remote) { }
@@ -58,7 +66,6 @@ public final class WebTransportSession implements AutoCloseable {
     private boolean upgraded;
     private boolean ended;
     private WebTransportBinding binding;
-
 
     WebTransportSession(WebTransportConnection connection, QuicStreamChannel connect,
                         Consumer<PipeIo> bidirectional, long receiveMemory) {
@@ -124,7 +131,8 @@ public final class WebTransportSession implements AutoCloseable {
     }
 
     /** Opens a bidirectional zmux pipe with a session-scoped lane opener and datagram channel. */
-    public ZmuxFuture<PipeIo> openPipeAsync() {
+    public ZmuxFuture<PipeIo> openPipeAsync(io.zmux.OpenRequest request) {
+        request.requireDuplex();
         var open = openStream(QuicStreamType.BIDIRECTIONAL);
         var result = new CompletableFuture<PipeIo>();
         open.whenComplete((stream, cause) -> {
@@ -268,7 +276,7 @@ public final class WebTransportSession implements AutoCloseable {
         stream.pipeline().addLast(data);
 
         var io = QuicStreamPipe.take(stream).withCarrier(CarrierKind.WEBTRANSPORT)
-                .withCarrierConn(namespace).withProtocol("").withReceiveMemory(receiveMemory);
+                .withCarrierConn(namespace).withCapabilities(caps -> caps.applicationProtocol("").receiveMemory(receiveMemory));
         track(stream);
         return new Stream(stream, io);
     }
@@ -306,7 +314,7 @@ public final class WebTransportSession implements AutoCloseable {
             stream.channel.closeFuture().addListener(done -> pending.remove(stream));
             return;
         }
-        if (stream.channel.type() == QuicStreamType.UNIDIRECTIONAL) Zmux.handleLane(stream.io);
+        if (stream.channel.type() == QuicStreamType.UNIDIRECTIONAL) io.zmux.adapter.Lanes.handleLane(stream.io);
         else {
             firstDelivered = true;
             bidirectional.accept(binding.pipe(stream));

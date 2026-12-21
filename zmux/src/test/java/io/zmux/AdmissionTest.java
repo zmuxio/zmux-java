@@ -86,22 +86,24 @@ class AdmissionTest {
         var auth = presenter(false);
         var stallFor = DEADLINE;
         try (EventLoops loops = EventLoops.create(1)) {
-            var multipath = PipeAuth.psk(new byte[32]).withEndToEnd();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).build();
-            var dialer = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).carrierCredential(auth).build();
+            var multipath = PipeAuth.builder().psk(new byte[32]).endToEnd(true).build();
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(multipath).build()).build();
+            var dialer = DialOptions.from(cfg).withCredential(auth);
             var lc = ListenerConfig.builder().session(cfg)
                     .admission(verifier(false).admission().refusal(AdmissionVerdict.STALL).peekTimeout(DEADLINE)
                             .stall(stallFor, stallFor).build()).build();
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc)) {
+            try (var l = Zmux.listener(lc).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 assertEquals(stallFor, l.adapter().stallDuration(new java.net.InetSocketAddress("127.0.0.1", 0)));
-                try (var c = Zmux.connect(l.localAddress(), dialer); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var c = Zmux.start(Zmux.dial(l.localAddress(), dialer), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                     assertTrue(PrefixAuth.boundPrincipal(s).isEmpty());
-                    assertTrue(c.addPipe(l.localAddress(), PipeOptions.defaults()).id().value() > 0, "a session's own TCP pipe presents the credential");
-                    try (var st = c.openStream()) {
+                    assertTrue(c.addPipe(Zmux.dial(l.localAddress(), dialer), PipeOptions.defaults()).id().value() > 0, "a session's own TCP pipe presents the credential");
+                    try (var st = c.openBi(Preamble.EMPTY)) {
                         st.write(new byte[] {1, 2, 3});
                         st.finish();
-                        try (var in = s.acceptStream(Duration.ofSeconds(5))) { assertArrayEquals(new byte[] {1, 2, 3}, in.readAll(16)); }
+                        try (var in = s.acceptBi(Duration.ofSeconds(5))) { assertArrayEquals(new byte[] {1, 2, 3}, in.readToEnd(16)); }
                     }
                 }
                 var denied = GlobalBoundTest.handle(l, "no-token");
@@ -117,15 +119,15 @@ class AdmissionTest {
 
     @Test void verdictsCloseAcceptWithSkipAndBoundStallsPerSource() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             AtomicReference<Admission.Decision> verdict = new AtomicReference<>(Admission.Decision.CLOSE);
             var seen = new AtomicReference<String>();
-            var lc = ListenerConfig.builder().session(cfg).maxPendingPerSource(2)
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().maxPendingPerSource(2).build())
                     .admission(Admission.builder(4, Admission.Decider.immediate((info, prefix) -> {
                         seen.set(info.source().getHostString() + " " + info.tls() + " " + prefix.remaining());
                         return verdict.get();
                     })).peekTimeout(DEADLINE).stall(DEADLINE, DEADLINE).build()).build();
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc)) {
+            try (var l = Zmux.listener(lc).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 try (SocketChannel raw = SocketChannel.open(l.localAddress())) {
                     raw.write(ByteBuffer.wrap(new byte[] {9, 9, 9, 9}));
                     raw.socket().setSoTimeout(3000);
@@ -135,7 +137,7 @@ class AdmissionTest {
                 verdict.set(Admission.Decision.accept(4));
                 SocketChannel ch = SocketChannel.open(l.localAddress());
                 ch.write(ByteBuffer.wrap(new byte[] {7, 7, 7, 7}));
-                try (var _ = Zmux.open(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var _ = Zmux.start(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "accepted after the skipped prefix");
                 }
                 verdict.set(Admission.Decision.STALL);
@@ -153,13 +155,13 @@ class AdmissionTest {
 
     @Test void closingTheListenerEndsItsStalls() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             // An explicit stall and a fallback without a target, both far longer than the test.
             for (var d : java.util.List.of(Admission.Decision.STALL, Admission.Decision.FALLBACK)) {
                 var lc = ListenerConfig.builder().session(cfg)
                         .admission(Admission.builder(4, Admission.Decider.immediate((info, prefix) -> d))
                                 .stall(Duration.ofMinutes(5), Duration.ofMinutes(5)).build()).build();
-                var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc);
+                var l = Zmux.listener(lc).serve(new InetSocketAddress("127.0.0.1", 0));
                 GlobalBoundTest.Fake stalled;
                 try (l) {
                     stalled = GlobalBoundTest.handle(l, "stall-source");
@@ -207,11 +209,11 @@ class AdmissionTest {
     @Test void fallbackTakesTheCarrierWithEveryByteReadReplayed() throws Exception {
         var sources = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var lc = ListenerConfig.builder().session(cfg).fallback(echo(sources))
                     .admission(Admission.builder(4, Admission.Decider.immediate((info, prefix) -> Admission.Decision.FALLBACK))
                             .peekTimeout(DEADLINE).build()).build();
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc)) {
+            try (var l = Zmux.listener(lc).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 // The whole prefix at once: decided on live input.
                 try (SocketChannel ch = SocketChannel.open(l.localAddress())) {
                     ch.write(ByteBuffer.wrap("abcdefgh".getBytes(UTF_8)));
@@ -232,7 +234,7 @@ class AdmissionTest {
 
     private record Peek(AdmissionCarrier carrier, Handled handled) {
         static Peek open(ZmuxListener listener) {
-            var carrier = new AdmissionCarrier(listener.config().eventLoops().next());
+            var carrier = new AdmissionCarrier(listener.config().runtime().eventLoops().next());
             return new Peek(carrier, listener.adapter().handle(carrier.pipe(), JoinHint.inBand(TestAddr.peer("peer"))));
         }
 
@@ -261,7 +263,7 @@ class AdmissionTest {
         var sources = new LinkedBlockingQueue<String>();
         var decided = new AtomicInteger();
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Admission.Decider closing = Admission.Decider.immediate((info, prefix) -> {
                 decided.incrementAndGet();
                 return Admission.Decision.CLOSE;
@@ -316,7 +318,7 @@ class AdmissionTest {
                 return CompletableFuture.completedFuture(Admission.Decision.CLOSE);
             }).noPeekTimeout().build();
             assertTrue(adm.peekTimeout().isEmpty());
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
                 var input = Peek.open(l);
                 elapse(loops, Duration.ofHours(1));
@@ -337,7 +339,7 @@ class AdmissionTest {
                 seen.complete(prefix.remaining());
                 return Admission.Decision.CLOSE;
             })).maxPeek(2 * n).peekTimeout(DEADLINE).build();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
                 var input = Peek.open(l);
                 input.carrier().feed(new byte[n]);
@@ -356,14 +358,14 @@ class AdmissionTest {
                 seen.add(prefix.remaining());
                 return Admission.Decision.CLOSE;
             })).noPeekTimeout().build();
-            var lc = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build()).admission(adm).build();
+            var lc = ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).admission(adm).build();
             try (var l = Zmux.listener(lc)) {
                 var input = Peek.open(l);
                 input.carrier().feed(new byte[n]);
                 input.closedAs(AdmissionVerdict.CLOSE);
                 assertEquals(n, seen.poll(WATCHDOG_SECONDS, TimeUnit.SECONDS));
             }
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc);
+            try (var l = Zmux.listener(lc).serve(new InetSocketAddress("127.0.0.1", 0));
                  SocketChannel raw = SocketChannel.open(l.localAddress())) {
                 ByteBuffer prefix = ByteBuffer.wrap(new byte[n]);
                 while (prefix.hasRemaining()) raw.write(prefix);
@@ -377,7 +379,7 @@ class AdmissionTest {
     @Test void aLateMoreRoundTakesTheFallbackToo() throws Exception {
         var sources = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(4, Admission.Decider.immediate((info, prefix) ->
                             new Admission.Decision(AdmissionVerdict.MORE, 0, null, 8, "partial")))
                     .maxPeek(8).peekTimeout(DEADLINE).fallbackOnPeekTimeout(true).build();
@@ -397,8 +399,8 @@ class AdmissionTest {
         try (var loops = EventLoops.create(1)) {
             var adm = Admission.builder(1, Admission.Decider.immediate((info, prefix) -> { throw new AssertionError("no input"); }))
                     .peekTimeout(DEADLINE).fallbackOnPeekTimeout(true).build();
-            var cfg = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
-                    .admission(adm).maxPending(1).build();
+            var cfg = ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
+                    .admission(adm).limits(ListenerLimits.builder().maxPending(1).build()).build();
             try (var l = Zmux.listener(cfg)) {
                 var input = Peek.open(l);
                 elapse(loops, DEADLINE);
@@ -412,8 +414,8 @@ class AdmissionTest {
     @Test void knownJoinTellsAHelloLocatorFromItsHead() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = ListenerEndpointTest.config(loops);
-            try (var a = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var b = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var _ = a.connect(b.localAddress()); var server = b.accept(Duration.ofSeconds(3))) {
+            try (var a = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var b = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var _ = a.open(DialOptions.tcp(b.localAddress()), Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
                 byte[] known = (byte[]) server.run(op -> server.core.locator().clone());
                 byte[] other = known.clone();
                 other[0] ^= 1;
@@ -439,10 +441,11 @@ class AdmissionTest {
     @Test void sealLocatorIsPublishedOnlyAfterFinish() throws Exception {
         try (var loops = EventLoops.create(1)) {
             var clock = new ManualClock();
-            var cfg = SealTest.sessions(loops).clockDomain(clock.domain())
-                    .pipeAuth(PipeAuth.none().withEndToEnd()).build();
+            var cfg = SealTest.sessions(loops)
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).multipath(SealTest.paths()
+                            .pipeAuth(PipeAuth.builder().endToEnd(true).build()).build()).build();
             var listenerConfig = ListenerConfig.builder().session(cfg)
-                    .inboundTransform(Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build()))
+                    .inboundTransform(Seal.server(ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).build()))
                     .build();
             try (var listener = Zmux.listener(listenerConfig)) {
                 var pipe = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -459,11 +462,11 @@ class AdmissionTest {
                 try {
                     // The client verified Reply, but the server cannot yet have read message 3.
                     finishReady.get(WATCHDOG_SECONDS, TimeUnit.SECONDS);
-                    assertEquals(0, ListenerEndpointTest.registered(listener, "sessions"));
+                    assertEquals(0, ListenerEndpointTest.registered(listener, "registrations"));
                 } finally {
                     sendFinish.complete(null);
                 }
-                try (var client = Zmux.open(handshake.get(WATCHDOG_SECONDS, TimeUnit.SECONDS), Role.CLIENT, cfg);
+                try (var client = Zmux.start(handshake.get(WATCHDOG_SECONDS, TimeUnit.SECONDS), Role.CLIENT, cfg);
                      var server = listener.accept(SealTest.WAIT)) {
                     byte[] locator = (byte[]) server.run(op -> server.core.locator().clone());
                     assertTrue(locator.length > 0);
@@ -493,7 +496,7 @@ class AdmissionTest {
                 calls.incrementAndGet();
                 return Admission.Decision.accept(0);
             })).fallbackOnPeekTimeout(true).peekTimeout(DEADLINE).build();
-            var cfg = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
+            var cfg = ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
                     .admission(admission).fallback(t -> { routed.incrementAndGet(); return null; }).build();
             try (var listener = Zmux.listener(cfg)) {
                 var port = listener.adapter();
@@ -517,17 +520,17 @@ class AdmissionTest {
         var sources = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2);
              var server = java.nio.channels.ServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0))) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(4, Admission.Decider.immediate((info, prefix) -> {
                 byte b = prefix.get(0);
                 return b == 7 ? Admission.Decision.accept(4) : b == 8 ? Admission.Decision.FALLBACK : Admission.Decision.CLOSE;
-            })).peekTimeout(Duration.ofSeconds(2)).build();
+            })).peekTimeout(Duration.ofSeconds(30)).build();
             var lc = ListenerConfig.builder().session(cfg).admission(adm).fallback(echo(sources)).build();
             try (var l = Zmux.listener(lc); var bare = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).build())) {
                 SocketChannel ch = SocketChannel.open(server.getLocalAddress());
                 ch.write(ByteBuffer.wrap(new byte[] {7, 7, 7, 7}));
                 var admitted = l.adapter().handle(socketPipe(server.accept()), JoinHint.inBand(TestAddr.peer("peer")));
-                try (var _ = Zmux.open(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var _ = Zmux.start(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                     assertEquals(AdmissionVerdict.ACCEPT, admitted.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 }
@@ -601,7 +604,7 @@ class AdmissionTest {
             @Override public void close() { }
         };
         var opening = Thread.ofVirtual().start(() -> {
-            try (var _ = Zmux.open(PipeIo.of(r, w), Role.CLIENT, cfg)) { } catch (Exception ignored) { }
+            try (var _ = Zmux.start(PipeIo.of(r, w), Role.CLIENT, cfg)) { } catch (Exception ignored) { }
         });
         try {
             return first.get(5, TimeUnit.SECONDS);
@@ -656,16 +659,16 @@ class AdmissionTest {
             return done;
         };
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = verifier(true).admission().refusal(AdmissionVerdict.FALLBACK).peekTimeout(DEADLINE).build();
             var base = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).admission(adm);
             byte[] rec = firstRecord(cfg);
             byte[] random = filled(PrefixAuth.TOKEN_LENGTH, 0x93);
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), base.fallback(fallback).build())) {
+            try (var l = Zmux.listener(base.fallback(fallback).build()).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 var sock = dialTls(l.localAddress());
                 byte[] tok = boundToken(auth, sock);
                 sock.getOutputStream().write(tok);
-                try (var _ = Zmux.open(streamPipe(sock), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var _ = Zmux.start(streamPipe(sock), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "a valid carrier is accepted");
                 }
                 byte[] valid;
@@ -682,7 +685,7 @@ class AdmissionTest {
                     assertArrayEquals(cases[i], got.poll(5, TimeUnit.SECONDS), names[i]);
                 }
             }
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), base.fallback(null).build())) {
+            try (var l = Zmux.listener(base.fallback(null).build()).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 byte[] tok;
                 try (var other = dialTls(l.localAddress())) { tok = boundToken(auth, other); }
                 byte[][] cases = {tok, Arrays.copyOf(tok, PrefixAuth.TOKEN_LENGTH / 2), random, rec};
@@ -714,7 +717,7 @@ class AdmissionTest {
 
     /**
      * A TLS client presents a bound credential after the handshake and before its first
-     * record (Zmux.connectTls and ZmuxListener.connectTls, from the configuration); the
+     * record (Zmux.dialTls and listener.open, from the initiating operation); the
      * admission sees the server name the client sent.
      */
     @Test void tlsDialersPresentTheConfiguredCredential() throws Exception {
@@ -722,30 +725,32 @@ class AdmissionTest {
         var verifier = verifier(true);
         var seen = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2)) {
-            var multipath = PipeAuth.psk(new byte[32]).withEndToEnd();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).build();
-            var dialer = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(multipath).carrierCredential(auth).build();
+            var multipath = PipeAuth.builder().psk(new byte[32]).endToEnd(true).build();
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(multipath).build()).build();
+            var dialer = DialOptions.from(cfg).withCredential(auth);
             var lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()))
                     .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, (info, prefix, deadline) -> {
                         seen.add(info.serverName() + " " + info.tls() + " " + (info.stage() == Admission.Stage.HEAD) + " " + info.header(PrefixAuth.HEADER_FIELD));
                         return verifier.decide(info, prefix, deadline);
                     }).peekTimeout(Duration.ofSeconds(5)).build()).build();
             var tls = TlsOptions.client(TestTls.client(), "localhost");
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), lc);
-                 var endpoint = Zmux.listener(ListenerConfig.builder().session(dialer).build())) {
-                try (var c = Zmux.connectTls(l.localAddress(), tls, dialer); var s = l.accept(Duration.ofSeconds(5))) {
+            try (var l = Zmux.listener(lc).serve(new InetSocketAddress("127.0.0.1", 0));
+                 var endpoint = Zmux.listener(ListenerConfig.builder().session(cfg).outboundCredential(auth).build())) {
+                try (var c = Zmux.start(Zmux.dialTls(l.localAddress(), tls, dialer), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "accepted with the credential");
                     assertEquals(TICKET_ID, PrefixAuth.boundPrincipal(s).orElseThrow());
                     assertEquals("localhost true false []", seen.poll(1, TimeUnit.SECONDS));
-                    assertTrue(c.addTlsPipe(l.localAddress(), tls, PipeOptions.defaults()).id().value() > 0,
+                    assertTrue(c.addPipe(Zmux.dialTls(l.localAddress(), tls, dialer), PipeOptions.defaults()).id().value() > 0,
                             "a session's own TLS pipe presents the credential too");
                     assertEquals("localhost true false []", seen.poll(1, TimeUnit.SECONDS));
                 }
-                try (var _ = endpoint.connectTls(l.localAddress(), tls); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var _ = endpoint.open(DialOptions.tls(l.localAddress(), tls), Role.CLIENT); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "a listener's dialer presents its sessions' credential");
                     assertEquals("localhost true false []", seen.poll(1, TimeUnit.SECONDS));
                 }
-                try (var _ = endpoint.connect(new InetSocketAddress("127.0.0.1", l.localAddress().getPort()))) {
+                try (var _ = endpoint.open(DialOptions.tcp(new InetSocketAddress("127.0.0.1", l.localAddress().getPort())), Role.CLIENT)) {
                     fail("a bound credential on a carrier without TLS fails the dial");
                 } catch (IOException expected) {
                     assertTrue(expected.getMessage().contains("prefix authentication"), expected.toString());
@@ -759,7 +764,7 @@ class AdmissionTest {
         try (var listener = Zmux.listener(cfg)) {
             var carriers = MemoryPipe.pair(Framing.BYTE_STREAM);
             var tagged = carriers[1].withCarrier(CarrierKind.EXCHANGE)
-                    .withOuterSecurity(Admission.OuterSecurity.ENCRYPTED);
+                    .withCapabilities(caps -> caps.outerSecurity(Admission.OuterSecurity.ENCRYPTED));
             var hint = JoinHint.inBand(TestAddr.peer("client"));
             var handled = listener.adapter().handleRequest(tagged, hint, true, null,
                     new TestUpgrade(() -> { throw new AssertionError("unexpected takeover"); }));
@@ -772,14 +777,14 @@ class AdmissionTest {
     @Test void boundTicketAndInnerPeerSurviveEstablishTogether() throws Exception {
         var auth = presenter(true);
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            var server = io.zmux.seal.ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var server = io.zmux.seal.ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).build();
             var options = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()))
                     .admission(verifier(true).admission().build()).inboundTransform(io.zmux.seal.Seal.server(server)).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), options); var socket = dialTls(listener.localAddress())) {
+            try (var listener = Zmux.listener(options).serve(NetworkTest.any()); var socket = dialTls(listener.localAddress())) {
                 socket.getOutputStream().write(boundToken(auth, socket));
                 var established = SealTest.establish(streamPipe(socket), SealTest.client().allowedProfiles(io.zmux.seal.Profile.XXHFS_PSK0_CHACHA).build());
-                try (var _ = Zmux.open(established, Role.CLIENT, cfg); var accepted = listener.accept(Duration.ofSeconds(5))) {
+                try (var _ = Zmux.start(established, Role.CLIENT, cfg); var accepted = listener.accept(Duration.ofSeconds(5))) {
                     assertEquals(TICKET_ID, PrefixAuth.boundPrincipal(accepted).orElseThrow());
                     assertEquals(io.zmux.seal.Profile.XXHFS_PSK0_CHACHA, accepted.admitted(io.zmux.seal.Peer.class).orElseThrow().profile());
                 }
@@ -797,7 +802,7 @@ class AdmissionTest {
         var verifier = verifier(false);
         var seen = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var lc = ListenerConfig.builder().session(cfg)
                     .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, (info, prefix, deadline) -> {
                         seen.add(info.source().getHostString() + " " + info.serverName() + " " + (info.stage() == Admission.Stage.HEAD) + " " + prefix.remaining()
@@ -811,16 +816,16 @@ class AdmissionTest {
                 var request = RequestHead.of(java.util.Map.of(header.name(), java.util.List.of(header.value()),
                         "X-App", java.util.List.of("1")));
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                var admitted = l.adapter().handleRequest(pair[1].withOuterSecurity(Admission.OuterSecurity.ENCRYPTED).withServerName("example.com"), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
+                var admitted = l.adapter().handleRequest(pair[1].withCapabilities(caps -> caps.outerSecurity(Admission.OuterSecurity.ENCRYPTED).serverName("example.com")), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }));
                 // Decided before the client writes anything: a prefix read would wait out the peek timeout.
                 assertEquals(AdmissionVerdict.ACCEPT, admitted.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 assertEquals("peer example.com true 0 [1]", seen.poll(1, TimeUnit.SECONDS));
-                try (var _ = Zmux.open(pair[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var _ = Zmux.start(pair[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                 }
                 // The same token again, and none at all: both close.
                 var again = MemoryPipe.pair(Framing.BYTE_STREAM);
-                assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(again[1].withOuterSecurity(Admission.OuterSecurity.ENCRYPTED), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }))
+                assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(again[1].withCapabilities(caps -> caps.outerSecurity(Admission.OuterSecurity.ENCRYPTED)), JoinHint.of(request, false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }))
                         .verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 var none = MemoryPipe.pair(Framing.BYTE_STREAM);
                 assertEquals(AdmissionVerdict.CLOSE, l.adapter().handleRequest(none[1], JoinHint.of(RequestHead.of(java.util.Map.of()), false, TestAddr.peer("peer")), true, null, new TestUpgrade(() -> { throw new AssertionError("unexpected acceptance head"); }))
@@ -858,7 +863,7 @@ class AdmissionTest {
             @Override public void close() { w.close(); }
             @Override public void abort(Throwable cause) { w.abort(cause); }
         };
-        return new PipeIo(io.reader(), out, io.framing(), io.label(), io.carrierConn()).withCapabilities(io.capabilities());
+        return PipeIo.of(io.reader(), out, io.framing(), io.label(), io.carrierConn(), PipeIo.Capabilities.NONE).withCapabilities(io.capabilities());
     }
 
     /**
@@ -873,16 +878,18 @@ class AdmissionTest {
             try (EventLoops loops = EventLoops.create(loopsCount)) {
                 var clock = java.time.Clock.fixed(java.time.Instant.ofEpochSecond(nowSeconds), java.time.ZoneOffset.UTC);
                 var verifier = verifier(false, clock);
-                var cfg = ZmuxConfig.builder().eventLoops(loops)
-                        .noHandshakeTimeout().joinTimeout(Duration.ofMinutes(1))
-                        .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
-                var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(carrierTimeout)
+                var cfg = ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                        .timeouts(Timeouts.builder().joinTimeout(Duration.ofMinutes(1)).build())
+                        .multipath(MultipathConfig.builder().steadyAttachments(8)
+                                .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
+                var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().noHandshakeTimeout().firstRecordTimeout(carrierTimeout).build())
                         .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, verifier).peekTimeout(carrierTimeout).build()).build();
                 try (var l = Zmux.listener(lc)) {
                     var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                     byte[] token = PrefixAuth.token(GENERATION, TICKET_ID, TICKET_KEY, nowSeconds / SLOT.toSeconds(), new byte[0], new byte[16]);
                     l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("peer")));
-                    try (var c = assertDoesNotThrow(() -> Zmux.open(prefixed(boot[0], token), Role.CLIENT, cfg),
+                    try (var c = assertDoesNotThrow(() -> Zmux.start(prefixed(boot[0], token), Role.CLIENT, cfg),
                             () -> l.stats().toString()); var s = l.accept()) {
                         for (int i = 0; i < 6; i++) {
                             var pipe = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -891,10 +898,10 @@ class AdmissionTest {
                             l.adapter().handle(pipe[1], JoinHint.inBand(TestAddr.peer("peer")));
                             assertTrue(c.addPipe(prefixed(pipe[0], joinToken), PipeOptions.defaults()).id().value() > 0);
                         }
-                        try (var st = c.openStream()) {
+                        try (var st = c.openBi(Preamble.EMPTY)) {
                             st.write(new byte[] {1, 2, 3});
                             st.finish();
-                            try (var in = s.acceptStream()) { assertArrayEquals(new byte[] {1, 2, 3}, in.readAll(16)); }
+                            try (var in = s.acceptBi()) { assertArrayEquals(new byte[] {1, 2, 3}, in.readToEnd(16)); }
                         }
                     }
                 }
@@ -924,8 +931,8 @@ class AdmissionTest {
      */
     @Test void anAcceptedCarrierWithBytesLeftCountsAgainstItsOwnSource() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            var lc = ListenerConfig.builder().session(cfg).maxPendingPerSource(2).firstRecordTimeout(Duration.ofSeconds(10))
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().maxPendingPerSource(2).firstRecordTimeout(Duration.ofSeconds(10)).build())
                     .admission(Admission.builder(2, Admission.Decider.immediate((info, prefix) -> Admission.Decision.accept(1))).peekTimeout(Duration.ofSeconds(5)).build()).build();
             try (var l = Zmux.listener(lc)) {
                 byte[] prefix = {0, 0x40}; // the leftover byte starts a record

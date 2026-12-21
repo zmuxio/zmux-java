@@ -246,8 +246,9 @@ public final class StreamRecv {
         if (r.finKnown && r.state == Stream.RECV_SIZE_KNOWN && (r.finalSize == 0 || r.arrived().prefix() >= r.finalSize)) {
             r.state = Stream.RECV_DATA_RECVD;
         }
-        if ((r.stopped || st.releasedRecv) && (r.state == Stream.RECV_DATA_RECVD || r.state == Stream.RECV_RESET_RECVD)) {
-            r.state = r.state == Stream.RECV_DATA_RECVD ? Stream.RECV_DATA_READ : Stream.RECV_RESET_READ;
+        if (r.stopped) {
+            if (r.state == Stream.RECV_DATA_RECVD) r.state = Stream.RECV_DATA_READ;
+            else if (r.state == Stream.RECV_RESET_RECVD) r.state = Stream.RECV_RESET_READ;
             table.maybeDiscard(st);
         }
         outbox.wake(st.rcv.rsig);
@@ -323,7 +324,7 @@ public final class StreamRecv {
             throw WireException.withDetails(TransportError.PROTOCOL_VIOLATION, "STREAM_DATA_BLOCKED above the advertised limit",
                     "stream", st.id, "value", f.value);
         }
-        boolean repeat = f.value <= r.blockSeen && r.blockSeen > 0 && r.state == Stream.RECV_RECV;
+        boolean repeat = f.value <= r.blockSeen && r.state == Stream.RECV_RECV;
         r.blockSeen = Math.max(r.blockSeen, f.value);
         creditChanged(st);
         return !repeat;
@@ -519,11 +520,6 @@ public final class StreamRecv {
     /** Abandons the receiving part with code (STOP_SENDING). */
     public void stop(Stream st, long code) {
         if (!st.hasRecv) return;
-        stopRecv(st, code);
-        table.maybeDiscard(st);
-    }
-
-    void stopRecv(Stream st, long code) {
         StreamRecv.RecvPart r = st.rcv;
         if (r.stopped || r.state == Stream.RECV_DATA_READ || r.state == Stream.RECV_RESET_READ) return;
         r.stopped = true;
@@ -534,7 +530,8 @@ public final class StreamRecv {
         if (d > 0) table.bufSub(d);
         r.readOff = r.finKnown ? r.finalSize : r.highest;
         r.pushOff = r.readOff;
-        if (!st.snd.cancelled() && (r.state == Stream.RECV_RECV || r.state == Stream.RECV_SIZE_KNOWN)) ctl.stream(st, ControlQueue.STOP);
+        if (port.error() == null && !st.snd.cancelled()
+                && (r.state == Stream.RECV_RECV || r.state == Stream.RECV_SIZE_KNOWN)) ctl.stream(st, ControlQueue.STOP);
         progress(st);
     }
 
@@ -564,6 +561,7 @@ public final class StreamRecv {
      * Credit already advertised is never withdrawn.
      */
     public void setReceiveWindow(Stream st, long initial, long max) {
+        if (st.discarded) return;
         StreamRecv.RecvPart r = st.rcv;
         long w = initial;
         if (r.tune != null) r.tune.resetScope();
@@ -577,7 +575,7 @@ public final class StreamRecv {
     private void creditChanged(Stream st) {
         StreamRecv.RecvPart r = st.rcv;
         if (r.finKnown || r.stopped || r.reset) return;
-        if (ConnFlow.creditDue(r.readOff + r.window, r.adv, r.window, r.highest, r.blockSeen == r.adv && r.blockSeen > 0)) {
+        if (ConnFlow.creditDue(r.readOff + r.window, r.adv, r.window, r.highest, r.blockSeen == r.adv)) {
             ctl.stream(st, ControlQueue.MAX_STREAM_DATA);
         }
     }
@@ -594,7 +592,7 @@ public final class StreamRecv {
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(v), v <= r.adv,
                 bb -> io.zmux.internal.wire.FrameEncoder.maxStreamData(bb, id, v),
                 FrameDesc.id(FrameDesc.Kind.MAX_STREAM_DATA, id))) return false;
-        path.maxStreamDataSent(st, r.highest >= r.adv || (r.blockSeen == r.adv && r.blockSeen > 0));
+        path.maxStreamDataSent(st, r.highest >= r.adv || r.blockSeen == r.adv);
         if (r.tune != null && v > r.adv) {
             long old = r.adv;
             Tuner scope = r.tune;
@@ -702,7 +700,7 @@ public final class StreamRecv {
         private long relLo;
         private StreamError errState;
         private long preSize;
-        private long blockSeen;
+        private long blockSeen = -1;
         private Tuner tune;
         private long maxWin;
         private int state = Stream.RECV_RECV;

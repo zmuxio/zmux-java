@@ -60,20 +60,24 @@ class OptionalValuesTest {
 
     @Test void offSettingsAreNotValues() {
         var d = ZmuxConfig.defaults();
-        assertEquals(Optional.of(ZmuxConfig.DEFAULT_HANDSHAKE_TIMEOUT), d.handshakeTimeout());
-        assertEquals(Optional.empty(), ZmuxConfig.builder().noHandshakeTimeout().build().handshakeTimeout());
-        assertEquals(Optional.empty(), ZmuxConfig.builder().noMaxIdleTimeout().build().maxIdleTimeout());
-        assertEquals(Optional.empty(), ZmuxConfig.builder().liveness(Liveness.builder().noKeepAlivePeriod().build()).build().liveness().keepAlivePeriod());
+        assertEquals(Optional.of(ZmuxConfig.DEFAULT_HANDSHAKE_TIMEOUT), d.timeouts().handshakeTimeout());
+        assertEquals(Optional.empty(), ZmuxConfig.builder().timeouts(Timeouts.builder().noHandshakeTimeout().build()).build().timeouts().handshakeTimeout());
+        assertEquals(Optional.empty(), ZmuxConfig.builder().timeouts(Timeouts.builder().noMaxIdleTimeout().build()).build().timeouts().maxIdleTimeout());
+        assertEquals(Optional.empty(), ZmuxConfig.builder()
+                .scheduling(Scheduling.builder().liveness(Liveness.builder().noKeepAlivePeriod().build()).build()).build().scheduling().liveness().keepAlivePeriod());
         var t = ZmuxConfig.builder();
         var lt = Liveness.builder();
         assertThrows(IllegalArgumentException.class, () -> lt.keepAlivePeriod(Duration.ZERO), "0 has no meaning");
         assertThrows(IllegalArgumentException.class, () -> lt.keepAlivePeriod(Duration.ofMillis(999)));
         assertEquals(Optional.of(Duration.ofSeconds(1)), Liveness.builder().keepAlivePeriod(Duration.ofSeconds(1)).build().keepAlivePeriod());
-        assertEquals(Optional.of(Duration.ZERO), ZmuxConfig.builder().handshakeTimeout(Duration.ZERO).build().handshakeTimeout());
-        assertThrows(IllegalArgumentException.class, () -> t.maxIdleTimeout(Duration.ZERO), "below the 1 ms unit");
-        assertThrows(IllegalArgumentException.class, () -> t.maxIdleTimeout(Duration.ofNanos(999_999)));
+        assertEquals(Optional.of(Duration.ZERO), ZmuxConfig.builder()
+                .timeouts(Timeouts.builder().handshakeTimeout(Duration.ZERO).build()).build().timeouts().handshakeTimeout());
+        assertThrows(IllegalArgumentException.class, () -> t.timeouts(Timeouts.builder().maxIdleTimeout(Duration.ZERO).build()), "below the 1 ms unit");
+        assertThrows(IllegalArgumentException.class, () -> t.timeouts(Timeouts.builder().maxIdleTimeout(Duration.ofNanos(999_999)).build()));
         assertThrows(IllegalArgumentException.class, () -> lt.keepAlivePeriod(Duration.ofNanos(-1)));
-        var cfg = ZmuxConfig.builder().noHandshakeTimeout().noMaxIdleTimeout().liveness(Liveness.builder().noKeepAlivePeriod().build())
+        var cfg = ZmuxConfig.builder()
+                .timeouts(Timeouts.builder().noHandshakeTimeout().noMaxIdleTimeout().build())
+                .scheduling(Scheduling.builder().liveness(Liveness.builder().noKeepAlivePeriod().build()).build())
                 .memoryBudget(MemoryBudget.unlimited()).build();
         assertEquals(Long.MAX_VALUE, cfg.memoryBudget().limit());
         var core = cfg.toCore(io.zmux.internal.core.CoreConfig.Role.INITIATOR, io.zmux.internal.core.CoreConfig.Role.INITIATOR);
@@ -98,13 +102,13 @@ class OptionalValuesTest {
 
     @Test void multipathLivenessBoundsAreUnsetUntilSet() {
         var m = ZmuxConfig.defaults();
-        assertEquals(Liveness.DEFAULT_SUSPECT_FLOOR, m.liveness().suspectFloor());
-        assertEquals(Optional.empty(), m.liveness().deadTimeout());
-        assertEquals(Optional.empty(), m.probation());
+        assertEquals(Liveness.DEFAULT_SUSPECT_FLOOR, m.scheduling().liveness().suspectFloor());
+        assertEquals(Optional.empty(), m.scheduling().liveness().deadTimeout());
+        assertEquals(Optional.empty(), m.scheduling().probation());
         assertThrows(IllegalArgumentException.class, () -> Liveness.builder().suspectFloor(Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> Liveness.builder().deadTimeout(Duration.ZERO));
-        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().probation(Duration.ZERO), "0 is not off");
-        assertEquals(Optional.of(Duration.ZERO), ZmuxConfig.builder().noProbation().build().probation());
+        assertThrows(IllegalArgumentException.class, () -> ZmuxConfig.builder().scheduling(Scheduling.builder().probation(Duration.ZERO).build()), "0 is not off");
+        assertEquals(Optional.of(Duration.ZERO), ZmuxConfig.builder().scheduling(Scheduling.builder().noProbation().build()).build().scheduling().probation());
     }
 
     @Test void standbyProbeIsOneSecondUnlessSet() {

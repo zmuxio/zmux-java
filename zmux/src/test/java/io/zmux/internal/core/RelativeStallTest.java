@@ -29,6 +29,41 @@ class RelativeStallTest {
         for (Object step : list(vector.get("steps"))) replay.step(map(step));
     }
 
+    @org.junit.jupiter.api.RepeatedTest(200)
+    void failedCarrierFinMustBeResentBeforeHandoff() throws Exception {
+        for (boolean peerFirst : new boolean[]{false, true}) {
+            var r = new Replay(true, 30 * Time.SECOND, false);
+            r.add("p", 0, 80_000, 3750, 55_000);
+            r.add("q", 1, 80_000, 3750, 55_000);
+            r.prepare();
+            var s = r.session;
+            r.open("out", "p", 16, 0);
+            var stream = r.streams.get("out");
+            var other = r.pipes.get("q");
+            other.mp().topologyExcluded(Action.DIR_OUT);
+            s.sending().finish(stream);
+            r.write(r.pipes.get("p"), null);
+            assertTrue(stream.snd.finSent());
+            other.mp().topologyExcluded(0);
+            s.pipeWriteFailed(0, 0, new java.io.IOException("carrier lost"));
+            assertTrue(stream.snd.mps().ret.finResend());
+            if (peerFirst) {
+                var frame = new io.zmux.internal.wire.Frame();
+                frame.application = true;
+                frame.src = ByteBuffer.allocate(0);
+                s.onClose(frame);
+                assertEquals(io.zmux.DrainOutcome.INCOMPLETE, s.drainOutcome());
+            } else {
+                s.close(0, null);
+                assertEquals(io.zmux.DrainOutcome.PENDING, s.drainOutcome());
+                r.write(other, null);
+                assertFalse(stream.snd.mps().ret.finResend());
+                assertEquals(io.zmux.DrainOutcome.HANDED_OFF, s.drainOutcome());
+            }
+            s.finishClose();
+        }
+    }
+
     @Test void aCreditBlockedPrefixUsesTheSameDeadlineAndKeepsOneOutstandingCopy() throws Exception {
         Replay r = new Replay(true, 30 * Time.SECOND, false);
         r.add("p", 0, 6_000_000, 118_750, 3_100_000);
@@ -469,7 +504,7 @@ class RelativeStallTest {
         r.at(110_000);
         Pipe q = r.pipes.get("q");
         var tx = q.out().lanes.getFirst().tx;
-        Poke.set(tx, "writing", true);
+        Poke.set(tx, "active", new Batch());
         Poke.set(tx, "stallAt", r.session.now());
         r.at(200_000);
         r.ack("q", "q1");

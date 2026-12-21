@@ -102,7 +102,7 @@ class CloseLingerTest {
     }
 
     private static ZmuxConfig config(EventLoops loops, ManualClock clock) {
-        return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
+        return ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
     }
 
     private static PipeIo pipe(ByteChannel channel) {
@@ -120,10 +120,10 @@ class CloseLingerTest {
                     if (held != null) held[0] = new Held(b);
                     var ib = pipe(held != null ? held[0] : whole ? new Whole(b) : b);
                     var accepting = CompletableFuture.supplyAsync(() -> {
-                        try { return Zmux.open(ib.withHalves(ib.reader(), serverWriter.apply(ib.writer())), Role.SERVER, serverConfig); }
+                        try { return Zmux.start(ib.withHalves(ib.reader(), serverWriter.apply(ib.writer())), Role.SERVER, serverConfig); }
                         catch (IOException e) { throw new CompletionException(e); }
                     }, task -> Thread.ofVirtual().start(task));
-                    var client = Zmux.open(ia, Role.CLIENT, clientConfig);
+                    var client = Zmux.start(ia, Role.CLIENT, clientConfig);
                     var server = await(accepting);
                     return new Linked(client, server, a, b, attachment(client), attachment(server));
                 } catch (Exception | Error failure) {
@@ -236,9 +236,9 @@ class CloseLingerTest {
             var held = holdPeer ? new Held[1] : null;
             try (var link = link(cfg, cfg, false, writer -> writer, held)) {
                 try {
-                    var stream = link.client.openStream();
+                    var stream = link.client.openBi(Preamble.EMPTY);
                     stream.write(new byte[] {7});
-                    var remote = link.server.acceptStream(WATCHDOG);
+                    var remote = link.server.acceptBi(WATCHDOG);
                     if (reset) remote.reset(9); else remote.finish();
                     // Observe the end without consuming it before submitting the close.
                     stream.awaitReadable(WATCHDOG);

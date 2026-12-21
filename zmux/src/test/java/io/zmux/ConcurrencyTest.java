@@ -25,7 +25,7 @@ class ConcurrencyTest {
         int count = 8;
         var loops = EventLoops.create(2);
         try (loops) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build();
             try (var pair = Pair.memory(cfg); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
                 var start = new CountDownLatch(1);
                 var reads = new ArrayList<ZmuxFuture<Integer>>();
@@ -34,11 +34,11 @@ class ConcurrencyTest {
                 try {
                     for (int i = 0; i < count; i++) {
                         int step = i % 4;
-                        var stream = pair.client().openStream();
+                        var stream = pair.client().openBi(Preamble.EMPTY);
                         stream.write(new byte[1]);
                         reads.add(stream.readAsync(ByteBuffer.allocate(1)));
-                        var peer = pair.server().acceptStream();
-                        assertEquals(stream.id(), peer.id());
+                        var peer = pair.server().acceptBi();
+                        assertEquals(stream.pinId(), peer.pinId());
                         accepted.add(peer); // Keep peer handles alive until the session settles the reads.
                         tasks.add(workers.submit(() -> {
                             try (stream) {
@@ -47,7 +47,7 @@ class ConcurrencyTest {
                                     case 0 -> stream.write(new byte[32]);
                                     case 1 -> stream.reset(7);
                                     case 2 -> stream.finish();
-                                    case 3 -> pair.client().datagrams().send(ByteBuffer.allocate(1));
+                                    case 3 -> pair.client().datagrams().trySendDatagram(ByteBuffer.allocate(1), DatagramSendOptions.INHERIT);
                                     default -> throw new AssertionError(step);
                                 }
                             } catch (SessionClosedException expected) {
@@ -75,12 +75,12 @@ class ConcurrencyTest {
     @Test
     void blockingOnTheLoopFailsAtOnce() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (Pair p = Pair.memory(cfg)) {
                 CompletableFuture<Throwable> got = new CompletableFuture<>();
                 p.client().driver.post(() -> {
                     try {
-                        p.client().ping();
+                        p.client().observation().ping();
                         got.complete(null);
                     } catch (Throwable t) {
                         got.complete(t);
@@ -93,10 +93,10 @@ class ConcurrencyTest {
 
     @Test
     void cleaningTheHandleResetsTheStream() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var stream = pair.client().openStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var stream = pair.client().openBi(Preamble.EMPTY);
             stream.write(new byte[] {1, 2, 3});
-            try (var peer = pair.server().acceptStream()) {
+            try (var peer = pair.server().acceptBi()) {
                 var cleanable = ZmuxStream.class.getDeclaredField("cleanable");
                 cleanable.setAccessible(true);
                 ((io.zmux.internal.platform.Cleanup.Cleanable) cleanable.get(stream)).clean();
@@ -111,14 +111,14 @@ class ConcurrencyTest {
     @Test
     void writesAfterCloseFailWithTheSessionError() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Pair p = Pair.memory(cfg);
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             p.server().abort(3, "x");
             p.client().awaitClosed();
             SessionClosedException e = assertThrows(SessionClosedException.class, () -> a.write(new byte[10]));
             assertTrue(e.error() instanceof SessionError.ApplicationClosed ac && ac.code() == 3);
-            assertThrows(SessionClosedException.class, () -> p.client().openStream());
+            assertThrows(SessionClosedException.class, () -> p.client().openBi(Preamble.EMPTY));
             p.close();
         }
     }

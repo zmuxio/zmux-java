@@ -1,7 +1,6 @@
 package io.zmux.adapter;
 
 import io.zmux.JoinHint;
-import io.zmux.ListenerConfig;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.loop.ListenerHub;
 import io.zmux.internal.exchange.ExchangeAccess;
@@ -11,8 +10,8 @@ import io.zmux.internal.loop.CarrierSetup;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * A slot of a carrier's source ({@link ListenerConfig#maxPendingPerSource()}) with one of the
- * listener ({@link ListenerConfig#maxPending()}), taken by {@link ListenerAdapter#reserve} when an
+ * A slot of a carrier's source ({@link io.zmux.ListenerLimits#maxPendingPerSource()}) with one of the
+ * listener ({@link io.zmux.ListenerLimits#maxPending()}), taken by {@link ListenerAdapter#reserve} when an
  * entry accepts a connection, before its outer handshake; it is used once, by
  * {@link #handle(PipeIo, JoinHint)}, {@link #handshakeFailed()} or
  * {@link #release()}.
@@ -31,7 +30,7 @@ public final class Slot {
         this.source = source;
     }
 
-    CarrierSetup reservation() { return java.util.Objects.requireNonNull(reservation.get()); }
+    AdapterPorts.Reservation reservation() { return new AdapterPorts.Reservation(port, java.util.Objects.requireNonNull(reservation.get())); }
 
     /** The address the carrier arrived from directly. */
     public InetSocketAddress peer() { return peer; }
@@ -50,6 +49,11 @@ public final class Slot {
     /** Uses this reservation for a new carrier classified on its HTTP request head. */
     public Handled handleRequest(PipeIo io, JoinHint hint, io.zmux.Admission.Fallback fallback, Upgrade takeoverHead) {
         return hand(io, hint, new ListenerHub.Entry.Request(true, fallback, takeoverHead));
+    }
+
+    /** Uses this reservation for the carrier of an HTTP upgrade, as {@link ListenerAdapter#admitFirst} does after taking a slot. */
+    public Handled admitFirst(PipeIo io, JoinHint hint, Upgrade upgrade, io.zmux.Admission.Fallback headFallback) {
+        return hand(io, hint, new ListenerHub.Entry.Upgrade(upgrade, headFallback));
     }
 
     private Handled handleExchange(PipeIo io, JoinHint hint, io.zmux.Admission.Fallback fallback,
@@ -74,7 +78,12 @@ public final class Slot {
         take().refused();
     }
 
-    /** The carrier's outer handshake (TLS, QUIC) failed or timed out: the slot goes, counted as such. */
+    /**
+     * The carrier's outer handshake (TLS, QUIC, an HTTP upgrade) failed, timed out or was cancelled: the slot goes.
+     * The listener's clock tells these apart, not the caller: past the handshake's limit the carrier counts in
+     * {@link io.zmux.ListenerStats#timedOut()}, else in {@link io.zmux.ListenerStats#setupFailures()}, and with an
+     * admission in {@link io.zmux.AdmissionStats#handshakeFailed()}.
+     */
     public void handshakeFailed() {
         port.handshakeFailed(take());
     }

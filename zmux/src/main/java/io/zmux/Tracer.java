@@ -1,7 +1,7 @@
 package io.zmux;
 
 /**
- * The event hook of a session ({@link ZmuxConfig.Builder#tracer(Tracer)}): ordered asynchronous
+ * The event hook of a session ({@link io.zmux.Hooks.Builder#tracer(Tracer)}): ordered asynchronous
  * notifications of the session's events, each naming the session ({@link ZmuxSession#id()}), so one tracer can
  * serve many sessions. Calls for one session are serial; calls for different sessions can run concurrently.
  *
@@ -15,6 +15,12 @@ package io.zmux;
  * {@link #dropped} and {@link #closed} take no room from the 256 and are never dropped. {@link #dropped} is
  * called where the lost events stood: before the next event the backlog accepts, or before {@code closed},
  * whichever comes first.
+ *
+ * <p>Use {@link ZmuxSession#meter()} for live counters and
+ * {@link ZmuxSession#nextEvent()} for keyed observation. A slow tracer is notified of
+ * the count of lost occurrences through {@code dropped}, before the next event or
+ * before {@code closed}. The first callback is {@code established}. Each callback
+ * carries the session ID, so one tracer can serve several sessions.
  */
 public interface Tracer {
     /** The session was established. */

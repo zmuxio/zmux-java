@@ -37,14 +37,14 @@ class StatsTest {
     @Test
     void streamAndSessionCountsFollowTheirEvents() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            ZmuxConfig server = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingStreams(4).build();
-            ZmuxConfig client = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build();
+            ZmuxConfig server = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).maxIncomingStreams(4).build();
+            ZmuxConfig client = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build();
             PipeIo[] p = MemoryPipe.pair(Framing.BYTE_STREAM);
-            PipeIo labelled = new PipeIo(p[0].reader(), p[0].writer(), p[0].framing(), "memory-a", p[0].carrierConn()).withCapabilities(p[0].capabilities());
-            Future<ZmuxSession> sf = ex.submit(() -> Zmux.open(p[1], Role.SERVER, server));
-            try (ZmuxSession c = Zmux.open(labelled, Role.CLIENT, client); ZmuxSession s = sf.get(5, TimeUnit.SECONDS)) {
+            PipeIo labelled = PipeIo.of(p[0].reader(), p[0].writer(), p[0].framing(), "memory-a", p[0].carrierConn(), PipeIo.Capabilities.NONE).withCapabilities(p[0].capabilities());
+            Future<ZmuxSession> sf = ex.submit(() -> Zmux.start(p[1], Role.SERVER, server));
+            try (ZmuxSession c = Zmux.start(labelled, Role.CLIENT, client); ZmuxSession s = sf.get(5, TimeUnit.SECONDS)) {
                 assertEquals(1, c.stats().pipesAdded(), "the bootstrap pair is an attachment");
-                PipeStats bootstrap = c.pipeStats().getFirst();
+                PipeStats bootstrap = c.observation().pipeStats().getFirst();
                 assertEquals("memory-a", bootstrap.label());
                 assertTrue(bootstrap.local(), "the dialer joined the bootstrap pipe");
                 assertEquals(PipeState.Outbound.ACTIVE, bootstrap.outbound());
@@ -54,10 +54,10 @@ class StatsTest {
                 assertEquals(Optional.empty(), new ZmuxPipe(c, 2).stats(), "a missing pipe has no snapshot");
                 byte[] data = new byte[300_000];
                 new Random(7).nextBytes(data);
-                ZmuxStream st = c.openStream();
+                ZmuxStream st = c.openBi(Preamble.EMPTY);
                 st.write(data);
                 Future<byte[]> got = ex.submit(() -> {
-                    ZmuxStream in = s.acceptStream();
+                    ZmuxStream in = s.acceptBi();
                     byte[] b = SessionTest.readAll(in);
                     StreamStats r = in.stats();
                     assertEquals(data.length, r.bytesRead());
@@ -80,12 +80,12 @@ class StatsTest {
                 assertTrue(w.pipe().isEmpty(), "no affinity binding outside multipath");
 
                 // Datagrams: session and stream counts and bytes, then a stream's full queue.
-                c.datagrams().send(ByteBuffer.wrap(new byte[100]));
-                assertEquals(100, s.datagrams().receive(Duration.ofSeconds(5)).length);
-                ZmuxStream ds = c.openStream();
+                c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[100]), DatagramSendOptions.INHERIT);
+                assertEquals(100, s.datagrams().receiveDatagram(Duration.ofSeconds(5)).length);
+                ZmuxStream ds = c.openBi(Preamble.EMPTY);
                 ds.write(new byte[] {1});
-                ZmuxStream dr = s.acceptStream(Duration.ofSeconds(5));
-                ds.sendDatagram(5, ByteBuffer.wrap(new byte[40]));
+                ZmuxStream dr = s.acceptBi(Duration.ofSeconds(5));
+                ds.trySendDatagram(5, ByteBuffer.wrap(new byte[40]), DatagramSendOptions.INHERIT);
                 StreamDatagram d = dr.receiveDatagram(Duration.ofSeconds(5));
                 assertEquals(5, d.context());
                 assertEquals(40, d.payload().length);
@@ -101,9 +101,9 @@ class StatsTest {
                 assertEquals(0, c.stats().streamCreditWaits());
                 var held = new java.util.ArrayList<ZmuxStream>();
                 while (true) {
-                    try { held.add(c.tryOpenStream(Preamble.EMPTY)); } catch (IOException noCredit) { break; }
+                    try { held.add(c.tryOpenBi(Preamble.EMPTY)); } catch (IOException noCredit) { break; }
                 }
-                Future<ZmuxStream> waiting = ex.submit(() -> c.openStream());
+                Future<ZmuxStream> waiting = ex.submit(() -> c.openBi(Preamble.EMPTY));
                 SessionTestSupport.await(c, () -> c.stats().streamCreditWaits() == 1);
                 assertFalse(waiting.isDone());
                 assertTrue(c.stats().streamsActive() >= held.size());
@@ -133,22 +133,22 @@ class StatsTest {
     @Test void idlePipeStatsUseTheCurrentClock() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(1); var pair = Pair.memory(
-                ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())) {
+                ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build())) {
             var elapsed = Duration.ofMillis(150);
-            var before = pair.client().pipeStats().getFirst().attachedFor();
+            var before = pair.client().observation().pipeStats().getFirst().attachedFor();
             clock.advance(elapsed);
-            assertEquals(before.plus(elapsed), pair.client().pipeStats().getFirst().attachedFor());
+            assertEquals(before.plus(elapsed), pair.client().observation().pipeStats().getFirst().attachedFor());
         }
     }
 
     @Test
     void nativeTcpIdentifiesConnectionsWithUnknownCounts() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var first = Zmux.connect(listener.localAddress(), cfg);
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var first = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                  var firstPeer = listener.accept(Duration.ofSeconds(5));
-                 var second = Zmux.connect(listener.localAddress(), cfg);
+                 var second = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                  var secondPeer = listener.accept(Duration.ofSeconds(5))) {
                 var firstSample = tcpSample(first);
                 var secondSample = tcpSample(second);
@@ -173,14 +173,14 @@ class StatsTest {
             var snapshot = receiver.stats().orElseThrow();
             assertNull(snapshot.outbound());
             assertTrue(snapshot.carrierSample().isEmpty());
-            assertTrue(f.server.pipeStats().stream().filter(p -> p.pipe().equals(sender.id())).findFirst()
+            assertTrue(f.server.observation().pipeStats().stream().filter(p -> p.pipe().equals(sender.id())).findFirst()
                     .orElseThrow().carrierSample().isEmpty());
         }
     }
 
     private static CarrierSample tcpSample(ZmuxSession session) throws Exception {
-        SessionTestSupport.await(session, () -> session.pipeStats().getFirst().carrierSample().isPresent());
-        CarrierSample sample = session.pipeStats().getFirst().carrierSample().orElseThrow();
+        SessionTestSupport.await(session, () -> session.observation().pipeStats().getFirst().carrierSample().isPresent());
+        CarrierSample sample = session.observation().pipeStats().getFirst().carrierSample().orElseThrow();
         assertEquals(CarrierSource.UNKNOWN, sample.source());
         assertEquals(Direction.OUTBOUND, sample.direction());
         assertEquals(0, sample.generation());
@@ -191,19 +191,19 @@ class StatsTest {
     @Test
     void carrierQueriesStartOnlyOnAnExplicitStatisticsRead() throws Exception {
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
             var writer = new SampledCarrierWriter(pair[0].writer());
-            var io = new PipeIo(pair[0].reader(), writer, pair[0].framing(), "sampled-memory", writer);
-            var accepting = workers.submit(() -> Zmux.open(pair[1], Role.SERVER, cfg));
-            try (var client = Zmux.open(io, Role.CLIENT, cfg); var _ = accepting.get(30, TimeUnit.SECONDS)) {
+            var io = PipeIo.of(pair[0].reader(), writer, pair[0].framing(), "sampled-memory", writer, PipeIo.Capabilities.NONE);
+            var accepting = workers.submit(() -> Zmux.start(pair[1], Role.SERVER, cfg));
+            try (var client = Zmux.start(io, Role.CLIENT, cfg); var _ = accepting.get(30, TimeUnit.SECONDS)) {
                 var pipe = client.pipes().getFirst();
                 assertEquals(0, writer.queries.get());
                 assertTrue(pipe.stats().orElseThrow().carrierSample().isEmpty());
                 assertTrue(writer.sampled.await(30, TimeUnit.SECONDS));
                 SessionTestSupport.await(client, () -> pipe.stats().orElseThrow().carrierSample().isPresent());
                 var single = pipe.stats().orElseThrow().carrierSample().orElseThrow();
-                assertSame(single, client.pipeStats().getFirst().carrierSample().orElseThrow());
+                assertSame(single, client.observation().pipeStats().getFirst().carrierSample().orElseThrow());
                 assertEquals(new QuicCounters(1, 0), single.counts().orElseThrow());
                 assertFalse(writer.sampledOnSessionLoop);
             }
@@ -235,8 +235,10 @@ class StatsTest {
     }
 
     private static ZmuxConfig.Builder multipath(EventLoops loops, byte[] psk) {
-        return ZmuxConfig.builder().eventLoops(loops)
-                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(psk).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(psk).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     @Test
@@ -245,13 +247,13 @@ class StatsTest {
             byte[] other = new byte[32];
             other[0] = 1;
             var deadline = Duration.ofMinutes(1);
-            var lc = ListenerConfig.builder().session(multipath(loops, new byte[32]).build()).firstRecordTimeout(deadline).build();
-            try (ZmuxListener l = Zmux.listen(NetworkTest.any(), lc)) {
+            var lc = ListenerConfig.builder().session(multipath(loops, new byte[32]).build()).limits(ListenerLimits.builder().firstRecordTimeout(deadline).build()).build();
+            try (ZmuxListener l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), multipath(loops, other).build());
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, multipath(loops, other).build());
                 ZmuxSession s = sf.get(5, TimeUnit.SECONDS);
                 assertEquals(1, l.stats().sessions());
-                assertThrows(IOException.class, () -> c.addPipe(l.localAddress(), PipeOptions.defaults()));
+                assertThrows(IOException.class, () -> c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()));
                 SessionEvent e;
                 do e = s.nextEvent(Duration.ofSeconds(5)); while (!(e instanceof SessionEvent.JoinAuthFailed));
                 assertEquals("auth", ((SessionEvent.JoinAuthFailed) e).reason());
@@ -288,11 +290,11 @@ class StatsTest {
     void redundantCopiesAreCountedAtTheSenderAndAsDuplicatesAtTheReceiver() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             ZmuxConfig cfg = multipath(loops, new byte[32]).build();
-            try (ZmuxListener l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any())) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), cfg);
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                 ZmuxSession s = sf.get(5, TimeUnit.SECONDS);
-                ZmuxPipe added = c.addPipe(l.localAddress(), PipeOptions.defaults());
+                ZmuxPipe added = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 SessionTestSupport.await(loops, () -> l.stats().joins() == 1);
                 assertEquals(2, c.stats().pipesAdded());
                 SessionTestSupport.await(c, () -> c.stats().pipesActive() == 2);
@@ -301,12 +303,12 @@ class StatsTest {
                 assertNull(joined.failure());
                 assertTrue(joined.bytesAcked().isPresent(), "a multipath pipe has acknowledgements");
                 Future<byte[]> in = ex.submit(() -> {
-                    ZmuxStream r = s.acceptStream();
+                    ZmuxStream r = s.acceptBi();
                     byte[] b = SessionTest.readAll(r);
                     r.close();
                     return b;
                 });
-                ZmuxStream w = c.openStream();
+                ZmuxStream w = c.openBi(Preamble.EMPTY);
                 w.setRedundant(true);
                 byte[] data = new byte[1 << 20];
                 w.write(data);
@@ -314,10 +316,10 @@ class StatsTest {
                 assertEquals(data.length, in.get(10, TimeUnit.SECONDS).length);
                 SessionTestSupport.await(c, () -> c.stats().bytesRedundant() > 0);
                 // The session total is the sum over its pipes, once one snapshot holds both.
-                SessionTestSupport.await(c, () -> c.stats().bytesRedundant() == c.pipeStats().stream().mapToLong(PipeStats::bytesRedundant).sum());
+                SessionTestSupport.await(c, () -> c.stats().bytesRedundant() == c.observation().pipeStats().stream().mapToLong(PipeStats::bytesRedundant).sum());
                 SessionTestSupport.await(s, () -> s.stats().bytesDuplicateReceived() > 0);
                 assertEquals(s.stats().bytesDuplicateReceived(),
-                        s.pipeStats().stream().mapToLong(PipeStats::bytesDuplicateReceived).sum());
+                        s.observation().pipeStats().stream().mapToLong(PipeStats::bytesDuplicateReceived).sum());
                 assertTrue(w.stats().bytesSent() > data.length, "copies are sent again");
                 SessionTestSupport.await(c, () -> w.stats().bytesAcknowledged() == data.length);
 
@@ -334,16 +336,19 @@ class StatsTest {
     @Test
     void aJoinRefusedAtThePeersPipeLimitIsCounted() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            ZmuxConfig server = ZmuxConfig.builder().eventLoops(loops)
-                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
-            try (ZmuxListener l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(server))) {
+            ZmuxConfig server = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.of(server)).serve(NetworkTest.any())) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), ZmuxConfig.builder().eventLoops(loops)
-                        .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(16))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build());
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                        .multipath(MultipathConfig.builder().steadyAttachments(16)
+                                .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build());
                 ZmuxSession s = sf.get(5, TimeUnit.SECONDS);
                 // The peer's limit is its pipe count and a headroom of 8: joins beyond it are refused.
-                for (int i = 0; i < 9; i++) c.addPipe(l.localAddress(), PipeOptions.defaults());
-                assertThrows(JoinRefusedException.class, () -> c.addPipe(l.localAddress(), PipeOptions.defaults()));
+                for (int i = 0; i < 9; i++) c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
+                assertThrows(JoinRefusedException.class, () -> c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()));
                 SessionTestSupport.await(c, () -> c.stats().joinRefusals() == 1);
                 SessionTestSupport.await(loops, () -> l.stats().refused() == 1);
                 assertEquals(9, l.stats().joins(), "with the bootstrap pipe, two pipes and the headroom");
@@ -357,13 +362,15 @@ class StatsTest {
     void pingsAreAnsweredByAcknowledgements() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var clock = new ManualClock();
-            ZmuxConfig cfg = multipath(loops, new byte[32]).clockDomain(clock.domain())
-                    .liveness(Liveness.builder().noKeepAlivePeriod().probeJitter(0).build()).build();
-            try (ZmuxListener l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {
+            ZmuxConfig cfg = multipath(loops, new byte[32])
+                    .runtime(RuntimeConfig.builder().clockDomain(clock.domain()).build())
+                    .scheduling(Scheduling.builder().liveness(Liveness.builder().noKeepAlivePeriod().probeJitter(0).build()).build()).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any())) {
                 Future<ZmuxSession> sf = ex.submit((java.util.concurrent.Callable<ZmuxSession>) l::accept);
-                ZmuxSession c = Zmux.connect(l.localAddress(), cfg);
+                ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                 ZmuxSession s = sf.get(5, TimeUnit.SECONDS);
-                ZmuxPipe added = c.addPipe(l.localAddress(), PipeOptions.builder().liveness(PipeLiveness.builder().probeInterval(Duration.ofSeconds(1)).build()).build());
+                ZmuxPipe added = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.builder()
+                                .liveness(PipeLiveness.builder().probeInterval(Duration.ofSeconds(1)).build()).build());
                 clock.advance(Duration.ofSeconds(1));
                 SessionTestSupport.await(c, () -> added.stats().orElseThrow().pingsAnswered() >= 1);
                 PipeStats st = added.stats().orElseThrow();

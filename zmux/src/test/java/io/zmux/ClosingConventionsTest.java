@@ -17,7 +17,7 @@ final class ClosingConventionsTest {
 
     @Test void aShutdownCarriesItsCodeAndReason() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Pair p = Pair.memory(cfg);
             p.client().shutdown(7, "done", WAIT);
             var end = p.server().awaitClosed(WAIT);
@@ -30,11 +30,11 @@ final class ClosingConventionsTest {
 
     @Test void aShutdownBoundClosesWithTheSameCode() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Pair p = Pair.memory(cfg);
-            var open = p.client().openStream();
+            var open = p.client().openBi(Preamble.EMPTY);
             open.write(new byte[] {1});
-            var held = p.server().acceptStream(WAIT);
+            var held = p.server().acceptBi(WAIT);
             // The open stream holds the graceful close; the bound closes at once.
             p.client().shutdownAsync(9, "bound").orTimeout(100, TimeUnit.MILLISECONDS);
             var closed = assertInstanceOf(SessionError.ApplicationClosed.class, p.server().awaitClosed(WAIT));
@@ -48,12 +48,12 @@ final class ClosingConventionsTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void timedWaitsThrowAndNeverReturnNull() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var l = Zmux.listener(ListenerConfig.of(cfg))) {
                 assertThrows(SocketTimeoutException.class, () -> l.accept(Duration.ofMillis(10)));
                 Pair p = Pair.memory(cfg);
                 assertThrows(SocketTimeoutException.class, () -> p.client().awaitClosed(Duration.ofMillis(10)));
-                assertThrows(NullPointerException.class, () -> p.client().ping(null));
+                assertThrows(NullPointerException.class, () -> p.client().observation().ping(null));
                 l.close();
                 assertThrows(ListenerClosedException.class, l::accept);
                 p.close();
@@ -63,15 +63,15 @@ final class ClosingConventionsTest {
 
     @Test void aListenerShutdownShutsItsSessionsDownAndClosesThemAtItsBound() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var l = Zmux.listener(ListenerConfig.of(cfg));
             var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
             l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")));
-            try (var client = Zmux.open(boot[0], Role.CLIENT, cfg); var server = l.accept(WAIT)) {
-                var open = client.openStream();
+            try (var client = Zmux.start(boot[0], Role.CLIENT, cfg); var server = l.accept(WAIT)) {
+                var open = client.openBi(Preamble.EMPTY);
                 open.write(new byte[] {1});
-                var held = server.acceptStream(WAIT);
-                l.shutdown(5, "going", Duration.ofMillis(200));
+                var held = server.acceptBi(WAIT);
+                assertThrows(java.net.SocketTimeoutException.class, () -> l.shutdown(5, "going", Duration.ZERO));
                 assertTrue(l.isClosed());
                 var closed = assertInstanceOf(SessionError.ApplicationClosed.class, client.awaitClosed(WAIT));
                 assertEquals(5, closed.code());
@@ -83,7 +83,7 @@ final class ClosingConventionsTest {
 
     @Test void aPipeEndsWithItsSessionAndTakesItsBandThroughUpdate() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Pair p = Pair.memory(cfg);
             ZmuxPipe pipe = p.client().pipes().getFirst();
             pipe.update(PipeUpdate.builder().qualityBand(QualityBand.builder().rtt(Duration.ofMillis(5)).rateRatio(1.5).build()).build());
@@ -99,13 +99,13 @@ final class ClosingConventionsTest {
 
     @Test void readAllBeyondItsLimitStopsTheStream() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             Pair p = Pair.memory(cfg);
-            var out = p.client().openStream();
+            var out = p.client().openBi(Preamble.EMPTY);
             out.write(new byte[64]);
             out.finish();
-            var in = p.server().acceptStream(WAIT);
-            var e = assertThrows(LimitExceededException.class, () -> in.readAll(16));
+            var in = p.server().acceptBi(WAIT);
+            var e = assertThrows(LimitExceededException.class, () -> in.readToEnd(16));
             assertEquals(16, e.limit());
             in.close();
             out.close();

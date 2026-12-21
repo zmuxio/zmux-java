@@ -22,8 +22,10 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class InboundTransformTest {
     static ZmuxConfig.Builder builder(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops)
-                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     static ZmuxConfig config(EventLoops loops) { return builder(loops).build(); }
@@ -43,24 +45,24 @@ class InboundTransformTest {
             InboundTransform t = (carrier, ctx) -> {
                 seen.add(ctx);
                 var ch = PipeChannel.of(carrier);
-                return CompletableFuture.completedFuture(PipeChannel.pipe(ch, ch, carrier.framing(), 16384).withWriteOverhead(29));
+                return CompletableFuture.completedFuture(PipeChannel.pipe(ch, ch, carrier.framing(), 16384).withCapabilities(caps -> caps.writeOverhead(29)));
             };
             var shaped = new LinkedBlockingQueue<io.zmux.shaping.ShapedPipe>();
             var cfg = config(loops);
-            var serverCfg = builder(loops).shaper(p -> { shaped.add(p); return null; }).build();
+            var serverCfg = builder(loops).shaping(ShapingConfig.builder().shaper(p -> { shaped.add(p); return null; }).build()).build();
             var lc = ListenerConfig.builder().session(serverCfg).admission(valued("tenant-7")).inboundTransform(t).build();
             try (var l = Zmux.listener(lc)) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")).withRequest(RequestHead.NONE));
-                try (var c = Zmux.open(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var c = Zmux.start(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     var ctx = seen.poll(5, TimeUnit.SECONDS);
                     assertEquals(Optional.of("tenant-7"), ctx.admitted());
                     assertEquals(Optional.of("tenant-7"), s.admitted());
                     assertEquals(Optional.empty(), c.admitted(), "the dialing side has none");
-                    var st = c.openStream();
+                    var st = c.openBi(Preamble.EMPTY);
                     st.write("hello".getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     st.finish();
-                    var in = s.acceptStream();
+                    var in = s.acceptBi();
                     assertArrayEquals("hello".getBytes(java.nio.charset.StandardCharsets.UTF_8), readAll(in));
                     var p = shaped.poll(5, TimeUnit.SECONDS);
                     assertNotNull(p);
@@ -96,7 +98,9 @@ class InboundTransformTest {
 
     @Test void aTransformThatChangesTheFramingOrNeverCompletesIsRefused() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = builder(loops).handshakeTimeout(Duration.ofMillis(300)).build();
+            var clock = new ManualClock();
+            var bound = Duration.ofMillis(300);
+            var cfg = builder(loops).runtime(RuntimeConfig.builder().clockDomain(clock.domain()).build()).build();
             var calls = new java.util.concurrent.atomic.AtomicInteger();
             var cancelled = new CompletableFuture<Void>();
             InboundTransform t = (carrier, ctx) -> {
@@ -105,15 +109,19 @@ class InboundTransformTest {
                 never.whenComplete((v, e) -> { if (never.isCancelled()) cancelled.complete(null); });
                 return never;
             };
-            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(t).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().firstRecordTimeout(bound).build()).inboundTransform(t).build())) {
                 for (int i = 0; i < 2; i++) {
                     var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var ended = ListenerEntryTest.watchEnd(boot[0]);
                     l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")));
+                    if (i == 1) {
+                        ListenerEntryTest.await(() -> calls.get() == 2);
+                        clock.advance(bound);
+                    }
                     ended.get(5, TimeUnit.SECONDS);
                 }
                 cancelled.get(5, TimeUnit.SECONDS);
-                ListenerEntryTest.await(() -> l.stats().setupFailures() == 2);
+                ListenerEntryTest.await(() -> l.stats().setupFailures() == 1 && l.stats().timedOut() == 1);
             }
         }
     }
@@ -133,11 +141,11 @@ class InboundTransformTest {
                 var down = MemoryPipe.pair(Framing.BYTE_STREAM);
                 String token = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[16]);
                 // The downlink first: the session's value is still the uplink's.
-                l.adapter().handle(new PipeIo(null, down[1].writer(), Framing.BYTE_STREAM, null, null), JoinHint.pair(token, false, downPeer));
-                l.adapter().handle(new PipeIo(up[1].reader(), null, Framing.BYTE_STREAM, null, null), JoinHint.pair(token, true, upPeer));
-                var client = PipeIo.split(new PipeIo(null, up[0].writer(), Framing.BYTE_STREAM, null, null),
-                        new PipeIo(down[0].reader(), null, Framing.BYTE_STREAM, null, null));
-                try (var _ = Zmux.open(client, Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                l.adapter().handle(PipeIo.of(PipeIo.NO_READER, down[1].writer()), JoinHint.pair(token, false, downPeer));
+                l.adapter().handle(PipeIo.of(up[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(token, true, upPeer));
+                var client = PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()),
+                        PipeIo.of(down[0].reader(), PipeIo.NO_WRITER));
+                try (var _ = Zmux.start(client, Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertEquals(1, hints.size());
                     var hint = hints.peek();
                     assertTrue(hint.uplink(), "the transform sees the uplink's hint");
@@ -154,7 +162,7 @@ class InboundTransformTest {
             try (var home = Zmux.listener(ListenerConfig.of(cfg)); var other = Zmux.listener(ListenerConfig.of(cfg))) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 home.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")));
-                try (var c = Zmux.open(boot[0], Role.CLIENT, cfg); var _ = home.accept(Duration.ofSeconds(5))) {
+                try (var c = Zmux.start(boot[0], Role.CLIENT, cfg); var _ = home.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     other.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("c")));
                     assertThrows(Exception.class, () -> c.addPipe(pair[0], PipeOptions.builder().noProbation().build()));
@@ -171,18 +179,18 @@ class InboundTransformTest {
             try (var l = Zmux.listener(ListenerConfig.of(cfg))) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")));
-                try (var c = Zmux.open(boot[0].withCarrierConn(new Object()), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
-                    var st = c.openStream();
+                try (var c = Zmux.start(boot[0].withCarrierConn(new Object()), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                    var st = c.openBi(Preamble.EMPTY);
                     st.write(new byte[1000]);
                     st.finish();
-                    readAll(s.acceptStream());
-                    ListenerEntryTest.await(() -> c.pipeStats().getFirst().carrierSample().isPresent());
-                    var p = c.pipeStats().getFirst();
+                    readAll(s.acceptBi());
+                    ListenerEntryTest.await(() -> c.observation().pipeStats().getFirst().carrierSample().isPresent());
+                    var p = c.observation().pipeStats().getFirst();
                     CarrierSample sample = p.carrierSample().orElseThrow();
                     assertEquals(CarrierSource.UNKNOWN, sample.source());
                     assertEquals(Direction.OUTBOUND, sample.direction());
                     assertTrue(sample.counts().isEmpty());
-                    assertTrue(s.pipeStats().getFirst().carrierSample().isEmpty(), "the connection is unidentified");
+                    assertTrue(s.observation().pipeStats().getFirst().carrierSample().isEmpty(), "the connection is unidentified");
                     assertEquals(OptionalLong.of(0), p.bytesLost(), "nothing lost before a failure");
                     assertEquals(OptionalLong.of(0), p.recordsLost());
                 }
@@ -192,9 +200,9 @@ class InboundTransformTest {
 
     @Test void theWriteOverheadIsBounded() {
         var io = MemoryPipe.pair(Framing.BYTE_STREAM)[0];
-        assertEquals(65535, io.withWriteOverhead(65535).capabilities().writeOverhead());
-        assertThrows(IllegalArgumentException.class, () -> io.withWriteOverhead(-1));
-        assertThrows(IllegalArgumentException.class, () -> io.withWriteOverhead(65536));
+        assertEquals(65535, io.withCapabilities(caps -> caps.writeOverhead(65535)).capabilities().writeOverhead());
+        assertThrows(IllegalArgumentException.class, () -> io.withCapabilities(caps -> caps.writeOverhead(-1)));
+        assertThrows(IllegalArgumentException.class, () -> io.withCapabilities(caps -> caps.writeOverhead(65536)));
     }
 
     @Test void theLocatorKeepsEightRandomBytesAfterTheLongestInstanceId() {

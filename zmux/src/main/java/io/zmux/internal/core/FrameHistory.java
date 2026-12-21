@@ -59,7 +59,7 @@ final class FrameHistory implements Iterable<Retained> {
     void extend(ConnFlow conn, Pipe.OutLane lane, int samples) {
         if (usage(lane, samples) < capacity - 1) return;
         int step = Math.min(PagedQueue.PAGE, Integer.MAX_VALUE - capacity);
-        if (step > 0 && conn.reserveOptional(step * SLOT_BYTES)) {
+        if (step > 0 && conn.growOptional(step * SLOT_BYTES)) {
             owner = conn;
             capacity += step;
         }

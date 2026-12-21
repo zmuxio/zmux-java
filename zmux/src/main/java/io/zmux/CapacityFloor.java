@@ -2,7 +2,7 @@ package io.zmux;
 
 /**
  * Floor of the summed historical delivery-rate estimates of usable non-standby outbound pipes, in bytes/s
- * ({@link ZmuxSession#setCapacityFloor}). It is not guaranteed physical or currently available bandwidth,
+ * ({@link ZmuxSession.Observation#setCapacityFloor}). It is not guaranteed physical or currently available bandwidth,
  * including when pipes share a connection. Once below, the capacity has recovered when it reaches the floor
  * times the recovery ratio.
  *

@@ -56,7 +56,7 @@ import io.zmux.ZmuxConfig;
 import io.zmux.ZmuxFuture;
 import io.zmux.http.HttpEndpoint;
 import io.zmux.http.internal.HttpTransport;
-import io.zmux.internal.spi.AdapterTestSupport;
+import io.zmux.internal.loop.AdapterTestSupport;
 import io.zmux.quic.QuicExporter;
 import io.zmux.quic.QuicOptions;
 import java.io.IOException;
@@ -93,21 +93,20 @@ class Http3HostedTest {
         };
         var netty = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (var owners = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(owners).build();
+            var config = ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(owners).build()).build();
             try (var listener = Zmux.listener(ListenerConfig.builder().session(config).build());
                  var endpoint = HttpEndpoint.builder(listener).streaming().build();
                  var server = bind(netty, endpoint, host)) {
                 var carrier = server.uri().resolve("/carrier");
                 try (var client = Http3Client.builder(QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()), QuicOptions.defaults())
                         .timeout(WAIT).build();
-                     var dialled = Zmux.open(client.pipe(carrier, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null),
-                             Role.CLIENT, config);
+                     var dialled = Zmux.start(client.dial(carrier, io.zmux.http.HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, config);
                      var accepted = listener.accept(WAIT)) {
                     assertNotNull(accepted);
                     assertTrue(server.observed().get(5, TimeUnit.SECONDS).cancel(false));
                     H3TestSupport.exchange(dialled, accepted, 2301);
                     H3TestSupport.exchange(accepted, dialled, 2302);
-                    var raw = client.pipe(carrier.resolve("/host"), Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null);
+                    var raw = client.dial(carrier.resolve("/host"), io.zmux.http.HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
                     try {
                         assertEquals("/host", hostRequest.get(5, TimeUnit.SECONDS));
                     } finally {
@@ -209,7 +208,7 @@ class Http3HostedTest {
             try (var server = bind(group, codec, new CompletableFuture<>());
                  var client = Http3Client.builder(QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()),
                          options).build();
-                 var wt = Http3Client.openWebTransportAsync(client, server.uri(), Map.of(), null, WAIT)
+                 var wt = Http3Client.dialWebTransportAsync(client, server.uri(), Map.of(), io.zmux.CarrierCredential.NONE, WAIT)
                          .get(5, TimeUnit.SECONDS)) {
                 var physical = (QuicChannel) io.zmux.internal.spi.CarrierBudget.physical(wt.namespace());
                 var partial = physical.createStream(QuicStreamType.BIDIRECTIONAL, new ChannelInboundHandlerAdapter())
@@ -221,7 +220,7 @@ class Http3HostedTest {
                 partial.shutdownOutput(0x10c).get(5, TimeUnit.SECONDS);
                 assertEquals(0x10cL, resetSeen.get(5, TimeUnit.SECONDS));
                 partial.close().sync();
-                try (var sender = Zmux.open(wt.openPipeAsync().get(5, TimeUnit.SECONDS), Role.CLIENT, ZmuxConfig.defaults());
+                try (var sender = Zmux.start(wt.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, TimeUnit.SECONDS), Role.CLIENT, ZmuxConfig.defaults());
                      var receiver = listener.accept(WAIT)) {
                     assertNotNull(receiver);
                     H3TestSupport.exchange(sender, receiver, 257);
@@ -252,7 +251,7 @@ class Http3HostedTest {
              var client = Http3Client.builder(QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()),
                      options).build()) {
             var target = uri(server.address().getPort());
-            try (var session = Http3Client.openWebTransportAsync(client, target, Map.of(), null, WAIT)
+            try (var session = Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, WAIT)
                     .get(5, TimeUnit.SECONDS)) {
                 var initial = connect.get(5, TimeUnit.SECONDS);
                 var remote = initial.eventLoop().submit(() -> WebTransportConnection.get(initial.parent()).session(0))
@@ -336,7 +335,8 @@ class Http3HostedTest {
             }
         };
         try (var loops = EventLoops.create(1);
-             var listener = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
+             var listener = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder()
+                     .runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build())
                      .admission(admission).build());
              var endpoint = HttpEndpoint.builder(listener).streaming().build();
              var server = bind(group, endpoint, host)) {

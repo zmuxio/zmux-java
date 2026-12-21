@@ -32,9 +32,12 @@ public interface Gate {
      * application close carrying the code and reason of a {@link RefusalException}.
      *
      * <p>The handshake deadline is checked before the call and does not bound it: once it starts, the listener waits
-     * for its result however long it takes. Closing the listener or its event loop still ends the carrier at once, but
-     * does not interrupt this call; its result is then discarded. An implementation that may block (a database or a remote service) must bound its own time
-     * and throw when the bound passes.
+     * for its result however long it takes. An implementation that may block (a database or a remote service) must bound
+     * its own time and throw when the bound passes. Closing the listener or its event loop ends the carrier at once and
+     * interrupts the calling thread; the result still decides what the host holds. A call that returns made a new
+     * session, and {@link io.zmux.ListenerConfig#onAbandon()} is called once for it, as for every session that {@link
+     * io.zmux.ZmuxListener#accept()} never returns: state registered here is released there. A call that throws must
+     * leave nothing to release.
      */
     Object commit(CommitRequest request, SocketAddress src) throws Exception;
 }

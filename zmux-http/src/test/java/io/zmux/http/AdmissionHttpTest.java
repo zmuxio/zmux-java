@@ -67,13 +67,12 @@ class AdmissionHttpTest {
             for (boolean h1 : new boolean[] {true, false}) {
                 try (var c = f.client(b -> h1 ? b.http1() : b.http2())) {
                     // A bidirectional carrier with the token as its body's prefix.
-                    try (var s = Zmux.open(c.pipe(f.base, Map.of("X-Forwarded-For", List.of("203.0.113.7")),
-                            PipeOptions.Direction.BIDIRECTIONAL, AUTH), Role.CLIENT, f.config)) {
+                    try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.streaming(Map.of("X-Forwarded-For", List.of("203.0.113.7")), PipeOptions.Direction.BIDIRECTIONAL).withCredential(AUTH)), Role.CLIENT, f.config)) {
                         f.echo(s);
                     }
                     assertEquals("203.0.113.7", sources.poll(1, TimeUnit.SECONDS));
                     // A split bootstrap: the POST with the prefix, the GET with the header form.
-                    try (var s = Zmux.open(c.splitPipe(f.base, Map.of(), AUTH), Role.CLIENT, f.config)) {
+                    try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.split(Map.of()).withCredential(AUTH)), Role.CLIENT, f.config)) {
                         f.echo(s);
                     }
                     sources.clear();
@@ -106,7 +105,7 @@ class AdmissionHttpTest {
         try (var f = new Fixture(b -> b, l -> l.admission(TICKET.verifier().admission().build()),
                 e -> e.exchange(exchange), false, null);
              var client = f.client(b -> b);
-             var session = Zmux.open(client.exchangePipe(f.base.toString(), exchange), Role.CLIENT, f.config)) {
+             var session = Zmux.start(client.dial(f.base.toString(), exchange), Role.CLIENT, f.config)) {
             f.echo(session);
         }
     }

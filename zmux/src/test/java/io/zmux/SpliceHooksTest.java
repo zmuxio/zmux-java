@@ -1,5 +1,16 @@
 package io.zmux;
 
+import io.zmux.helper.Splice;
+import io.zmux.helper.SpliceController;
+import io.zmux.helper.SpliceEnd;
+import io.zmux.helper.SpliceHook;
+import io.zmux.helper.SpliceHooks;
+import io.zmux.helper.SpliceLimits;
+import io.zmux.helper.SpliceMirror;
+import io.zmux.helper.SpliceOptions;
+import io.zmux.helper.SpliceUnit;
+import io.zmux.helper.SpliceWait;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.nio.ByteBuffer;
@@ -48,7 +59,7 @@ class SpliceHooksTest {
                 seen.complete(unit.metadata());
                 return new SpliceHook.Pass();
             })).build();
-            var splice = Zmux.splice(relay.a, relay.b, opts);
+            var splice = Splice.splice(relay.a, relay.b, opts);
             var meta = await(seen);
             assertEquals("inbound", meta.sourceTag());
             assertEquals(SpliceUnit.Origin.FORWARDED, meta.origin());
@@ -71,7 +82,7 @@ class SpliceHooksTest {
 
     @Test void injectionRunsTheInstalledGenerationAndFinClosesAdmissionEvenWhilePaused() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(SpliceTest.config(loops))) {
-            var control = Zmux.spliceControlled(relay.a, relay.b, SpliceOptions.DEFAULT);
+            var control = Splice.startSplice(relay.a, relay.b, SpliceOptions.DEFAULT);
             var direction = control.aToB();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
@@ -129,7 +140,7 @@ class SpliceHooksTest {
 
         try (var loops = EventLoops.create(2); var relay = new SpliceTest.Relay(SpliceTest.config(loops))) {
             var options = SpliceOptions.builder().hooksAToB(new SpliceHooks(chain, List.of(), List.of())).build();
-            var splice = Zmux.splice(relay.a, relay.b, options);
+            var splice = Splice.splice(relay.a, relay.b, options);
             try (var peer = relay.destination()) {
                 byte[] expected = new byte[members];
                 java.util.Arrays.fill(expected, (byte) 7);
@@ -152,7 +163,7 @@ class SpliceHooksTest {
                 seen.complete(unit.metadata());
                 return new SpliceHook.Pass();
             }), List.of());
-            var splice = Zmux.splicePackets(relay.a, relay.b, SpliceOptions.builder().chunk(1).hooksAToB(hooks).build());
+            var splice = Splice.splicePackets(relay.a, relay.b, SpliceOptions.builder().chunk(1).hooksAToB(hooks).build());
             relay.endpoint.write(new byte[] {0x40, 3, 1, 2, 3});
             try (var peer = relay.destination()) {
                 assertEquals(7, await(seen).capsuleType().orElseThrow());
@@ -192,9 +203,9 @@ class SpliceHooksTest {
                 : new SpliceHook.Pass()));
         var limits = new SpliceLimits(16, 65536, 4 << 20, 4, 65536, RESIDENCE, 1, 4);
         try (EventLoops loops = EventLoops.create(2);
-             var relay = new SpliceTest.Relay(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build())) {
-            var options = SpliceOptions.builder().limits(limits).hooksAToB(hooks).clock(clock).build();
-            var control = Zmux.spliceControlled(relay.a, relay.b, options);
+             var relay = new SpliceTest.Relay(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build())) {
+            var options = io.zmux.helper.RelayTestAccess.options(clock).limits(limits).hooksAToB(hooks).build();
+            var control = Splice.startSplice(relay.a, relay.b, options);
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 var first = control.aToB().injectDatagram(4, ByteBuffer.wrap(new byte[] {1}));
@@ -223,7 +234,7 @@ class SpliceHooksTest {
                 entered.complete(null);
                 return new SpliceHook.Pass(SpliceWait.until(token, RESIDENCE));
             })).build();
-            var control = Zmux.spliceControlled(relay.a, relay.b, opts);
+            var control = Splice.startSplice(relay.a, relay.b, opts);
             try (var peer = relay.destination()) {
                 await(entered);
                 assertEquals(2, await(control.aToB().replaceHooks(SpliceHooks.NONE)));
@@ -251,13 +262,13 @@ class SpliceHooksTest {
             @Override public long tryAcquire(long min, long max) { return 0; }
             @Override public void refund(long n) {}
         };
-        var opts = SpliceOptions.builder().clock(clock).aToB(limiter).hooksAToB(bytes(unit -> {
+        var opts = io.zmux.helper.RelayTestAccess.options(clock).aToB(limiter).hooksAToB(bytes(unit -> {
             entered.complete(null);
             return new SpliceHook.Pass(SpliceWait.until(resume, RESIDENCE));
         })).build();
         try (EventLoops loops = EventLoops.create(2); var relay = new SpliceTest.Relay(SpliceTest.config(loops))) {
             relay.b.flush();
-            var splice = Zmux.splice(relay.a, relay.b, opts);
+            var splice = Splice.splice(relay.a, relay.b, opts);
             try (var peer = relay.destination()) {
                 await(entered);
                 clock.advance(RESIDENCE);
@@ -275,7 +286,7 @@ class SpliceHooksTest {
              var relay = new SpliceTest.Relay(SpliceTest.config(loops));
              var mirror = new SpliceMirror(1, 1, 1)) {
             var options = SpliceOptions.builder().mirrorAToB(mirror).build();
-            var control = Zmux.spliceControlled(relay.a, relay.b, options);
+            var control = Splice.startSplice(relay.a, relay.b, options);
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 var second = control.aToB().injectStream(ByteBuffer.wrap(new byte[] {8}));

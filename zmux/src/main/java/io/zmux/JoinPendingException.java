@@ -3,8 +3,8 @@ package io.zmux;
 /**
  * A local join of a session that has no join keys yet. A session whose first pipe is not on the
  * secure carrier gets them only once the host declared pipe 0 end to end ({@link
- * ZmuxSession#declareEndToEnd()} or {@link PipeAuth#withEndToEnd()}) and once a {@link
- * PipeAuth#deferred() deferred PSK} was supplied ({@link ZmuxSession#setJoinSecret}); the message
+ * ZmuxSession.Security#declareEndToEnd()} or {@link PipeAuth.Builder#endToEnd(boolean)}) and once a {@link
+ * PipeAuth.Builder#deferredPsk(boolean) deferred PSK} was supplied ({@link ZmuxSession.Security#setJoinSecret}); the message
  * names what is still missing. Until then the peer's joins are held.
  */
 public final class JoinPendingException extends ZmuxException {
@@ -17,8 +17,8 @@ public final class JoinPendingException extends ZmuxException {
     }
 
     private static String message(boolean endToEnd, boolean psk) {
-        String what = endToEnd && psk ? "the end-to-end declaration (declareEndToEnd or PipeAuth.withEndToEnd) and the deferred PSK (setJoinSecret)"
-                : endToEnd ? "the end-to-end declaration (declareEndToEnd or PipeAuth.withEndToEnd)"
+        String what = endToEnd && psk ? "the end-to-end declaration (declareEndToEnd or PipeAuth.Builder.endToEnd(true)) and the deferred PSK (setJoinSecret)"
+                : endToEnd ? "the end-to-end declaration (declareEndToEnd or PipeAuth.Builder.endToEnd(true))"
                 : psk ? "the deferred PSK (setJoinSecret)" : "the join keys";
         return "join pending: " + what + " missing";
     }

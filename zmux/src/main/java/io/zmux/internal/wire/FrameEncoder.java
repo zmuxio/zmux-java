@@ -130,26 +130,29 @@ public final class FrameEncoder {
     }
 
     public static final int MAX_QUALITY_SIZE = 8192;
-    public static final long MAX_QUALITY_INTERVAL = 1_000_000;
 
-    public static void pipeQualityHeader(ByteBuffer b, long sequence, long entries) {
+    /** Type and Batch Sequence; the count and entries of the delivery table follow, then those of the loss table. */
+    public static void pipeQualityHeader(ByteBuffer b, long sequence) {
         VarInt.put(b, FrameType.PIPE_QUALITY);
         VarInt.put(b, sequence);
-        VarInt.put(b, entries);
     }
 
-    public static void pipeQualityEntry(ByteBuffer b, long pipe, long interval, long delay, long delivered,
-                                        long load, long flags, long sent, long lost) {
+    /** An entry of the delivery table. */
+    public static void pipeQualityDelivery(ByteBuffer b, long pipe, long interval, long delay, long delivered, long load) {
+        qualityEntry(b, pipe, interval, delay, delivered, load);
+    }
+
+    /** An entry of the loss table. */
+    public static void pipeQualityLoss(ByteBuffer b, long pipe, long interval, long delay, long sent, long lost) {
+        qualityEntry(b, pipe, interval, delay, sent, lost);
+    }
+
+    private static void qualityEntry(ByteBuffer b, long pipe, long interval, long delay, long first, long second) {
         VarInt.put(b, pipe);
         VarInt.put(b, interval);
         VarInt.put(b, delay);
-        VarInt.put(b, delivered);
-        VarInt.put(b, load);
-        VarInt.put(b, flags);
-        if ((flags & 1) != 0) {
-            VarInt.put(b, sent);
-            VarInt.put(b, lost);
-        }
+        VarInt.put(b, first);
+        VarInt.put(b, second);
     }
 
     /** PIPE_ACK type and entry count, without ACK Time (zmux_ack_time not in use); the entries follow. */
@@ -280,7 +283,7 @@ public final class FrameEncoder {
             case GOAWAY -> goAway(b, f.maxBidi, f.maxUni, f.code);
             case PRIORITY_UPDATE -> priorityUpdate(b, f.streamId, f.seq, f.urgency, f.incremental);
             case PIPE_QUALITY -> {
-                pipeQualityHeader(b, f.seq, f.count);
+                pipeQualityHeader(b, f.seq);
                 for (int pos = f.entriesPos; pos < f.entriesEnd; ) {
                     VarInt.put(b, f.varint(pos, f.entriesEnd));
                     pos += VarInt.lengthOf(f.get(pos));

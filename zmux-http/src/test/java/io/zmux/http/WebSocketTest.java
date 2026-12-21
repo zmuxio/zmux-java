@@ -34,10 +34,10 @@ class WebSocketTest {
     @Test void echoOverWsAndWss() throws Exception {
         for (boolean tls : new boolean[] {false, true}) {
             try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket(), tls, null); var c = f.client(b -> b)) {
-                PipeIo p = c.webSocketPipe(ws(f.base), Map.of(), List.of(), null);
+                PipeIo p = c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of()));
                 assertEquals(Framing.MESSAGES, p.framing());
                 assertEquals("qmux-02", p.capabilities().applicationProtocol());
-                try (var s = Zmux.open(p, Role.CLIENT, f.config)) {
+                try (var s = Zmux.start(p, Role.CLIENT, f.config)) {
                     f.echo(s);
                 }
             }
@@ -56,14 +56,14 @@ class WebSocketTest {
     }
 
     @Test void theSelectedSubprotocolIsThePipesProtocol() throws Exception {
-        try (var f = new Fixture(b -> b.alpn(List.of("b-02", "a-02")), b -> b, b -> b.webSocket(), false, null); var c = f.client(b -> b)) {
-            PipeIo p = c.webSocketPipe(ws(f.base), Map.of(), List.of("a-02", "b-02"), null);
+        try (var f = new Fixture(b -> b.runtime(io.zmux.RuntimeConfig.builder().protocols(List.of("b-02", "a-02")).build()), b -> b, b -> b.webSocket(), false, null); var c = f.client(b -> b)) {
+            PipeIo p = c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of("a-02", "b-02")));
             assertEquals("b-02", p.capabilities().applicationProtocol());
-            try (var s = Zmux.open(p, Role.CLIENT, f.config)) { f.echo(s); }
+            try (var s = Zmux.start(p, Role.CLIENT, f.config)) { f.echo(s); }
             // Only an alias offered: the server selects it, and the session runs.
-            p = c.webSocketPipe(ws(f.base), Map.of(), List.of("b-01"), null);
+            p = c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of("b-01")));
             assertEquals("b-01", p.capabilities().applicationProtocol());
-            try (var s = Zmux.open(p, Role.CLIENT, f.config)) { f.echo(s); }
+            try (var s = Zmux.start(p, Role.CLIENT, f.config)) { f.echo(s); }
         }
     }
 
@@ -80,7 +80,7 @@ class WebSocketTest {
                     + "Sec-WebSocket-Protocol: qmux-02\r\n\r\n", null);
             assertTrue(got.endsWith("host"), got);
             assertEquals(2, seen.size());
-            var e = assertThrows(HttpStatusException.class, () -> c.webSocketPipe(ws(f.base), Map.of(), List.of("zz-02"), null));
+            var e = assertThrows(HttpStatusException.class, () -> c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of("zz-02"))));
             assertEquals(200, e.status());
         }
     }
@@ -91,16 +91,16 @@ class WebSocketTest {
                 + "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket(HttpEndpoint.Builder.NO_SUBPROTOCOL), false, () -> new HostHandler(seen));
              var c = f.client(b -> b)) {
-            PipeIo p = c.webSocketPipe(ws(f.base), Map.of(), List.of(HttpEndpoint.Builder.NO_SUBPROTOCOL), null);
+            PipeIo p = c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of(HttpEndpoint.Builder.NO_SUBPROTOCOL)));
             assertEquals("", p.capabilities().applicationProtocol());
-            try (var s = Zmux.open(p, Role.CLIENT, f.config)) { f.echo(s); }
+            try (var s = Zmux.start(p, Role.CLIENT, f.config)) { f.echo(s); }
             // A request that offers subprotocols, none of them accepted, is the host's.
             assertTrue(RawHttp.send(f.base, upgrade + "Sec-WebSocket-Protocol: qmux-02\r\n\r\n", null).endsWith("host"));
-            var e = assertThrows(HttpStatusException.class, () -> c.webSocketPipe(ws(f.base), Map.of(), List.of(), null));
+            var e = assertThrows(HttpStatusException.class, () -> c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of())));
             assertEquals(200, e.status());
             // The marker cannot be offered next to other protocols.
             assertThrows(IllegalArgumentException.class,
-                    () -> c.webSocketPipe(ws(f.base), Map.of(), List.of(HttpEndpoint.Builder.NO_SUBPROTOCOL, "a-02"), null));
+                    () -> c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of(HttpEndpoint.Builder.NO_SUBPROTOCOL, "a-02"))));
         }
         // Without the marker a request with no subprotocol is the host's.
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket(), false, () -> new HostHandler(seen))) {
@@ -108,8 +108,8 @@ class WebSocketTest {
         }
         // With it among others, both forms are accepted.
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket("qmux-02", HttpEndpoint.Builder.NO_SUBPROTOCOL), false, null); var c = f.client(b -> b)) {
-            try (var s = Zmux.open(c.webSocketPipe(ws(f.base), Map.of(), List.of(), null), Role.CLIENT, f.config)) { f.echo(s); }
-            try (var s = Zmux.open(c.webSocketPipe(ws(f.base), Map.of(), List.of(HttpEndpoint.Builder.NO_SUBPROTOCOL), null), Role.CLIENT, f.config)) { f.echo(s); }
+            try (var s = Zmux.start(c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of())), Role.CLIENT, f.config)) { f.echo(s); }
+            try (var s = Zmux.start(c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of(HttpEndpoint.Builder.NO_SUBPROTOCOL))), Role.CLIENT, f.config)) { f.echo(s); }
         }
     }
 
@@ -119,12 +119,12 @@ class WebSocketTest {
         var seen = new LinkedBlockingQueue<HostHandler.Seen>();
         try (var f = new Fixture(b -> b, l -> l.admission(verifier.admission().refusal(io.zmux.AdmissionVerdict.FALLBACK).build()),
                 e -> e.webSocket(), true, () -> new HostHandler(seen)); var c = f.client(b -> b)) {
-            try (var s = Zmux.open(c.webSocketPipe(ws(f.base), Map.of(), List.of(), auth), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of()).withCredential(auth)), Role.CLIENT, f.config)) {
                 f.echo(s);
             }
             assertTrue(seen.isEmpty());
             // Without a credential, the upgrade request goes to the host, unanswered before.
-            var e = assertThrows(HttpStatusException.class, () -> c.webSocketPipe(ws(f.base), Map.of(), List.of(), null));
+            var e = assertThrows(HttpStatusException.class, () -> c.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of())));
             assertEquals(200, e.status());
             assertEquals("GET", seen.poll(2, TimeUnit.SECONDS).method());
         }
@@ -147,14 +147,14 @@ class WebSocketTest {
         byte[] scalar = new byte[32];
         scalar[0] = 7;
         try (var key = io.zmux.seal.StaticKey.fromScalar(scalar)) {
-            var seal = io.zmux.seal.ServerConfig.builder(gate, key)
+            var seal = io.zmux.seal.ServerConfig.builder(gate).staticKey(key)
                     .acceptedProfiles(io.zmux.seal.Profile.XXHFS_CHACHA)
                     .handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
             try (var f = new Fixture(b -> b,
                     l -> l.admission(AdmissionHttpTest.TICKET.verifier().admission().build()).inboundTransform(io.zmux.seal.Seal.server(seal)),
                     e -> e.webSocket(), true, null);
                  var client = f.client(b -> b)) {
-                var carrier = client.webSocketPipe(ws(f.base), Map.of(), List.of(), AdmissionHttpTest.AUTH);
+                var carrier = client.dial(ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of()).withCredential(AdmissionHttpTest.AUTH));
                 var input = RequestTakeoverTest.reading(carrier.reader());
                 try {
                     RequestTakeoverTest.write(carrier.writer(), "\004\000");

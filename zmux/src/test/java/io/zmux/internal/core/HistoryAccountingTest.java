@@ -50,7 +50,8 @@ final class HistoryAccountingTest {
         var budget = new MemoryBudget(32L << 20, null);
         var s = PipeTargetTest.session(CoreConfig.builder().budget(budget));
         try {
-            var reports = new PeerQuality(s.pipes, s.stats, Time.SECOND, Time.SECOND, s.conn.receiveAccount());
+            var reports = new PeerQuality(s.pipes, s.stats, Time.SECOND, Time.SECOND, s.conn.receiveAccount(),
+                    java.util.function.LongUnaryOperator.identity());
             var rate = s.pipes.get(0).out().snd.re();
             rate.bind(reports);
             long idle = budget.used();

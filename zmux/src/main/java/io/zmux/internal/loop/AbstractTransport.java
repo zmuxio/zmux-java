@@ -166,7 +166,7 @@ public abstract non-sealed class AbstractTransport extends PhysicalTransport {
         boolean exporter = exporterPresent();
         var tls = tlsSession();
         var security = io.zmux.Admission.OuterSecurity.tls(tls == null ? null : tls.getProtocol());
-        return f.pipe(exporter ? this::export : null, info().applicationProtocol(), "", exporter && info().carrier().tls(), security, null);
+        return f.pipe(exporter ? this::export : null, info().applicationProtocol(), this instanceof TlsTransport t ? t.serverName() : "", tls != null || (exporter && info().carrier().tls()), security, null);
     }
 
     // ---- input ----

@@ -12,19 +12,19 @@ final class IdleStreamTest {
     @Test void firstLinkCanCarryDataOrJustTheEndInEitherDirection() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(2);
-             var pair = Pair.memory(ZmuxConfig.builder().clockDomain(clock.domain()).eventLoops(loops).build())) {
-            try (var unused = pair.client().openStream()) {
+             var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().clockDomain(clock.domain()).eventLoops(loops).build()).build())) {
+            try (var unused = pair.client().openBi(Preamble.EMPTY)) {
                 assertTrue(unused.readTimeout().isEmpty());
             }
             for (int n : new int[] {0, 1, 32769}) {
-                try (var sender = pair.client().openStream()) {
+                try (var sender = pair.client().openBi(Preamble.EMPTY)) {
                     sender.setReadTimeout(Duration.ofSeconds(1));
                     sender.setWriteTimeout(Duration.ofSeconds(2));
                     assertEquals(Duration.ofSeconds(1), sender.readTimeout().orElseThrow());
                     assertEquals(Duration.ofSeconds(2), sender.writeTimeout().orElseThrow());
                     if (n > 0) sender.write(new byte[n]);
                     sender.finish();
-                    try (var receiver = pair.server().acceptStream()) {
+                    try (var receiver = pair.server().acceptBi()) {
                         assertTrue(receiver.readTimeout().isEmpty());
                         assertTrue(receiver.writeTimeout().isEmpty());
                         var dst = ByteBuffer.allocate(n + 1);

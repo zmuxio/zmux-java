@@ -1,7 +1,6 @@
 package io.zmux;
 
 import io.zmux.internal.platform.Cleanup;
-import io.zmux.carrier.PipeIo;
 import io.zmux.internal.core.Datagrams;
 import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Session;
@@ -37,7 +36,7 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
  * {@link java.net.Socket#close()}, it never flushes and sends FIN. After the last write call
  * {@link #finish()}, and only then close:
  * <pre>{@code
- * try (ZmuxStream s = session.openStream()) {
+ * try (ZmuxStream s = session.openBi(Preamble.EMPTY)) {
  *     s.write(request);
  *     s.finish();          // FIN: the peer reads everything, then end of stream
  *     ... read the reply ...
@@ -47,6 +46,17 @@ import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
  * <p><b>Blocking calls on the completion thread.</b> A blocking call may run on the session's completion
  * thread (in a dependent stage of a {@link ZmuxFuture}), except one that would wait behind an asynchronous
  * operation of the same direction: see {@link ZmuxFuture}, which states the rule.
+ *
+ * <p>An unassigned stream ID is empty. Use {@link #pinId()} when it must be assigned
+ * before the first write. {@link #flush()} waits for carrier handoff. A successful write
+ * queues its bytes; a subsequent stop, reset or session end may prevent delivery.
+ * {@link #finish()} reports failure to hand off the FIN. The output stream view finishes
+ * the sending direction on close. The input stream view stops only the receiving direction.
+ *
+ * <p>Read and write timeouts include time spent waiting for the direction's FIFO turn.
+ * The asynchronous methods hold a borrowed buffer, including its position, until the future
+ * completes. A failed or cancelled write may have already transferred a prefix.
+ * Cancel the original {@link ZmuxFuture} before reusing a buffer.
  */
 public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
@@ -145,12 +155,6 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         List<Preamble.Tlv> tlvs = new ArrayList<>();
         for (var t : p.applicationTlvs()) tlvs.add(new Preamble.Tlv(t.type(), t.value()));
         return new Preamble(p.openInfo(), tlvs, p.pipeCarrier());
-    }
-
-    /** Transfers this bidirectional stream to a nonblocking nested-session carrier. Do not use it afterwards. */
-    public PipeIo asPipe() {
-        claimIo();
-        return new StreamPipe(this).io();
     }
 
     void claimIo() {
@@ -258,7 +262,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     }
 
     @Override
-    public void markReliableBoundary() {
+    public void setReliableBoundary() {
         session.driver.post(() -> { session.driver.lanes.flushSending(st); session.core.sending().setReliableBoundary(st); });
     }
 
@@ -454,7 +458,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     }
 
     @Override
-    public byte[] readAll(long maxBytes) throws IOException {
+    public byte[] readToEnd(long maxBytes) throws IOException {
         if (maxBytes < 0) throw new IllegalArgumentException("negative maxBytes");
         var out = new java.io.ByteArrayOutputStream();
         byte[] data = new byte[64 << 10];
@@ -584,7 +588,12 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     }
 
     @Override
-    public long id() throws IOException {
+    public java.util.OptionalLong id() {
+        return st.idSet() ? java.util.OptionalLong.of(st.id()) : java.util.OptionalLong.empty();
+    }
+
+    @Override
+    public long pinId() throws IOException {
         return (Long) session.run(op -> session.core.streams().pinId(st));
     }
 
@@ -599,24 +608,14 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         return flowPayload(i, i.datagramLimit(), context);
     }
 
-    /**
-     * The largest payload of a datagram of this stream's flow on an eligible path, as of the loop's last round.
-     */
-    public int pathDatagramPayload(long context) {
-        var i = session.driver.info();
-        return flowPayload(i, i.datagramPathLimit(), context);
-    }
-
-    /** The current native-channel payload limit for this flow, zero without native carriage. */
-    public int nativeDatagramPayload(long context) {
-        var i = session.driver.info();
-        return flowPayload(i, i.datagramNativeLimit(), context);
-    }
-
-    /** Whether an eligible native channel can carry at least an empty datagram on this flow. */
-    public boolean nativeDatagramAvailable(long context) {
-        var i = session.driver.info();
-        return i.datagramFlows() && i.datagramNativeLimit() >= flowPrefixLength(context);
+    /** One coherent observation of the current flow limits, including empty native packets. */
+    public DatagramPath datagramPath(long context) {
+        var info = session.driver.info();
+        if (!info.datagramFlows()) return DatagramPath.NONE;
+        int prefix = flowPrefixLength(context);
+        return new DatagramPath(Math.max(0, info.datagramLimit() - prefix),
+                Math.max(0, info.datagramPathLimit() - prefix), Math.max(0, info.datagramNativeLimit() - prefix),
+                info.datagramNativeLimit() >= prefix);
     }
 
     /** What a limit before the flow prefix leaves for a datagram. */
@@ -629,26 +628,40 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         return flow + io.zmux.internal.wire.VarInt.length(context);
     }
 
-    /** Queues a datagram with this flow's inherited options. */
-    public void sendDatagram(long context, ByteBuffer payload) throws IOException {
-        sendDatagram(context, payload, DatagramSendOptions.INHERIT);
-    }
-
     /** Sets the maximum receive age for subsequent arrivals on this flow. A null duration clears the bound. */
-    public void datagramReceiveLifetime(Duration age) {
+    public void setDatagramReceiveLifetime(Duration age) {
         if (age != null && age.isNegative()) throw new IllegalArgumentException("negative datagram receive lifetime");
         st.datagramReceiveLifetime(age == null ? io.zmux.internal.core.Time.NEVER : io.zmux.internal.core.Time.nanos(age));
     }
 
     /** Sets defaults for datagrams of this stream's sending direction. */
-    public void datagramDefaults(DatagramSendOptions options) throws IOException {
+    public void setDatagramDefaults(DatagramSendOptions options) throws IOException {
         java.util.Objects.requireNonNull(options);
         session.run(op -> { st.datagramDefaults(options); return null; });
     }
 
+    /** Calls {@code trySendDatagram} with {@code DatagramSendOptions.INHERIT}. */
+    public void trySendDatagram(long context, ByteBuffer payload) throws IOException {
+        trySendDatagram(context, payload, DatagramSendOptions.INHERIT);
+    }
+
     /** Queues a datagram with hop-local options. A local drop throws {@link DatagramDroppedException}. */
-    public void sendDatagram(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
+    public void trySendDatagram(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
         session.submitDatagram(st, context, payload, options, Session.DatagramMode.DATAGRAM_ONLY, false, Long.MAX_VALUE);
+    }
+
+    /** Calls {@code sendDatagramWait} with {@code DatagramSendOptions.INHERIT}. */
+    public void sendDatagramWait(long context, ByteBuffer payload) throws IOException {
+        sendDatagramWait(context, payload, DatagramSendOptions.INHERIT);
+    }
+
+    /** Waits for queue space and memory without evicting an older datagram. */
+    public void sendDatagramWait(long context, ByteBuffer payload, DatagramSendOptions options) throws IOException {
+        session.submitDatagram(st, context, payload, options, Session.DatagramMode.DATAGRAM_ONLY, true, Long.MAX_VALUE);
+    }
+
+    public void sendDatagramWait(long context, ByteBuffer payload, DatagramSendOptions options, Duration timeout) throws IOException {
+        session.submitDatagram(st, context, payload, options, Session.DatagramMode.DATAGRAM_ONLY, true, ZmuxSession.deadline(timeout));
     }
 
     /** Waits for the next datagram of this stream's flow. */
@@ -694,7 +707,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     @Override public ZmuxFuture<Integer> readAsync(ByteBuffer dst) {
         checkApplicationIo(); checkReadDestination(dst);
         if (!dst.hasRemaining()) return ZmuxFuture.completed(0);
-        return ZmuxSession.future(in.readAsync(dst, 0, ZmuxSession.until(overrides.readTimeout)), r -> {
+        return ZmuxSession.future(in.readAsync(dst, 0, ZmuxSession.until(overrides.readTimeout), null, false), r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, 0);
             return (Integer) r;
         });
@@ -702,7 +715,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
 
     @Override public ZmuxFuture<Chunk> readChunkAsync(int max) {
         checkApplicationIo(); if (max < 1) throw new IllegalArgumentException("max must be positive");
-        return ZmuxSession.future(in.readAsync(null, max, ZmuxSession.until(overrides.readTimeout)), r -> {
+        return ZmuxSession.future(in.readAsync(null, max, ZmuxSession.until(overrides.readTimeout), null, false), r -> {
             if (r instanceof Throwable) throw Errors.outcome(r, 0);
             return r == StreamRecv.FIN ? null : new Chunk((StreamRecv.Chunk) r);
         });
@@ -737,7 +750,7 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
         });
     }
 
-    @Override public ZmuxFuture<Long> idAsync() {
+    @Override public ZmuxFuture<Long> pinIdAsync() {
         return session.async(op -> session.core.streams().pinId(st), null, null, Long.MAX_VALUE, raw -> (Long) raw);
     }
 }

@@ -26,11 +26,11 @@ public sealed interface ZmuxReceiveStream extends AutoCloseable permits ZmuxStre
      * Reads to the end of the stream; once more than maxBytes arrived it stops the receiving part
      * with code 0 and throws {@link LimitExceededException}.
      */
-    byte[] readAll(long maxBytes) throws IOException;
+    byte[] readToEnd(long maxBytes) throws IOException;
 
     /**
      * Reads what is readable now into dst without waiting: advances it by the bytes taken and returns their count;
-     * 0 when nothing is readable now (also while a read of this stream waits for data) or when dst has no room;
+     * 0 when nothing is readable now (also while another read holds the direction) or when dst has no room;
      * -1 at the end of a finished stream, as {@link java.nio.channels.ReadableByteChannel#read} does. "Nothing now"
      * and "ended" are always distinct answers. A reset, a stop by this endpoint or the session's end fails with the
      * stream's error, as {@link #read(ByteBuffer)} does. Pair it with {@link #awaitReadable()}.
@@ -121,10 +121,13 @@ public sealed interface ZmuxReceiveStream extends AutoCloseable permits ZmuxStre
      */
     InputStream inputStream();
 
-    long id() throws IOException;
+    long pinId() throws IOException;
 
-    /** Pins the identifier asynchronously, with the same effect as {@link #id()}. */
-    ZmuxFuture<Long> idAsync();
+    /** Observes the identifier without opening the stream. */
+    java.util.OptionalLong id();
+
+    /** Pins the identifier asynchronously, with the same effect as {@link #pinId()}. */
+    ZmuxFuture<Long> pinIdAsync();
     /** Like {@link #read(ByteBuffer)} without blocking: dst is borrowed until completion or a successful cancel; -1 at FIN. */
     ZmuxFuture<Integer> readAsync(ByteBuffer dst);
     /** Like {@link #readChunk(int)} without blocking; null at FIN. */

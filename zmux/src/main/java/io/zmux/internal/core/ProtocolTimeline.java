@@ -30,6 +30,8 @@ final class ProtocolTimeline {
     static final long DATAGRAM = Reason.DATAGRAM_HOLD.bit() | Reason.DATAGRAM_SEND.bit() | Reason.DATAGRAM_FEEDBACK.bit();
     static final long RECORD = PATH | DATAGRAM | Reason.RESUME.bit() | Reason.KEEPALIVE.bit()
             | Reason.ACK.bit() | Reason.PACING.bit() | Reason.QUALITY.bit() | Reason.SHAPING.bit();
+    static final long INPUT = Reason.LANE.bit() | Reason.RESUME.bit() | Reason.DATAGRAM_HOLD.bit()
+            | Reason.HEALTH.bit() | Reason.EPOCH.bit() | Reason.PROBATION.bit();
     static final long DRAIN = Reason.LANE.bit() | Reason.ACK.bit() | Reason.PACING.bit() | PATH;
     private final TimerHeap index = new TimerHeap();
     private static final class Key extends TimerHeap.Entry {

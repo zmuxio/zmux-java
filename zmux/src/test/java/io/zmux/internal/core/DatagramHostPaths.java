@@ -183,8 +183,7 @@ final class DatagramHostPaths {
             other.channel.room = 0;
             session.channelChanged(other.pipe, runner.now);
         }
-        var options = new DatagramSendOptions(null, DatagramSendOptions.Carriage.REQUIRE_NATIVE,
-                DatagramSendOptions.Copies.Single.INSTANCE, null, null);
+        var options = DatagramSendOptions.builder().carriage(DatagramSendOptions.Carriage.REQUIRE_NATIVE).copies(DatagramSendOptions.Copies.Single.INSTANCE).build();
         for (int i = 0; i < count; i++) session.sendDatagram(null, 0, new byte[] {0x61}, options, runner.now);
         quiesce();
         require(only.unmatched.size() >= count, "originals were not dispatched on " + only.name);
@@ -246,7 +245,12 @@ final class DatagramHostPaths {
                 ? new DatagramSendOptions.Deadline.After(Duration.ofNanos(nanos(args.get("ttl_us")))) : null;
         Boolean urgent = copies == DatagramSendOptions.Copies.Adaptive.INSTANCE
                 ? Boolean.TRUE.equals(args.get("urgent")) : null;
-        var options = new DatagramSendOptions(deadline, carriage, copies, urgent, null);
+        var datagramOptions = DatagramSendOptions.builder();
+        if (deadline != null) datagramOptions.deadline(deadline);
+        if (carriage != null) datagramOptions.carriage(carriage);
+        if (copies != null) datagramOptions.copies(copies);
+        if (urgent != null) datagramOptions.urgent(urgent);
+        var options = datagramOptions.build();
         long count = args.containsKey("count") ? integer(args.get("count")) : 1;
         for (long i = 0; i < count; i++) {
             if (args.containsKey("id")) {

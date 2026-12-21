@@ -38,7 +38,7 @@ public final class DiscardProbe implements PipeWriter {
     public long closes() { return closes.get(); }
     public long writes() { return writes.get(); }
 
-    void await() throws Exception {
+    public void await() throws Exception {
         awaitDiscard();
         assertEquals(1, closes.get());
         assertEquals(0, writes.get());

@@ -11,7 +11,7 @@ public record MemberSpec(String candidate, List<AttachmentSpec> attachments) {
         if (attachments.isEmpty()) throw new IllegalArgumentException("member has no attachment");
     }
 
-    Directions directions() {
+    public Directions directions() {
         boolean send = false, receive = false;
         for (AttachmentSpec attachment : attachments) {
             send |= attachment.directions().sends();

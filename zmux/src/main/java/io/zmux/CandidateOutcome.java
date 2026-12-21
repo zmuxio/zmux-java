@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.Candidate;
+
 import java.util.Locale;
 
 /** The outcome of one try of a {@link Candidate}. */

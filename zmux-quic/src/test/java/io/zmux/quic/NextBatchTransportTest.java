@@ -1,8 +1,5 @@
 package io.zmux.quic;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.netty.bootstrap.Bootstrap;
@@ -40,20 +37,20 @@ class NextBatchTransportTest {
 
     @Test void managedAdmissionStopsWhileAttachedPipesContinue() throws Exception {
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var client = new QuicClient(TestTls.client, options, null)) {
-                try (var outgoing = client.connectAsync(server.address(), "localhost", config).get(20, TimeUnit.SECONDS);
+                 var client = new QuicClient(TestTls.client, options)) {
+                try (var outgoing = client.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(20, TimeUnit.SECONDS);
                      var incoming = listener.accept(WAIT)) {
                     var connection = server.connections().getFirst();
                     var service = connection.attr(ConnectionCarrier.KEY).get();
                     connection.eventLoop().submit(server::stopAdmission).get(20, TimeUnit.SECONDS);
                     assertTrue(connection.isActive());
-                    assertTrue(server.openPipeAsync(connection).toCompletableFuture().isCompletedExceptionally());
+                    assertTrue(server.openPipeAsync(connection, io.zmux.OpenRequest.bidi()).toCompletableFuture().isCompletedExceptionally());
                     QuicTest.transfer(workers, outgoing, incoming, 8, 128 << 10);
-                    assertTrue(incoming.pipeStats().getFirst().lanesIn() > 1);
+                    assertTrue(incoming.observation().pipeStats().getFirst().lanesIn() > 1);
                     outgoing.close(42, "drained");
                     assertEquals(new io.zmux.SessionError.ApplicationClosed(42, "drained", true),
                             incoming.closed().get(20, TimeUnit.SECONDS));
@@ -66,11 +63,14 @@ class NextBatchTransportTest {
     @Test void externalBoundPipeUsesCapturedDatagramCapacityInBothDirections() throws Exception {
         var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (var loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).noProbation()
-                    .pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((c, m, p) -> true).build();
+            var config = ZmuxConfig.builder()
+                    .runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
+                    .scheduling(io.zmux.Scheduling.builder().noProbation().build())
+                    .security(io.zmux.SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
             var options = QuicOptions.defaults();
             var services = new java.util.concurrent.LinkedBlockingQueue<QuicConnectionService>();
-            try (var listener = Zmux.listener(ListenerConfig.of(config)); var client = new QuicClient(TestTls.client, options, null)) {
+            try (var listener = Zmux.listener(ListenerConfig.of(config)); var client = new QuicClient(TestTls.client, options)) {
                 var codec = options.apply(new QuicServerCodecBuilder())
                         .sslContext(TestTls.server.keylog(QuicExporter.KEYLOG).build())
                         .handler(new ChannelInitializer<QuicChannel>() {
@@ -90,7 +90,7 @@ class NextBatchTransportTest {
                         .handler(codec).bind(QuicTest.any()).sync().channel();
                 try {
                     var address = (InetSocketAddress) socket.localAddress();
-                    try (var outgoing = client.connectAsync(address, "localhost", config).get(20, TimeUnit.SECONDS);
+                    try (var outgoing = client.connectAsync(address, "localhost", ConnectOptions.standalone(config)).get(20, TimeUnit.SECONDS);
                          var incoming = listener.accept(WAIT)) {
                         var first = outgoing.pipes().getFirst();
                         var bound = outgoing.addPipe(client.dialAsync(address, "localhost", outgoing).get(20, TimeUnit.SECONDS),
@@ -106,12 +106,12 @@ class NextBatchTransportTest {
                         assertFalse(boundService.whenDrained().toCompletableFuture().isDone());
 
                         byte[] up = {1, 2, 3}, down = {4, 5}, large = new byte[4000];
-                        outgoing.datagrams().send(ByteBuffer.wrap(up));
-                        assertArrayEquals(up, incoming.datagrams().receive(WAIT));
-                        incoming.datagrams().send(ByteBuffer.wrap(down));
-                        assertArrayEquals(down, outgoing.datagrams().receive(WAIT));
-                        outgoing.datagrams().send(ByteBuffer.wrap(large));
-                        assertArrayEquals(large, incoming.datagrams().receive(WAIT));
+                        outgoing.datagrams().trySendDatagram(ByteBuffer.wrap(up), io.zmux.DatagramSendOptions.INHERIT);
+                        assertArrayEquals(up, incoming.datagrams().receiveDatagram(WAIT));
+                        incoming.datagrams().trySendDatagram(ByteBuffer.wrap(down), io.zmux.DatagramSendOptions.INHERIT);
+                        assertArrayEquals(down, outgoing.datagrams().receiveDatagram(WAIT));
+                        outgoing.datagrams().trySendDatagram(ByteBuffer.wrap(large), io.zmux.DatagramSendOptions.INHERIT);
+                        assertArrayEquals(large, incoming.datagrams().receiveDatagram(WAIT));
                         assertEquals(1, outgoing.stats().datagramsSentChannel());
                         assertEquals(1, outgoing.stats().datagramsReceivedChannel());
                         assertEquals(1, incoming.stats().datagramsSentChannel());

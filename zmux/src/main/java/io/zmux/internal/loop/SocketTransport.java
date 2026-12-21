@@ -112,26 +112,13 @@ final class SocketTransport extends NioTransport {
         CarrierSetup.connectionLost(this, t);
     }
 
-    /** The last read filled its whole buffer: the socket that was reported readable may hold more. */
-    private boolean readCapped;
-    /** The socket's receive buffer size, read once; 0 until then. */
-    private long receiveBuffer;
-
-    /**
-     * Reads what the last readiness left behind, when its read was capped by the buffer: until the socket is empty,
-     * the input pauses or ends, or the bytes taken reach the receive buffer's size, so a peer that keeps sending
-     * cannot hold the loop here. After an uncapped read there is nothing left of what the selector reported: the
-     * round already applied it, as a timer is judged after the round's input. When owner work ran after the select
-     * ({@code late}) it reads anyway: input that arrived meanwhile has had no select to report it.
-     */
+    /** Bound the pass by the receive window even if the peer keeps sending. */
     @Override
-    public void readPending(boolean late) {
-        if (inEnded || closed || paused || !(readCapped || late)) return;
-        if (receiveBuffer == 0) {
-            try { receiveBuffer = Math.max(1, ch.getOption(java.net.StandardSocketOptions.SO_RCVBUF)); }
-            catch (IOException e) { return; }
-        }
-        long bound = receiveBuffer;
+    public void readPending() {
+        if (inEnded || closed || paused) return;
+        long bound;
+        try { bound = Math.max(1, ch.getOption(java.net.StandardSocketOptions.SO_RCVBUF)); }
+        catch (IOException e) { endInput(false); return; }
         for (long taken = 0; taken < bound; ) {
             int n = readSome();
             if (n <= 0) return;
@@ -150,16 +137,13 @@ final class SocketTransport extends NioTransport {
             endInput(false);
             return -1;
         }
-        readCapped = n > 0 && !b.hasRemaining();
         if (n < 0) {
             endInput(true);
             return -1;
         }
         if (n == 0) {
-            if (!reader.hasPartial()) {
-                reader.release();
-                bulkRead = false;
-            }
+            reader.parkSocket();
+            if (!reader.hasPartial()) bulkRead = false;
             return 0;
         }
         bulkRead = n >= BufferPool.IDLE_SIZE;

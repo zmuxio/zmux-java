@@ -137,10 +137,8 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
 
     public void handshakePadding(HandshakePlans.Padding span) { handshakePadding = span; }
 
-    /** The name of the charge the message's optional bytes pay under; null: the default of handshake messages. */
-
-    void submitHandshake(Shaping owner, int fixed, boolean atomic, OutputObservation observation) {
-        handshake = owner.submitHandshake(bytes(), fixed, handshakePadding, atomic, observation);
+    void submitHandshake(Shaping owner, boolean atomic, OutputObservation observation) {
+        handshake = owner.submitHandshake(bytes(), handshakePadding, atomic, observation);
     }
 
     /** Applies the Join write's carrier prefix to its committed receipt. */
@@ -170,6 +168,9 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         }
         return payment;
     }
+
+    /** What the padding of the batch's one record paid; null without any. */
+    ShapingReceipt shapingReceipt() { return accounts == null ? null : accounts.receipt(payment); }
 
     /** Reserves the increment of a unit of record under chains: whole, as its layout was chosen within their room. */
     void reserve(Shaping owner, Pipe pipe, int record, Accounts.Chains chains, long extra, long clipped) {
@@ -372,6 +373,7 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
     private static final class CoverReceipt {
         private int record, segment, start;
         private final int sizeOffset, sizeGrowth;
+        private final boolean paced;
         final RecordWriter.CoverResult result;
         /** Kept separate because the cover's Size growth can precede other increments in the same record. */
         private long reservation;
@@ -379,7 +381,8 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         private long proved;
 
         CoverReceipt(int record, int segment, int start, int sizeOffset, int sizeGrowth, RecordWriter.CoverResult result,
-                     long reservation) {
+                     long reservation, boolean paced) {
+            this.paced = paced;
             this.record = record;
             this.segment = segment;
             this.start = start;
@@ -441,8 +444,8 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
     Pipe.OutLane owner() { return owner; }
 
     void cover(int record, int segment, int start, int sizeOffset, int sizeGrowth, RecordWriter.CoverResult result,
-               long reservation) {
-        addCover(new CoverReceipt(record, segment, start, sizeOffset, sizeGrowth, result, reservation));
+               long reservation, boolean paced) {
+        addCover(new CoverReceipt(record, segment, start, sizeOffset, sizeGrowth, result, reservation, paced));
     }
 
     private void addCover(CoverReceipt cover) {
@@ -495,6 +498,7 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
             long end = 0;
             for (int i = 0; i <= r; i++) end += positionBytes(recSize[i]);
             preparedHandoff.shorten(end, posRemoved, size == 0);
+            if (cover.paced) preparedHandoff.addPaced(VarInt.length(size) - VarInt.length(oldSize));
 
             trimExtras(cover.start, cover.result.bytes());
             trimExtras(start + cover.sizeOffset, oldHead - head);
@@ -545,8 +549,13 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
 
     int coverStart() { return Seq.first(covers).start; }
 
-    void recordReceipt(int own, boolean data, boolean control) {
-        receipt[recs - 1] = own << 2 | (data ? 1 : 0) | (control ? 2 : 0);
+    boolean reliableWritePending() {
+        for (int i = deliveredRecords; i < recs; i++) if ((receipt[i] & 4) != 0) return true;
+        return false;
+    }
+
+    void recordReceipt(int own, boolean data, boolean control, boolean reliable) {
+        receipt[recs - 1] = own << 3 | (reliable ? 4 : 0) | (data ? 1 : 0) | (control ? 2 : 0);
     }
 
     /** Associates bytes in the record being built with a splice reservation. */
@@ -638,7 +647,7 @@ public final class Batch implements io.zmux.carrier.OutboundBatch {
         while (deliveredRecords < complete) {
             int i = deliveredRecords++;
             int entry = receipt[i];
-            tx.earn(origin, entry >>> 2);
+            tx.earn(origin, entry >>> 3);
             if (shape != null) {
                 assert shaping != null : "shaped records require shaping";
                 shaping.outbound(shape, lane, owner.st.info().overhead(i == 0) + wireEnd[i] - (i == 0 ? 0 : wireEnd[i - 1]),

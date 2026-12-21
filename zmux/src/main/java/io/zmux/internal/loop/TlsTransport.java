@@ -7,6 +7,7 @@ import io.zmux.internal.core.CarrierInfo;
 import io.zmux.internal.core.Framing;
 import io.zmux.internal.platform.Alpn;
 import io.zmux.internal.platform.Tls;
+import io.zmux.internal.spi.ServerNames;
 import io.zmux.internal.util.Futures;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -14,7 +15,6 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
 import java.util.concurrent.ForkJoinPool;
 import java.util.function.BiConsumer;
-import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLException;
@@ -98,9 +98,10 @@ final class TlsTransport extends NioTransport {
          TlsTransport transport;
         try {
             transport = create(loop, ch, engine, budget);
-        } catch (SharedMemory.Unavailable exhausted) {
+        } catch (RuntimeException | Error failure) {
             try { ch.close(); }
-            catch (IOException failed) { exhausted.addSuppressed(failed); }
+            catch (IOException failed) { failure.addSuppressed(failed); }
+            if (!(failure instanceof SharedMemory.Unavailable exhausted)) throw failure;
             if (!loop.tryExecute(() -> done.accept(null, exhausted))) done.accept(null, exhausted);
             return () -> {};
         }
@@ -116,6 +117,7 @@ final class TlsTransport extends NioTransport {
                 handshakeTimer.arm(nio, clock, io.zmux.internal.core.Time.add(clock.now(), timeout));
                 ch.configureBlocking(false);
                 key = nio.register(ch, true, this);
+                if (!engine.getUseClientMode()) ServerNames.watch(engine);
                 engine.beginHandshake();
                 step();
             } catch (IOException | RuntimeException e) {
@@ -157,14 +159,7 @@ final class TlsTransport extends NioTransport {
      * The server name (SNI) of the handshake: on a server, the host name the client requested;
      * on a client, the one it sent. "" when none.
      */
-    String serverName() {
-        java.util.List<javax.net.ssl.SNIServerName> names;
-        if (engine.getUseClientMode()) names = engine.getSSLParameters().getServerNames();
-        else if (engine.getSession() instanceof ExtendedSSLSession session) names = session.getRequestedServerNames();
-        else names = null;
-        if (names != null) for (var name : names) if (name instanceof javax.net.ssl.SNIHostName host) return host.getAsciiName();
-        return "";
-    }
+    String serverName() { return ServerNames.of(engine); }
 
     @Override
     public boolean exporterPresent() { return Tls.exporter(); }
@@ -363,12 +358,10 @@ final class TlsTransport extends NioTransport {
 
     /** {@link SocketTransport#readPending}: reads and unwraps until the socket is empty, bounded by its receive buffer. */
     @Override
-    public void readPending(boolean late) {
-        if (inEnded || closed || paused || !started() || !(readCapped || late)) return;
-        readCapped = false;
+    public void readPending() {
+        if (inEnded || closed || paused || !started()) return;
         try {
-            if (receiveBuffer == 0) receiveBuffer = Math.max(1, ch.getOption(java.net.StandardSocketOptions.SO_RCVBUF));
-            long bound = receiveBuffer;
+            long bound = Math.max(1, ch.getOption(java.net.StandardSocketOptions.SO_RCVBUF));
             for (long taken = 0; taken < bound && !inEnded && !closed && !paused; ) {
                 if (!netIn.hasRemaining()) return;
                 int n = ch.read(netIn);
@@ -386,17 +379,10 @@ final class TlsTransport extends NioTransport {
         }
     }
 
-    /** The last readiness ended its reads before the socket ran empty: it may hold more. */
-    private boolean readCapped;
-    /** The socket's receive buffer size, read once; 0 until then. */
-    private long receiveBuffer;
-
     private void readSome() throws IOException {
-        readCapped = false;
         for (int i = 0; i < 4 && !inEnded && !closed && !paused; i++) {
             if (!netIn.hasRemaining()) throw new SSLException("TLS record exceeds the input workspace");
             int n = ch.read(netIn);
-            readCapped = n > 0;
             if (n < 0) {
                 processInput();
                 if (!closed) endInput(false);

@@ -27,11 +27,11 @@ public final class QuicOptions {
 
     private final long streamWindow, bidirectionalStreams, lanes;
     private final Duration idleTimeout;
-    private final boolean datagrams;
+    private final boolean datagrams, serverNames;
 
     private QuicOptions(Builder b) {
         streamWindow = b.streamWindow; bidirectionalStreams = b.bidirectionalStreams; lanes = b.lanes;
-        idleTimeout = b.idleTimeout; datagrams = b.datagrams;
+        idleTimeout = b.idleTimeout; datagrams = b.datagrams; serverNames = b.serverNames;
         // Both counts are at most 2^60 (checked by the builder), so their sum cannot overflow.
         if (streamWindow > VarInt.MAX / (bidirectionalStreams + lanes)) {
             throw new IllegalArgumentException("connection receive window exceeds varint62");
@@ -45,7 +45,7 @@ public final class QuicOptions {
     /** A builder holding these options. */
     public Builder toBuilder() {
         return new Builder().streamWindow(streamWindow).bidirectionalStreams(bidirectionalStreams).lanes(lanes)
-                .idleTimeout(idleTimeout).datagrams(datagrams);
+                .idleTimeout(idleTimeout).datagrams(datagrams).serverNames(serverNames);
     }
 
     /** The receive window of each stream, in bytes. */
@@ -59,6 +59,9 @@ public final class QuicOptions {
 
     /** The connection's idle timeout; zero: none. */
     public Duration idleTimeout() { return idleTimeout; }
+
+    /** Whether a server that zmux binds learns the server name its clients ask for ({@link Builder#serverNames}); without it the name is empty. */
+    public boolean isServerNames() { return serverNames; }
 
     /**
      * Whether the connection negotiates QUIC DATAGRAM frames (RFC 9221). A connection always offers them, and a
@@ -99,23 +102,24 @@ public final class QuicOptions {
     @Override
     public boolean equals(Object o) {
         return o instanceof QuicOptions q && streamWindow == q.streamWindow && bidirectionalStreams == q.bidirectionalStreams
-                && lanes == q.lanes && idleTimeout.equals(q.idleTimeout) && datagrams == q.datagrams;
+                && lanes == q.lanes && idleTimeout.equals(q.idleTimeout) && datagrams == q.datagrams
+                && serverNames == q.serverNames;
     }
 
     @Override
-    public int hashCode() { return Objects.hash(streamWindow, bidirectionalStreams, lanes, idleTimeout, datagrams); }
+    public int hashCode() { return Objects.hash(streamWindow, bidirectionalStreams, lanes, idleTimeout, datagrams, serverNames); }
 
     @Override
     public String toString() {
         return "QuicOptions[streamWindow=" + streamWindow + ", bidirectionalStreams=" + bidirectionalStreams + ", lanes=" + lanes
-                + ", idleTimeout=" + idleTimeout + ", datagrams=" + datagrams + "]";
+                + ", idleTimeout=" + idleTimeout + ", datagrams=" + datagrams + ", serverNames=" + serverNames + "]";
     }
 
     /** Builds {@link QuicOptions}; every setter validates its value, {@link #build()} their combination. */
     public static final class Builder {
         private long streamWindow = DEFAULT_STREAM_WINDOW, bidirectionalStreams = DEFAULT_BIDIRECTIONAL_STREAMS, lanes = DEFAULT_LANES;
         private Duration idleTimeout = DEFAULT_IDLE_TIMEOUT;
-        private boolean datagrams = true;
+        private boolean datagrams = true, serverNames;
 
         private Builder() {}
 
@@ -146,6 +150,17 @@ public final class QuicOptions {
             idleTimeout = d;
             return this;
         }
+
+        /**
+         * Makes a server that zmux binds learn the server name (SNI) of every client, for the admission and the
+         * session configuration ({@link io.zmux.Admission.CarrierInfo#serverName()}); default off: the
+         * name of every QUIC, HTTP/3 and WebTransport carrier is then empty, whether its client sent one or not. Netty tells the
+         * name only to a TLS context with an SNI mapping, so the server gives its builder one that selects the same
+         * context for every name: the builder then belongs to that server. Leave it off for a builder with a mapping
+         * of its own, which is enough for the name; the contexts it selects need the server's ALPN protocols, early
+         * data disabled and {@link QuicExporter#KEYLOG} themselves.
+         */
+        public Builder serverNames(boolean on) { serverNames = on; return this; }
 
         /** Tests only: a connection without QUIC DATAGRAM frames, standing for a peer without the extension. */
         Builder datagrams(boolean on) { datagrams = on; return this; }

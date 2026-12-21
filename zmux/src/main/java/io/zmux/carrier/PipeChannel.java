@@ -265,7 +265,7 @@ public final class PipeChannel implements ByteChannel {
                 run.stop();
             }
         }
-        return new PipeIo(in == null ? null : new Reader(in), out == null ? null : new Writer(), framing, null, null);
+        return PipeIo.of(in == null ? PipeIo.NO_READER : new Reader(in), out == null ? PipeIo.NO_WRITER : new Writer()).withFraming(framing);
     }
 
     /**

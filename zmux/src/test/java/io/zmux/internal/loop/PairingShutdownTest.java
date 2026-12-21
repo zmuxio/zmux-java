@@ -29,8 +29,8 @@ class PairingShutdownTest {
                 };
                 var writer = new CountingWriter();
                 String token = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[16]);
-                var a = hub.external(up, PipeIo.of(reader, null), io.zmux.JoinHint.pair(token, true, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
-                var b = hub.external(down, PipeIo.of(null, writer), io.zmux.JoinHint.pair(token, false, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
+                var a = hub.external(up, PipeIo.of(reader, PipeIo.NO_WRITER), io.zmux.JoinHint.pair(token, true, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
+                var b = hub.external(down, PipeIo.of(PipeIo.NO_READER, writer), io.zmux.JoinHint.pair(token, false, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
                 down.close(); hub.close(); up.close();
                 a.whenClosed().toCompletableFuture().get(5, TimeUnit.SECONDS); b.whenClosed().toCompletableFuture().get(5, TimeUnit.SECONDS);
                 assertEquals(1, readsClosed.get()); writer.assertEndedOnce();
@@ -73,8 +73,8 @@ class PairingShutdownTest {
             };
             var writer = new CountingWriter();
             String token = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[16]);
-            var a = hub.external(up, PipeIo.of(reader, null), io.zmux.JoinHint.pair(token, true, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
-            var b = hub.external(down, PipeIo.of(null, writer), io.zmux.JoinHint.pair(token, false, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
+            var a = hub.external(up, PipeIo.of(reader, PipeIo.NO_WRITER), io.zmux.JoinHint.pair(token, true, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
+            var b = hub.external(down, PipeIo.of(PipeIo.NO_READER, writer), io.zmux.JoinHint.pair(token, false, null), false, null, ListenerHub.Entry.Stream.CARRIER, null, reserved(hub));
             started.get(5, TimeUnit.SECONDS);
             down.close(); hub.close(); up.close();
             a.whenClosed().toCompletableFuture().get(5, TimeUnit.SECONDS);
@@ -105,10 +105,10 @@ class PairingShutdownTest {
             String key = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[16]);
             var first = reserved(hub);
             var second = reserved(hub);
-            hub.external(up, PipeIo.of(halves[1].reader(), null), io.zmux.JoinHint.pair(key, true, null),
+            hub.external(up, PipeIo.of(halves[1].reader(), PipeIo.NO_WRITER), io.zmux.JoinHint.pair(key, true, null),
                     false, null, ListenerHub.Entry.Stream.CARRIER, null, first);
             ExternalTransportTest.run(up, () -> {});
-            Transport output = hub.external(down, PipeIo.of(null, halves[1].writer()), io.zmux.JoinHint.pair(key, false, null),
+            Transport output = hub.external(down, PipeIo.of(PipeIo.NO_READER, halves[1].writer()), io.zmux.JoinHint.pair(key, false, null),
                     false, null, ListenerHub.Entry.Stream.CARRIER, null, second);
             ExternalTransportTest.run(down, () -> CarrierSetup.connectionLost(output, new java.io.IOException("stream reset")));
             first.closed().get(5, TimeUnit.SECONDS);
@@ -129,7 +129,7 @@ class PairingShutdownTest {
                 String key = Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[16]);
                 var halves = MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM);
                 var first = reserved(hub);
-                hub.external(down, PipeIo.of(null, halves[1].writer()), io.zmux.JoinHint.pair(key, false, null),
+                hub.external(down, PipeIo.of(PipeIo.NO_READER, halves[1].writer()), io.zmux.JoinHint.pair(key, false, null),
                         false, null, ListenerHub.Entry.Stream.CARRIER, null, first);
                 var paused = new java.util.concurrent.CountDownLatch(1);
                 down.execute(() -> { paused.countDown(); unblock.join(); });
@@ -138,7 +138,7 @@ class PairingShutdownTest {
                 try { assertThrows(java.io.InterruptedIOException.class, first::await); }
                 finally { boolean _ = Thread.interrupted(); }
                 var later = reserved(hub);
-                hub.external(up, PipeIo.of(halves[1].reader(), null), io.zmux.JoinHint.pair(key, true, null),
+                hub.external(up, PipeIo.of(halves[1].reader(), PipeIo.NO_WRITER), io.zmux.JoinHint.pair(key, true, null),
                         false, null, ListenerHub.Entry.Stream.CARRIER, null, later);
                 later.closed().get(5, TimeUnit.SECONDS);
                 assertThrows(java.io.IOException.class, later::await);
@@ -152,10 +152,8 @@ class PairingShutdownTest {
     private static ListenerHub hub() { return hub(() -> {}); }
 
     private static ListenerHub hub(Runnable started) {
-        return new ListenerHub(new ListenerHub.Owner() {
-                @Override public CoreConfig config() { return CoreConfig.builder().role(CoreConfig.Role.RESPONDER).transportRole(CoreConfig.Role.RESPONDER).build(); }
-                @Override public DriverHooks hooks() { return DriverHooks.NONE; }
-                @Override public void started(SessionRuntime driver, String protocol, io.zmux.CarrierCredential credential, CarrierSetup setup) { started.run(); }
+        return new ListenerHub(new TestOwner() {
+                @Override public void started(SessionRuntime driver, String protocol, SessionBootstrap boot) { started.run(); }
             }, null, new byte[0], io.zmux.ListenerLimits.builder().maxSuspended(0).build());
     }
 
@@ -181,7 +179,7 @@ class PairingShutdownTest {
                 @Override public void write(io.zmux.carrier.OutboundBatch b, Completion c) { fail("expired before setup"); }
                 @Override public void close() { closed.incrementAndGet(); }
             };
-            hub.external(down, PipeIo.of(null, writer), io.zmux.JoinHint.pair(key, false, null),
+            hub.external(down, PipeIo.of(PipeIo.NO_READER, writer), io.zmux.JoinHint.pair(key, false, null),
                     false, null, ListenerHub.Entry.Stream.CARRIER, null, output);
             ExternalTransportTest.run(down, () -> {});
             down.execute(allowMove::join);
@@ -191,7 +189,7 @@ class PairingShutdownTest {
                 @Override public void start(Sink s) { sink.complete(s); }
                 @Override public void close() {}
             };
-            hub.external(up, PipeIo.of(reader, null), io.zmux.JoinHint.pair(key, true, null),
+            hub.external(up, PipeIo.of(reader, PipeIo.NO_WRITER), io.zmux.JoinHint.pair(key, true, null),
                     false, null, ListenerHub.Entry.Stream.CARRIER, null, input);
             var peer = new Session(CoreConfig.defaults(), Clock.now());
             var info = new CarrierInfo(io.zmux.internal.core.Framing.BYTES, false, false, false, false);
@@ -216,7 +214,7 @@ class PairingShutdownTest {
             assertEquals(1, closed.get());
             assertEquals(1, hub.counts().timedOutCount());
             var retry = reserved(hub);
-            hub.external(up, PipeIo.of(null, writer), io.zmux.JoinHint.pair(key, false, null),
+            hub.external(up, PipeIo.of(PipeIo.NO_READER, writer), io.zmux.JoinHint.pair(key, false, null),
                     false, null, ListenerHub.Entry.Stream.CARRIER, null, retry);
             ExternalTransportTest.run(up, () -> {});
             assertFalse(retry.closed().isDone());

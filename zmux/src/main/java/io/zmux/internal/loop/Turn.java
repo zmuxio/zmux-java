@@ -39,17 +39,28 @@ abstract class Turn extends Waiter {
     /** What the direction's asynchronous operations are, for a refusal's message. */
     abstract String asyncOperations();
 
-    /** Takes the turn when it is free and nobody queues; never waits. */
-    boolean tryEnter() {
-        return (queue == null || queue.isEmpty()) && held == FREE && HELD.compareAndSet(this, FREE, BLOCKING);
+    /** Observes order without joining the FIFO. */
+    boolean turnAvailable() {
+        return held == FREE && (queue == null || queue.isEmpty());
     }
+
+    private boolean enter(int kind) {
+        if (held != FREE || !HELD.compareAndSet(this, FREE, kind)) return false;
+        // Recheck after acquiring. A writer may have queued between the
+        // previous holder's release and this CAS.
+        if (queue == null || queue.isEmpty()) return true;
+        releaseTurn();
+        return false;
+    }
+
+    boolean tryEnter() { return enter(BLOCKING); }
 
     /**
      * {@link #tryEnter} for an asynchronous operation: its later steps run on the session's completion context.
      * The holder kind is set by the same CAS that takes the turn, so {@link #asyncAhead} never misses it.
      */
     boolean tryEnterAsync() {
-        return (queue == null || queue.isEmpty()) && held == FREE && HELD.compareAndSet(this, FREE, ASYNC);
+        return enter(ASYNC);
     }
 
     /**

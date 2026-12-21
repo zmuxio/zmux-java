@@ -78,13 +78,13 @@ final class CarrierSet {
         private PipeLedger.Segment accountIn, accountOut;
 
         private Attached(CarrierSetup.Bound binding, long pipe, long lane, Runnable nesting, AttachmentRelease attachment,
-                         boolean held, Batch given) {
+                         boolean held) {
             this.attachment = attachment;
             this.held = held;
             if (!held) physicalRelease = sessionRelease.fork();
             closeRight = binding;
             t = binding.carrier;
-            batch = given != null ? given : (t.directions() & Action.DIR_OUT) != 0 ? new Batch() : null;
+            batch = (t.directions() & Action.DIR_OUT) != 0 ? new Batch() : null;
             unsent = t::unsent;
             this.pipe = pipe;
             this.lane = lane;
@@ -288,15 +288,6 @@ final class CarrierSet {
      * {@link #releaseHold}.
      */
     Attached attach(Transport t, long pipe, long lane, Runnable nesting, boolean hold) {
-        return attach(t, pipe, lane, nesting, hold, null);
-    }
-
-    /**
-     * As {@link #attach(Transport, long, long, Runnable, boolean)}; given is the batch the core already writes
-     * through on t (the bootstrap parameters a listener wrote, possibly still in flight): the attachment's own,
-     * whose outcome then reaches the core through it.
-     */
-    Attached attach(Transport t, long pipe, long lane, Runnable nesting, boolean hold, Batch given) {
         Attached a = find(t);
         if (a != null) {
             if (nesting != null) nesting.run();
@@ -310,11 +301,11 @@ final class CarrierSet {
         }
         CarrierSetup setup = t.setup();
         var binding = CarrierSetup.binding(t);
-        a = new Attached(binding, pipe, lane, nesting == null ? () -> {} : nesting, setup.attach(t, parent), hold, given);
+        a = new Attached(binding, pipe, lane, nesting == null ? () -> {} : nesting, setup.attach(t, parent), hold);
         if (hold) rt.core.holdActive(pipe, io.zmux.internal.core.HoldState.ACTIVATING);
         if (lane == 0) {
             // A split transport lists its inbound resource first, separately from the sending connection.
-            rt.core.pipes().setQualityCarriers(pipe, Seq.first(t.physicalConnections()), t.carrierIdentity());
+            rt.core.pipes().setReceiveCarrier(pipe, Seq.first(t.physicalConnections()));
             var done = a.attachment.completion();
             retiring.put(pipe, done);
             done.whenComplete((v, e) -> retiring.remove(pipe, done));
@@ -336,7 +327,7 @@ final class CarrierSet {
         if ((t.directions() & Action.DIR_OUT) != 0) {
             var physical = (PhysicalTransport) t;
             var encoder = physical.encoder();
-            if (given == null) a.batch.workspace(encoder);
+            a.batch.workspace(encoder);
             rt.core.pipes().attachHistory(pipe, lane, physical.history());
             a.writer = rt.core.pipes().writer(pipe, lane, a::ready, a::nativeReady);
             encoder.onWritable(a::arenaReleased);
@@ -399,14 +390,14 @@ final class CarrierSet {
         Runnable unwatch = t.watchCarrier(() -> rt.loop.tryExecute(() -> refreshCarrierSample(a)));
         if (unwatch == null) {
             Object identity = t.carrierIdentity();
-            if (identity != null) register(identity, t.carrierQuery(identity));
+            if (identity != null) register(a, identity, t.carrierQuery(identity));
         } else {
             a.watchedSender = new WatchedSender(unwatch);
             refreshCarrierSample(a);
         }
     }
 
-    private static void refreshCarrierSample(Attached a) {
+    private void refreshCarrierSample(Attached a) {
         if (a.removed) return;
         var watched = a.watchedSender;
         if (watched == null) return;
@@ -416,14 +407,20 @@ final class CarrierSet {
         // A redirect can race the query lookup and settle on the same connection. Keep the
         // registration alive while promoting its unknown provider when the query becomes available.
         if (identity == watched.identity && query == null) return;
-        if (identity != null) register(identity, query);
+        if (identity != null) register(a, identity, query);
+        else counters(a, null);
         if (watched.identity != null) CarrierSampler.detach(watched.identity);
         watched.identity = identity;
         watched.hasQuery = query != null;
     }
 
-    private static void register(Object identity, CarrierProvider.Query query) {
-        CarrierSampler.attach(identity, query);
+    private void register(Attached a, Object identity, CarrierProvider.Query query) {
+        counters(a, CarrierSampler.attach(identity, query));
+    }
+
+    /** Peer reports carry the loss of the carrier a pipe's first lane sends on. */
+    private void counters(Attached a, CarrierSampler.Connection connection) {
+        if (a.lane == 0 && rt.core.config().peerQuality()) rt.core.pipes().setCarrierCounters(a.pipe, connection);
     }
 
     private static void detachCarrierSample(Attached a) {
@@ -551,8 +548,10 @@ final class CarrierSet {
     private static Throwable closeBound() { return new java.io.IOException("graceful close bounded by the linger timeout"); }
 
     /** Applies the input every carrier already holds (see {@link Transport#readPending}); a carrier it ends drops out. */
-    void readPending(boolean late) {
-        for (Attached a : list.toArray(new Attached[0])) a.t.readPending(late);
+    void readPending() {
+        for (Attached a : list.toArray(new Attached[0])) {
+            if (!a.held && !a.removed && (a.t.directions() & Action.DIR_IN) != 0) a.t.readPending();
+        }
     }
 
     /** Detaches and closes every transport (the session ended). */

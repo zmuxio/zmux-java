@@ -1,5 +1,10 @@
 package io.zmux;
 
+import io.zmux.helper.Splice;
+import io.zmux.helper.SpliceAbort;
+import io.zmux.helper.SpliceEnd;
+import io.zmux.helper.SpliceOptions;
+
 import static org.junit.jupiter.api.Assertions.*;
 import io.zmux.helper.Limiter;
 import io.zmux.helper.PacketStream.SendPolicy;
@@ -23,8 +28,8 @@ class SpliceTest {
         /** The two sessions on separate loop groups. */
         Relay(ZmuxConfig leftConfig, ZmuxConfig rightConfig) throws Exception {
             left = Pair.memory(leftConfig); right = Pair.memory(rightConfig);
-            endpoint = left.client().openStream(); endpoint.write(new byte[] {7});
-            a = left.server().acceptStream(Duration.ofSeconds(GUARD_SECONDS)); b = right.client().openStream();
+            endpoint = left.client().openBi(Preamble.EMPTY); endpoint.write(new byte[] {7});
+            a = left.server().acceptBi(Duration.ofSeconds(GUARD_SECONDS)); b = right.client().openBi(Preamble.EMPTY);
         }
         Relay(ZmuxConfig config, io.zmux.carrier.PipeIo[] target) throws Exception {
             left = Pair.memory(config);
@@ -34,19 +39,39 @@ class SpliceTest {
                     try {
                         var core = config.toCore(io.zmux.internal.core.CoreConfig.Role.RESPONDER, io.zmux.internal.core.CoreConfig.Role.RESPONDER);
                         core.local().present &= ~(io.zmux.internal.wire.TransportParams.ANY_ZMUX | io.zmux.internal.wire.TransportParams.RESET_AT);
-                        var peer = Zmux.started(io.zmux.internal.loop.Bootstrap.external(() -> config.eventLoops.group().next(), core, target[1], config.hooks), null);
+                        var peer = Zmux.started(io.zmux.internal.loop.Bootstrap.external(() -> config.runtime().eventLoops().group().next(), core, target[1], config.driverHooks));
                         peer.awaitEstablished(Long.MAX_VALUE); return peer;
                     } catch (IOException e) { throw new CompletionException(e); }
                 }, r -> Thread.ofVirtual().start(r));
-                right = new Pair(Zmux.open(target[0], Role.CLIENT, config), accepting.get(GUARD_SECONDS, TimeUnit.SECONDS));
+                right = new Pair(Zmux.start(target[0], Role.CLIENT, config), accepting.get(GUARD_SECONDS, TimeUnit.SECONDS));
             }
-            endpoint = left.client().openStream(); endpoint.write(new byte[] {7});
-            a = left.server().acceptStream(Duration.ofSeconds(GUARD_SECONDS)); b = right.client().openStream();
+            endpoint = left.client().openBi(Preamble.EMPTY); endpoint.write(new byte[] {7});
+            a = left.server().acceptBi(Duration.ofSeconds(GUARD_SECONDS)); b = right.client().openBi(Preamble.EMPTY);
         }
-        ZmuxStream destination() throws Exception { return right.server().acceptStream(Duration.ofSeconds(GUARD_SECONDS)); }
+        ZmuxStream destination() throws Exception { return right.server().acceptBi(Duration.ofSeconds(GUARD_SECONDS)); }
         @Override public void close() throws IOException { endpoint.close(); left.close(); right.close(); }
     }
-    static ZmuxConfig config(EventLoops loops) { return ZmuxConfig.builder().eventLoops(loops).build(); }
+    @Test void relayCreditsOnlyAcceptedBytesAndIgnoresStaleSettlement() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var relay = new Relay(config(loops))) {
+            var lane = relay.a.in;
+            var first = lane.readAsync(null, 1, Long.MAX_VALUE, null, true);
+            var chunk = assertInstanceOf(io.zmux.internal.core.StreamRecv.Chunk.class, first.await(Long.MAX_VALUE));
+            long start = lane.readOffset();
+            if (chunk.buf() != null) chunk.buf().unref();
+            var next = lane.readAsync(null, 1, Long.MAX_VALUE, null, true);
+            assertFalse(next.isDone());
+            lane.settleRelay(first, 0, true);
+            var retry = assertInstanceOf(io.zmux.internal.core.StreamRecv.Chunk.class, next.await(Long.MAX_VALUE));
+            assertEquals(7, retry.data().get());
+            if (retry.buf() != null) retry.buf().unref();
+            lane.settleRelay(first, 1, true);
+            assertEquals(start, lane.readOffset());
+            lane.settleRelay(next, 1, true);
+            assertEquals(start + 1, lane.readOffset());
+        }
+    }
+
+    static ZmuxConfig config(EventLoops loops) { return ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(); }
 
     private static final long GUARD_SECONDS = 30;
 
@@ -66,7 +91,7 @@ class SpliceTest {
             try (var relay = new Relay(config(loops))) {
                 byte[] payload = new byte[2 << 20]; new Random(42).nextBytes(payload);
                 byte[] response = new byte[1 << 20]; new Random(43).nextBytes(response);
-                var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+                var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT).toCompletableFuture();
                 assertThrows(IllegalStateException.class, () -> relay.a.readChunk(1));
                 var destination = tasks.submit(() -> {
                     try (var peer = relay.destination()) {
@@ -92,7 +117,7 @@ class SpliceTest {
     @Test void aControlEndsBothStreamsWithItsCode() throws Exception {
         try (EventLoops loops = EventLoops.create(4); var relay = new Relay(config(loops))) {
             var control = new SpliceAbort();
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().abort(control).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().abort(control).build()).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read(), "the relay carries the first byte");
                 assertTrue(control.abort(0x77));
@@ -121,7 +146,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return 0; }
                 @Override public void refund(long n) { fail("no bytes were allowed"); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS));
             // Cancelling the stage cancels the splice: no result, both streams reset with ZMUX_CANCELLED and stopped with 0.
             assertTrue(splice.cancel(true));
@@ -137,10 +162,12 @@ class SpliceTest {
 
     @Test void upstreamResetCannotHideBehindZeroDownstreamCapacity() throws Exception {
         try (EventLoops loops = EventLoops.create(3)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build();
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .windows(Windows.builder().initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build()).build();
             try (var relay = new Relay(cfg); var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
                 var limiter = new FixedBudget(4096);
-                var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+                var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
                 try (var peer = relay.destination()) {
                     var sender = tasks.submit(() -> { try { relay.endpoint.write(new byte[32768]); } catch (IOException expected) { /* The test ends the stream while the write is blocked. */ } return null; });
                     await(limiter.exhausted);
@@ -161,10 +188,10 @@ class SpliceTest {
     @Test void reliableResetPreservesTheEntireTailAndCode() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var relay = new Relay(config(loops));
              var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
-            var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT).toCompletableFuture();
             byte[] payload = new byte[100000]; new Random(21).nextBytes(payload);
             var sending = tasks.submit(() -> {
-                relay.endpoint.write(payload); relay.endpoint.markReliableBoundary(); relay.endpoint.reset(95); return null;
+                relay.endpoint.write(payload); relay.endpoint.setReliableBoundary(); relay.endpoint.reset(95); return null;
             });
             try (var peer = relay.destination()) {
                 var bytes = new java.io.ByteArrayOutputStream();
@@ -228,7 +255,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return 0; }
                 @Override public void refund(long n) { charged.addAndGet(-n); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 assertEquals(1, charged.get(), "only the forwarded byte stays taken");
@@ -249,8 +276,8 @@ class SpliceTest {
              var one = new Relay(config(loops)); var two = new Relay(config(loops))) {
             FixedBudget budget = new FixedBudget(50000);
             var c1 = new SpliceAbort(); var c2 = new SpliceAbort();
-            var s1 = Zmux.splice(one.a, one.b, SpliceOptions.builder().chunk(8192).aToB(budget).abort(c1).build()).toCompletableFuture();
-            var s2 = Zmux.splice(two.a, two.b, SpliceOptions.builder().chunk(8192).aToB(budget).abort(c2).build()).toCompletableFuture();
+            var s1 = Splice.splice(one.a, one.b, SpliceOptions.builder().chunk(8192).aToB(budget).abort(c1).build()).toCompletableFuture();
+            var s2 = Splice.splice(two.a, two.b, SpliceOptions.builder().chunk(8192).aToB(budget).abort(c2).build()).toCompletableFuture();
             AtomicInteger received = new AtomicInteger();
             var delivered = new CompletableFuture<Void>();
             for (Relay r : new Relay[] {one, two}) {
@@ -287,7 +314,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return max; }
                 @Override public void refund(long n) {}
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 relay.endpoint.write(new byte[] {42}); assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS));
@@ -324,7 +351,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return 0; }
                 @Override public void refund(long n) { fail("limiter denied forwarding"); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS)); relay.left.client().abort(32, "gone");
             var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
             assertEquals(new SpliceEnd.UpstreamLost(32), result.aToB().end());
@@ -334,19 +361,19 @@ class SpliceTest {
 
     @Test void datagramsKeepContextsAndUseOnlyTheSessionsQueues() throws Exception {
         try (EventLoops loops = EventLoops.create(3);
-             var relay = new Relay(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build())) {
-            var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+             var relay = new Relay(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build())) {
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
-                relay.endpoint.sendDatagram(42, ByteBuffer.wrap(new byte[] {1, 2, 3}));
+                relay.endpoint.trySendDatagram(42, ByteBuffer.wrap(new byte[] {1, 2, 3}), DatagramSendOptions.INHERIT);
                 StreamDatagram request = peer.receiveDatagram(); assertEquals(42, request.context());
                 assertArrayEquals(new byte[] {1, 2, 3}, request.payload());
-                peer.sendDatagram(99, ByteBuffer.wrap(new byte[] {4, 5}));
+                peer.trySendDatagram(99, ByteBuffer.wrap(new byte[] {4, 5}), DatagramSendOptions.INHERIT);
                 StreamDatagram response = relay.endpoint.receiveDatagram(); assertEquals(99, response.context());
                 assertArrayEquals(new byte[] {4, 5}, response.payload());
                 relay.endpoint.finish();
                 assertNull(peer.readChunk(1)); // Reliable FIN does not end the datagram association.
-                relay.endpoint.sendDatagram(43, ByteBuffer.wrap(new byte[] {6}));
+                relay.endpoint.trySendDatagram(43, ByteBuffer.wrap(new byte[] {6}), DatagramSendOptions.INHERIT);
                 StreamDatagram tail = peer.receiveDatagram(); assertEquals(43, tail.context());
                 assertArrayEquals(new byte[] {6}, tail.payload()); peer.finish();
                 var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
@@ -365,7 +392,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return 0; }
                 @Override public void refund(long n) { fail("no byte allowed"); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS)); relay.endpoint.reset(77);
             var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
             assertEquals(new SpliceEnd.Reset(77), result.aToB().end());
@@ -383,7 +410,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return 0; }
                 @Override public void refund(long n) { fail("no byte allowed"); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS)); relay.right.client().abort(31, "gone");
             var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
             assertEquals(new SpliceEnd.DownstreamLost(31), result.aToB().end()); awaitCancelled(blocked);
@@ -392,7 +419,7 @@ class SpliceTest {
 
     @Test void datagramsDeniedByTheDirectionLimiterAreCountedWithoutAHelperQueue() throws Exception {
         try (EventLoops loops = EventLoops.create(2);
-             var relay = new Relay(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build())) {
+             var relay = new Relay(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build())) {
             var dropped = new CountDownLatch(1); var charged = new java.util.concurrent.atomic.AtomicLong();
             Limiter limiter = new Limiter() {
                 @Override public long maxBurstBytes() { return Long.MAX_VALUE; }
@@ -400,9 +427,9 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { dropped.countDown(); return 0; }
                 @Override public void refund(long n) { charged.addAndGet(-n); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             try (var peer = relay.destination()) {
-                assertEquals(7, peer.inputStream().read()); relay.endpoint.sendDatagram(4, ByteBuffer.wrap(new byte[] {1, 2}));
+                assertEquals(7, peer.inputStream().read()); relay.endpoint.trySendDatagram(4, ByteBuffer.wrap(new byte[] {1, 2}), DatagramSendOptions.INHERIT);
                 assertTrue(dropped.await(GUARD_SECONDS, TimeUnit.SECONDS)); relay.endpoint.finish(); peer.finish();
                 var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
                 assertEquals(1, result.aToB().datagramsDropped()); assertEquals(0, result.aToB().datagramBytes());
@@ -422,7 +449,7 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { return 0; }
                 @Override public void refund(long n) { fail("no byte allowed"); }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             assertTrue(entered.await(GUARD_SECONDS, TimeUnit.SECONDS)); loops.close();
             var result = splice.get(GUARD_SECONDS, TimeUnit.SECONDS);
             assertTrue(result.aToB().end() instanceof SpliceEnd.UpstreamLost || result.aToB().end() instanceof SpliceEnd.DownstreamLost,
@@ -466,7 +493,7 @@ class SpliceTest {
             try (EventLoops loops = EventLoops.create(3)) {
                 var pipes = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM);
                 var gate = new GateWriter(pipes[0].writer());
-                pipes[0] = new io.zmux.carrier.PipeIo(pipes[0].reader(), gate, pipes[0].framing(), null, null);
+                pipes[0] = io.zmux.carrier.PipeIo.of(pipes[0].reader(), gate).withFraming(pipes[0].framing());
                 try (var relay = new Relay(config(loops), pipes)) {
                     assertFalse(relay.right.client().info().peerIsZmux());
                     assertFalse((Boolean)relay.b.session.run(op -> relay.b.session.core.sending().resetAtInUse()));
@@ -482,12 +509,12 @@ class SpliceTest {
                         @Override public void refund(long n) { charged.addAndGet(-n); }
                     };
                     var abort = new SpliceAbort();
-                    var control = Zmux.spliceControlled(relay.a, relay.b,
+                    var control = Splice.startSplice(relay.a, relay.b,
                             SpliceOptions.builder().chunk(16384).aToB(limiter).abort(abort).build());
                     var splice = control.result().toCompletableFuture();
                     try (var peer = relay.destination()) {
                         assertEquals(7, peer.inputStream().read()); gate.paused = true;
-                        relay.endpoint.write(new byte[100000]); relay.endpoint.markReliableBoundary(); relay.endpoint.reset(95);
+                        relay.endpoint.write(new byte[100000]); relay.endpoint.setReliableBoundary(); relay.endpoint.reset(95);
                         await(chargedAll);
                         // Wait for the source reset decision before introducing a second terminal.
                         while (!(await(control.aToB().snapshot().toCompletableFuture()).end() instanceof SpliceEnd.Reset)) {
@@ -531,7 +558,7 @@ class SpliceTest {
 
     @Test void aLimiterFailingOnADatagramDropsItAndTheSpliceGoesOn() throws Exception {
         try (EventLoops loops = EventLoops.create(2);
-             var relay = new Relay(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build())) {
+             var relay = new Relay(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build())) {
             var thrown = new IllegalStateException("datagram limiter broke");
             Limiter limiter = new Limiter() {
                 @Override public long maxBurstBytes() { return Long.MAX_VALUE; }
@@ -539,9 +566,9 @@ class SpliceTest {
                 @Override public long tryAcquire(long min, long max) { throw thrown; }
                 @Override public void refund(long n) { }
             };
-            var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
             try (var peer = relay.destination()) {
-                assertEquals(7, peer.inputStream().read()); relay.endpoint.sendDatagram(4, ByteBuffer.wrap(new byte[] {1, 2}));
+                assertEquals(7, peer.inputStream().read()); relay.endpoint.trySendDatagram(4, ByteBuffer.wrap(new byte[] {1, 2}), DatagramSendOptions.INHERIT);
                 // tryAcquire failing counts as nothing taken: the datagram is dropped as limited, the stream goes on.
                 relay.endpoint.write(new byte[] {9}); relay.endpoint.finish();
                 assertEquals(9, peer.inputStream().read());
@@ -569,7 +596,7 @@ class SpliceTest {
                     @Override public void refund(long n) { fail("a failed acquire took nothing"); }
                 };
                 relay.b.flush(); // opened on the wire, so the peer sees the reset
-                var splice = Zmux.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
+                var splice = Splice.splice(relay.a, relay.b, SpliceOptions.builder().aToB(limiter).build()).toCompletableFuture();
                 try (var peer = relay.destination()) {
                     var reset = assertThrows(StreamResetException.class, () -> peer.inputStream().read(), mode);
                     assertEquals(io.zmux.internal.wire.TransportError.CANCELLED, reset.code(), mode);
@@ -591,8 +618,8 @@ class SpliceTest {
     @Test void oneAbortHandleEndsEverySpliceItServes() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var one = new Relay(config(loops)); var two = new Relay(config(loops))) {
             var abort = new SpliceAbort();
-            var s1 = Zmux.splice(one.a, one.b, SpliceOptions.builder().abort(abort).build()).toCompletableFuture();
-            var s2 = Zmux.splice(two.a, two.b, SpliceOptions.builder().abort(abort).build()).toCompletableFuture();
+            var s1 = Splice.splice(one.a, one.b, SpliceOptions.builder().abort(abort).build()).toCompletableFuture();
+            var s2 = Splice.splice(two.a, two.b, SpliceOptions.builder().abort(abort).build()).toCompletableFuture();
             try (var p1 = one.destination(); var p2 = two.destination()) {
                 assertEquals(7, p1.inputStream().read()); assertEquals(7, p2.inputStream().read());
                 assertTrue(abort.abort(0x66)); assertFalse(abort.abort(0x67), "the first code decides");
@@ -605,7 +632,7 @@ class SpliceTest {
             }
             // A splice started with a handle that already aborted is aborted as it starts.
             try (var three = new Relay(config(loops))) {
-                var r = Zmux.splice(three.a, three.b, SpliceOptions.builder().abort(abort).build()).toCompletableFuture().get(GUARD_SECONDS, TimeUnit.SECONDS);
+                var r = Splice.splice(three.a, three.b, SpliceOptions.builder().abort(abort).build()).toCompletableFuture().get(GUARD_SECONDS, TimeUnit.SECONDS);
                 assertEquals(new SpliceEnd.Cancelled(0x66), r.aToB().end());
             }
         }
@@ -613,8 +640,8 @@ class SpliceTest {
 
     @Test void failedSecondTransferReturnsTheFirstStreamsOwnership() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var relay = new Relay(config(loops))) {
-            var pipe = relay.b.asPipe();
-            assertThrows(IllegalStateException.class, () -> Zmux.splice(relay.a, relay.b));
+            var pipe = Zmux.streamPipe(relay.b);
+            assertThrows(IllegalStateException.class, () -> Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT));
             try (var chunk = relay.a.readChunk(1)) { assertNotNull(chunk); }
             pipe.reader().close(); pipe.writer().close();
         }
@@ -624,12 +651,12 @@ class SpliceTest {
         try (EventLoops loops = EventLoops.create(2); var tasks = Executors.newVirtualThreadPerTaskExecutor();
              var left = Pair.memory(config(loops)); var right = Pair.memory(config(loops))) {
             for (int i = 0; i < 20; i++) {
-                try (var endpoint = left.client().openStream()) {
+                try (var endpoint = left.client().openBi(Preamble.EMPTY)) {
                     endpoint.write(new byte[] {7});
-                    var a = left.server().acceptStream(); var b = right.client().openStream();
-                    var splice = Zmux.splice(a, b).toCompletableFuture();
+                    var a = left.server().acceptBi(); var b = right.client().openBi(Preamble.EMPTY);
+                    var splice = Splice.splice(a, b, SpliceOptions.DEFAULT).toCompletableFuture();
                     var destination = tasks.submit(() -> {
-                        try (var peer = right.server().acceptStream()) {
+                        try (var peer = right.server().acceptBi()) {
                             assertArrayEquals(new byte[] {7}, SessionTest.readAll(peer)); peer.finish();
                         }
                         return null;
@@ -645,7 +672,7 @@ class SpliceTest {
 
     @Test void rejectedSelfSpliceDoesNotTransferOwnership() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var relay = new Relay(config(loops))) {
-            assertThrows(IllegalArgumentException.class, () -> Zmux.splice(relay.a, relay.a));
+            assertThrows(IllegalArgumentException.class, () -> Splice.splice(relay.a, relay.a, SpliceOptions.DEFAULT));
             try (var chunk = relay.a.readChunk(1)) { assertNotNull(chunk); }
         }
     }
@@ -654,8 +681,8 @@ class SpliceTest {
         try (EventLoops loops = EventLoops.create(1); var relay = new Relay(config(loops))) {
             for (var options : List.of(SpliceOptions.builder().aToBPackets(SendPolicy.DATAGRAM_ONLY).build(),
                     SpliceOptions.builder().bToAPackets(SendPolicy.STREAM_ONLY).build())) {
-                assertThrows(IllegalArgumentException.class, () -> Zmux.splice(relay.a, relay.b, options));
-                assertThrows(IllegalArgumentException.class, () -> Zmux.spliceControlled(relay.a, relay.b, options));
+                assertThrows(IllegalArgumentException.class, () -> Splice.splice(relay.a, relay.b, options));
+                assertThrows(IllegalArgumentException.class, () -> Splice.startSplice(relay.a, relay.b, options));
             }
             try (var chunk = relay.a.readChunk(1)) { assertNotNull(chunk); }
         }
@@ -665,13 +692,15 @@ class SpliceTest {
     @Test void cancellationEndsTheReadAndTheWriteWait() throws Exception {
         for (boolean write : new boolean[] {false, true}) {
             try (EventLoops loops = EventLoops.create(3)) {
-                var cfg = ZmuxConfig.builder().eventLoops(loops).initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build();
+                var cfg = ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                        .windows(Windows.builder().initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build()).build();
                 try (var relay = new Relay(cfg); var tasks = Executors.newVirtualThreadPerTaskExecutor()) {
                     var control = new SpliceAbort();
                     var limiter = new FixedBudget(4096);
                     var options = SpliceOptions.builder().abort(control);
                     if (write) options.aToB(limiter);
-                    var splice = Zmux.splice(relay.a, relay.b, options.build()).toCompletableFuture();
+                    var splice = Splice.splice(relay.a, relay.b, options.build()).toCompletableFuture();
                     try (var peer = relay.destination()) {
                         if (write) {
                             tasks.submit(() -> { try { relay.endpoint.write(new byte[32768]); } catch (IOException expected) { /* The test ends the stream while the write is blocked. */ } return null; });
@@ -695,8 +724,8 @@ class SpliceTest {
     /** Cancelling the stage while datagram and stream receives wait ends both without a result. */
     @Test void cancellationEndsTheDatagramWait() throws Exception {
         try (EventLoops loops = EventLoops.create(2);
-             var relay = new Relay(ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build())) {
-            var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+             var relay = new Relay(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build())) {
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 assertTrue(splice.cancel(true), () -> "the splice ended first: " + splice);
@@ -714,8 +743,8 @@ class SpliceTest {
      */
     @Test void cancellationWinsWhenTheSpliceDecidesBeforeTheFutureCompletes() throws Exception {
         try (EventLoops loops = EventLoops.create(2);
-             var relay = new Relay(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var splice = Zmux.splice(relay.a, relay.b);
+             var relay = new Relay(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT);
             var operation = ZmuxFuture.class.getDeclaredField("operation");
             operation.setAccessible(true);
             var cancelOperation = (java.util.function.BooleanSupplier) operation.get(splice);
@@ -744,7 +773,7 @@ class SpliceTest {
     @Test void aShutDownTargetLoopEndsTheSpliceInsteadOfHangingIt() throws Exception {
         try (EventLoops upstream = EventLoops.create(1); EventLoops downstream = EventLoops.create(1);
              var relay = new Relay(config(upstream), config(downstream))) {
-            var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 downstream.close();
@@ -761,7 +790,7 @@ class SpliceTest {
     /** A session closed with an application code ends the other side's stream with that code (EXTENSIONS.md Section 10.3). */
     @Test void anApplicationCloseCodeReachesTheFarSide() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var relay = new Relay(config(loops))) {
-            var splice = Zmux.splice(relay.a, relay.b).toCompletableFuture();
+            var splice = Splice.splice(relay.a, relay.b, SpliceOptions.DEFAULT).toCompletableFuture();
             try (var peer = relay.destination()) {
                 assertEquals(7, peer.inputStream().read());
                 relay.left.client().abort(0x7d, "drain");

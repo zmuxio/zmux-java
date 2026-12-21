@@ -1,6 +1,12 @@
 package io.zmux;
 
-import static io.zmux.CacheHostSupport.GUARD;
+import io.zmux.control.Candidate;
+import io.zmux.control.CarrierCache;
+import io.zmux.control.SessionControl;
+import io.zmux.control.SessionController;
+import io.zmux.control.SessionTarget;
+
+import static io.zmux.control.CacheHostSupport.GUARD;
 import static io.zmux.SessionTestSupport.configBuilder;
 import static io.zmux.hosttest.HostContract.compare;
 import static io.zmux.hosttest.HostContract.integer;
@@ -42,22 +48,26 @@ public final class ContinuedServiceHostContractTest {
         long origin = clock.now();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, clock.domain());
         try (var loops = EventLoops.create(2)) {
-            var config = configBuilder(loops, 4).clockDomain(clock.domain()).noMaxIdleTimeout().resumeTimeout(Duration.ofMinutes(2))
-                    .liveness(Liveness.builder().noKeepAlivePeriod().noProbeInterval().noDeadTimeout().noStandbyProbe().build()).build();
+            var config = configBuilder(loops, 4)
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                    .multipath(SessionTestSupport.paths(4).resumeTimeout(Duration.ofMinutes(2)).build())
+                    .scheduling(Scheduling.builder()
+                            .liveness(Liveness.builder().noKeepAlivePeriod().noProbeInterval().noDeadTimeout().noStandbyProbe().build()).build()).build();
             try (var listener = Zmux.listener(ListenerConfig.of(config))) {
-                var candidate = new SessionController.Candidate(KEY, KEY, KIND, "", 0, false, true, List.of(), (scope, request) -> {
+                var candidate = Candidate.builder(KEY, KIND, request -> {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     return new CarrierOpener.Opened(List.of(pair[0]));
-                });
-                var options = SessionController.Options.of("service-" + UUID.randomUUID(), List.of(candidate))
-                        .withChoice(SessionController.Choice.D160).withCache(cache).withClockDomain(clock.domain());
+                }).layout(List.of()).build();
+                var options = SessionController.Options.builder("service-" + UUID.randomUUID(), List.of(candidate))
+                        .choice(SessionController.Choice.D160).cache(cache).clockDomain(clock.domain()).build();
                 try (var controller = new SessionController(options)) {
-                    var opened = controller.open(config, SessionTarget.empty());
+                    var opened = controller.open(config, SessionTarget.builder(0).build());
                     var session = opened.session();
                     try (var peer = listener.accept(GUARD)) {
-                        require(peer != null && opened.control() != null, "the managed fixture did not negotiate multipath");
-                        run(test, session, peer, opened.control(), cache, clock, origin);
+                        require(peer != null && opened.control().isPresent(), "the managed fixture did not negotiate multipath");
+                        run(test, session, peer, opened.control().orElseThrow(), cache, clock, origin);
                     } finally {
                         session.abort(0, "");
                     }
@@ -122,7 +132,7 @@ public final class ContinuedServiceHostContractTest {
         var history = history(cache);
         switch (target) {
             case "m" -> {
-                var member = session.capacity().members().getFirst();
+                var member = session.membership().capacity().members().getFirst();
                 var path = member.paths().getFirst();
                 var delivery = path.outbound().flatMap(PathQuality::delivery).orElseThrow(() -> new AssertionError("missing delivered rate: " + path.outbound() + " " + path.health().send()));
                 view.put("delivered_bytes_per_s", Math.round(delivery.bytesPerSecond()));
@@ -136,7 +146,7 @@ public final class ContinuedServiceHostContractTest {
                 view.put("cooldown_level", cache.score(KEY, KIND, "").cooldownLevel());
             }
             case "pool" -> {
-                view.put("old_drains", session.capacity().members().stream().filter(CapacitySnapshot.Member::draining).count());
+                view.put("old_drains", session.membership().capacity().members().stream().filter(CapacitySnapshot.Member::draining).count());
                 view.put("planned_replacements", (long) control.snapshot().attempts().size());
             }
             default -> throw new IllegalArgumentException("unknown observation target " + target);

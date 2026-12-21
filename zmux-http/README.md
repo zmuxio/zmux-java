@@ -3,7 +3,7 @@
 HTTP carriers for zmux on Netty 4.2: a zmux session runs over HTTP requests
 where a plain TCP or TLS connection does not get through. The server side is an
 `HttpEndpoint` in front of a `ZmuxListener`; the client side is an
-`HttpCarrierClient` that dials carriers and hands them to `Zmux.open`. Logical
+`HttpCarrierClient` that dials carriers and hands them to `Zmux.start`. Logical
 streams still use the zmux protocol and API.
 
 Requires Java 25 or newer. Add `io.github.zmuxio:zmux-http`; it brings Netty's
@@ -20,7 +20,16 @@ Carrier kinds, each enabled on its own on the endpoint:
 - **WebSocket** (`webSocket(protocols...)`): an HTTP/1.1 upgrade, one binary
   message per record.
 
-## Minimal example
+## Example
+
+[WebSocket echo](../examples/src/main/java/examples/WebSocket.java) upgrades an HTTP/1.1 connection and echoes one request.
+Run from the repository root.
+
+```sh
+./mvnw -q -pl examples -am compile exec:exec@run-example -Dexec.mainClass=examples.WebSocket
+```
+
+## Streaming HTTP echo
 
 A cleartext server and a client in one process; the client opens a streaming
 carrier, the server echoes one stream.
@@ -36,36 +45,35 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
-var group = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
-try (ZmuxListener listener = Zmux.listener(ListenerConfig.defaults());
-     HttpEndpoint endpoint = HttpEndpoint.builder(listener).streaming().build()) {
-    var server = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
-            .childHandler(endpoint.initializer(null, null))      // cleartext HTTP/1.1 and h2c
-            .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-    int port = ((InetSocketAddress) server.localAddress()).getPort();
-
-    Thread.ofVirtual().start(() -> {                              // the server: echo one stream
-        try (ZmuxSession session = listener.accept(); var stream = session.acceptStream()) {
-            stream.write(stream.readAll(1 << 20));
-            stream.finish();
-            session.awaitClosed();
-        } catch (Exception e) {
-            // The client ended first.
+var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+try (var listener = Zmux.listener(ListenerConfig.defaults());
+     var endpoint = HttpEndpoint.builder(listener).streaming().build();
+     var http = HttpCarrierClient.builder().group(group).build()) {
+    var socket = new ServerBootstrap().group(group).channel(NioServerSocketChannel.class)
+            .childHandler(endpoint.initializer(null, null))
+            .bind(new InetSocketAddress("localhost", 0)).sync().channel();
+    try {
+        int port = ((InetSocketAddress) socket.localAddress()).getPort();
+        var uri = URI.create("http://localhost:" + port + "/zmux");
+        var options = HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL);
+        try (var client = Zmux.start(http.dial(uri, options), Role.CLIENT);
+             var server = listener.accept();
+             var request = client.openBi()) {
+            request.write("hello".getBytes(StandardCharsets.UTF_8));
+            request.finish();
+            try (var reply = server.acceptBi()) {
+                reply.write(reply.readToEnd(64));
+                reply.finish();
+            }
+            System.out.println(new String(request.readToEnd(64), StandardCharsets.UTF_8));
         }
-    });
-
-    try (HttpCarrierClient client = HttpCarrierClient.builder().group(group).build();
-         ZmuxSession session = Zmux.open(client.pipe(URI.create("http://127.0.0.1:" + port + "/zmux"), Map.of(),
-                 PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, listener.config());
-         var stream = session.openStream()) {
-        stream.write("hello".getBytes(StandardCharsets.UTF_8));
-        stream.finish();
-        System.out.println(new String(stream.readAll(1 << 20), StandardCharsets.UTF_8));
+    } finally {
+        socket.close().sync();
     }
-    server.close().sync();
 } finally {
-    group.shutdownGracefully();
+    group.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
 }
 ```
 
@@ -74,16 +82,22 @@ try (ZmuxListener listener = Zmux.listener(ListenerConfig.defaults());
 serves TLS, without one cleartext HTTP/1.1 and HTTP/2 by prior knowledge;
 `host` supplies the handler for every request that is not a carrier (null: a
 404). `endpoint.handler()` mounts the endpoint in an existing pipeline after
-the HTTP codec instead.
+the HTTP codec instead. A host that terminates TLS there with an `SslHandler` of
+its own calls `HttpEndpoint.watchServerName(sslHandler.engine())` before the
+handshake, so that `Admission.CarrierInfo.serverName()` is the name this client
+asked for, on a resumed TLS session too.
 
 ## Client
 
 `HttpCarrierClient` dials one carrier per call and returns a `PipeIo`:
-`pipe(url, headers, direction, credential)` (streaming),
-`splitPipe(url, headers, credential)`, `exchangePipe(urlTemplate, config)` and
-`webSocketPipe(url, headers, protocols, credential)`. A session controller
+`dial(url, HttpDialOptions.streaming(headers, direction))`,
+`dial(url, HttpDialOptions.split(headers))`, `dial(urlTemplate, config)` and
+`dial(url, HttpDialOptions.webSocket(headers, protocols))`. A dial option
+can supply a credential with `withCredential`. A session controller
 can use these methods as carrier openers. `splitOpener(url, headers)` opens
-paired POST/GET carriers for a Join layout.
+paired POST/GET carriers for a Join layout. Each pair occupies one attachment.
+Candidate factories take a registration ID first, so several routes may share
+a transport kind. For example, use `client.streamingCandidate("east", url, headers)`.
 `tls(SslContextBuilder)` sets the trust
 configuration, `http1()` or `http2()` fixes the version, and `timeout(Duration)`
 bounds a dial.
@@ -106,7 +120,7 @@ violated) reports `CarrierFailedException`. All of them are `ZmuxException`s.
 
 ## Server
 
-A request is classified on its head (`HttpClass.classify`): a carrier of an
+A request is classified on its head. A carrier of an
 enabled kind passes the listener's admission before anything is written; any
 other request goes to the host's HTTP handler. `FALLBACK` sends the request to
 the same handler, with every body byte read replayed. `TAKEOVER` sends the

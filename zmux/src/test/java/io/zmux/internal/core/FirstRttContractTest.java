@@ -59,7 +59,7 @@ public final class FirstRttContractTest {
         long ticket = client.ping(null);
         HeldControlTest.pump(client, server);
         assertEquals(0, client.pingResult(ticket));
-        var stats = client.pipeStats(0, Time.MILLISECOND, Time.MILLISECOND);
+        var stats = client.pipeStats(0, java.time.Duration.ofMillis(1).toNanos(), java.time.Duration.ofMillis(1).toNanos());
         assertEquals(io.zmux.PipeStats.RttSource.PING, stats.rttSource());
         assertEquals(java.time.Duration.ZERO, stats.latestRtt());
         assertEquals(java.time.Duration.ZERO, stats.smoothedRtt());
@@ -70,7 +70,7 @@ public final class FirstRttContractTest {
         var fixture = new Case(Map.of("direction", "send"));
         fixture.carrier("write_ack_eliciting_record", Map.of("kind", "pipe_ping"));
         fixture.carrier("ack_record", Map.of("ack_delay_us", 0L));
-        var stats = fixture.s.pipeStats(fixture.attachment.id, Time.MILLISECOND, Time.MILLISECOND);
+        var stats = fixture.s.pipeStats(fixture.attachment.id, java.time.Duration.ofMillis(1).toNanos(), java.time.Duration.ofMillis(1).toNanos());
         assertEquals(io.zmux.PipeStats.RttSource.ACK, stats.rttSource());
         assertEquals(java.time.Duration.ZERO, stats.smoothedRtt());
         assertEquals(java.time.Duration.ZERO, stats.minRtt());

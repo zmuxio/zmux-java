@@ -1,8 +1,5 @@
 package io.zmux.quic;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import io.netty.handler.codec.quic.QuicSslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.zmux.EventLoops;
@@ -37,9 +34,13 @@ public final class QuicInteropPeer {
         // A last argument "exporter": the join secret from the exporter alone, and KEYS <hex> for each session.
         boolean exporter = args[args.length - 1].equals("exporter");
         try (var loops = EventLoops.create(2)) {
-            var builder = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)));
-            if (exporter) builder.pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true);
-            else builder.pipeAuth(PipeAuth.psk(PSK).withEndToEnd());
+            var builder = ZmuxConfig.builder()
+                    .runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4).build());
+            if (exporter) builder
+                    .multipath(io.zmux.MultipathConfig.builder().pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
+                    .security(io.zmux.SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build());
+            else builder.multipath(io.zmux.MultipathConfig.builder().pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build());
             var config = builder.build();
             Consumer<ZmuxSession> serve = exporter ? session -> { printKeys(session); script.accept(session); } : script;
             switch (args[0]) {
@@ -67,10 +68,10 @@ public final class QuicInteropPeer {
         int split = address.lastIndexOf(':');
         var remote = new InetSocketAddress(address.substring(0, split), Integer.parseInt(address.substring(split + 1)));
         var tls = QuicSslContextBuilder.forClient().trustManager(InsecureTrustManagerFactory.INSTANCE).applicationProtocols("qmux-02");
-        try (var client = new QuicClient(tls, OPTIONS, null)) {
-            script.accept(client.connectAsync(remote, "localhost", config).get(10, TimeUnit.SECONDS));
-            ZmuxSession session = client.connectAsync(remote, "localhost", config).get(10, TimeUnit.SECONDS);
-            try (var stream = session.openStream(Preamble.builder().openInfo("early".getBytes(StandardCharsets.UTF_8)).build())) {
+        try (var client = new QuicClient(tls, OPTIONS)) {
+            script.accept(client.connectAsync(remote, "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS));
+            ZmuxSession session = client.connectAsync(remote, "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
+            try (var stream = session.openBi(Preamble.builder().openInfo("early".getBytes(StandardCharsets.UTF_8)).build())) {
                 stream.write("early-data".getBytes(StandardCharsets.UTF_8));
                 stream.finish();
                 var reply = new ByteArrayOutputStream();
@@ -85,7 +86,7 @@ public final class QuicInteropPeer {
     /** Prints the exporter value after connect or accept returns an established session. */
     private static void printKeys(ZmuxSession session) {
         try {
-            byte[] keys = session.exportKeyingMaterial("EXPORTER-interop-app", new byte[0], 16);
+            byte[] keys = session.security().exportKeyingMaterial("EXPORTER-interop-app", new byte[0], 16);
             System.out.println("KEYS " + java.util.HexFormat.of().formatHex(keys));
         } catch (IOException error) {
             throw new UncheckedIOException(error);

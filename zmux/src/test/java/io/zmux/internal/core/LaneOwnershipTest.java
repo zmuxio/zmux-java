@@ -12,7 +12,7 @@ class LaneOwnershipTest {
         Session s = new Session(CoreConfig.defaults(), 0);
         var info = new CarrierInfo(Framing.BYTES, false, false, true, false);
         s.pipes().attachBootstrap(info, info);
-        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "state", SessionState.ACTIVE);
+        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "established", true); Poke.set(s, "state", SessionState.ACTIVE);
         s.peer().maxLanes = 3; s.peer().maxStreamDataBidiRemote = 1 << 20;
         s.streams.peerLimits(10, 0); s.conn.sendLimit(1 << 20);
         Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false));

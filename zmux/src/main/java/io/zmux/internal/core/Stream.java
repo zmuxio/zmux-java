@@ -32,7 +32,7 @@ public final class Stream {
         if (datagramCounters == null) datagramCounters = new Counters();
         return datagramCounters;
     }
-    /** The final statistics, taken when the session released the stream; null before. */
+    /** Final byte-stream statistics. Datagrams already in flight or queued can still change their counters. */
     private volatile io.zmux.StreamStats released;
     final StreamRecv.RecvPart rcv;
 
@@ -40,7 +40,33 @@ public final class Stream {
     StreamScheduler.Node sch;
     ControlQueue.Entry cq;
 
-    private io.zmux.DatagramSendOptions datagramDefaults = io.zmux.DatagramSendOptions.INHERIT;
+    // Reserved by immediate producers until the mailbox transfers ownership to the send queue.
+    private int pendingPackets;
+    private long pendingPacketBytes;
+    private volatile int nativeCount;
+    private volatile long nativeBytes;
+
+    void adjustPending(int entries, long bytes) {
+        pendingPackets += entries;
+        pendingPacketBytes += bytes;
+    }
+    int pendingPackets() { return pendingPackets; }
+    long pendingPacketBytes() { return pendingPacketBytes; }
+    int nativeCount() { return nativeCount; }
+    long nativeBytes() { return nativeBytes; }
+    void publishNative(int count, long bytes) {
+        nativeBytes = bytes;
+        nativeCount = count;
+    }
+
+    private volatile io.zmux.DatagramSendOptions datagramDefaults = io.zmux.DatagramSendOptions.INHERIT;
+
+    private volatile boolean datagramsEnded;
+
+    /** Immediate datagram admission runs off the loop and must not wait for a FIN or reset acknowledgement. */
+    boolean datagramsEnded() { return datagramsEnded; }
+
+    void endDatagrams() { datagramsEnded = true; }
 
     private volatile long receiveLifetime = Time.NEVER;
 
@@ -66,15 +92,11 @@ public final class Stream {
 
     // Identity, release flags and priority. StreamTable is the sole writer.
     long id;
-    boolean idSet;
+    volatile boolean idSet;
     boolean offered;
     boolean accepted;
-    boolean releasedSend;
-    boolean releasedRecv;
     boolean stackReject;
     boolean discarded;
-    /** Released by the application finishing both parts: the queued datagrams outlive the discard. */
-    boolean keepDatagrams;
     /** Counted by the read drain as holding unread data. */
     boolean drainUnread;
     boolean pinned;
@@ -164,6 +186,16 @@ public final class Stream {
     public io.zmux.StreamStats released() { return released; }
 
     void released(io.zmux.StreamStats s) { released = s; }
+
+    void refreshDatagramStats() {
+        var last = released;
+        if (last == null) return;
+        var c = datagramCounters;
+        released = new io.zmux.StreamStats(last.bytesWritten(), last.bytesSent(), last.bytesAcknowledged(),
+                last.bytesReceived(), last.bytesRead(), c.datagramsSent, c.datagramsReceived,
+                c.datagramsDroppedRecv, c.datagramBytesSent, c.datagramBytesReceived,
+                last.sendBuffered(), last.retained(), last.recvBuffered(), last.recvWindow(), last.pipe());
+    }
 
     /** Encoded size of the local preamble (1: an empty one). */
     int preSize() {

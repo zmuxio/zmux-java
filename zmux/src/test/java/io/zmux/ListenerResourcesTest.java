@@ -9,16 +9,20 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(40)
 class ListenerResourcesTest {
     static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain()).noProbation().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(30)).build();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain()).build())
+                .scheduling(Scheduling.builder().noProbation().build())
+                .multipath(MultipathConfig.builder().steadyAttachments(2)
+                        .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(30)).build()).build();
     }
 
     @Test void maxSuspendedEvictsTheOldestAndReleasesResources() throws Exception {
         EventLoops loops = EventLoops.create(2);
         try (loops; var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var cfg = config(loops);
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).maxSuspended(0).build())) {
+            try (var listener = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().maxSuspended(0).build()).build()).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cfg); var s = accepted.get();
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = accepted.get();
                 c.pipes().getFirst().abort();
                 assertInstanceOf(SessionError.ResumeTimeout.class, s.awaitClosed());
                 c.close(); c.awaitClosed();
@@ -34,23 +38,23 @@ class ListenerResourcesTest {
         try (var loops = EventLoops.create(2)) {
             var cfg = config(loops);
             var memory = MemoryBudget.unlimited();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).memoryBudget(memory).build());
-                 var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(); var writer = c.openStream()) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).memoryBudget(memory).build()).serve(NetworkTest.any());
+                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(); var writer = c.openBi(Preamble.EMPTY)) {
                 writer.write(new byte[8192]);
-                try (var held = s.acceptStream()) {
-                    assertEquals(writer.id(), held.id());
+                try (var held = s.acceptBi()) {
+                    assertEquals(writer.pinId(), held.pinId());
                     c.pipes().getFirst().abort();
                     SessionTestSupport.awaitEvent(SessionEvent.SessionSuspended.class, () -> s.nextEvent(Duration.ofSeconds(5)));
                     var evict = io.zmux.internal.loop.CarrierActionsTest.selectedEviction(l.hub, s.driver);
                     l.drain("resume allowed");
-                    c.addPipe(l.localAddress(), PipeOptions.defaults());
+                    c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                     SessionTestSupport.awaitEvent(SessionEvent.SessionResumed.class, () -> s.nextEvent(Duration.ofSeconds(5)));
                     assertTrue(l.adapter().memoryUsed() > 1);
                     memory.setLimit(memory.used());
                     var checked = new CompletableFuture<Void>();
                     s.driver.executeCarrier(() -> { evict.run(); checked.complete(null); });
                     checked.get(5, TimeUnit.SECONDS);
-                    assertNotNull(s.ping());
+                    assertNotNull(s.observation().ping());
                     memory.setLimit(Long.MAX_VALUE);
                 }
             }
@@ -70,15 +74,15 @@ class ListenerResourcesTest {
                             target.completeExceptionally(new AssertionError("pressure callback on host thread"));
                         } else target.complete(event);
                     })).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), options)) {
+            try (var listener = Zmux.listener(options).serve(NetworkTest.any())) {
                 var first = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c1 = Zmux.connect(listener.localAddress(), cfg); var s1 = first.get();
-                var a = c1.openStream(); a.write(new byte[4 << 10]);
-                var held1 = s1.acceptStream();
+                var c1 = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s1 = first.get();
+                var a = c1.openBi(Preamble.EMPTY); a.write(new byte[4 << 10]);
+                var held1 = s1.acceptBi();
                 var second = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c2 = Zmux.connect(listener.localAddress(), cfg); var s2 = second.get();
-                var b = c2.openStream(); b.write(new byte[4 << 10]);
-                var held2 = s2.acceptStream();
+                var c2 = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s2 = second.get();
+                var b = c2.openBi(Preamble.EMPTY); b.write(new byte[4 << 10]);
+                var held2 = s2.acceptBi();
                 held1.awaitReadable(Duration.ofSeconds(5));
                 held2.awaitReadable(Duration.ofSeconds(5));
                 SessionTestSupport.afterRound(s2);

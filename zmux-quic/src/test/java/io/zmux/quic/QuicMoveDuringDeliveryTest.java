@@ -75,7 +75,7 @@ class QuicMoveDuringDeliveryTest {
                             @Override public void start(Sink sink) { fail("native input must be claimed"); }
                             @Override public void close() {}
                         }
-                        moved.set(Transport.of(new NettyHost(loop), io.zmux.carrier.PipeIo.of(new NativeInput(), null)));
+                        moved.set(Transport.of(new NettyHost(loop), io.zmux.carrier.PipeIo.of(new NativeInput(), io.zmux.carrier.PipeIo.NO_WRITER)));
                         return GONE;
                     }
                     @Override public void ended(Transport tr, boolean graceful, boolean partial) {}
@@ -103,7 +103,8 @@ class QuicMoveDuringDeliveryTest {
         // HS-53.
         var group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (var loops = io.zmux.EventLoops.create(1);
-             var listener = io.zmux.Zmux.listener(io.zmux.ListenerConfig.of(io.zmux.ZmuxConfig.builder().eventLoops(loops).build()))) {
+             var listener = io.zmux.Zmux.listener(io.zmux.ListenerConfig.of(io.zmux.ZmuxConfig.builder()
+                     .runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build()))) {
             EventLoop loop = group.next();
             var half = loop.submit(() -> {
                 var carrier = new StreamCarrier(stream(loop), new NettyHost(loop), false, true);

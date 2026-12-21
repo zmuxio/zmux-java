@@ -13,6 +13,25 @@ import java.util.Objects;
  *
  * <p>{@link #install} is the one way to override them: once per process, before zmux starts any thread, opens a
  * session or runs a handshake. zmux reads no system property and loads no service for these choices.
+ *
+ * <p>The core and shaping artifacts support Android from API 26. Their Java 21 class files
+ * are consumed by the Android dex compiler and their shrinker rules ship inside the jars.
+ * Add BouncyCastle to use authenticated joins or the secure carrier on Android. TLS ALPN
+ * requires API 29 and the TLS exporter requires API 31.
+ * The default logger uses {@code java.util.logging}, which Android forwards to logcat.
+ * To send messages directly to Android logging, install a sink before opening any session.
+ * <pre>{@code
+ * ZmuxRuntime.install(ZmuxRuntime.builder()
+ *         .log((level, message, error) ->
+ *                 android.util.Log.println(switch (level) {
+ *                     case DEBUG -> android.util.Log.DEBUG;
+ *                     case INFO -> android.util.Log.INFO;
+ *                     case WARNING -> android.util.Log.WARN;
+ *                     case ERROR -> android.util.Log.ERROR;
+ *                 }, "zmux", error == null ? message : message + "\n"
+ *                         + android.util.Log.getStackTraceString(error)))
+ *         .build());
+ * }</pre>
  */
 public final class ZmuxRuntime {
     /** The threads zmux starts for its own blocking work and callbacks. */

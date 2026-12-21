@@ -1,10 +1,14 @@
 package io.zmux;
 
+import io.zmux.control.Candidate;
+import io.zmux.control.ManageOptions;
+import io.zmux.control.SessionController;
+import io.zmux.control.SessionTarget;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -27,16 +31,16 @@ class CapacityDeadlineEventTimeTest {
     private static final AttachmentSpec DUPLEX = new AttachmentSpec(Directions.BOTH, PipeOptions.defaults());
 
     private static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops)
-                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2)))
-                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noMaxIdleTimeout()
-                .liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                .scheduling(Scheduling.builder().liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build()).build();
     }
 
     private static ChangeRequest grow(ZmuxSession session) throws Exception {
-        var capacity = session.capacity();
-        return new ChangeRequest(capacity.policyRevision(), capacity.observed(), Duration.ofMinutes(1),
-                List.of(new MemberSpec("late", List.of(DUPLEX))), Set.of(), 0);
+        var capacity = session.membership().capacity();
+        return ChangeRequest.builder(capacity.policyRevision(), capacity.observed(), Duration.ofMinutes(1)).add(List.of(new MemberSpec("late", List.of(DUPLEX)))).build();
     }
 
     /**
@@ -58,13 +62,13 @@ class CapacityDeadlineEventTimeTest {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(config(loops))) {
             var session = fixture.client;
             var request = grow(session);
-            try (var change = session.beginChange(request)) {
+            try (var change = session.membership().beginChange(request)) {
                 var attempt = change.startMember(0, SessionTestSupport.memoryOpener(fixture.listener, (spec, io) -> io));
                 assertEquals(Attempt.Disposition.CONFIRMED, attempt.completion().get(20, TimeUnit.SECONDS).disposition());
                 // Nobody commits before the deadline: its verdict does.
                 passDeadline(session, request);
                 assertEquals(CapacityChange.Status.COMMITTED, change.commit().status());
-                assertEquals(2, session.capacity().members().size());
+                assertEquals(2, session.membership().capacity().members().size());
             }
         }
     }
@@ -74,8 +78,8 @@ class CapacityDeadlineEventTimeTest {
             var session = fixture.client;
             var request = grow(session);
             var release = new CompletableFuture<Void>();
-            try (var change = session.beginChange(request)) {
-                var attempt = change.startMember(0, (setup, open) -> {
+            try (var change = session.membership().beginChange(request)) {
+                var attempt = change.startMember(0, open -> {
                     release.join();
                     return new CarrierOpener.Opened(List.of());
                 });
@@ -101,12 +105,12 @@ class CapacityDeadlineEventTimeTest {
             var refusal = new java.io.IOException("dial refused");
             var returned = new CompletableFuture<Void>();
             var report = new CountDownLatch(1);
-            session.afterOpenerReturned = () -> {
+            session.binding.afterOpenerReturned = () -> {
                 returned.complete(null);
                 try { report.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             };
-            try (var change = session.beginChange(request)) {
-                var attempt = change.startMember(0, (setup, open) -> new CarrierOpener.Opened(List.of(), refusal));
+            try (var change = session.membership().beginChange(request)) {
+                var attempt = change.startMember(0, open -> new CarrierOpener.Opened(List.of(), refusal));
                 try {
                     returned.get(20, TimeUnit.SECONDS);
                     // The opener returned; its report has not reached the owner when the verdict runs.
@@ -127,10 +131,10 @@ class CapacityDeadlineEventTimeTest {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(eventTimeConfig(loops, clock))) {
             var session = fixture.client;
             var request = grow(session);
-            try (var change = session.beginChange(request)) {
+            try (var change = session.membership().beginChange(request)) {
                 var confirmed = new CompletableFuture<Void>();
                 var report = new CountDownLatch(1);
-                session.beforeConfirmedReport = () -> {
+                session.binding.beforeConfirmedReport = () -> {
                     confirmed.complete(null);
                     try { report.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 };
@@ -162,10 +166,10 @@ class CapacityDeadlineEventTimeTest {
              var fixture = new SessionTestSupport.Fixture(config(loops), config(acceptorLoops), MemoryPipe.pair(Framing.BYTE_STREAM))) {
             var session = fixture.client;
             var request = grow(session);
-            try (var change = session.beginChange(request)) {
+            try (var change = session.membership().beginChange(request)) {
                 var confirmed = new CompletableFuture<Void>();
                 var report = new CountDownLatch(1);
-                session.beforeConfirmedReport = () -> {
+                session.binding.beforeConfirmedReport = () -> {
                     confirmed.complete(null);
                     try { report.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
                 };
@@ -203,45 +207,46 @@ class CapacityDeadlineEventTimeTest {
     @Test void aRecoveryTheSessionConfirmedBeforeTheDeadlineIsAdoptedWithAnAlternativeStillPending() throws Exception {
         var ends = new java.util.concurrent.LinkedBlockingQueue<Attempt.Disposition>();
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
-                SessionTestSupport.configBuilder(loops, 4).resumeTimeout(Duration.ofMinutes(2)).tracer(new Tracer() {
+                SessionTestSupport.configBuilder(loops, 4)
+                        .multipath(SessionTestSupport.paths(4).resumeTimeout(Duration.ofMinutes(2)).build())
+                        .hooks(Hooks.builder().tracer(new Tracer() {
                     @Override public void event(SessionId session, SessionEvent event) {
                         if (event instanceof SessionEvent.AttemptEnded ended) ends.add(ended.attempt().disposition());
                     }
-                }).noMaxIdleTimeout()
-                        .liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build())) {
+                }).build())
+                        .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                        .scheduling(Scheduling.builder().liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build()).build())) {
             var session = fixture.client;
             var release = new CompletableFuture<Void>();
             var opened = new java.util.concurrent.atomic.AtomicBoolean();
-            var winner = new SessionController.Candidate("winner", "winner", CarrierKind.STREAMING, "", 0, false, false,
-                    List.of(DUPLEX), (setup, request) -> {
+            var winner = Candidate.builder("winner", CarrierKind.STREAMING, request -> {
                         if (!opened.compareAndSet(false, true)) {
                             release.join();
                             return new CarrierOpener.Opened(List.of());
                         }
-                        return SessionTestSupport.memoryOpener(fixture.listener, (spec, io) -> io).open(setup, request);
-                    });
+                        return SessionTestSupport.memoryOpener(fixture.listener, (spec, io) -> io).open(request);
+                    }).canStart(false).layout(List.of(DUPLEX)).build();
             var alternateEntered = new CompletableFuture<Void>();
-            var alternate = new SessionController.Candidate("alternate", "alternate", CarrierKind.STREAMING, "", 1, false, false,
-                    List.of(DUPLEX), (setup, request) -> {
+            var alternate = Candidate.builder("alternate", CarrierKind.STREAMING, request -> {
                         alternateEntered.complete(null);
                         release.join();
                         return new CarrierOpener.Opened(List.of());
-                    });
+                    }).tier(1).canStart(false).layout(List.of(DUPLEX)).build();
             var quota = SessionTarget.Quota.builder("recovery").count(1).directions(Directions.BOTH)
                     .candidates(List.of(winner.id(), alternate.id())).build();
-            var target = new SessionTarget(1, List.of(new SessionTarget.Group("recovery", List.of(quota), SessionTarget.Rotation.NONE)), List.of());
+            var target = SessionTarget.builder(1).groups(List.of(new SessionTarget.Group("recovery", List.of(quota), SessionTarget.Rotation.NONE, 1))).build();
             Duration bound = Duration.ofSeconds(30);
-            var options = SessionController.Options.of(java.util.UUID.randomUUID().toString(), List.of(winner, alternate))
-                    .withLimits(SessionController.Limits.DEFAULT.withAttemptTimeout(bound));
+            var options = SessionController.Options.builder(java.util.UUID.randomUUID().toString(), List.of(winner, alternate))
+                    .limits(SessionController.Limits.DEFAULT.withAttemptTimeout(bound)).build();
             var confirmed = new CompletableFuture<Void>();
             var report = new CountDownLatch(1);
-            session.beforeConfirmedReport = () -> {
+            session.binding.beforeConfirmedReport = () -> {
                 confirmed.complete(null);
                 try { report.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             };
             session.pipes().getFirst().abort();
             SessionTestSupport.awaitCapacity(session, capacity -> capacity.covered() == Directions.NONE);
-            try (var controller = new SessionController(options); var control = controller.manage(session, target)) {
+            try (var controller = new SessionController(options); var control = controller.manage(session, target, ManageOptions.DEFAULT)) {
                 try {
                     alternateEntered.get(20, TimeUnit.SECONDS);
                     confirmed.get(20, TimeUnit.SECONDS);
@@ -254,7 +259,7 @@ class CapacityDeadlineEventTimeTest {
                     var seen = new java.util.ArrayList<Attempt.Disposition>();
                     for (int i = 0; i < 2; i++) seen.add(ends.poll(20, TimeUnit.SECONDS));
                     assertTrue(seen.contains(Attempt.Disposition.CONFIRMED), () -> "the verdict rolled back a recovery confirmed in time: " + seen);
-                    assertEquals(Directions.BOTH, session.capacity().covered());
+                    assertEquals(Directions.BOTH, session.membership().capacity().covered());
                 } finally {
                     report.countDown();
                     release.complete(null);
@@ -339,7 +344,7 @@ class CapacityDeadlineEventTimeTest {
             });
             var held = new CountDownLatch(1);
             var lead = Duration.ofNanos(1000);
-            try (var change = session.beginChange(request)) {
+            try (var change = session.membership().beginChange(request)) {
                 // Every timer of the joiner armed from here on is due at or after the batch deadline: only the
                 // verdict can read the carriers when the deadline passes.
                 clock.advance(request.timeout().minus(lead));
@@ -383,55 +388,11 @@ class CapacityDeadlineEventTimeTest {
     }
 
     private static ZmuxConfig eventTimeConfig(EventLoops loops, ManualClock clock) {
-        return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2)))
-                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noMaxIdleTimeout()
-                .liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build();
-    }
-
-    @Test void aStartRefusedBeforeTheVerdictKeepsItsDialAfterThoughTheWorkerResumesAfterIt() throws Exception {
-        var clock = new ManualClock();
-        var domain = clock.domain();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
-                SessionTestSupport.configBuilder(loops, 4).clockDomain(domain).build())) {
-            CarrierOpener opener = (setup, request) -> { throw new AssertionError("a refused start opens nothing"); };
-            var candidate = new SessionController.Candidate("later", "later", CarrierKind.STREAMING, "", 0, false, false,
-                    List.of(DUPLEX), opener);
-            var options = SessionController.Options.of("refused-start", List.of(candidate)).withClockDomain(domain);
-            try (var controller = new SessionController(options)) {
-                var session = fixture.client;
-                var snapshot = session.capacity();
-                var timeout = Duration.ofSeconds(10);
-                var request = new ChangeRequest(snapshot.policyRevision(), snapshot.observed(), timeout,
-                        List.of(candidate.member()), Set.of(), 0);
-                var gate = new java.util.concurrent.atomic.AtomicLong();
-                var refused = new CompletableFuture<Void>();
-                var resume = new CountDownLatch(1);
-                session.afterStartRefused = () -> {
-                    refused.complete(null);
-                    try { resume.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-                };
-                var admitted = CapacityChange.begin(session, request, controller.new Owner(), candidate, false, gate::get, null, null);
-                try (var change = admitted.change()) {
-                    Attempt attempt;
-                    long retryAt = io.zmux.internal.core.Time.add(clock.now(), Duration.ofMinutes(1).toNanos());
-                    try {
-                        // The host's dial-after refuses the start on the owner, before the deadline.
-                        gate.set(retryAt);
-                        attempt = change.startControllerMember(0, opener, null, Attempt.Cause.GROWTH);
-                        refused.get(20, TimeUnit.SECONDS);
-                        // The worker resumes only after the deadline passed and its verdict ran.
-                        clock.advance(timeout.plusSeconds(1));
-                        change.done().get(20, TimeUnit.SECONDS);
-                    } finally {
-                        resume.countDown();
-                    }
-                    var result = attempt.completion().get(20, TimeUnit.SECONDS);
-                    assertEquals(Attempt.Disposition.DIAL_AFTER, result.disposition(), () -> "the refusal lost its reason: " + result);
-                    assertEquals(retryAt, assertInstanceOf(DialAfterException.class, result.error()).retryAt());
-                }
-            }
-        }
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                .scheduling(Scheduling.builder().liveness(Liveness.builder().noDeadTimeout().noProbeInterval().build()).build()).build();
     }
 
     @Test void aFailureAppliedAfterTheVerdictIsAttributedToTheDeadline() throws Exception {
@@ -440,8 +401,8 @@ class CapacityDeadlineEventTimeTest {
             var request = grow(session);
             var release = new CompletableFuture<Void>();
             var failure = new java.io.IOException("dial failed after the verdict");
-            try (var change = session.beginChange(request)) {
-                var attempt = change.startMember(0, (setup, open) -> {
+            try (var change = session.membership().beginChange(request)) {
+                var attempt = change.startMember(0, open -> {
                     release.join();
                     return new CarrierOpener.Opened(List.of(), failure);
                 });

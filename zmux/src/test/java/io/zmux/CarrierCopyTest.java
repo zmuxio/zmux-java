@@ -21,7 +21,7 @@ class CarrierCopyTest {
     static PipeIo[] chunkPair() {
         ChunkEnd a = new ChunkEnd(), b = new ChunkEnd();
         // The reader hands a whole chunk on at once: it declares the memory that may take.
-        return new PipeIo[] {PipeIo.of(a, b.writer()).withReceiveMemory(1 << 20), PipeIo.of(b, a.writer()).withReceiveMemory(1 << 20)};
+        return new PipeIo[] {PipeIo.of(a, b.writer()).withCapabilities(caps -> caps.receiveMemory(1 << 20)), PipeIo.of(b, a.writer()).withCapabilities(caps -> caps.receiveMemory(1 << 20))};
     }
 
     static final class ChunkEnd implements PipeReader {
@@ -82,7 +82,7 @@ class CarrierCopyTest {
     static void echo(ZmuxSession client, ZmuxSession server, byte[] data) throws Exception {
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var echo = workers.submit(() -> {
-                try (ZmuxStream s = server.acceptStream()) {
+                try (ZmuxStream s = server.acceptBi()) {
                     ByteBuffer b = ByteBuffer.allocate(64 << 10);
                     while (s.read(b.clear()) >= 0) s.write(b.flip());
                     s.finish();
@@ -90,7 +90,7 @@ class CarrierCopyTest {
                 return null;
             });
             byte[] back = new byte[data.length];
-            try (ZmuxStream s = client.openStream()) {
+            try (ZmuxStream s = client.openBi(Preamble.EMPTY)) {
                 var reader = workers.submit(() -> {
                     ByteBuffer b = ByteBuffer.wrap(back);
                     while (b.hasRemaining()) {
@@ -111,13 +111,13 @@ class CarrierCopyTest {
         byte[] data = new byte[8 << 20];
         new Random(3).nextBytes(data);
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             long copied0 = Diagnostics.copiedInputBytes(loops), inPlace0 = Diagnostics.inPlaceInputBytes(loops);
             PipeIo[] pair = chunkPair();
             var server = CompletableFuture.supplyAsync(() -> {
-                try { return Zmux.open(pair[1], Role.SERVER, config); } catch (Exception e) { throw new CompletionException(e); }
+                try { return Zmux.start(pair[1], Role.SERVER, config); } catch (Exception e) { throw new CompletionException(e); }
             });
-            try (var client = Zmux.open(pair[0], Role.CLIENT, config); var accepted = server.get(10, TimeUnit.SECONDS)) {
+            try (var client = Zmux.start(pair[0], Role.CLIENT, config); var accepted = server.get(10, TimeUnit.SECONDS)) {
                 echo(client, accepted, data);
                 long copied = Diagnostics.copiedInputBytes(loops) - copied0, inPlace = Diagnostics.inPlaceInputBytes(loops) - inPlace0;
                 assertTrue(copied + inPlace >= 2L * data.length, copied + " + " + inPlace);
@@ -135,13 +135,13 @@ class CarrierCopyTest {
         byte[] data = new byte[2 << 20];
         new Random(4).nextBytes(data);
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             long copied0 = Diagnostics.copiedInputBytes(loops), inPlace0 = Diagnostics.inPlaceInputBytes(loops);
             PipeIo[] pair = MemoryPipe.pair(Framing.MESSAGES);
             var server = CompletableFuture.supplyAsync(() -> {
-                try { return Zmux.open(pair[1], Role.SERVER, config); } catch (Exception e) { throw new CompletionException(e); }
+                try { return Zmux.start(pair[1], Role.SERVER, config); } catch (Exception e) { throw new CompletionException(e); }
             });
-            try (var client = Zmux.open(pair[0], Role.CLIENT, config); var accepted = server.get(10, TimeUnit.SECONDS)) {
+            try (var client = Zmux.start(pair[0], Role.CLIENT, config); var accepted = server.get(10, TimeUnit.SECONDS)) {
                 echo(client, accepted, data);
                 long copied = Diagnostics.copiedInputBytes(loops) - copied0, inPlace = Diagnostics.inPlaceInputBytes(loops) - inPlace0;
                 assertEquals(0, copied, "a lent message went through the read buffer");
@@ -153,7 +153,7 @@ class CarrierCopyTest {
 
     @Test void theWritersUnsentCountIsTheQueuedBytesOfThePipe() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
             PipeWriter inner = pair[0].writer();
             PipeWriter counting = new PipeWriter() {
@@ -162,11 +162,11 @@ class CarrierCopyTest {
                 @Override public void close() { inner.close(); }
                 @Override public void abort(Throwable cause) { inner.abort(cause); }
             };
-            PipeIo client = new PipeIo(pair[0].reader(), counting, pair[0].framing(), "", null);
+            PipeIo client = PipeIo.of(pair[0].reader(), counting).withFraming(pair[0].framing()).withLabel("");
             var server = CompletableFuture.supplyAsync(() -> {
-                try { return Zmux.open(pair[1], Role.SERVER, config); } catch (Exception e) { throw new CompletionException(e); }
+                try { return Zmux.start(pair[1], Role.SERVER, config); } catch (Exception e) { throw new CompletionException(e); }
             });
-            try (var c = Zmux.open(client, Role.CLIENT, config); var s = server.get(10, TimeUnit.SECONDS)) {
+            try (var c = Zmux.start(client, Role.CLIENT, config); var s = server.get(10, TimeUnit.SECONDS)) {
                 assertEquals(java.util.OptionalLong.of(4096), c.pipes().getFirst().stats().orElseThrow().queuedBytes());
                 assertTrue(s.pipes().getFirst().stats().orElseThrow().queuedBytes().isEmpty(), "a writer without the query reports none");
             }

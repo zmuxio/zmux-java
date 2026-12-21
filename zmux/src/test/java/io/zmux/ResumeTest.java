@@ -19,17 +19,21 @@ class ResumeTest {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var clock = new ManualClock();
             var domain = clock.domain();
-            var config = ZmuxConfig.builder().eventLoops(loops).clockDomain(domain).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).resumeTimeout(Duration.ofSeconds(10)).noProbation().build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config));
-                 var client = Zmux.connect(listener.localAddress(), config);
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2)
+                            .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(10)).build())
+                    .scheduling(Scheduling.builder().noProbation().build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config);
                  var server = listener.accept(Duration.ofSeconds(5))) {
                 assertEquals(1, client.stats().pipesAdded());
                 assertEquals(0, client.stats().suspensions());
                 assertEquals(Duration.ZERO, client.stats().suspendedTime());
                 byte[] bytes = new byte[8 << 10]; new Random(93).nextBytes(bytes);
                 int beforeSuspension = 2 << 10;
-                var sender = client.openStream(); sender.write(bytes, 0, beforeSuspension);
-                var receiver = server.acceptStream();
+                var sender = client.openBi(Preamble.EMPTY); sender.write(bytes, 0, beforeSuspension);
+                var receiver = server.acceptBi();
                 ByteArrayOutputStream received = new ByteArrayOutputStream();
                 ByteBuffer first = ByteBuffer.allocate(16384); assertTrue(receiver.read(first) > 0);
                 received.write(first.array(), 0, first.position());
@@ -44,7 +48,7 @@ class ResumeTest {
                 assertEquals(suspended, client.stats().suspendedTime(), "the current suspension counts");
                 sender.write(bytes, beforeSuspension, bytes.length - beforeSuspension); sender.finish();
                 var resumed = workers.submit(() -> { event(server, SessionEvent.SessionResumed.class); return null; });
-                var pipe = client.addPipe(listener.localAddress(), PipeOptions.builder().noProbation().build());
+                var pipe = client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.builder().noProbation().build());
                 assertTrue(pipe.id().value() > 0); resumed.get(5, TimeUnit.SECONDS);
                 event(client, SessionEvent.SessionResumed.class);
                 assertEquals(2, client.stats().pipesAdded());

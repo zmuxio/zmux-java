@@ -308,7 +308,7 @@ class EstablishTest {
             @Override public Credential credential(byte[] h, Profile p, byte[] keyId, java.net.SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, java.net.SocketAddress src) { return null; }
         };
-        var cfg = ServerConfig.builder(gate, StaticKey.generate()).build();
+        var cfg = ServerConfig.builder(gate).staticKey(StaticKey.generate()).build();
         assertThrows(IllegalArgumentException.class, () -> cfg.toBuilder().anchor(pin).requirePqAuth(true).build());
         assertNotNull(cfg.toBuilder().anchor(new PinAnchor(new byte[KeyId.LEN], new byte[KeyId.LEN])).requirePqAuth(true).build());
     }
@@ -337,11 +337,11 @@ class EstablishTest {
             @Override public Object commit(io.zmux.seal.CommitRequest a, java.net.SocketAddress src) { return null; }
         };
         StaticKey key = StaticKey.generate();
-        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(null, key).build());
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(null).staticKey(key).build());
         // A key is optional only while every accepted Profile has a Handle to choose one by.
-        assertNull(ServerConfig.builder(gate, null).build().staticKey());
-        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate, null).acceptedProfiles(Profile.XXHFS_CHACHA).build());
-        ServerConfig ok = ServerConfig.builder(gate, key).build();
+        assertNull(ServerConfig.builder(gate).build().staticKey());
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate).acceptedProfiles(Profile.XXHFS_CHACHA).build());
+        ServerConfig ok = ServerConfig.builder(gate).staticKey(key).build();
         assertEquals(ServerConfig.DEFAULT_PROFILES, ok.acceptedProfiles());
         assertTrue(ok.acceptedProfiles().stream().allMatch(Profile::isPskBased));
         assertThrows(IllegalArgumentException.class, () -> ok.toBuilder().acceptedProfiles(Profile.XXHFS_AES, Profile.of(6)).build());

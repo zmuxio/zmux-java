@@ -67,7 +67,7 @@ final class WebTransportConnect extends SimpleChannelInboundHandler<Http3Headers
                 pipe.reader().close();
                 pipe.writer().abort(new IOException("unsolicited bidirectional pipe"));
             });
-            if (credential != null) {
+            if (credential != null && credential != CarrierCredential.NONE) {
                 var carrier = Http3Streams.requestStream(stream);
                 var info = new Admission.CarrierInfo(carrier.peer(), carrier.peer(), "h3", target.getHost(), carrier.exporter(), RequestHead.of(Map.of()), carrier.exporter() != null, io.zmux.Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, io.zmux.Admission.OuterSecurity.CLEAR)
                         .withOuterSecurity(carrier.outerSecurity())

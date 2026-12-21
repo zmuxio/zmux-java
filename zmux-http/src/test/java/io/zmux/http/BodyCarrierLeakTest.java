@@ -87,7 +87,7 @@ class BodyCarrierLeakTest {
     @Test void splitHandlesWaitForTheHttpResponseTailBeforeReusingTheToken() throws Exception {
         // HS-44.
         String token = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[16]);
-        try (var f = new Fixture(b -> b.noHandshakeTimeout(), b -> b.inboundTransform((io, ctx) ->
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().noHandshakeTimeout().build()).inboundTransform((io, ctx) ->
                 CompletableFuture.completedFuture(io)), b -> b.streaming(), false, null)) {
             for (int use = 0; use < 2; use++) {
                 var tail = new CompletableFuture<ChannelPromise>();
@@ -112,14 +112,14 @@ class BodyCarrierLeakTest {
                         @Override public void start(Sink sink) { started.complete(sink); }
                         @Override public void close() {}
                     };
-                    var up = f.listener.adapter().handle(PipeIo.of(reader, null), JoinHint.pair(token, true, null));
-                    var down = f.listener.adapter().handle(PipeIo.of(null, downBody.writer()), JoinHint.pair(token, false, null));
+                    var up = f.listener.adapter().handle(PipeIo.of(reader, PipeIo.NO_WRITER), JoinHint.pair(token, true, null));
+                    var down = f.listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, downBody.writer()), JoinHint.pair(token, false, null));
                     started.get(5, TimeUnit.SECONDS).onLent(java.nio.ByteBuffer.wrap(new byte[]{0}), () -> {});
                     var write = tail.get(5, TimeUnit.SECONDS);
                     try {
                         assertThrows(java.io.IOException.class, up::awaitSetup);
                         var spare = MemoryPipe.pair(Framing.BYTE_STREAM)[1];
-                        var replay = f.listener.adapter().handle(PipeIo.of(null, spare.writer()), JoinHint.pair(token, false, null));
+                        var replay = f.listener.adapter().handle(PipeIo.of(PipeIo.NO_READER, spare.writer()), JoinHint.pair(token, false, null));
                         replay.closed().get(5, TimeUnit.SECONDS);
                         assertThrows(java.io.IOException.class, replay::awaitSetup);
                         assertFalse(up.closed().isDone());
@@ -270,7 +270,7 @@ class BodyCarrierLeakTest {
             assertEquals(1, data.refCnt(), "queued for a reader that has not started");
             group.shutdownGracefully(0, 0, TimeUnit.SECONDS).sync();
             assertEquals(0, data.refCnt(), "the loop closed the channel, and its loss released the queue");
-            LoopShutdownTest.assertCallsFailAtOnce(new io.zmux.carrier.PipeIo(carrier[0].reader(), carrier[0].writer(), Framing.BYTE_STREAM, "test", null));
+            LoopShutdownTest.assertCallsFailAtOnce(io.zmux.carrier.PipeIo.of(carrier[0].reader(), carrier[0].writer()).withLabel("test"));
         } finally {
             group.shutdownGracefully(0, 0, TimeUnit.SECONDS);
         }

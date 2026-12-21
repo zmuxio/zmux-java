@@ -91,7 +91,8 @@ public final class MatrixPeer {
             @Override public io.zmux.seal.Credential credential(byte[] handle, Profile profile, byte[] keyId, SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { return "matrix"; }
         };
-        var sc0 = ServerConfig.builder(gate, SERVER_KEY).acceptedProfiles(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES, Profile.XXHFS_CHACHA, Profile.XXHFS_AES).allowRecordMode(s.multipath ? ANY_MODE : null).build();
+        var sc0 = ServerConfig.builder(gate).staticKey(SERVER_KEY).acceptedProfiles(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES, Profile.XXHFS_CHACHA, Profile.XXHFS_AES)
+                        .allowRecordMode(s.multipath ? ANY_MODE : null).build();
         if (s == Scenario.APPDATA) {
             sc0 = sc0.toBuilder().anchor(new PinAnchor(KeyId.staticKeyId(CLIENT_KEY.publicKey())))
                     .appData(only(2, "srv-msg2")).build();
@@ -104,14 +105,14 @@ public final class MatrixPeer {
         var lb = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc0));
         InetSocketAddress loopback = new InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0);
         if (s != Scenario.JOIN) {
-            try (ZmuxListener l = Zmux.listen(loopback, lb.build())) {
+            try (ZmuxListener l = Zmux.listener(lb.build()).serve(loopback)) {
                 System.out.println("LISTEN " + hostPort(l.localAddress()));
                 System.out.flush();
                 return serve(s, l);
             }
         }
         // join: the listener's own socket is TLS (Bound joins); the plain TCP port hands its carriers to it.
-        try (ZmuxListener l = Zmux.listen(loopback, lb.tls(TlsOptions.server(TestTls.server()).withSecure()).build());
+        try (ZmuxListener l = Zmux.listener(lb.tls(TlsOptions.server(TestTls.server()).withSecure()).build()).serve(loopback);
              ServerSocketChannel tcp = ServerSocketChannel.open().bind(loopback)) {
             Thread.ofVirtual().start(() -> {
                 while (true) {
@@ -137,23 +138,23 @@ public final class MatrixPeer {
         Peer peer = (Peer) session.admitted().orElseThrow();
         if (s == Scenario.APPDATA) printAppData(peer);
         if (s == Scenario.CLOSE) {
-            ZmuxStream st = session.acceptStream(WAIT);
+            ZmuxStream st = session.acceptBi(WAIT);
             st.inputStream().readNBytes(B_LEN);
             session.abort(85, "matrix-close");
             try { session.closed().get(3, TimeUnit.SECONDS); } catch (Exception ended) { /* the abort hands over in the background */ }
             System.out.println("CLOSING");
             return 0;
         }
-        try (ZmuxStream a = session.acceptStream(WAIT)) {
+        try (ZmuxStream a = session.acceptBi(WAIT)) {
             a.write(a.inputStream().readAllBytes());
             a.finish();
         }
-        try (ZmuxStream b = session.openStream()) {
+        try (ZmuxStream b = session.openBi(Preamble.EMPTY)) {
             b.write(pattern(B_LEN));
             b.finish();
             check("B", b.inputStream().readAllBytes(), B_LEN);
         }
-        if (s == Scenario.EPOCH) System.out.println("EPOCH " + session.epoch());
+        if (s == Scenario.EPOCH) System.out.println("EPOCH " + session.security().epoch());
         if (s == Scenario.CLOSE_IDLE) {
             session.abort(85, "matrix-close");
             try { session.closed().get(3, TimeUnit.SECONDS); } catch (Exception ended) { /* the abort hands over in the background */ }
@@ -188,41 +189,41 @@ public final class MatrixPeer {
             System.out.println("PQ confidential=" + peer.pqConfidential() + " authenticated=" + peer.pqAuthenticated());
             if (!peer.pqAuthenticated()) throw new IllegalStateException("server not PQ authenticated");
         }
-        try (ZmuxSession session = Zmux.open(p, Role.CLIENT, sessionConfig(s))) {
+        try (ZmuxSession session = Zmux.start(p, Role.CLIENT, sessionConfig(s))) {
             if (s == Scenario.JOIN) {
                 var tls = TlsOptions.client(trustAll(), address(rest[1]).getHostString()).withSecure();
-                session.addTlsPipe(address(rest[1]), tls, PipeOptions.builder().recordMode(RecordMode.BOUND).build());
+                session.addPipe(Zmux.dialTls(address(rest[1]), tls, DialOptions.DEFAULT), PipeOptions.builder().recordMode(RecordMode.BOUND).build());
                 int n = session.pipes().size();
                 System.out.println("PIPES " + n);
                 if (n < 2) throw new IllegalStateException("pipes " + n);
             }
             if (s == Scenario.EPOCH) {
-                session.advanceEpoch();
+                session.security().advanceEpoch();
                 long deadline = System.nanoTime() + WAIT.toNanos();
                 while (!(session.nextEvent(Duration.ofNanos(Math.max(1, deadline - System.nanoTime()))) instanceof SessionEvent.EpochCommitted)) {
                     if (System.nanoTime() - deadline >= 0) throw new IOException("no EpochCommitted");
                 }
-                session.addPipe(at, PipeOptions.builder().recordMode(RecordMode.SEALED).build());
+                session.addPipe(Zmux.dial(at, DialOptions.DEFAULT), PipeOptions.builder().recordMode(RecordMode.SEALED).build());
             }
             if (s == Scenario.CLOSE) {
-                ZmuxStream st = session.openStream();
+                ZmuxStream st = session.openBi(Preamble.EMPTY);
                 byte[] chunk = pattern(16 << 10);
                 try {
                     while (true) st.write(chunk);
                 } catch (IOException expected) { /* The session ended. */ }
                 return reportClose(session);
             }
-            try (ZmuxStream a = session.openStream()) {
+            try (ZmuxStream a = session.openBi(Preamble.EMPTY)) {
                 a.write(pattern(A_LEN));
                 a.finish();
                 check("A", a.inputStream().readAllBytes(), A_LEN);
             }
-            try (ZmuxStream b = session.acceptStream(WAIT)) {
+            try (ZmuxStream b = session.acceptBi(WAIT)) {
                 b.write(b.inputStream().readAllBytes());
                 b.finish();
             }
             if (s == Scenario.CLOSE_IDLE) return reportClose(session);
-            if (s == Scenario.EPOCH) System.out.println("EPOCH " + session.epoch());
+            if (s == Scenario.EPOCH) System.out.println("EPOCH " + session.security().epoch());
             session.shutdown(0, "", Duration.ofSeconds(10)); // Code 0, after the echo of B is delivered.
             System.out.println("OK");
             return 0;
@@ -266,7 +267,7 @@ public final class MatrixPeer {
 
     private static ZmuxConfig sessionConfig(Scenario s) {
         var b = ZmuxConfig.builder();
-        if (s.multipath) b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).allowRecordMode(ANY_MODE);
+        if (s.multipath) b.multipath(b.multipath().toBuilder().steadyAttachments(4).build()).security(SecurityConfig.builder().allowRecordMode(ANY_MODE).build());
         return b.build();
     }
 

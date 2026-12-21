@@ -234,7 +234,7 @@ final class ExchangeServer {
             if (!keep) f.addListener(io.netty.channel.ChannelFutureListener.CLOSE);
         }
 
-        /** Authenticates the header (Section 7.1 steps 3 to 6); false: it is not. */
+        /** Authenticates the header; false: it is not. */
         private boolean authenticate() {
             // A copy: the header outlives the body buffer, which moves as it grows.
             ByteBuffer raw;
@@ -260,7 +260,7 @@ final class ExchangeServer {
             timer = null;
             // A request that cannot create a carrier gives its slots back now.
             if (c != null || gn != null || hd.kind() == Exchange.KIND_CLOSE || !hd.valid((int) hd.dataLength())) releaseSlot();
-            ep.listener.config().handshakeTimeout().ifPresent(d ->
+            ep.listener.limits().handshakeTimeout().ifPresent(d ->
                     timer = schedule(this::handshakeTimedOut, d.toNanos()));
             return true;
         }
@@ -331,8 +331,8 @@ final class ExchangeServer {
         // The request's slots go with the carrier, until it enters a session.
         var slot = c.slot;
         c.slot = null;
-        PipeIo io = new PipeIo(nc.new Reader(), nc.new Writer(), Framing.BYTE_STREAM, "http exchange", nc)
-                .withReceiveMemory(cfg.upStoreLimit()).withCarrier(CarrierKind.EXCHANGE);
+        PipeIo io = PipeIo.of(nc.new Reader(), nc.new Writer(), Framing.BYTE_STREAM, "http exchange", nc, PipeIo.Capabilities.NONE)
+                .withCapabilities(caps -> caps.receiveMemory(cfg.upStoreLimit())).withCarrier(CarrierKind.EXCHANGE);
         // Ended before a session took it while the listener closed: the listener closed before the carrier was established.
         var hint = new JoinHint("", false, slot.source(), slot.peer(), RequestHead.of(Requests.fields(c.req.headers())));
         boolean decide = ep.listener.admission() != null;
@@ -390,7 +390,7 @@ final class ExchangeServer {
         Loops.run(k.loop, () -> k.serve(a), () -> a.send(Exchange.FLAG_GONE, null));
     }
 
-    /** Section 7.1 steps 4 and 5: Time within the window, and the (Carrier ID, Nonce) pair recorded once. */
+    /** Time within the window, and the (Carrier ID, Nonce) pair recorded once. */
     @SuppressWarnings("IntLongMath") // the time difference is taken in 32 bits on purpose: modulo 2^32
     private boolean fresh(Exchange.Header q) {
         long now = seconds.getAsLong();

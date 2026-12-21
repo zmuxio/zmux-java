@@ -2,7 +2,17 @@ package io.zmux.quic;
 
 import java.io.IOException;
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.PipeOptions;
+import io.zmux.PoolDecision;
+import io.zmux.PoolMember;
+import io.zmux.PoolPolicy;
+import io.zmux.PoolView;
+import io.zmux.Role;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxListener;
 import io.zmux.carrier.PipeIo;
 import java.time.Duration;
 import java.nio.file.*;
@@ -66,7 +76,7 @@ class QuicPoolTest {
     }
     static PipeIo firstPipe(Fixture f, QuicPool pool) throws Exception {
         long started = System.nanoTime();
-        var opened = pool.openPipeAsync();
+        var opened = pool.openPipeAsync(io.zmux.OpenRequest.bidi());
         try { return opened.get(5,TimeUnit.SECONDS); }
         catch (TimeoutException timeout) {
             try { diagnose(started,f,pool,opened); }
@@ -109,7 +119,7 @@ class QuicPoolTest {
     @Test void concurrentRequestsShareDialsAndRespectReservationLimits() throws Exception {
         try (var f=new Fixture();var pool=f.pool(2,0,Duration.ZERO)) {
             var futures=new ArrayList<CompletableFuture<PipeIo>>();
-            for(int i=0;i<12;i++) futures.add(pool.openPipeAsync());
+            for(int i=0;i<12;i++) futures.add(pool.openPipeAsync(io.zmux.OpenRequest.bidi()));
             var carriers=new ArrayList<PipeIo>();
             try {
                 for(var future:futures) carriers.add(future.get(8,TimeUnit.SECONDS));
@@ -123,15 +133,62 @@ class QuicPoolTest {
             pool.close();until(() -> pool.connections().isEmpty());
         }
     }
+    @Test void cancellingPrivateSetupReleasesTheConnectionAndLayer() throws Exception {
+        try (var f = new Fixture()) {
+            for (int i = 0; i < 200; i++) {
+                var entered = new CompletableFuture<PipeIo>();
+                var layer = new CompletableFuture<PipeIo>();
+                var options = ConnectOptions.registered().withLayer(pipe -> {
+                    entered.complete(pipe);
+                    return layer;
+                });
+                var connect = f.client.connectAsync(f.server.address(), "localhost", options);
+                var pipe = entered.get(10, TimeUnit.SECONDS);
+                try {
+                    var connection = (io.netty.handler.codec.quic.QuicChannel) pipe.carrierConn();
+                    assertTrue(connect.cancel(true));
+                    layer.handle((value, failure) -> failure).get(10, TimeUnit.SECONDS);
+                    assertTrue(layer.isCancelled());
+                    connection.closeFuture().get(10, TimeUnit.SECONDS);
+                } finally {
+                    release(pipe);
+                }
+            }
+        }
+    }
+
+    @Test void delegatedAbsenceDoesNotInheritOrShareStandaloneCredentials() throws Exception {
+        var credential = new io.zmux.CarrierCredential() {
+            @Override public byte[] prefix(io.zmux.Admission.CarrierInfo info) { return new byte[0]; }
+            @Override public HeaderField header(io.zmux.Admission.CarrierInfo info) { throw new AssertionError(); }
+        };
+        try (var f = new Fixture();
+             var pool = QuicPool.builder(f.client, f.server.address(), "localhost").credential(credential).limits(Fixture.limits(2, 2, Duration.ZERO)).build()) {
+            var direct = io.zmux.OpenRequest.bidi();
+            var delegated = new io.zmux.OpenRequest(direct.setup(), 0, direct.stage(), direct.need(), direct.layout(),
+                    io.zmux.CarrierCredential.NONE, direct.timeout(), direct.lifetime(), direct.cause());
+            for (int i = 0; i < 200; i++) {
+                var one = pool.openPipeAsync(direct);
+                var two = pool.openPipeAsync(delegated);
+                var a = one.get(10, TimeUnit.SECONDS);
+                try {
+                    var b = two.get(10, TimeUnit.SECONDS);
+                    try { assertNotSame(a.carrierConn(), b.carrierConn()); }
+                    finally { release(b); }
+                } finally { release(a); }
+            }
+        }
+    }
+
     @Test void lifetimeRetiresOnlyAfterTheLastStreamAndReusesFreeSlots() throws Exception {
         try(var f=new Fixture();var pool=f.pool(2,3,Duration.ZERO)) {
-            var one=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
-            var two=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var one=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
+            var two=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             assertSame(one.carrierConn(),two.carrierConn());assertEquals(one.capabilities().fateGroup(),two.capabilities().fateGroup());
             release(one);until(() -> pool.connections().getFirst().active()==1);
-            var three=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var three=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             assertSame(two.carrierConn(),three.carrierConn());assertTrue(pool.connections().getFirst().retiring());
-            var four=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var four=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             assertNotSame(three.carrierConn(),four.carrierConn());
             var original=(io.netty.handler.codec.quic.QuicChannel)two.carrierConn();assertTrue(original.isActive());
             release(two);release(three);until(() -> !original.isActive());
@@ -140,27 +197,27 @@ class QuicPoolTest {
     }
     @Test void ageRetirementDrainsActiveConnectionsAndClosesIdleOnesWithoutFurtherGets() throws Exception {
         try(var f=new Fixture();var pool=f.pool(2,0,Duration.ofMillis(150))) {
-            var one=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var one=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             var original=(io.netty.handler.codec.quic.QuicChannel)one.carrierConn();
             until(() -> pool.connections().getFirst().retiring());assertTrue(original.isActive());
-            var two=pool.openPipeAsync().get(5,TimeUnit.SECONDS);assertNotSame(one.carrierConn(),two.carrierConn());
+            var two=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);assertNotSame(one.carrierConn(),two.carrierConn());
             release(one);until(() -> !original.isActive());release(two);until(() -> pool.connections().isEmpty());
         }
     }
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void poolCloseKeepsJoinedTrafficAndReleasesConnectionAfterItsStreamsEnd() throws Exception {
         try(var f=new Fixture();var workers=Executors.newVirtualThreadPerTaskExecutor();var pool=f.pool(2,0,Duration.ZERO)) {
-            var a=f.client.connectAsync(f.server.address(),"localhost").get(8,TimeUnit.SECONDS);
+            var a=f.client.connectAsync(f.server.address(), "localhost", ConnectOptions.registered()).get(8,TimeUnit.SECONDS);
             var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
             try {
                 var bootstrap=f.client.connections().getFirst();
-                var first=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
-                var second=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+                var first=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
+                var second=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
                 a.addPipe(first,PipeOptions.defaults());a.addPipe(second,PipeOptions.defaults());
                 var pooled=(io.netty.handler.codec.quic.QuicChannel)first.carrierConn();
                 pool.close();assertTrue(pooled.isActive());bootstrap.close().sync();
                 QuicTest.transfer(workers,a,b,4,128<<10);QuicTest.transfer(workers,b,a,2,64<<10);
-                assertThrows(ExecutionException.class,() -> pool.openPipeAsync().get(2,TimeUnit.SECONDS));
+                assertThrows(ExecutionException.class,() -> pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(2,TimeUnit.SECONDS));
                 QuicEndpointTest.closed(a,b);until(() -> pool.connections().isEmpty() && !pooled.isActive());
             } finally { QuicEndpointTest.closed(a,b); }
         }
@@ -174,7 +231,7 @@ class QuicPoolTest {
             connection.eventLoop().execute(() -> { entered.countDown();try { proceed.await(3,TimeUnit.SECONDS); } catch(InterruptedException e) { Thread.currentThread().interrupt(); } });
             assertTrue(entered.await(2,TimeUnit.SECONDS));
             try {
-                var pending=pool.openPipeAsync();assertTrue(pending.cancel(false));
+                var pending=pool.openPipeAsync(io.zmux.OpenRequest.bidi());assertTrue(pending.cancel(false));
                 assertEquals(1,pool.connections().getFirst().active(),"cancelled notification is not native resource completion");
             } finally { proceed.countDown(); }
             // Disposal closes the channel asynchronously on its event loop; wait for both effects.
@@ -184,14 +241,14 @@ class QuicPoolTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void failedConnectionsAreNotReusedAndOneCancelledWaiterDoesNotCancelOtherDialWaiters() throws Exception {
         try(var f=new Fixture();var pool=f.pool(2,0,Duration.ZERO)) {
-            var old=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var old=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             ((io.netty.handler.codec.quic.QuicChannel)old.carrierConn()).close().sync();until(() -> pool.connections().isEmpty());
-            var next=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var next=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             assertNotSame(old.carrierConn(),next.carrierConn());assertNotEquals(old.capabilities().fateGroup(),next.capabilities().fateGroup());release(next);
         }
         try(var f=new Fixture();var blackhole=new java.net.DatagramSocket(QuicTest.any());
             var pool=QuicPool.builder(f.client, (java.net.InetSocketAddress)blackhole.getLocalSocketAddress(), "localhost").build()) {
-            var one=pool.openPipeAsync();var two=pool.openPipeAsync();
+            var one=pool.openPipeAsync(io.zmux.OpenRequest.bidi());var two=pool.openPipeAsync(io.zmux.OpenRequest.bidi());
             assertTrue(one.cancel(false));
             f.client.nativeLoop().submit(() -> {}).get(20, TimeUnit.SECONDS);
             assertFalse(two.isDone());
@@ -200,7 +257,7 @@ class QuicPoolTest {
     }
     @Test void closingPoolWinsAgainstSuccessWhileFailureNotificationsAreStillRunning() throws Exception {
         try(var f=new Fixture();var pool=f.pool(2,0,Duration.ZERO);var workers=Executors.newVirtualThreadPerTaskExecutor()) {
-            var warm=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var warm=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             var connection=(io.netty.handler.codec.quic.QuicChannel)warm.carrierConn();release(warm);
             until(() -> pool.connections().getFirst().active()==0);
             var nativeEntered=new CountDownLatch(1);var nativeProceed=new CountDownLatch(1);
@@ -208,7 +265,7 @@ class QuicPoolTest {
             var once=new java.util.concurrent.atomic.AtomicBoolean();
             connection.eventLoop().execute(() -> { nativeEntered.countDown();try { nativeProceed.await(3,TimeUnit.SECONDS); } catch(InterruptedException e) { Thread.currentThread().interrupt(); } });
             assertTrue(nativeEntered.await(2,TimeUnit.SECONDS));
-            var one=pool.openPipeAsync();var two=pool.openPipeAsync();
+            var one=pool.openPipeAsync(io.zmux.OpenRequest.bidi());var two=pool.openPipeAsync(io.zmux.OpenRequest.bidi());
             for(var future:java.util.List.of(one,two)) future.whenComplete((value,error) -> {
                 if(error!=null && once.compareAndSet(false,true)) {
                     failed.countDown();try { finishFailure.await(3,TimeUnit.SECONDS); } catch(InterruptedException e) { Thread.currentThread().interrupt(); }
@@ -240,12 +297,12 @@ class QuicPoolTest {
                 }
             };
             field.set(f.client,gate);
-            var one=pool.openPipeAsync();var two=pool.openPipeAsync();
+            var one=pool.openPipeAsync(io.zmux.OpenRequest.bidi());var two=pool.openPipeAsync(io.zmux.OpenRequest.bidi());
             CompletableFuture<PipeIo> replacement=null;
             try {
                 assertTrue(entered.await(3,TimeUnit.SECONDS));
                 for(var future:java.util.List.of(one,two)) if(!future.cancel(false)) future.thenAccept(QuicPoolTest::release);
-                replacement=pool.openPipeAsync();
+                replacement=pool.openPipeAsync(io.zmux.OpenRequest.bidi());
                 assertEquals(2,calls.get(),"new factory started before the cancelled factory returned its handle");
             } finally { proceed.countDown(); }
             if(replacement!=null) release(replacement.get(8,TimeUnit.SECONDS));
@@ -253,7 +310,7 @@ class QuicPoolTest {
     }
     @Test void streamObserverSeesInitializationBeforeRegistrationFailure() throws Exception {
         try(var f=new Fixture();var pool=f.pool(2,0,Duration.ZERO)) {
-            var warm=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var warm=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             var connection=(io.netty.handler.codec.quic.QuicChannel)warm.carrierConn();
             var carrier=connection.attr(ConnectionCarrier.KEY).get();
             var seen=new CompletableFuture<io.netty.handler.codec.quic.QuicStreamChannel>();
@@ -276,30 +333,30 @@ class QuicPoolTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void oneNativeConnectionServesSeveralSessionsAndClosingOneDoesNotCloseTheOthers() throws Exception {
         try(var f=new Fixture();var pool=f.pool(2,0,Duration.ZERO);var workers=Executors.newVirtualThreadPerTaskExecutor()) {
-            var first=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
-            var a=f.local.open(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
-            var second=pool.openPipeAsync().get(5,TimeUnit.SECONDS);
+            var first=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
+            var a=f.local.start(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
+            var second=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);
             assertSame(first.carrierConn(),second.carrierConn());
-            var c=f.local.open(second, Role.CLIENT);var d=f.remote.accept(Duration.ofSeconds(5));assertNotNull(d);
+            var c=f.local.start(second, Role.CLIENT);var d=f.remote.accept(Duration.ofSeconds(5));assertNotNull(d);
             try {
                 assertEquals(1,pool.connections().size());assertEquals(2,pool.connections().getFirst().active());
-                until(() -> a.pipeStats().getFirst().carrierSample().isPresent()
-                        && c.pipeStats().getFirst().carrierSample().isPresent());
-                var sample = a.pipeStats().getFirst().carrierSample().orElseThrow();
-                assertEquals(sample.carrierId(), c.pipeStats().getFirst().carrierSample().orElseThrow().carrierId());
+                until(() -> a.observation().pipeStats().getFirst().carrierSample().isPresent()
+                        && c.observation().pipeStats().getFirst().carrierSample().isPresent());
+                var sample = a.observation().pipeStats().getFirst().carrierSample().orElseThrow();
+                assertEquals(sample.carrierId(), c.observation().pipeStats().getFirst().carrierSample().orElseThrow().carrierId());
                 assertEquals(io.zmux.CarrierSource.NETTY_QUIC, sample.source());
                 assertEquals(0, sample.generation());
                 var counts = assertInstanceOf(io.zmux.QuicCounters.class, sample.counts().orElseThrow());
                 assertTrue(counts.packetsSent() > 0);
                 QuicEndpointTest.closed(a,b);until(() -> pool.connections().getFirst().active()==1);
                 QuicTest.transfer(workers,c,d,2,128<<10);
-                var third=pool.openPipeAsync().get(5,TimeUnit.SECONDS);assertSame(second.carrierConn(),third.carrierConn());release(third);
+                var third=pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS);assertSame(second.carrierConn(),third.carrierConn());release(third);
                 pool.close();QuicTest.transfer(workers,d,c,2,64<<10);QuicEndpointTest.closed(c,d);until(() -> pool.connections().isEmpty());
             } finally { QuicEndpointTest.closed(a,b);QuicEndpointTest.closed(c,d); }
         }
     }
 
-    static PipeIo get(QuicPool pool) throws Exception { return pool.openPipeAsync().get(5,TimeUnit.SECONDS); }
+    static PipeIo get(QuicPool pool) throws Exception { return pool.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5,TimeUnit.SECONDS); }
     @Test void policyCountSpreadsPipesOverThatManyConnections() throws Exception {
         var grown = new CompletableFuture<Void>();
         PoolPolicy policy = view -> {
@@ -359,7 +416,7 @@ class QuicPoolTest {
         PoolPolicy policy = v -> { dialing.add(v.dialing()); v.sinceLastDial().ifPresent(since::add); return PoolDecision.KEEP.withCount(1).withRecheck(Duration.ofMillis(10)); };
         try (var f=new Fixture();var blackhole=new java.net.DatagramSocket(QuicTest.any());
              var pool=QuicPool.builder(f.client,(java.net.InetSocketAddress)blackhole.getLocalSocketAddress(),"localhost").policy(policy).build()) {
-            var pending=pool.openPipeAsync(); // no connection answers: its dial stays in progress, for the request
+            var pending=pool.openPipeAsync(io.zmux.OpenRequest.bidi()); // no connection answers: its dial stays in progress, for the request
             until(() -> pool.appliedLooks()>=5);
             assertFalse(pending.isDone(),"the request's dial was cancelled");
             assertTrue(dialing.stream().allMatch(n -> n==0),"an on-demand dial is not a growth dial: "+dialing);
@@ -389,7 +446,7 @@ class QuicPoolTest {
                 synchronized (pool) {
                     assertEquals(1,pool.connections().size());
                     clock.set(TimeUnit.SECONDS.toNanos(1));
-                    request=pool.openPipeAsync();
+                    request=pool.openPipeAsync(io.zmux.OpenRequest.bidi());
                 }
                 assertTrue(growthSeen.await(5, TimeUnit.SECONDS), "the policy must count the growth dial");
             } finally {
@@ -475,7 +532,7 @@ class QuicPoolTest {
         PoolPolicy policy = v -> PoolDecision.KEEP.withRetireConnections(retire.get()<0 ? Set.of() : Set.of(retire.get()));
         try(var f=new Fixture();var pool=f.pool(8,policy);var workers=Executors.newVirtualThreadPerTaskExecutor()) {
             var first=get(pool);
-            var a=f.local.open(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
+            var a=f.local.start(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
             try {
                 var old=(io.netty.handler.codec.quic.QuicChannel)first.carrierConn();
                 var spare=get(pool);assertSame(old,spare.carrierConn());
@@ -521,7 +578,7 @@ class QuicPoolTest {
         var clock = new AtomicLong();
         try(var f=new Fixture();var pool=f.poolWithClock(QuicPoolTest::rotateAfterAge, clock);var workers=Executors.newVirtualThreadPerTaskExecutor()) {
             var first=get(pool);long fate=first.capabilities().fateGroup();
-            var a=f.local.open(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
+            var a=f.local.start(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
             try {
                 clock.set(TimeUnit.MILLISECONDS.toNanos(301));
                 release(get(pool));
@@ -537,7 +594,7 @@ class QuicPoolTest {
         var clock = new AtomicLong();
         try(var f=new Fixture();var pool=f.poolWithClock(QuicPoolTest::rotateAfterAge, clock);var workers=Executors.newVirtualThreadPerTaskExecutor()) {
             var first=get(pool);long fate=first.capabilities().fateGroup();
-            var a=f.local.open(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
+            var a=f.local.start(first, Role.CLIENT);var b=f.remote.accept(Duration.ofSeconds(5));assertNotNull(b);
             try {
                 // Advancing age leaves the existing recheck as the only trigger.
                 clock.set(TimeUnit.MILLISECONDS.toNanos(301));

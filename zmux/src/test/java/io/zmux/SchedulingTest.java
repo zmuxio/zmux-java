@@ -10,8 +10,12 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(40)
 class SchedulingTest {
 
+    /** A pipe here ends with its carrier only: how long a loaded machine delays an acknowledgement decides nothing. */
     private static ZmuxConfig.Builder config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().liveness(Liveness.builder().noDeadTimeout().build()).build());
     }
 
     @Test void customPoliciesUseValuesAndCanChangeOnline() throws Exception {
@@ -25,7 +29,7 @@ class SchedulingTest {
                 calls.incrementAndGet();
                 assertThrows(UnsupportedOperationException.class, () -> pipes.clear());
                 if (session.get() != null) {
-                    assertThrows(IllegalStateException.class, () -> session.get().ping());
+                    assertThrows(IllegalStateException.class, () -> session.get().observation().ping());
                     if (activeStream.get() != null) assertThrows(IllegalStateException.class, () -> activeStream.get().write(new byte[] {9}));
                     blocked.set(true);
                 }
@@ -34,12 +38,12 @@ class SchedulingTest {
                 int pick = selected;
                 return requests.stream().map(q -> Scheduler.Answer.pipe(pick, 16384)).toList();
             });
-            ZmuxConfig cfg = config(loops).scheduler(policy).build();
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {
+            ZmuxConfig cfg = config(loops).scheduling(Scheduling.builder().scheduler(policy).build()).build();
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any())) {
                 Future<ZmuxSession> sf = ex.submit((Callable<ZmuxSession>)listener::accept);
-                ZmuxSession c = Zmux.connect(listener.localAddress(), cfg), s = sf.get();
+                ZmuxSession c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg), s = sf.get();
                 session.set(c);
-                ZmuxPipe added = c.addPipe(listener.localAddress(), PipeOptions.builder().weight(0).receivePriority(12).receiveStandby(true).build());
+                ZmuxPipe added = c.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.builder().weight(0).receivePriority(12).receiveStandby(true).build());
                 assertEquals(0, added.stats().orElseThrow().weight());
                 var peer = s.pipes().stream().filter(p -> p.id().value() == added.id().value()).findFirst().orElseThrow().stats().orElseThrow();
                 assertEquals(12, peer.sendPriority()); assertTrue(peer.standby());
@@ -51,11 +55,11 @@ class SchedulingTest {
                 assertEquals(7, added.stats().orElseThrow().weight());
                 long before = added.stats().orElseThrow().bytesSent();
                 Future<byte[]> incoming = ex.submit(() -> {
-                    ZmuxStream stream = s.acceptStream();
+                    ZmuxStream stream = s.acceptBi();
                     byte[] bytes = SessionTest.readAll(stream);
                     stream.finish(); stream.close(); return bytes;
                 });
-                ZmuxStream stream = c.openStream(); stream.setRedundant(false);
+                ZmuxStream stream = c.openBi(Preamble.EMPTY); stream.setRedundant(false);
                 activeStream.set(stream);
                 byte[] data = new byte[8 << 20];
                 stream.write(data); stream.finish();
@@ -64,20 +68,20 @@ class SchedulingTest {
                 assertTrue(calls.get() > 0); assertTrue(blocked.get());
                 SessionTestSupport.await(c, () -> c.stats().schedulerAnswers() > 0);
                 long fallbacks = c.stats().schedulerFallbacks();
-                assertEquals(2, c.pipeStats().size());
+                assertEquals(2, c.observation().pipeStats().size());
                 stream.setScheduler(Scheduler.custom((q, p) -> { throw new IllegalArgumentException("bad picker"); }));
                 // A failing policy must fall back, without failing the session.
-                Future<byte[]> fallback = ex.submit(() -> SessionTest.readAll(s.acceptStream()));
-                ZmuxStream second = c.openStream();
+                Future<byte[]> fallback = ex.submit(() -> SessionTest.readAll(s.acceptBi()));
+                ZmuxStream second = c.openBi(Preamble.EMPTY);
                 second.setRedundant(false);
                 second.setScheduler(Scheduler.custom((q, p) -> { throw new IllegalStateException("bad picker"); }));
                 second.write(new byte[] {1, 2, 3}); second.finish();
                 assertArrayEquals(new byte[] {1, 2, 3}, fallback.get());
                 SessionTestSupport.await(c, () -> c.stats().schedulerFallbacks() > fallbacks);
-                c.setScheduler(Scheduler.SPREAD_ROUND_ROBIN);
-                c.setQualityBand(QualityBand.builder().rtt(Duration.ofMillis(1)).rateRatio(1.5).build());
-                c.clearQualityBand(); c.setQualityBand(QualityBand.builder().rtt(Duration.ofMillis(1)).rateRatio(1.5).build());
-                c.setCapacityFloor(new CapacityFloor(Long.MAX_VALUE));
+                c.tuning().setScheduler(Direction.OUTBOUND, Scheduler.SPREAD_ROUND_ROBIN);
+                c.observation().setQualityBand(QualityBand.builder().rtt(Duration.ofMillis(1)).rateRatio(1.5).build());
+                c.observation().clearQualityBand(); c.observation().setQualityBand(QualityBand.builder().rtt(Duration.ofMillis(1)).rateRatio(1.5).build());
+                c.observation().setCapacityFloor(new CapacityFloor(Long.MAX_VALUE));
                 boolean below = false;
                 while (!below) below = c.nextEvent() instanceof SessionEvent.CapacityBelow;
                 added.update(PipeUpdate.builder().clearSendPriority().build());

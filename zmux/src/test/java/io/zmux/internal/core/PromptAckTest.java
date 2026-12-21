@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.wire.TransportParams;
 import java.util.List;
+import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -120,7 +121,7 @@ class PromptAckTest {
         long at = now + 30 * MS;
         long room = l.room(at, 0, est.value(), srtt, pp);
         assertTrue(room > 0);
-        l.settle(at, room, est.value(), srtt, pp);
+        l.settle(at, room, room, est.value(), srtt, pp);
         l.refresh(at, 0, est.value(), srtt, pp);
         assertTrue(l.held());
         long release = l.release();
@@ -131,6 +132,43 @@ class PromptAckTest {
             if (!l.held()) break;
             assertEquals(release, l.release(), "at " + (e - at));
         }
+    }
+
+    @Test void controlSpendsOnlySurplus() {
+        var params = new Limiter.Params(10 * MS, 65536, DELAY, 16384);
+        var limiter = new Limiter(0);
+        var w = new RecordWriter();
+        // Two control records leave 100 bytes. A mixed write leaves one admission byte.
+        charge(limiter, params, w, 16332, 0);
+        charge(limiter, params, w, 16332, 0);
+        assertEquals(100, limiter.bucket(0, 1_000_000, MS, params));
+        charge(limiter, params, w, 200, 80);
+        assertEquals(1, limiter.bucket(0, 1_000_000, MS, params));
+        assertTrue(limiter.room(0, 0, 1_000_000, MS, params) > 0);
+        // The next STREAM costs 97 payload, two header and two Size bytes.
+        charge(limiter, params, w, 200, 97);
+        assertEquals(-100, limiter.bucket(0, 1_000_000, MS, params));
+        for (int i = 0; i < 128; i++) charge(limiter, params, w, 200, 0);
+        assertEquals(-100, limiter.bucket(0, 1_000_000, MS, params));
+        assertEquals(0, limiter.room(0, 0, 1_000_000, MS, params));
+        assertTrue(limiter.room(MS, 0, 1_000_000, MS, params) > 0);
+    }
+
+    private static void charge(Limiter limiter, Limiter.Params params, RecordWriter w, int control, int data) {
+        w.init(new Batch(), Framing.BYTES, 16382, Session.DEFAULT_BATCH);
+        assertTrue(w.frame(control, false, buf -> buf.put(new byte[control])));
+        if (data > 0) assertTrue(w.stream(0, 0, ByteBuffer.allocate(data), Pin.NONE, false, true));
+        w.end();
+        var write = w.firstWrite();
+        limiter.settle(0, write.position(), write.paced(), 1_000_000, MS, params);
+    }
+
+    @Test void aRecordDatagramCopyPaysForItsFrameAndSize() {
+        var w = writer();
+        assertTrue(w.frame(1, false, buf -> buf.put((byte) 0)));
+        assertTrue(w.datagram(new byte[98], -1, null, null, null, null));
+        w.end();
+        assertEquals(101, w.firstWrite().paced(), "Size, type and 98 bytes");
     }
 
     @Test void pacingFiresTheDueKeyAndCancelsARetiredDirection() {
@@ -160,7 +198,8 @@ class PromptAckTest {
     private static void arm(Pacer pacer, Pipe pipe, long now) {
         long room = pacer.room(pipe, now);
         assertTrue(room > 0);
-        pacer.onSent(pipe, room + (64 << 10), now);
+        long bytes = room + (64 << 10);
+        pacer.onSent(pipe, bytes, bytes, now);
         assertTrue(Pacer.held(pipe));
     }
 }

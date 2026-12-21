@@ -54,11 +54,19 @@ final class Errors {
         };
     }
 
+    static IOException network(IOException failure) {
+        if (failure instanceof java.net.SocketException || failure instanceof java.net.UnknownHostException
+                || failure instanceof javax.net.ssl.SSLException || failure instanceof java.nio.channels.ClosedChannelException) {
+            return new CarrierFailedException("carrier I/O failed", failure);
+        }
+        return failure;
+    }
+
     /** Maps the cause of a failed internal future. */
     static IOException failure(Throwable c) {
         return switch (c) {
             case CoreException ce -> io(ce);
-            case IOException io -> io;
+            case IOException io -> network(io);
             case Error error -> throw error;
             // A configuration error is the caller's to see as it is (a host callback's failure is a failed operation).
             case IllegalArgumentException invalid -> throw invalid;

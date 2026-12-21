@@ -24,7 +24,10 @@ public final class Transmitter {
 
         SessionState state();
 
+        /** Both parameter blocks are exchanged: the local one written, the peer's processed. */
         boolean established();
+        /** The peer's parameters were processed. */
+        boolean peerKnown();
 
         boolean earlySending();
         boolean earlyWritesBlocked();
@@ -120,7 +123,7 @@ public final class Transmitter {
     /** The largest Size of records on an outbound lane. */
     private int recMax(Pipe.OutLane ol) {
         int m = (int) Math.min(peerMaxRecord, 65535);
-        if (!port.established() && !port.earlySending()) m = TransportParams.DEFAULT_MAX_RECORD_SIZE;
+        if (!port.peerKnown() && !port.earlySending()) m = TransportParams.DEFAULT_MAX_RECORD_SIZE;
         return Math.min(m, carrierRecordCap(ol));
     }
 
@@ -177,12 +180,12 @@ public final class Transmitter {
             for (Pipe.OutLane lane : pipe.out().lanes) {
                 if (!lane.hasWriter() || lane.st.shut()) continue;
                 if (lane.tx.hasParked()) {
-                    if (!lane.tx.writing && !lane.tx.notWritable() && parkedReady(pipe, lane)) lane.grantRecord();
+                    if (!lane.tx.writing() && !lane.tx.notWritable() && parkedReady(pipe, lane)) lane.grantRecord();
                     continue;
                 }
                 if (lane.tx.closeSent) continue;
                 if (nativeWork && lane.lane == 0) lane.grantChannel();
-                if (lane.tx.writing || lane.tx.notWritable()) continue;
+                if (lane.tx.writing() || lane.tx.notWritable()) continue;
                 if (controlReady(pipe, lane, state)) lane.grantRecord();
             }
         }
@@ -202,7 +205,7 @@ public final class Transmitter {
                         || (port.ack() != null && port.ack().historyHeld(pipe))) continue;
                 Pipe.OutLane lane = lanes.laneFor(pipe, stream);
                 if (!lanes.writesOn(pipe, stream, lane)) continue;
-                if (!lane.hasWriter() || !usable(pipe, lane) || lane.tx.closeSent || lane.tx.writing
+                if (!lane.hasWriter() || !usable(pipe, lane) || lane.tx.closeSent || lane.tx.writing()
                         || lane.tx.notWritable() || lane.log.room() == 0) continue;
                 if (multipath != null && !multipath.routeStream(pipe, lane, stream)) continue;
                 if (Shaping.held(pipe, lane, port.now())) continue;
@@ -216,18 +219,22 @@ public final class Transmitter {
 
     /** A lack of data credit can itself create control work. */
     private void noteCreditBlock(Stream stream) {
+        holdCredit(stream);
         if (!stream.idSet) {
             int type = Stream.typeIndex(stream.bidi);
             if (!port.established() || port.state().compareTo(SessionState.CLOSING) >= 0) return;
-            if (!streams.idAvailable(type)) streams.markStreamsBlocked(type);
-            else if (port.features().preamble() && streams.preambleAllowed(stream, send)) {
+            if (!streams.idAvailable(type)) {
+                streams.markStreamsBlocked(type);
+            } else if (port.features().preamble() && streams.preambleAllowed(stream, send)) {
                 streams.allocId(stream);
                 blockedOn(stream, false, true);
             }
             return;
         }
         var plan = planChunk(stream, this.plan);
-        if (plan.avail > 0 || plan.preBlocked) blockedOn(stream, plan.credit == 0, plan.connCredit == 0 || plan.preBlocked);
+        if (plan.avail > 0 || plan.preBlocked) {
+            blockedOn(stream, plan.credit == 0, plan.connCredit == 0 || plan.preBlocked);
+        }
     }
 
     private boolean controlReady(Pipe p, Pipe.OutLane lane, SessionState state) {
@@ -265,13 +272,50 @@ public final class Transmitter {
     }
 
     /**
-     * A write opportunity that ends while data
-     * waits for p (its budget spent, a capped frame, the limiter holding the pipe) makes p the bottleneck; one that
-     * ends with nothing more for p, empty or not, is an application-limited moment.
+     * What a write opportunity of p says to its rate estimate: one that ends while data waits for p (its budget spent,
+     * a capped frame, the limiter holding the pipe) makes p the bottleneck; one that ends with nothing more for p,
+     * empty or not, is an application-limited moment. For a delivery window the moment is the peer's while data for p
+     * waits for its credit, and the application's otherwise.
      */
     private void rateMoment(Pipe p) {
-        if (dataForPipe(p)) p.out().snd.re().blocked();
-        else p.out().snd.re().appLimited(p.out().snd.so());
+        AckEngine.Send ps = p.out().snd;
+        if (dataForPipe(p)) {
+            ps.re().blocked();
+            return;
+        }
+        ps.re().appLimited(ps.so());
+        if (creditHolds(p)) ps.creditMoment(ps.so());
+        else ps.appMoment(ps.so());
+    }
+
+    /**
+     * Counts st while its unsent data awaits stream credit, or before it has an identifier the stream limit: called
+     * where new data meets the limit and where a write passes st over.
+     */
+    void holdCredit(Stream st) {
+        if (!st.idSet && ((!port.established() && !port.earlySending()) || streams.idAvailable(Stream.typeIndex(st.bidi)))) return;
+        st.snd.holdCredit(port.path() instanceof PathSession ps ? ps.scheduler.creditHold(st) : pipes.creditHold);
+    }
+
+    /**
+     * Whether the peer's credit holds back data that may go on p: stream credit of a stream bound to p (of any stream
+     * that may go on any pipe), or connection credit.
+     */
+    private boolean creditHolds(Pipe p) {
+        return pipes.creditHold.count() != 0 || p.out().creditHold.count() != 0 || conn.holdsUnsent();
+    }
+
+    /**
+     * Whether the bytes of st on p prove p's share of the session's data: a single pipe's, unless the stream picks its
+     * pipe itself, and on a multipath session only a direction bound to p by affinity. Judged once the chunk is placed:
+     * placing it may bind the stream to the pipe.
+     */
+    private boolean unrestrictedStream(Pipe p, Stream st) {
+        if (!(port.path() instanceof PathSession ps)) return true;
+        CoreConfig.Policy policy = ps.scheduler.policyOf(st);
+        if (pipes.all().size() == 1) return policy != CoreConfig.Policy.CUSTOM;
+        if (p == null || p.mp() == null || !ps.peerAttached(p) || policy != CoreConfig.Policy.AFFINITY) return false;
+        return ps.scheduler.boundSteadily(st, p);
     }
 
     /** All lanes share the pipe's send order and limiter, including when an idle lane polls. */
@@ -403,7 +447,7 @@ public final class Transmitter {
         SessionState state = port.state();
         if (p == null || p.out() == null || p.out().failed() || state == SessionState.CLOSED || port.earlyWritesBlocked()) return false;
         Pipe.OutLane ol = p.out().lane(lane);
-        if (ol == null || ol.st.shut() || ol.tx.writing || ol.tx.notWritable()) return false;
+        if (ol == null || ol.st.shut() || ol.tx.writing() || ol.tx.notWritable()) return false;
         if (!b.beginEncoding(pipeId, lane)) return false;
         try {
             if (ol.tx.hasParked() && life.closePending() && !ol.tx.closeSent && !life.waitingLanes()) ol.tx.discardParked();
@@ -425,6 +469,7 @@ public final class Transmitter {
             writer.detach();
         }
         b.discard();
+        if (p.mp() != null) ol.log.trim(ol, ol.lane == 0 ? p.out().snd.historySize() : 0);
         return false;
     }
 
@@ -474,8 +519,6 @@ public final class Transmitter {
             pipes.shaping().commit(w);
         }
         if (b.n() == 0) {
-            if (p.mp() != null && b.expanded())
-                ol.log.trim(ol, ol.lane == 0 ? p.out().snd.historySize() : 0);
             if (ack != null && !ol.tx.notWritable()) rateMoment(p);
             return false;
         }
@@ -508,7 +551,7 @@ public final class Transmitter {
         afterWrite(sent, b, p, ol);
         if (port.ack() != null) rateMoment(p);
         if (b.shutdown()) port.closeSent();
-        ol.tx.writing = true;
+        ol.tx.active = b;
         ol.tx.inCall = b.bytes();
         if (!ol.tx.notWritable()) ol.tx.stallAt = t;
         if (outputRemains(p, ol)) pipes.wakeWriters();
@@ -572,7 +615,7 @@ public final class Transmitter {
             if (ol != primary) ol.log.extend(conn, ol, 0);
         }
         if (!port.features().acked() && w.nonPing()) ka.activity(now);
-        if (ack != null) port.pacer().onSent(p, w.position(), now);
+        if (ack != null) port.pacer().onSent(p, w.position(), w.paced(), now);
     }
 
     /** The carrier of an outbound lane shut its write side. */
@@ -583,14 +626,15 @@ public final class Transmitter {
     }
 
     /** A batch was written or failed: releases its references and the lane's writing state. */
-    void written(Batch b, int confirmed, boolean ok, long t) {
+    boolean written(Batch b, int confirmed, boolean ok, long t) {
         b.complete(this, pipes.shaping(), confirmed);
+        boolean lost = !ok && b.owner() != null && b.owner().tx.reliableWritePending();
         b.release();
         Pipe p = pipes.get(b.pipe());
         if (p != null && p.out() != null) {
             Pipe.OutLane ol = p.out().lane(b.lane());
             if (ol != null && ol == b.owner()) {
-                ol.tx.writing = false;
+                ol.tx.active = null;
                 // Nothing follows CONNECTION_CLOSE on a lane and a lane has one batch in a write
                 // at a time: once it was built, this write carried it.
                 ol.tx.closeDone = ol.tx.closeSent && !ol.tx.hasParked() && ok;
@@ -606,6 +650,7 @@ public final class Transmitter {
                 if (ok && outputRemains(p, ol)) pipes.wakeWriters();
             }
         }
+        return lost;
     }
 
     /** Records the carrier's unsent count of a lane, -1 when it reports none. */
@@ -630,12 +675,12 @@ public final class Transmitter {
         }
         Shaping.PipeShape shape = p.shape();
         if (shape != null) shape.writableChanged(ol, port.now());
-        if (ol.tx.hasParked() && !ol.tx.writing) {
+        if (ol.tx.hasParked() && !ol.tx.writing()) {
             if (!writable) pipes.shaping().accountParkedWait(p, ol, t);
             ol.tx.parkedSince = t;
         }
         ol.tx.readiness = readiness;
-        if (!writable && !ol.tx.writing) ol.tx.stallAt = t;
+        if (!writable && !ol.tx.writing()) ol.tx.stallAt = t;
         if (port.ack() != null) {
             RateEstimator e = p.out().snd.re();
             e.blockedNow(!writable);
@@ -647,24 +692,17 @@ public final class Transmitter {
         }
     }
 
-    /** The parameters went out before the bootstrap pipe was attached, in a handshake (Session.presentParameters). */
-    private boolean presented;
-    /** The Size of the record the handshake carried: it holds the pipe's first positions. */
-    private int presentedSize;
-
-    void presented(int size) { presented = true; presentedSize = size; }
-
     /**
-     * The bootstrap pipe attached after a handshake carried its parameters: they hold its first
-     * positions from now on, before anything is written, as the peer may acknowledge them at once.
+     * The carrier already bears the parameters: they hold the first positions of the bootstrap pipe from now on,
+     * before anything is written, as the peer may acknowledge them at once.
      */
-    void bootstrapAttached(Pipe p) {
-        if (!presented || p.out() == null) return;
-        Pipe.OutLane ol = p.out().lane(0);
-        if (ol == null || ol.tx.tpSent) return;
+    void bootstrapOffered(Pipe p, OfferReceipt offer) {
+        Pipe.OutLane ol = java.util.Objects.requireNonNull(p.out().lane(0), "offered parameters use lane 0");
         ol.tx.tpSent = true;
-        ol.tx.pos += Batch.positionBytes(presentedSize);
-        stats.sent(Batch.positionBytes(presentedSize), 1);
+        ol.tx.pos += offer.positions();
+        ol.tx.elicitPos = ol.tx.pos;
+        stats.sent(offer.positions(), offer.records());
+        p.out().recordsWritten(offer.records());
         if (!ol.st.info().minRtt() && !cfg.test().enabled()) ka.requestFirst();
     }
 
@@ -879,10 +917,13 @@ public final class Transmitter {
             boolean progressed = false;
             StreamScheduler.Iter it = schedIter.reset(sched);
             for (Stream st = it.next(); st != null; st = it.next()) {
-                if (d != null && (!canSendNow(st) || (st != reserved && !mp().scheduler.onPipe(d, st)))) continue;
+                if ((d != null || lp != null) && !canSendNow(st)) {
+                    holdCredit(st);
+                    continue;
+                }
+                if (d != null && st != reserved && !mp().scheduler.onPipe(d, st)) continue;
                 if (st == reserved) reserved = null;
                 if (lp != null) {
-                    if (!canSendNow(st)) continue;
                     if (lanes.wantsDataLane(lp, st)) lanes.want(lp);
                     // Placed elsewhere; held back on lane 0 for a data lane; or, unbound with every data lane
                     // taken (this one included), waiting for the lane that can still come rather than share.
@@ -920,11 +961,15 @@ public final class Transmitter {
         ChunkPlan pl = planChunk(st, plan);
         if (pl.preBlocked) {
             if (pl.avail >= sp.preLen() || sp.finWritten()) blockedOn(st, pl.credit < sp.preLen(), pl.connCredit < sp.preLen());
+            holdCredit(st);
             return CHUNK_SKIP;
         }
         if (pl.n == 0 && !pl.fin && !pl.open) {
             if (pl.avail > 0) blockedOn(st, pl.credit == 0, pl.connCredit == 0);
-            if (!st.sendable() || (pl.credit == 0 && pl.avail > 0)) sched.remove(st);
+            if (!st.sendable() || (pl.credit == 0 && pl.avail > 0)) {
+                sched.remove(st);
+                holdCredit(st);
+            }
             return CHUNK_SKIP;
         }
         if (w.dataRoom() == 0 && (pl.n > 0 || pl.fin)) return CHUNK_FULL;
@@ -985,7 +1030,6 @@ public final class Transmitter {
             n += more.data().remaining();
             fin = f2;
         }
-        if (n > 0 && d != null && mp().scheduler.policyOf(st) == CoreConfig.Policy.CUSTOM) w.constrainDelivery();
         if (trackNew) sp.finishHistory(Math.max(sp.sent(), off + n));
         if (port.earlySending()) port.earlyStreamSent();
         w.logFrame(trackNew ? FrameDesc.originalStream(st.id, off, n, fin) : FrameDesc.stream(st.id, off, n, fin));
@@ -1003,6 +1047,7 @@ public final class Transmitter {
         send.writing(st);
         if (dg.queued()) pipes.wakeWriters();
         if (d != null) mp().scheduler.chunkSent(d, w, st, off, n, fin);
+        if (n > 0 && !unrestrictedStream(d == null ? null : d.p(), st)) w.constrainDelivery();
         PathLayer path = port.path();
         long grown = send.dataWritten(st, off + n, fin);
         Refill episode = sp.refill;
@@ -1018,7 +1063,10 @@ public final class Transmitter {
         send.checkCapacity(st);
         // The chunk used the last of the peer's stream credit while data waits: the direction is
         // blocked now, whichever pipe the scheduler offers it next (a binding that moves offers none).
-        if (sp.sent() >= sp.maxData() && sp.sendEnd() > sp.sent()) blockedOn(st, true, conn.room() == 0);
+        if (sp.sent() >= sp.maxData() && sp.sendEnd() > sp.sent()) {
+            blockedOn(st, true, conn.room() == 0);
+            holdCredit(st);
+        }
         if (path.retainsSent()) {
             sp.mp();
         } else if (!port.earlySending()) {
@@ -1087,7 +1135,7 @@ public final class Transmitter {
         private boolean closeDone;
         /** The carrier's write side is shut (FIN, close_notify or a stream FIN handed to it). */
         private boolean shutDone;
-        private boolean writing;
+        private Batch active;
         private WriteReadiness readiness = WriteReadiness.READY;
         private long stallAt;
         /** The bytes of the batch whose write call is in progress (part of Q_p). */
@@ -1136,7 +1184,13 @@ public final class Transmitter {
         }
 
         boolean writing() {
-            return writing;
+            return active != null;
+        }
+
+        boolean reliableWritePending() {
+            if (active != null && active.reliableWritePending()) return true;
+            if (parked != null) for (Batch part : parked) if (part.reliableWritePending()) return true;
+            return false;
         }
 
         boolean notWritable() {

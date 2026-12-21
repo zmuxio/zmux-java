@@ -37,7 +37,7 @@ public final class TransportParams implements Cloneable {
     public static final long ID_CARRIER_DATAGRAMS = 0x3d274c5fL;
     /** zmux_ack_time (empty): PIPE_ACK carries ACK Time when both peers sent it and PIPE_ACK is in use. */
     public static final long ID_ACK_TIME = 0x3746be20L;
-    public static final long ID_PEER_QUALITY = 0x0e078660L;
+    public static final long ID_PEER_QUALITY = 0x1e5eeeceL;
 
     /** The largest zmux_preamble value a peer may advertise: the 8192-byte record floor less 32 bytes of STREAM frame and record headers. */
     public static final int MAX_PREAMBLE_SIZE = 8160;
@@ -45,7 +45,7 @@ public final class TransportParams implements Cloneable {
     /** The DATAGRAM frame cap advertised by default when datagrams are enabled. */
     public static final int DEFAULT_DATAGRAM_FRAME_CAP = 65535;
 
-    /** The record size limit when max_record_size is absent, and the smallest value it may carry (SPEC.md 5.3). */
+    /** The record size limit when max_record_size is absent, and the smallest value it may carry. */
     public static final int DEFAULT_MAX_RECORD_SIZE = 16382;
 
     /** Secret flags of zmux_multipath. */
@@ -79,7 +79,7 @@ public final class TransportParams implements Cloneable {
 
     public int present;
     public int secretFlags;
-    public final byte[] sessionNonce = new byte[16];
+    public byte[] sessionNonce = new byte[16];
     public long maxIdleTimeoutMillis;
     public long initialMaxData;
     public long maxStreamDataBidiLocal;
@@ -100,7 +100,7 @@ public final class TransportParams implements Cloneable {
     public long ackThreshold;
     public long maxAckDelayMillis;
     public long maxLanes;
-    public final byte[] laneKey = new byte[16];
+    public byte[] laneKey = new byte[16];
     public long resumeGraceMillis;
     /** GREASE parameter to send (encoding only); 0 = none. */
     public long greaseId;
@@ -114,6 +114,30 @@ public final class TransportParams implements Cloneable {
         copy.maxStreamsBidi = bidi;
         copy.maxStreamsUni = uni;
         return copy;
+    }
+
+    /**
+     * These parameters as they would continue ones already sent: what each session draws anew is taken from sent, and
+     * the initial limits are no higher, as later frames raise them. They agree with sent when both encode alike.
+     */
+    public TransportParams boundTo(TransportParams sent) {
+        var copy = withReceiveLimits(Math.min(initialMaxData, sent.initialMaxData), Math.min(maxStreamsBidi, sent.maxStreamsBidi),
+                Math.min(maxStreamsUni, sent.maxStreamsUni)).copy();
+        copy.roleNonce = sent.roleNonce;
+        copy.sessionNonce = sent.sessionNonce;
+        copy.laneKey = sent.laneKey;
+        copy.locator = sent.locator;
+        copy.greaseId = sent.greaseId;
+        copy.greaseValue = sent.greaseValue;
+        return copy;
+    }
+
+    /**
+     * Offers carrier datagrams when datagrams are on and the bootstrap carrier has a datagram channel (channel) or a
+     * joined pipe may have one.
+     */
+    public void carrierDatagrams(boolean channel) {
+        if (has(DATAGRAM) && (channel || has(MULTIPATH))) present |= CARRIER_DATAGRAMS | CARRIER_DATAGRAM_PADDING;
     }
 
     /** A copy for per-attempt scalar settings. Existing byte arrays remain read-only. */

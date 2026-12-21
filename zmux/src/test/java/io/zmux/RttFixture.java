@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.SessionTarget;
+
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.OutboundBatch;
@@ -10,7 +12,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.concurrent.CompletableFuture;
 
-import static io.zmux.CacheHostSupport.GUARD;
+import static io.zmux.control.CacheHostSupport.GUARD;
 import static io.zmux.SessionTestSupport.await;
 import static io.zmux.hosttest.HostContract.require;
 
@@ -19,9 +21,9 @@ import static io.zmux.hosttest.HostContract.require;
  * write that the peer acknowledges at once; the acknowledgement stays in the carrier until the script moves the clock
  * and releases it, so the protocol's own RTT sample equals the virtual time it was held.
  */
-final class RttFixture implements AutoCloseable {
+public final class RttFixture implements AutoCloseable {
     /** Takes the peer's writes as sent but delivers them to the local session only when released, in order. */
-    static final class HeldDirection implements PipeWriter {
+    public static final class HeldDirection implements PipeWriter {
         private final PipeWriter lower;
         private final ArrayDeque<ByteBuffer> queue = new ArrayDeque<>();
         private CompletableFuture<Void> arrival = new CompletableFuture<>();
@@ -94,23 +96,23 @@ final class RttFixture implements AutoCloseable {
         @Override public void abort(Throwable cause) { lower.abort(cause); }
     }
 
-    final ManualClock clock;
-    final SessionTestSupport.Fixture fixture;
-    final HeldDirection wire;
+    public final ManualClock clock;
+    public final SessionTestSupport.Fixture fixture;
+    public final HeldDirection wire;
     private ZmuxStream stream;
 
-    RttFixture(ManualClock clock, ZmuxConfig config, CarrierKind kind) throws Exception {
+    public RttFixture(ManualClock clock, ZmuxConfig config, CarrierKind kind) throws Exception {
         this.clock = clock;
         var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
         wire = new HeldDirection(pair[1].writer());
         fixture = new SessionTestSupport.Fixture(config, new PipeIo[] {pair[0].withCarrier(kind), pair[1].withHalves(pair[1].reader(), wire)});
     }
 
-    ZmuxSession session() { return fixture.client; }
+    public ZmuxSession session() { return fixture.client; }
 
     /** The identity of the latest current-RTT observation of an attachment; zero before the first. */
-    long rttIdentity(PipeId pipe) throws IOException {
-        return session().capacity().members().stream().flatMap(member -> member.paths().stream())
+    public long rttIdentity(PipeId pipe) throws IOException {
+        return session().membership().capacity().members().stream().flatMap(member -> member.paths().stream())
                 .filter(path -> path.pipe().equals(pipe)).flatMap(path -> path.samples().stream())
                 .filter(sample -> sample.field() == SessionTarget.QualityInput.Field.CURRENT_RTT)
                 .mapToLong(CapacitySnapshot.QualitySample::identity).max().orElse(0);
@@ -120,7 +122,7 @@ final class RttFixture implements AutoCloseable {
      * Moves the clock to at, which fires the acknowledgement delay the establishment of each fixture still owes, and
      * delivers those acknowledgements: afterwards the peers are idle and answer the next write at once.
      */
-    static void settle(ManualClock clock, long at, PipeId pipe, RttFixture... fixtures) throws Exception {
+    public static void settle(ManualClock clock, long at, PipeId pipe, RttFixture... fixtures) throws Exception {
         var owed = new java.util.ArrayList<CompletableFuture<Void>>();
         for (var fixture : fixtures) {
             fixture.wire.hold();
@@ -144,8 +146,8 @@ final class RttFixture implements AutoCloseable {
     }
 
     /** Sends one ack-eliciting write at the current virtual time and waits until its acknowledgement is held. */
-    void send() throws Exception {
-        if (stream == null) stream = session().openStream();
+    public void send() throws Exception {
+        if (stream == null) stream = session().openBi(Preamble.EMPTY);
         wire.hold();
         var arrival = wire.arrival();
         stream.write(new byte[] {1}, 0, 1);
@@ -154,7 +156,7 @@ final class RttFixture implements AutoCloseable {
     }
 
     /** Delivers the held acknowledgement at the current virtual time and waits for the resulting RTT observation. */
-    void acknowledge(PipeId pipe) throws Exception {
+    public void acknowledge(PipeId pipe) throws Exception {
         long before = rttIdentity(pipe);
         wire.release();
         var sampled = new CompletableFuture<Void>();
@@ -169,7 +171,7 @@ final class RttFixture implements AutoCloseable {
         try {
             sampled.get(GUARD.toNanos(), java.util.concurrent.TimeUnit.NANOSECONDS);
         } catch (java.util.concurrent.TimeoutException lost) {
-            throw new AssertionError("no RTT observation after the acknowledgement: " + session().capacity().members(), lost);
+            throw new AssertionError("no RTT observation after the acknowledgement: " + session().membership().capacity().members(), lost);
         }
     }
 

@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.SessionController;
+
 import java.util.List;
 
 /** {@link SessionController#open} found no usable candidate: the outcome of every one it tried. */

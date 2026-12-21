@@ -107,8 +107,6 @@ public final class SendLane extends Turn implements Mailbox.Command {
      * without a loop round trip on the write fast path, which is why the copy exists.
      */
     private volatile CoreException terminal;
-    /** The application is done with this part: it finished or reset it; on the loop. */
-    boolean appDone;
     /** Set plainly by the waiting thread; taken out only through {@link #WAITER}. */
     private volatile Resumable waiter;
     private volatile int waitingBytes;
@@ -135,7 +133,15 @@ public final class SendLane extends Turn implements Mailbox.Command {
     private int headPos;
     private volatile boolean limitedTry;
     private boolean hostOwned;
-    @Override public void wake() { drain(); }
+    @Override public void wake() {
+        drain();
+        backing.wakeObservers();
+    }
+
+    @Override void releaseTurn() {
+        super.releaseTurn();
+        backing.wakeObservers();
+    }
     /** Told the lane's outcome once it ends; loop only. */
     private java.util.function.Consumer<CoreException> endWatcher;
 
@@ -172,8 +178,9 @@ public final class SendLane extends Turn implements Mailbox.Command {
     private int fillChunk(ByteBuffer data, ReadBuf buf, CarrierCharge charge, long offset) {
         int want = data.remaining();
         if (want == 0) return 0;
+        if (charge != null && core.sending().logicalRoom(st) == 0) return 0;
         if (charge != null && !backing.prepareReceipt(charge)) {
-            backingNeeded = new BackingNeed(charge.backingBytes());
+            backingNeeded = new BackingNeed(SendBacking.Need.receipt(charge.backingBytes()));
             return 0;
         }
         Entry current = appendable == null ? null : APPENDABLE.getAndSet(this, null);
@@ -184,7 +191,7 @@ public final class SendLane extends Turn implements Mailbox.Command {
             left = grant;
             if (grant == 0) {
                 if (core.sending().logicalRoom(st) > 0)
-                    backingNeeded = new BackingNeed(backing.minimum(buf), charge == null ? 0 : charge.heldBytes());
+                    backingNeeded = new BackingNeed(backing.minimum(buf, 1, tailRoom, charge == null ? 0 : charge.heldBytes()));
                 return 0;
             }
             boolean paid = backing.sliceGranted();
@@ -244,25 +251,26 @@ public final class SendLane extends Turn implements Mailbox.Command {
 
     /** A queued release belongs to the write that requested it. */
     private final class BackingNeed implements Runnable {
-        private final long bytes, dependent;
+        private final SendBacking.Need plan;
+        private volatile boolean delivered;
 
-        BackingNeed(long bytes) { this(bytes, 0); }
-
-        BackingNeed(long bytes, long dependent) { this.bytes = bytes; this.dependent = dependent; }
+        BackingNeed(SendBacking.Need plan) { this.plan = plan; }
 
         @Override public void run() {
+            delivered = true;
             if (BACKING_NEEDED.compareAndSet(SendLane.this, this, null)) markDirty();
+            else backing.cancelWait(this);
         }
     }
 
     private void cancelBackingWait() {
         backingNeeded = null;
-        backing.cancelWait();
+        backing.cancelWait(null);
     }
 
     private boolean impossible() {
         BackingNeed need = backingNeeded;
-        if (need == null || !backing.impossible(need.bytes, need.dependent)) return false;
+        if (need == null || !backing.impossible(need.plan)) return false;
         cancelBackingWait();
         return true;
     }
@@ -368,29 +376,43 @@ public final class SendLane extends Turn implements Mailbox.Command {
         }
     }
 
-    /** Holds the turn while waiting. The quote itself consumes no room. */
+    private long quoteCopy() throws CoreException {
+        CoreException error = ended();
+        if (error != null) throw error;
+        if (!turnAvailable()) return 0;
+        Entry current = appendable;
+        long room = core.sending().writable(st, current == null ? 0 : BLOCK - current.to);
+        if (room == 0 && current == null && backing.impossible(backing.minimum(null, 1, 0, 0)))
+            throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
+        return turnAvailable() ? room : 0;
+    }
+
+    /** Publish local interest before checking the budget. Each sleep has its own identity. */
     public long awaitWritable(long deadline) throws CoreException, InterruptedIOException {
-        CoreException e = ended();
-        if (e != null) throw e;
-        if (!tryEnter()) waitTurn(deadline, 0);
-        try {
-            Blocked self = null;
-            while (true) {
-                e = ended();
-                if (e != null) throw e;
-                if (hasRoom()) {
-                    Entry current = appendable;
-                    long room = core.sending().writable(st, current == null ? 0 : BLOCK - current.to);
-                    if (room > 0) return room;
-                    if (core.sending().logicalRoom(st) == 0) continue;
-                    backingNeeded = new BackingNeed(SendBacking.PAYLOAD_BLOCK);
-                }
-                if (impossible()) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
-                if (self == null) self = new Blocked();
-                parkForRoom(self, deadline, 0, 0);
+        for (;;) {
+            long room = quoteCopy();
+            if (room > 0) return room;
+            if (Thread.currentThread().isInterrupted()
+                    || (deadline != Long.MAX_VALUE && deadline - System.nanoTime() <= 0)) throw interrupted(0);
+            if (driver.onCompletionContext() && asyncPending())
+                throw new io.zmux.CompletionThreadBlockedException("pending asynchronous write needs this thread");
+            Blocked self = new Blocked();
+            var signalled = new java.util.concurrent.atomic.AtomicBoolean();
+            Runnable wake = () -> {
+                signalled.set(true);
+                self.resume();
+            };
+            backing.watch(wake);
+            try {
+                markDirty();
+                room = quoteCopy();
+                if (room > 0) return room;
+                if (turnAvailable() && core.sending().logicalRoom(st) > 0) backing.observeCopy(wake);
+                if (!signalled.get()) self.park(deadline);
+            } finally {
+                backing.unwatch(wake);
+                markDirty();
             }
-        } finally {
-            leaveTurn();
         }
     }
 
@@ -561,7 +583,7 @@ public final class SendLane extends Turn implements Mailbox.Command {
 
         /** The operation owned one reference of a chunk's buffer until it ended. */
         void dropChunk() {
-            if (data != null) buf.unref();
+            if (buf != null) buf.unref();
         }
 
         @Override public boolean take() {
@@ -668,10 +690,6 @@ public final class SendLane extends Turn implements Mailbox.Command {
                 if (t == null) {
                     try { core.sending().finish(st); } catch (CoreException x) { t = x; terminate(x); }
                 }
-                if (t == null) {
-                    appDone = true;
-                    driver.post(() -> driver.lanes.partEnded(st)); // after this step, not inside it
-                }
                 e.fin.settle(t == null ? true : t);
             } else if (!e.block()) {
                 var charge = e.takeCharge();
@@ -698,25 +716,33 @@ public final class SendLane extends Turn implements Mailbox.Command {
                 open = false;
             }
         }
+        boolean observed = open && backing.observed();
+        core.sending().watchRoom(st, observed);
+        if (observed && turnAvailable() && core.sending().writable(st, 0) > 0)
+            backing.wakeObservers();
         Resumable w = waiter;
         BackingNeed needed = backingNeeded;
-        if (open && w != null && needed != null) {
-            backing.waitForBacking(needed.bytes, needed.dependent, needed);
-            if (waiter != w && backingNeeded == needed) backing.cancelWait();
+        if (open && w != null && (needed != null || backing.hasWait())) {
+            if (core.sending().logicalRoom(st) == 0) {
+                if (needed == null || BACKING_NEEDED.compareAndSet(this, needed, null)) backing.cancelWait(null);
+            } else if (needed != null) {
+                backing.waitForBacking(needed.plan, needed);
+                if (waiter != w && !needed.delivered) backing.cancelWait(needed);
+            }
         }
-        if (w != null && (hasRoom() || terminal != null) && WAITER.compareAndSet(this, w, null)) w.resume();
         if (open) {
-            if (waiter != null) {
+            if (w != null) {
                 core.sending().waitWrite(st, this, backingNeeded == null ? waitingBytes : 0);
             } else {
                 core.sending().cancelWriteWait(st, this);
                 core.sending().waitWriteState(st, this);
             }
         }
+        if (w != null && (hasRoom() || terminal != null) && WAITER.compareAndSet(this, w, null)) w.resume();
     }
 
     /** Whether FIN was taken by the core (loop view). */
-    private boolean finished() {
+    boolean finished() {
         return head != null && head.fin != null;
     }
 
@@ -748,6 +774,7 @@ public final class SendLane extends Turn implements Mailbox.Command {
     void terminate(CoreException outcome) { terminate(outcome, true); }
 
     void sessionEnded(CoreException outcome) {
+        if (finished()) return;
         terminate(outcome);
         consumerClosed = true;
         discardAbandoned();
@@ -757,6 +784,8 @@ public final class SendLane extends Turn implements Mailbox.Command {
     void terminate(CoreException outcome, boolean notify) {
         if (terminal != null) return;
         terminal = outcome;
+        core.sending().watchRoom(st, false);
+        backing.wakeObservers();
         cancelBackingWait();
         closeIdleProducer();
         core.sending().endAdmission(st);

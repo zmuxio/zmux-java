@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.CarrierCache;
+
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 

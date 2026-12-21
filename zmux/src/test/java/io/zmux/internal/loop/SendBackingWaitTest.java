@@ -49,7 +49,7 @@ final class SendBackingWaitTest {
         long before = budget.used();
         probe.streams().openStream(true);
         long unit = budget.used() - before;
-        probe.finishUnstarted();
+        probe.abandon();
         long base = budget.used();
         budget.limit(base + unit);
         assertTrue(budget.tryCharge(unit));
@@ -78,7 +78,7 @@ final class SendBackingWaitTest {
             pending.removeFirst().run();
             assertInstanceOf(SocketTimeoutException.class, first.outcome());
             assertEquals(budget.limit(), budget.used());
-        } finally { host.core.finishUnstarted(); }
+        } finally { host.core.abandon(); }
         assertEquals(0, budget.used());
     }
 
@@ -94,7 +94,7 @@ final class SendBackingWaitTest {
             assertEquals(16384, lane.tryWrite(ByteBuffer.allocate(65536)));
             lane.drain();
             assertEquals(32768, host.core.statsSnapshot().gauges().sendBuffered());
-        } finally { host.core.finishUnstarted(); }
+        } finally { host.core.abandon(); }
     }
 
     @Test void aDrainedTailReleasesBothProducerAndRingReferences() throws Exception {
@@ -113,8 +113,48 @@ final class SendBackingWaitTest {
         assertEquals(16896, cut.workspaceInUse());
         host.core.sending().reset(stream, 0);
         assertEquals(0, memory.snapshot().workspaceInUse());
-        host.core.finishUnstarted();
+        host.core.abandon();
         assertEquals(0, memory.snapshot().committed());
+    }
+
+    @Test void writableObserversLeaveTheTurnFreeUntilPrepaidStorageReturns() throws Exception {
+        var budget = new MemoryBudget(CoreConfig.UNLIMITED, null);
+        var core = new Session(CoreConfig.builder().budget(budget).build(), 0);
+        var host = new Host();
+        var driver = new SessionRuntime(host, core, DriverHooks.NONE);
+        var st = core.streams().openStream(false);
+        var lane = driver.lanes.of(st).send();
+        var backing = core.sending().backing(st);
+        budget.limit(budget.used());
+        var held = new ArrayList<ReadBuf>();
+        for (ReadBuf block; (block = backing.block()) != null;) held.add(block);
+        try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = workers.submit(() -> lane.awaitWritable(Long.MAX_VALUE));
+            var second = workers.submit(() -> lane.awaitWritable(Long.MAX_VALUE));
+            try {
+                while (budget.snapshot().waitingObservers() != 2) {
+                    if (first.isDone() || second.isDone()) fail("premature readiness");
+                    if (Thread.interrupted()) throw new InterruptedException();
+                    Thread.onSpinWait();
+                }
+                assertTrue(lane.tryEnter());
+                lane.releaseTurn();
+                assertEquals(0, budget.snapshot().waitingConsumers());
+                held.removeLast().unref();
+                assertEquals(16384L, first.get(10, TimeUnit.SECONDS));
+                assertEquals(16384L, second.get(10, TimeUnit.SECONDS));
+                assertEquals(0, budget.snapshot().offeredBytes());
+                assertEquals(0, budget.snapshot().waitingObservers());
+            } finally {
+                first.cancel(true);
+                second.cancel(true);
+            }
+        } finally {
+            driver.failInternalNow(new IllegalStateException("test cleanup"));
+            host.deliver();
+            held.forEach(ReadBuf::unref);
+        }
+        assertEquals(0, budget.used());
     }
 
     @Test void aWriteWaitingForBackingCanBeCancelledTimedOutAndClosed() throws Exception {

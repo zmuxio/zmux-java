@@ -1,5 +1,6 @@
 package io.zmux.shaping.machine;
 
+
 import static io.zmux.shaping.machine.DefinitionException.Category.*;
 import static io.zmux.shaping.machine.DefinitionJson.err;
 
@@ -292,8 +293,8 @@ public final class Bundle {
      * Each call to the supplier draws a new session's values. A missing direction returns null.
      *
      * @throws IllegalArgumentException if the role is {@link Role#AUTO}
-     * @see io.zmux.ZmuxConfig.Builder#shapingBudget(java.util.function.Supplier)
-     * @see io.zmux.ZmuxSession#setShaper
+     * @see io.zmux.ShapingConfig.Builder#budget(java.util.function.Supplier)
+     * @see io.zmux.ZmuxSession.Shaping#setShaper
      */
     public Supplier<ShapingBudget> budget(Role role) {
         return switch (role) {

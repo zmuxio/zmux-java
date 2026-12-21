@@ -165,7 +165,7 @@ public class CarrierActionsTest {
                     @Override public void start(Sink sink) { fail("expected native transport"); }
                     @Override public void close() { fail("physical carrier owns the half"); }
                 }
-                var half = io.zmux.carrier.PipeIo.of(new Native(), null);
+                var half = io.zmux.carrier.PipeIo.of(new Native(), io.zmux.carrier.PipeIo.NO_WRITER);
                 if (outbound) {
                     ExternalTransportTest.run(loop, () -> {
                         var runtime = new SessionRuntime(loop, new Session(CoreConfig.defaults(), Clock.now()), DriverHooks.NONE);
@@ -243,7 +243,7 @@ public class CarrierActionsTest {
             @Override public void close() {}
         };
         ExternalTransportTest.run((EventLoop) driver.loop(), () -> {
-            var lane = new ExternalTransport(driver.loop(), io.zmux.carrier.PipeIo.of(null, writer));
+            var lane = new ExternalTransport(driver.loop(), io.zmux.carrier.PipeIo.of(io.zmux.carrier.PipeIo.NO_READER, writer));
             var attached = driver.carriers().attach(lane, 0, 1, null);
             lane.write(new Batch());
             driver.carriers().remove(attached, null);
@@ -403,13 +403,18 @@ public class CarrierActionsTest {
         } finally { loop.close(); }
     }
 
+    static void attach(SessionRuntime driver, Transport carrier) {
+        try { driver.attachBootstrap(carrier); }
+        catch (SessionRuntime.NotAdmitted refused) { throw new AssertionError(refused); }
+    }
+
     @Test void closingInputLeavesTheBidirectionalOutputUsable() throws Exception {
         EventLoop loop = new EventLoop("carrier-half-close", true, BufferPool.DEFAULT_IDLE_BYTES);
         try {
             ExternalTransportTest.run(loop, () -> {
                 var driver = new SessionRuntime(loop, new Session(CoreConfig.defaults(), Clock.now()), DriverHooks.NONE);
                 Carrier carrier = new Carrier(loop, Action.DIR_BIDI, null, 0);
-                driver.attachBootstrap(carrier);
+                attach(driver, carrier);
                 driver.apply(new Action(Action.Kind.CLOSE, 0, 0, Action.DIR_IN));
                 assertTrue(carrier.stoppedInput);
                 assertFalse(carrier.stoppedOutput); assertFalse(carrier.closed);
@@ -468,7 +473,10 @@ public class CarrierActionsTest {
                 SessionRuntime driver = new SessionRuntime(loop, core, DriverHooks.NONE);
                 Object connection = new Object();
                 Carrier bootstrap = new Carrier(loop, Action.DIR_BIDI, connection, 0);
-                driver.attachBootstrap(bootstrap);
+                attach(driver, bootstrap);
+                Batch own = new Batch();
+                assertTrue(core.pollTransmit(0, 0, own, Session.DEFAULT_BATCH, Clock.now()));
+                core.writeDone(own, null, Clock.now());
                 CoreConfig remote = CoreConfig.builder().role(CoreConfig.Role.RESPONDER).transportRole(CoreConfig.Role.RESPONDER).build();
                 Session peer = new Session(remote, Clock.now());
                 peer.pipes().attachBootstrap(bootstrap.info().carrier(), bootstrap.info().carrier());

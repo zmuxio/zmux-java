@@ -42,10 +42,10 @@ class RefusedCarrierTest {
             // Normal sessions are unaffected and never reach the host.
             for (boolean h1 : new boolean[] {true, false}) {
                 try (var c = f.client(b -> h1 ? b.http1() : b.http2())) {
-                    try (var z = Zmux.open(c.pipe(f.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config)) {
+                    try (var z = Zmux.start(c.dial(f.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, f.config)) {
                         f.echo(z);
                     }
-                    try (var z = Zmux.open(c.splitPipe(f.base, Map.of(), null), Role.CLIENT, f.config)) {
+                    try (var z = Zmux.start(c.dial(f.base, HttpDialOptions.split(Map.of())), Role.CLIENT, f.config)) {
                         f.echo(z);
                     }
                 }

@@ -16,23 +16,25 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** The partial and non-waiting forms: tryWrite, a timed-out writeAsync, sendWait, tryOpenStream and tryOpenSendStream. */
+/** The partial and non-waiting forms: tryWrite, a timed-out writeAsync, sendWait, tryOpenBi and tryOpenUni. */
 @Timeout(30)
 class NonBlockingCallsTest {
     static final int WINDOW = 64 << 10;
 
     static ZmuxConfig small(EventLoops loops) {
-        return smallBuilder(loops).build();
+        return smallBuilder(loops, ZmuxConfig.DEFAULT_SEND_BUFFER).build();
     }
 
-    static ZmuxConfig.Builder smallBuilder(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).initialStreamReceiveWindow(WINDOW).maxStreamReceiveWindow(WINDOW)
+    static ZmuxConfig.Builder smallBuilder(EventLoops loops, long sendBuffer) {
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .windows(Windows.builder().initialStreamReceiveWindow(WINDOW).maxStreamReceiveWindow(WINDOW).sendBuffer(sendBuffer).build())
                 .enableDatagrams(true);
     }
 
     @Test void tryWriteTakesWhatFitsAndAdvancesTheBuffer() throws Exception {
         try (var loops = EventLoops.create(1); var pair = Pair.memory(small(loops))) {
-            var s = pair.client().openStream();
+            var s = pair.client().openBi(Preamble.EMPTY);
             ByteBuffer src = ByteBuffer.allocate(64 << 20);
             int n = s.tryWrite(src);
             assertTrue(n > 0 && n < src.capacity(), "took " + n);
@@ -44,10 +46,10 @@ class NonBlockingCallsTest {
     @Test void timedOutWriteAsyncReportsItsPrefix() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(1);
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                     .initialStreamReceiveWindow(WINDOW).maxStreamReceiveWindow(WINDOW)
-                     .sendBuffer(WINDOW).build())) {
-            var s = pair.client().openStream();
+             var pair = Pair.memory(ZmuxConfig.builder()
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                     .windows(Windows.builder().initialStreamReceiveWindow(WINDOW).maxStreamReceiveWindow(WINDOW).sendBuffer(WINDOW).build()).build())) {
+            var s = pair.client().openBi(Preamble.EMPTY);
             Duration bound = Duration.ofMinutes(1);
             s.setWriteTimeout(bound);
             ByteBuffer src = ByteBuffer.allocate(2 << 20);
@@ -64,9 +66,8 @@ class NonBlockingCallsTest {
     @Test void aWriteDeadlineFiringDuringTheAttemptSettlesItsPrefixWhenItWaits() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(1);
-             var pair = Pair.memory(smallBuilder(loops).clockDomain(clock.domain())
-                     .sendBuffer(WINDOW).build())) {
-            var stream = pair.client().openStream();
+             var pair = Pair.memory(smallBuilder(loops, WINDOW).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build())) {
+            var stream = pair.client().openBi(Preamble.EMPTY);
             var entered = new CompletableFuture<Void>();
             var resume = new CompletableFuture<Void>();
             var ownerHeld = new CompletableFuture<Void>();
@@ -110,18 +111,18 @@ class NonBlockingCallsTest {
 
     @Test void tryOpenFailsWithoutCreditInsteadOfWaiting() throws Exception {
         try (var loops = EventLoops.create(1)) {
-            var ccfg = ZmuxConfig.builder().eventLoops(loops).build();
-            var scfg = ZmuxConfig.builder().eventLoops(loops).maxIncomingStreams(4).maxIncomingUniStreams(4).build();
+            var ccfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var scfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).maxIncomingStreams(4).maxIncomingUniStreams(4).build();
             try (var pair = Pair.memory(ccfg, scfg, Framing.BYTE_STREAM)) {
                 var c = pair.client();
                 // The peer's credit arrives with its transport parameters.
-                var first = c.openStream();
+                var first = c.openBi(Preamble.EMPTY);
                 first.write(new byte[1]); first.flush();
-                assertNotNull(pair.server().acceptStream(Duration.ofSeconds(5)));
-                for (int i = 1; i < 4; i++) c.tryOpenStream().flush();
-                assertThrows(StreamLimitException.class, c::tryOpenStream);
-                for (int i = 0; i < 4; i++) (i % 2 == 0 ? c.tryOpenSendStream() : c.tryOpenSendStream(Preamble.EMPTY)).flush();
-                assertThrows(StreamLimitException.class, c::tryOpenSendStream);
+                assertNotNull(pair.server().acceptBi(Duration.ofSeconds(5)));
+                for (int i = 1; i < 4; i++) c.tryOpenBi(Preamble.EMPTY).flush();
+                assertThrows(StreamLimitException.class, () -> c.tryOpenBi(Preamble.EMPTY));
+                for (int i = 0; i < 4; i++) c.tryOpenUni(Preamble.EMPTY).flush();
+                assertThrows(StreamLimitException.class, () -> c.tryOpenUni(Preamble.EMPTY));
             }
         }
     }
@@ -180,27 +181,27 @@ class NonBlockingCallsTest {
     @Test void sendWaitWaitsForQueueSpaceWhereSendDrops() throws Exception {
         var clock = new ManualClock();
         Duration lifetime = Duration.ofMillis(1);
-        var waitOptions = new DatagramSendOptions(new DatagramSendOptions.Deadline.After(lifetime), null, null, null, null);
-        var noDeadline = new DatagramSendOptions(DatagramSendOptions.Deadline.None.INSTANCE, null, null, null, null);
+        var waitOptions = DatagramSendOptions.builder().deadline(new DatagramSendOptions.Deadline.After(lifetime)).build();
+        var noDeadline = DatagramSendOptions.builder().deadline(DatagramSendOptions.Deadline.None.INSTANCE).build();
         try (var loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                    .enableDatagrams(true).datagramSendQueue(2).noDatagramQueueDelay().datagramDefaults(waitOptions).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .enableDatagrams(true).datagram(DatagramConfig.builder().sendQueue(2).noQueueDelay().defaults(waitOptions).build()).build();
             var gate = new Gate();
             PipeIo[] p = MemoryPipe.pair(Framing.BYTE_STREAM);
             var server = CompletableFuture.supplyAsync(() -> {
-                try { return Zmux.open(p[1], Role.SERVER, cfg); }
+                try { return Zmux.start(p[1], Role.SERVER, cfg); }
                 catch (Exception e) { throw new CompletionException(e); }
             }, r -> Thread.ofVirtual().start(r));
-            try (var c = Zmux.open(gate.wrap(p[0]), Role.CLIENT, cfg); var s = server.get(20, TimeUnit.SECONDS)) {
-                c.datagrams().send(ByteBuffer.allocate(1), noDeadline);
-                assertEquals(1, s.datagrams().receive(Duration.ofSeconds(20)).length);
+            try (var c = Zmux.start(gate.wrap(p[0]), Role.CLIENT, cfg); var s = server.get(20, TimeUnit.SECONDS)) {
+                c.datagrams().trySendDatagram(ByteBuffer.allocate(1), noDeadline);
+                assertEquals(1, s.datagrams().receiveDatagram(Duration.ofSeconds(20)).length);
                 gate.holdCompletions();
                 try {
-                    c.datagrams().send(ByteBuffer.allocate(1), noDeadline);
+                    c.datagrams().trySendDatagram(ByteBuffer.allocate(1), noDeadline);
                     gate.writeHeld.get(20, TimeUnit.SECONDS);
-                    for (int i = 0; i < 8; i++) c.datagrams().send(ByteBuffer.allocate(1), noDeadline);
+                    for (int i = 0; i < 8; i++) c.datagrams().trySendDatagram(ByteBuffer.allocate(1), noDeadline);
                     assertThrows(SocketTimeoutException.class,
-                            () -> c.datagrams().sendWait(ByteBuffer.allocate(1), Duration.ZERO));
+                            () -> c.datagrams().sendDatagramWait(ByteBuffer.allocate(1), DatagramSendOptions.INHERIT, Duration.ZERO));
 
                     var timedOut = waitForDatagram(c, ByteBuffer.wrap(new byte[] {7}));
                     clock.whenDueBy(lifetime.toNanos()).get(20, TimeUnit.SECONDS);
@@ -215,8 +216,8 @@ class NonBlockingCallsTest {
                     assertFalse(queued.isDone());
                     gate.open();
                     queued.get(20, TimeUnit.SECONDS);
-                    for (int i = 0; i < 3; i++) assertArrayEquals(new byte[] {0}, s.datagrams().receive(Duration.ofSeconds(20)));
-                    assertArrayEquals(new byte[] {9}, s.datagrams().receive(Duration.ofSeconds(20)));
+                    for (int i = 0; i < 3; i++) assertArrayEquals(new byte[] {0}, s.datagrams().receiveDatagram(Duration.ofSeconds(20)));
+                    assertArrayEquals(new byte[] {9}, s.datagrams().receiveDatagram(Duration.ofSeconds(20)));
                 } finally {
                     gate.open();
                 }
@@ -226,7 +227,7 @@ class NonBlockingCallsTest {
 
     private static CompletableFuture<Void> waitForDatagram(ZmuxSession session, ByteBuffer payload) {
         return CompletableFuture.runAsync(() -> {
-            try { session.datagrams().sendWait(payload); }
+            try { session.datagrams().sendDatagramWait(payload, DatagramSendOptions.INHERIT); }
             catch (Exception e) { throw new CompletionException(e); }
         }, r -> Thread.ofVirtual().start(r));
     }

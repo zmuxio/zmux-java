@@ -23,11 +23,11 @@ class SealedBelowFloorTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.MESSAGES);
                 b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
+                try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
                     b.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("joined")));
                     // Sealed, as the PSK asks, with no room for the floor: the failure is reported, not thrown from the loop.
-                    assertThrows(IllegalArgumentException.class, () -> client.addPipe(pair[0].withMaxRecord(CAP), PipeOptions.defaults()));
+                    assertThrows(IllegalArgumentException.class, () -> client.addPipe(pair[0].withCapabilities(caps -> caps.maxRecord(CAP)), PipeOptions.defaults()));
                     assertEquals(1, client.pipes().size());
                     SealTest.echo(client, server);
                 }
@@ -40,11 +40,11 @@ class SealedBelowFloorTest {
         var logged = new LinkedBlockingQueue<String>();
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = SealTest.sessions(loops).build();
-            InboundTransform seal = Seal.server(ServerConfig.builder(SealTest.gate(null), SealTest.NODE).build());
+            InboundTransform seal = Seal.server(ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).build());
             // The sealed carrier this listener gets takes records the floor does not fit in.
-            InboundTransform capped = (carrier, ctx) -> seal.transform(carrier, ctx).thenApply(io -> io.withMaxRecord(CAP));
+            InboundTransform capped = (carrier, ctx) -> seal.transform(carrier, ctx).thenApply(io -> io.withCapabilities(caps -> caps.maxRecord(CAP)));
             var lc = ListenerConfig.builder().session(cfg).logger(SealTest.recorder(logged::add)).inboundTransform(capped).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var f = Seal.establish(SealTest.tcp(l.localAddress()), SealTest.client().handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 try { f.get(10, java.util.concurrent.TimeUnit.SECONDS); } catch (Exception expected) { /* Either end may report it. */ }
                 String refusal = "the transformed carrier takes records below the floor; refused";

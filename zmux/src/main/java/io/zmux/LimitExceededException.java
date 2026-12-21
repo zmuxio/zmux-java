@@ -1,7 +1,7 @@
 package io.zmux;
 
 /**
- * A read that collects a whole stream ({@link ZmuxReceiveStream#readAll(long)}) found more than
+ * A read that collects a whole stream ({@link ZmuxReceiveStream#readToEnd(long)}) found more than
  * its limit; the receiving part was stopped with code 0.
  */
 public final class LimitExceededException extends StreamException {

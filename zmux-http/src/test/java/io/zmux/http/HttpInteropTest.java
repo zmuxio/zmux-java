@@ -1,8 +1,5 @@
 package io.zmux.http;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import io.zmux.Role;
@@ -126,10 +123,10 @@ class HttpInteropTest {
         Process p = peer.process();
         try (var f = Fixture.plain(b -> b); var hc = f.client(b -> peerTls(b))) {
             URI u = URI.create("wss://" + addr + "/zmux");
-            try (ZmuxSession s = Zmux.open(hc.webSocketPipe(u, Map.of(), List.of(), WS_AUTH), Role.CLIENT, f.config)) {
+            try (ZmuxSession s = Zmux.start(hc.dial(u, HttpDialOptions.webSocket(Map.of(), List.of()).withCredential(WS_AUTH)), Role.CLIENT, f.config)) {
                 assertEquals("ping", new String(pingPong(s), StandardCharsets.US_ASCII));
             }
-            var e = assertThrows(HttpStatusException.class, () -> hc.webSocketPipe(u, Map.of(), List.of(), null));
+            var e = assertThrows(HttpStatusException.class, () -> hc.dial(u, HttpDialOptions.webSocket(Map.of(), List.of())));
             assertEquals(418, e.status());
             awaitOutput(p, "SESSION ping");
             awaitOutput(p, "FALLBACK /zmux");
@@ -184,14 +181,14 @@ class HttpInteropTest {
                 return h2 ? b.http2() : b.http1();
             })) {
                 URI u = URI.create((split ? "https://" : "http://") + addr + "/zmux");
-                var pipe = split ? hc.splitPipe(u, Map.of(), streamAuth("right"))
-                        : hc.pipe(u, Map.of(), BIDI, streamAuth("right"));
-                try (ZmuxSession s = Zmux.open(pipe, Role.CLIENT, f.config)) {
+                var pipe = split ? hc.dial(u, HttpDialOptions.split(Map.of()).withCredential(streamAuth("right")))
+                        : hc.dial(u, HttpDialOptions.streaming(Map.of(), BIDI).withCredential(streamAuth("right")));
+                try (ZmuxSession s = Zmux.start(pipe, Role.CLIENT, f.config)) {
                     assertEquals("ping", new String(pingPong(s), StandardCharsets.US_ASCII), kind);
                 }
-                var bad = split ? hc.splitPipe(u, Map.of(), streamAuth("wrong"))
-                        : hc.pipe(u, Map.of(), BIDI, streamAuth("wrong"));
-                assertThrows(IOException.class, () -> { try (ZmuxSession s = Zmux.open(bad, Role.CLIENT, f.config)) { pingPong(s); } }, kind);
+                var bad = split ? hc.dial(u, HttpDialOptions.split(Map.of()).withCredential(streamAuth("wrong")))
+                        : hc.dial(u, HttpDialOptions.streaming(Map.of(), BIDI).withCredential(streamAuth("wrong")));
+                assertThrows(IOException.class, () -> { try (ZmuxSession s = Zmux.start(bad, Role.CLIENT, f.config)) { pingPong(s); } }, kind);
                 awaitOutput(p, "SESSION ping");
                 awaitOutput(p, "FALLBACK");
             } finally {
@@ -212,8 +209,10 @@ class HttpInteropTest {
 
     /** The peers' session configuration: multipath, joins in Bound only on a carrier that declares the contract. */
     static io.zmux.ZmuxConfig.Builder mp(io.zmux.ZmuxConfig.Builder b) {
-        return b.pipeAuth(io.zmux.PipeAuth.psk(JOIN_PSK).withEndToEnd()).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
-                .allowRecordMode((c, m, p) -> m == io.zmux.RecordMode.SEALED || (m == io.zmux.RecordMode.BOUND && c.isSecure() && c.isExporterPresent()));
+        return b
+                .multipath(io.zmux.MultipathConfig.builder().pipeAuth(io.zmux.PipeAuth.builder().psk(JOIN_PSK).endToEnd(true).build()).steadyAttachments(4).build())
+                .security(io.zmux.SecurityConfig.builder()
+                        .allowRecordMode((c, m, p) -> m == io.zmux.RecordMode.SEALED || (m == io.zmux.RecordMode.BOUND && c.isSecure() && c.isExporterPresent())).build());
     }
 
     @Test void boundOverTls() throws Exception {
@@ -288,9 +287,9 @@ class HttpInteropTest {
                     .trustManager(io.netty.handler.ssl.util.InsecureTrustManagerFactory.INSTANCE).protocols("TLSv1.3");
             try (var hc = f.client(b -> (h1 ? b.http1() : b.http2()).tls(ssl))) {
                 URI u = URI.create("https://" + via + "/zmux");
-                try (ZmuxSession s = Zmux.open(hc.pipe(u, Map.of(), BIDI, null), Role.CLIENT, f.config)) {
+                try (ZmuxSession s = Zmux.start(hc.dial(u, HttpDialOptions.streaming(Map.of(), BIDI)), Role.CLIENT, f.config)) {
                     assertEquals("ping", new String(pingPong(s), StandardCharsets.US_ASCII));
-                    assertEquals(want, joinMode(s, () -> hc.pipe(u, Map.of(), BIDI, null)), server + " " + kind);
+                    assertEquals(want, joinMode(s, () -> hc.dial(u, HttpDialOptions.streaming(Map.of(), BIDI))), server + " " + kind);
                     assertEquals("ping", new String(pingPong(s), StandardCharsets.US_ASCII));
                 }
             }
@@ -317,8 +316,8 @@ class HttpInteropTest {
                 assertTrue(out.lines().anyMatch(l -> l.equals("MODE " + want)), () -> client + " " + kind + ": " + out);
                 ZmuxSession s = sessions.poll(5, TimeUnit.SECONDS);
                 assertNotNull(s);
-                assertTrue(s.pipeStats().stream().anyMatch(st -> st.pipe().value() != 0 && st.recordMode().toString().equalsIgnoreCase(want)),
-                        () -> client + " " + kind + ": " + s.pipeStats());
+                assertTrue(s.observation().pipeStats().stream().anyMatch(st -> st.pipe().value() != 0 && st.recordMode().toString().equalsIgnoreCase(want)),
+                        () -> client + " " + kind + ": " + s.observation().pipeStats());
             } finally {
                 if (fp != null) stop(fp);
                 f.listener.close();
@@ -350,11 +349,11 @@ class HttpInteropTest {
 
     /** Opens a stream, sends "ping", finishes it and reads the echo. */
     static byte[] pingPong(ZmuxSession s) throws IOException {
-        try (ZmuxStream st = s.openStream()) {
+        try (ZmuxStream st = s.openBi(io.zmux.Preamble.EMPTY)) {
             byte[] ping = "ping".getBytes(StandardCharsets.US_ASCII);
             st.write(ping, 0, ping.length);
             st.finish();
-            return st.readAll(1 << 16);
+            return st.readToEnd(1 << 16);
         }
     }
 
@@ -455,11 +454,11 @@ class HttpInteropTest {
                 Thread.ofVirtual().start(() -> {
                     try (s) {
                         while (true) {
-                            ZmuxStream st = s.acceptStream(Duration.ofSeconds(30));
+                            ZmuxStream st = s.acceptBi(Duration.ofSeconds(30));
                             if (st == null) return;
                             Thread.ofVirtual().start(() -> {
                                 try (st) {
-                                    byte[] b = st.readAll(64 << 20);
+                                    byte[] b = st.readToEnd(64 << 20);
                                     st.write(b, 0, b.length);
                                     st.finish();
                                 } catch (IOException ignored) {
@@ -503,14 +502,14 @@ class HttpInteropTest {
         try (var f = Fixture.plain(b -> b); var hc = f.client(b -> b)) {
             String origin = "http://127.0.0.1:" + port;
             var c = config(psk, b64, split ? origin + "/down/{nonce}" : "");
-            try (ZmuxSession s = Zmux.open(hc.exchangePipe(origin + "/up/{nonce}", c), Role.CLIENT, f.config)) {
+            try (ZmuxSession s = Zmux.start(hc.dial(origin + "/up/{nonce}", c), Role.CLIENT, f.config)) {
                 byte[] data = new byte[4 << 20];
                 new java.util.Random(port).nextBytes(data);
-                ZmuxStream st = s.openStream();
+                ZmuxStream st = s.openBi(io.zmux.Preamble.EMPTY);
                 Thread w = Thread.ofVirtual().start(() -> {
                     try { st.write(data, 0, data.length); st.finish(); } catch (IOException ignored) { /* The read fails. */ }
                 });
-                assertArrayEquals(data, st.readAll(8 << 20));
+                assertArrayEquals(data, st.readToEnd(8 << 20));
                 w.join(10_000);
                 st.close();
             }

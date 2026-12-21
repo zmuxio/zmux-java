@@ -9,7 +9,7 @@ class ReleaseOwnershipTest {
     @Test void handleAndBothSpliceDirectionsShareOneTerminalRelease() throws Exception {
         var budget = MemoryBudget.unlimited();
         var host = new ControlledSession(CoreConfig.builder().budget(budget.ledger).build());
-        var session = new ZmuxSession(host.owner, host.core, null, null);
+        var session = new ZmuxSession(host.owner, host.core, null);
         var stream = host.core.streams().openStream(true);
         var handle = new ZmuxStream(session, host.owner.lanes.of(stream), Preamble.EMPTY);
         host.runPending();
@@ -22,7 +22,7 @@ class ReleaseOwnershipTest {
         assertTrue(first.isDone());
         assertSame(first, handle.releaseCompletion());
         assertEquals(0, host.pending());
-        host.core.finishUnstarted();
+        host.core.abandon();
         assertEquals(0, budget.used());
     }
 }

@@ -1,5 +1,8 @@
 import io.zmux.EventLoops;
 import io.zmux.ListenerConfig;
+import io.zmux.ListenerLimits;
+import io.zmux.DialOptions;
+import io.zmux.Preamble;
 import io.zmux.LogSink;
 import io.zmux.RecordMode;
 import io.zmux.Role;
@@ -85,7 +88,9 @@ public final class AndroidSmoke {
         watchdog.start();
 
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).handshakeTimeout(WAIT).logger(sink).build();
+            ZmuxConfig cfg = ZmuxConfig.builder()
+                    .runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build())
+                    .hooks(io.zmux.Hooks.builder().logger(sink).build()).build();
             check("plain", () -> plain(cfg));
             check("threads", () -> threads(cfg));
             check("seal", () -> seal(cfg));
@@ -110,8 +115,8 @@ public final class AndroidSmoke {
 
     /** (a) Plain TCP: a session pair, several streams, echo. */
     private static String plain(ZmuxConfig cfg) throws Exception {
-        try (ZmuxListener l = Zmux.listen(ANY, ListenerConfig.of(cfg));
-             ZmuxSession c = Zmux.connect(l.localAddress(), cfg);
+        try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(WAIT).build()).build()).serve(ANY);
+             ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.from(cfg)), Role.CLIENT, cfg);
              ZmuxSession s = l.accept(WAIT)) {
             for (int i = 0; i < 4; i++) echo(c, s, 64 * 1024 + i);
             return "4 streams echoed over " + l.localAddress();
@@ -120,19 +125,19 @@ public final class AndroidSmoke {
 
     /** (e) Threads follow pipes, not streams: open 200 concurrent streams and compare. */
     private static String threads(ZmuxConfig cfg) throws Exception {
-        try (ZmuxListener l = Zmux.listen(ANY, ListenerConfig.of(cfg));
-             ZmuxSession c = Zmux.connect(l.localAddress(), cfg);
+        try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(WAIT).build()).build()).serve(ANY);
+             ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.from(cfg)), Role.CLIENT, cfg);
              ZmuxSession s = l.accept(WAIT)) {
             echo(c, s, 1024);
             int before = Thread.activeCount();
             List<ZmuxStream> open = new ArrayList<>();
             for (int i = 0; i < 200; i++) {
-                ZmuxStream st = c.openStream(WAIT);
+                ZmuxStream st = c.openBi(Preamble.EMPTY, WAIT);
                 st.write(java.nio.ByteBuffer.wrap(new byte[] {(byte) i}));
                 open.add(st);
             }
             List<ZmuxStream> accepted = new ArrayList<>();
-            for (int i = 0; i < 200; i++) accepted.add(s.acceptStream(WAIT));
+            for (int i = 0; i < 200; i++) accepted.add(s.acceptBi(WAIT));
             int during = Thread.activeCount();
             for (ZmuxStream st : open) st.close();
             for (ZmuxStream st : accepted) st.close();
@@ -145,14 +150,14 @@ public final class AndroidSmoke {
     /** (b) Seal (Profile XXHFS_PSK0_CHACHA, ML-KEM/X25519/ChaCha20 from BouncyCastle) over TCP. */
     private static String seal(ZmuxConfig cfg) throws Exception {
         Sealing k = new Sealing();
-        ListenerConfig lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(k.server(null))).build();
+        ListenerConfig lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(WAIT).build()).inboundTransform(Seal.server(k.server(null))).build();
         StringBuilder done = new StringBuilder();
-        try (ZmuxListener l = Zmux.listen(ANY, lc)) {
+        try (ZmuxListener l = Zmux.listener(lc).serve(ANY)) {
             for (Profile p : List.of(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES)) {
                 SocketChannel ch = SocketChannel.open(l.localAddress());
                 PipeIo io = Seal.establish(PipeChannel.pipe(ch, ch, Framing.BYTE_STREAM, 1 << 16), k.client(p, RecordMode.SEALED))
                         .toCompletableFuture().get(10, TimeUnit.SECONDS);
-                try (ZmuxSession c = Zmux.open(io, Role.CLIENT, cfg); ZmuxSession s = l.accept(WAIT)) {
+                try (ZmuxSession c = Zmux.start(io, Role.CLIENT, cfg); ZmuxSession s = l.accept(WAIT)) {
                     echo(c, s, 100_000);
                     done.append(p).append(" peer=").append(Seal.peerOf(io).isPresent()).append(' ');
                 }
@@ -185,9 +190,9 @@ public final class AndroidSmoke {
 
     /** (c) Plain TLS carrier. */
     private static String tls(ZmuxConfig cfg, SSLContext server, int api) throws Exception {
-        ListenerConfig lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(server)).build();
-        try (ZmuxListener l = Zmux.listen(ANY, lc)) {
-            try (ZmuxSession c = Zmux.connectTls(l.localAddress(), TlsOptions.client(trustAll(), "localhost"), cfg);
+        ListenerConfig lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(WAIT).build()).tls(TlsOptions.server(server)).build();
+        try (ZmuxListener l = Zmux.listener(lc).serve(ANY)) {
+            try (ZmuxSession c = Zmux.start(Zmux.dialTls(l.localAddress(), TlsOptions.client(trustAll(), "localhost"), DialOptions.from(cfg)), Role.CLIENT, cfg);
                  ZmuxSession s = l.accept(WAIT)) {
                 echo(c, s, 100_000);
                 return "TLS session echoed (api " + api + ")";
@@ -204,10 +209,10 @@ public final class AndroidSmoke {
         boolean bound = mode == RecordMode.BOUND;
         TlsOptions serverTls = bound ? TlsOptions.server(server).withSecure() : TlsOptions.server(server);
         TlsOptions clientTls = bound ? TlsOptions.client(trustAll(), "localhost").withSecure() : TlsOptions.client(trustAll(), "localhost");
-        ListenerConfig lc = ListenerConfig.builder().session(cfg).tls(serverTls)
+        ListenerConfig lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(WAIT).build()).tls(serverTls)
                 .inboundTransform(Seal.server(k.server(mode))).build();
-        try (ZmuxListener l = Zmux.listen(ANY, lc)) {
-            PipeIo carrier = Zmux.dialTlsPipe(l.localAddress(), clientTls, cfg);
+        try (ZmuxListener l = Zmux.listener(lc).serve(ANY)) {
+            PipeIo carrier = Zmux.dialTls(l.localAddress(), clientTls, DialOptions.from(cfg));
             PipeIo io;
             try {
                 io = Seal.establish(carrier, k.client(Profile.XXHFS_PSK0_CHACHA, mode)).toCompletableFuture().get(10, TimeUnit.SECONDS);
@@ -220,7 +225,7 @@ public final class AndroidSmoke {
                 throw e;
             }
             if (mode == RecordMode.BOUND && api < 31) throw new IllegalStateException("BOUND established without a TLS exporter");
-            try (ZmuxSession c = Zmux.open(io, Role.CLIENT, cfg); ZmuxSession s = l.accept(WAIT)) {
+            try (ZmuxSession c = Zmux.start(io, Role.CLIENT, cfg); ZmuxSession s = l.accept(WAIT)) {
                 echo(c, s, 100_000);
                 return mode + " over TLS echoed";
             }
@@ -231,8 +236,8 @@ public final class AndroidSmoke {
         byte[] data = new byte[size];
         new Random(size).nextBytes(data);
         Thread peer = new Thread(() -> {
-            try (ZmuxStream st = s.acceptStream(WAIT)) {
-                byte[] got = st.readAll(1 << 20);
+            try (ZmuxStream st = s.acceptBi(WAIT)) {
+                byte[] got = st.readToEnd(1 << 20);
                 st.write(java.nio.ByteBuffer.wrap(got));
                 st.finish();
             } catch (Exception e) {
@@ -240,10 +245,10 @@ public final class AndroidSmoke {
             }
         }, "smoke-echo");
         peer.start();
-        try (ZmuxStream st = c.openStream(WAIT)) {
+        try (ZmuxStream st = c.openBi(Preamble.EMPTY, WAIT)) {
             st.write(java.nio.ByteBuffer.wrap(data));
             st.finish();
-            byte[] back = st.readAll(1 << 20);
+            byte[] back = st.readToEnd(1 << 20);
             if (!Arrays.equals(data, back)) throw new IllegalStateException("echo mismatch: " + back.length + " of " + size);
         }
         peer.join(WAIT.toMillis());
@@ -292,7 +297,7 @@ public final class AndroidSmoke {
                 @Override public Credential credential(byte[] handle, Profile profile, byte[] keyId, SocketAddress src) { return null; }
                 @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) { return "ok"; }
             };
-            ServerConfig.Builder b = ServerConfig.builder(gate, node);
+            ServerConfig.Builder b = ServerConfig.builder(gate).staticKey(node);
             if (allowed != null) b.allowRecordMode((carrier, mode, peer) -> mode == allowed);
             return b.build();
         }

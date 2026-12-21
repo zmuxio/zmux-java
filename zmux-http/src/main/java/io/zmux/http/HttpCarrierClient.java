@@ -15,7 +15,7 @@ import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.ReferenceCountUtil;
-import io.zmux.Candidate;
+import io.zmux.control.Candidate;
 import io.zmux.CarrierClientClosedException;
 import io.zmux.CarrierKind;
 import io.zmux.CarrierCredential;
@@ -45,9 +45,9 @@ import java.util.concurrent.TimeoutException;
 import javax.net.ssl.TrustManagerFactory;
 
 /**
- * Opens HTTP carriers on Netty: streaming requests ({@link #pipe}, {@link #splitPipe}), the
- * exchange carrier ({@link #exchangePipe}) and WebSockets ({@link #webSocketPipe}), each also as
- * a {@link Candidate} for {@link io.zmux.SessionController}.
+ * Opens HTTP carriers on Netty: streaming and split requests ({@link #dial(URI, HttpDialOptions)}), the
+ * exchange carrier ({@link #dial(String, ExchangeConfig)}) and WebSockets ({@link #dial(URI, HttpDialOptions)}), each also as
+ * a {@link Candidate} for {@link io.zmux.control.SessionController}.
  * HTTPS uses HTTP/2 when the server's ALPN offers it and HTTP/1.1 otherwise; cleartext HTTP uses
  * HTTP/1.1, or HTTP/2 by prior knowledge ({@link Builder#http2()}). Streaming carriers over
  * HTTP/1.1 get a connection of their own, which closes with them. HTTP/2 and explicit
@@ -130,25 +130,19 @@ public final class HttpCarrierClient implements AutoCloseable {
      * not a redirect, the uplink is kept, up to {@link Redirects#MAX_REPLAY} bytes, past which a
      * later redirect is refused, so that no byte is lost or sent twice.
      *
-     * <p>credential, when not null, is presented for the server's admission: its prefix starts a
+     * <p>An explicit credential is presented for the server's admission: its prefix starts a
      * request body; a GET, which has none, carries its header form. The connection is not known
      * when the request is built, so a credential bound to TLS is an error.
      */
-    public PipeIo pipe(URI url, Map<String, List<String>> headers, PipeOptions.Direction dir, CarrierCredential credential) throws IOException {
-        return StreamingRequest.open(this, url, headers, Objects.requireNonNull(dir), credential, null);
+    public PipeIo dial(URI url, HttpDialOptions options) throws IOException {
+        return switch (options.mode) {
+            case STREAMING -> StreamingRequest.open(this, url, options.headers, options.direction, options.credential, null);
+            case SPLIT -> paired(url, options.headers, options.credential, null);
+            case WEB_SOCKET -> WebSocketClient.open(this, url, options.headers, options.protocols, options.credential).io();
+        };
     }
 
-    /**
-     * Opens a split bootstrap over two requests, a POST uplink and a GET downlink, paired by a
-     * random pairing token in {@link JoinHint#PAIR_HEADER} (or {@link Builder#pairField}), each presenting
-     * credential as {@link #pipe} does. The carriers must be confidential end to end, or up to a
-     * trusted TLS-terminating intermediary.
-     */
-    public PipeIo splitPipe(URI url, Map<String, List<String>> headers, CarrierCredential credential) throws IOException {
-        return splitPipe(url, headers, credential, null);
-    }
-
-    private PipeIo splitPipe(URI url, Map<String, List<String>> headers, CarrierCredential credential, HttpTarget target) throws IOException {
+    private PipeIo paired(URI url, Map<String, List<String>> headers, CarrierCredential credential, HttpTarget target) throws IOException {
         byte[] token = new byte[16];
         RANDOM.nextBytes(token);
         Map<String, List<String>> h = new HashMap<>(headers);
@@ -165,24 +159,31 @@ public final class HttpCarrierClient implements AutoCloseable {
     }
 
     /**
-     * A bidirectional streaming request ({@link #pipe}) to url as a candidate; its carriers start
+     * A bidirectional streaming request ({@link #dial(URI, HttpDialOptions)}) to url as a candidate; its carriers start
      * at the URL redirects last led it to ({@link Candidate#target()}).
      */
-    public Candidate streamingCandidate(URI url, Map<String, List<String>> headers) {
+    public Candidate streamingCandidate(String id, URI url, Map<String, List<String>> headers) {
         HttpTarget target = new HttpTarget(url.toString());
-        return Candidate.of(conns.http3() ? CarrierKind.HTTP3 : CarrierKind.STREAMING,
-                (cred, t) -> StreamingRequest.open(this, url, headers, PipeOptions.Direction.BIDIRECTIONAL, cred, target)).withTarget(target);
+        var kind = conns.http3() ? CarrierKind.HTTP3 : CarrierKind.STREAMING;
+        return Candidate.builder(id, kind, request -> new io.zmux.CarrierOpener.Opened(
+                List.of(StreamingRequest.open(this, url, headers, PipeOptions.Direction.BIDIRECTIONAL, request.credential(), target))))
+                .target(target).build();
     }
 
     /** Opens a paired POST and GET for either Bootstrap or Join. */
     public io.zmux.CarrierOpener splitOpener(URI url, Map<String, List<String>> headers) {
-        HttpTarget target = new HttpTarget(url.toString());
-        return (setup, request) -> {
+        return pairedOpener(url, headers, new HttpTarget(url.toString()));
+    }
+
+    private io.zmux.CarrierOpener pairedOpener(URI url, Map<String, List<String>> headers, HttpTarget target) {
+        return request -> {
             var opened = new java.util.ArrayList<PipeIo>();
             try {
                 for (int i = 0; i < request.layout().size(); i++) {
-                    if (setup.isCancelled()) throw new java.io.InterruptedIOException("carrier setup cancelled");
-                    opened.add(splitPipe(url, headers, request.credential(), target));
+                    // The opening attempt owns the cancellation.
+                    //noinspection resource
+                    if (request.setup().isCancelled()) throw new java.io.InterruptedIOException("carrier setup cancelled");
+                    opened.add(paired(url, headers, request.credential(), target));
                 }
                 return new io.zmux.CarrierOpener.Opened(opened);
             } catch (IOException | RuntimeException failure) {
@@ -192,9 +193,10 @@ public final class HttpCarrierClient implements AutoCloseable {
     }
 
     /** A split carrier with a shared redirect target. */
-    public Candidate splitCandidate(URI url, Map<String, List<String>> headers) {
+    public Candidate splitCandidate(String id, URI url, Map<String, List<String>> headers) {
         HttpTarget target = new HttpTarget(url.toString());
-        return Candidate.of(CarrierKind.SPLIT, (cred, t) -> splitPipe(url, headers, cred, target)).withTarget(target);
+        return Candidate.builder(id, CarrierKind.SPLIT, pairedOpener(url, headers, target))
+                .target(target).build();
     }
 
     // ---- WebSocket carriers ----
@@ -207,28 +209,20 @@ public final class HttpCarrierClient implements AutoCloseable {
      * draft-01 aliases; {@link HttpEndpoint.Builder#NO_SUBPROTOCOL} alone offers none (with other entries it is an
      * {@link IllegalArgumentException}); the selected one is the pipe's application protocol. headers are added to
      * the upgrade request.
-     * credential, when not null, is presented in its header form, bound to the TLS connection of
+     * An explicit credential is presented in its header form, bound to the TLS connection of
      * a wss URL. A refused upgrade fails with an {@link HttpStatusException}. A redirect of the
      * upgrade is followed as {@link Redirects#check} allows, up to {@link Redirects#DEFAULT_MAX}
      * hops, each on a new connection with the credential presented anew; a refused one fails
      * with an {@link io.zmux.HttpRedirectException}.
      */
-    public PipeIo webSocketPipe(URI url, Map<String, List<String>> headers, List<String> protocols, CarrierCredential credential) throws IOException {
-        return WebSocketClient.open(this, url, headers, protocols, credential).io();
-    }
-
-    /**
-     * A WebSocket ({@link #webSocketPipe}) to url as a candidate, presenting the session's
-     * credential; its carriers start at the URL redirects last led it to ({@link Candidate#target()}).
-     */
-    public Candidate webSocketCandidate(URI url, Map<String, List<String>> headers, List<String> protocols) {
+    public Candidate webSocketCandidate(String id, URI url, Map<String, List<String>> headers, List<String> protocols) {
         List<String> p = List.copyOf(protocols);
         HttpTarget target = new HttpTarget(url.toString());
-        return Candidate.of(CarrierKind.WEBSOCKET, (cred, t) -> {
-            var o = WebSocketClient.open(this, URI.create(target.url()), headers, p, cred);
+        return Candidate.builder(id, CarrierKind.WEBSOCKET, request -> {
+            var o = WebSocketClient.open(this, URI.create(target.url()), headers, p, request.credential());
             target.redirected(o.url().toString());
-            return o.io();
-        }).withTarget(target);
+            return new io.zmux.CarrierOpener.Opened(List.of(o.io()));
+        }).target(target).build();
     }
 
     // ---- the exchange carrier ----
@@ -250,16 +244,17 @@ public final class HttpCarrierClient implements AutoCloseable {
      *     https URL once its placeholders are replaced, or uses http in explicit HTTP/3 mode
      * @throws CarrierClientClosedException when the client is closed, as every dial of a closed client fails
      */
-    public PipeIo exchangePipe(String url, ExchangeConfig config) throws CarrierClientClosedException {
+    public PipeIo dial(String url, ExchangeConfig config) throws CarrierClientClosedException {
         if (closed) throw closedFailure();
         return new ExchangeClient(this, Objects.requireNonNull(url), Objects.requireNonNull(config)).pipe();
     }
 
-    /** An exchange carrier ({@link #exchangePipe}) to url as a candidate; the session's credential is not presented on it. */
-    public Candidate exchangeCandidate(String url, ExchangeConfig config) {
+    /** An exchange carrier ({@link #dial(String, ExchangeConfig)}) to url as a candidate; Exchange uses its own authentication. */
+    public Candidate exchangeCandidate(String id, String url, ExchangeConfig config) {
         var target = new ExchangeClient.Target(url, config.nonceParam(), "", false);
         if (conns.http3()) conns.requireRequestScheme(target.build(new byte[Exchange.NONCE]));
-        return Candidate.of(CarrierKind.EXCHANGE, (cred, t) -> exchangePipe(url, config));
+        return Candidate.builder(id, CarrierKind.EXCHANGE,
+                request -> new io.zmux.CarrierOpener.Opened(List.of(dial(url, config)))).build();
     }
 
     static String target(URI u) {
@@ -292,7 +287,7 @@ public final class HttpCarrierClient implements AutoCloseable {
     }
 
     private static void abandon(CompletableFuture<?> opening) {
-        // H3 owns and can cancel an individual request, including its pending stream-credit wait.
+        // Dedicated dials and HTTP/3 stream waits are owned by this request.
         if (opening instanceof Connections.RequestOpening && opening.cancel(false)) return;
         opening.thenAccept(value -> { if (value instanceof Channel channel) HttpTransport.abort(channel); });
     }

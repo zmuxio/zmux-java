@@ -59,7 +59,7 @@ final class RecordWriter {
     private int sizeSeg;
     private int recBytes;
     private int own;
-    private boolean data, control, prefix;
+    private boolean reliable, data, control, prefix;
     private RecordGroup group;
     private boolean emittingGroup, pendingFlush, earlyStreams;
     void earlyStreams(boolean early) { earlyStreams = early; }
@@ -135,6 +135,7 @@ final class RecordWriter {
         else handoff.constrainDelivery();
     }
     private boolean newData;
+    private int pacedFrames;
     private long dataSpent;
     long dataSpent() { return dataSpent; }
     /** Stream data the limiter lets through; negative: no limit. */
@@ -264,10 +265,10 @@ final class RecordWriter {
         startHandoff();
         open = true;
         budget -= recordWorkspace;
-        recBytes = own = 0;
+        recBytes = own = pacedFrames = 0;
         bareFrames = -1;
         qualityBytes = lengthBytes = paddingBytes = 0;
-        data = control = prefix = qualityOpportunity = false;
+        reliable = data = control = prefix = qualityOpportunity = false;
         elicit = false;
         sizeSeg = b.segmentCount();
         if (framing == Framing.BYTES) b.reserveSeg(); // filled at end()
@@ -429,6 +430,7 @@ final class RecordWriter {
                 pendN += len;
                 pendFin = fin;
                 if (fragment != null) fragment.attachReceipt(b);
+                reliable |= len > 0 || fin;
                 if (original) ownsStream(len, fin);
                 if (!pn.none()) b.pin(pn);
                 return true;
@@ -461,6 +463,7 @@ final class RecordWriter {
         }
         pendOn = true;
         pendDatagram = false;
+        reliable |= len > 0 || fin;
         pendId = id;
         pendOff = off;
         pendFin = fin;
@@ -546,6 +549,7 @@ final class RecordWriter {
         pendOn = false;
         int hl = pendDatagram ? 1 + (withLen ? VarInt.length(pendN) : 0)
                 : FrameEncoder.streamHeaderLength(pendId, pendOff, pendN, withLen);
+        if (pendDatagram || pendN > 0) pacedFrames += hl + pendN;
         if (pendingSplitHeader != 0) {
             splitDataStart = b.bytes();
             splitDataHeader = pendingSplitHeader;
@@ -638,13 +642,15 @@ final class RecordWriter {
         if (coverLength > 0) {
             var cover = Seq.last(coverResults);
             int growth = head - (standalone ? 0 : sizeBytes(recBytes - coverLength));
-            b.cover(recs, coverSegment, coverStart + head, head - growth, growth, cover, coverPayment);
+            b.cover(recs, coverSegment, coverStart + head, head - growth, growth, cover, coverPayment, pacedFrames != 0);
             coverPayment = Accounts.NONE;
             coverLength = 0;
         }
         b.addRecord(first, b.segmentCount(), recBytes);
-        b.recordReceipt(own, data && !prefix, control && !prefix);
+        b.recordReceipt(own, data && !prefix, control && !prefix, reliable);
         recs++;
+        // Charge encoded data and the canonical Size once per data-bearing record.
+        if (pacedFrames != 0) handoff.addPaced(pacedFrames + VarInt.length(recBytes));
         handoff.addRecord(recBytes, elicit, trackDelivery);
     }
 
@@ -759,6 +765,7 @@ final class RecordWriter {
                 pendId = f.id;
                 pendOff = f.offset + part.from();
                 pendFin = f.fin() && part.from() + pendN == f.length();
+                reliable |= pendN > 0 || pendFin;
                 if (f.original) {
                     ownsStream(pendN, pendFin);
                     if (pendOff == 0 && pipe != null && shape != null) ps.owner().firstFrame(this, pendId, recs);

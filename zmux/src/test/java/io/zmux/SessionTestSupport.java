@@ -1,14 +1,17 @@
 package io.zmux;
 
+import io.zmux.internal.MemoryBootstrap;
+
+import io.zmux.control.ControlTestAccess;
+import io.zmux.control.SessionControl;
+import io.zmux.control.SessionTarget;
+
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
-import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
-import io.zmux.carrier.PipeWriter;
 import io.zmux.adapter.Upgrade;
-import io.zmux.internal.spi.AdapterPorts.ReleasingHalf;
 import io.zmux.testutil.Watchdog;
 import java.io.IOException;
 import java.time.Duration;
@@ -28,9 +31,9 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
 
-final class SessionTestSupport {
+/** Shared session fixtures for tests in the root and controller packages. */
+public final class SessionTestSupport {
     private SessionTestSupport() {}
 
     /** A simulated upgrade, with no independent write unless the test supplies one. */
@@ -39,10 +42,10 @@ final class SessionTestSupport {
         @Override public CompletionStage<?> open() { return step.get(); }
     }
 
-    @FunctionalInterface interface Checked { boolean get() throws Exception; }
+    @FunctionalInterface public interface Checked { boolean get() throws Exception; }
 
     /** Consumes events through the requested type, using the caller's wait for each event. */
-    static <T extends SessionEvent> T awaitEvent(Class<T> type, Callable<SessionEvent> next) throws Exception {
+    public static <T extends SessionEvent> T awaitEvent(Class<T> type, Callable<SessionEvent> next) throws Exception {
         for (;;) {
             var event = next.call();
             if (type.isInstance(event)) return type.cast(event);
@@ -50,18 +53,18 @@ final class SessionTestSupport {
     }
 
     /** Waits for the condition, which is checked again after every round of the session's owner, within the watchdog. */
-    static void await(ZmuxSession session, Checked condition) throws Exception {
+    public static void await(ZmuxSession session, Checked condition) throws Exception {
         await(session, () -> "", condition);
     }
 
     /** {@link #await(ZmuxSession, Checked)}; a timeout also reports {@code extra}, such as the host clock. */
-    static void await(ZmuxSession session, Supplier<?> extra, Checked condition) throws Exception {
+    public static void await(ZmuxSession session, Supplier<?> extra, Checked condition) throws Exception {
         await(condition, session.driver.loop()::observeRoundsForTests, () -> {
-            try { return session.capacity() + " " + extra.get(); } catch (Exception e) { return e; }
+            try { return session.membership().capacity() + " " + extra.get(); } catch (Exception e) { return e; }
         });
     }
 
-    static void await(EventLoops loops, Checked condition) throws Exception {
+    public static void await(EventLoops loops, Checked condition) throws Exception {
         await(condition, loops.group()::observeRoundsForTests, () -> "no session given");
     }
 
@@ -83,59 +86,41 @@ final class SessionTestSupport {
             unsubscribe.run();
         }
     }
-    static void inactive(ZmuxPipe pipe) throws Exception {
+    public static void inactive(ZmuxPipe pipe) throws Exception {
         assertTrue(isInactive(pipe), "pipe still active");
     }
-    static boolean isInactive(ZmuxPipe pipe) throws Exception {
+    public static boolean isInactive(ZmuxPipe pipe) throws Exception {
         // An empty snapshot: retirement completed already.
         return pipe.stats().map(state -> (state.outbound() == null || java.util.Set.of(PipeState.Outbound.FAILED, PipeState.Outbound.CLOSED).contains(state.outbound()))
                 && (state.inbound() == null || state.inbound() == PipeState.Inbound.ENDED)).orElse(true);
     }
-    static ZmuxConfig config(EventLoops loops, int cap) {
+    public static ZmuxConfig config(EventLoops loops, int cap) {
         return configBuilder(loops, cap).build();
     }
-    static ZmuxConfig.Builder configBuilder(EventLoops loops, int cap) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(cap)).withStabilityHold(Duration.ZERO))
-                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+    public static MultipathConfig.Builder paths(int cap) {
+        return MultipathConfig.builder().steadyAttachments(cap).stabilityHold(Duration.ZERO)
+                .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build());
     }
 
-    /** A connected memory pipe whose first write can be staged before listener admission. */
-    static final class MemoryBootstrap implements PipeWriter, ReleasingHalf {
-        private final PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-        final CompletableFuture<Void> firstRecord = new CompletableFuture<>();
-
-        PipeIo client() { return pair[0].withHalves(pair[0].reader(), this); }
-
-        void admit(ZmuxListener listener) {
-            admit(listener, UnaryOperator.identity());
-        }
-
-        void admit(ZmuxListener listener, UnaryOperator<PipeIo> observe) {
-            listener.adapter().handle(observe.apply(pair[1]), JoinHint.inBand(TestAddr.peer("bootstrap")));
-        }
-
-        @Override public void write(OutboundBatch batch, Completion done) {
-            pair[0].writer().write(batch, done);
-            firstRecord.complete(null);
-        }
-
-        @Override public void close() { pair[0].writer().close(); }
-        @Override public void abort(Throwable cause) { pair[0].writer().abort(cause); }
-        @Override public CompletionStage<Void> released() { return ((ReleasingHalf) pair[0].writer()).released(); }
+    public static ZmuxConfig.Builder configBuilder(EventLoops loops, int cap) {
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).multipath(paths(cap).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
-    static final class Fixture implements AutoCloseable {
-        final ZmuxListener listener; final ZmuxSession client, server;
-        Fixture(ZmuxConfig cfg) throws Exception {
+    /** A pair of connected sessions and its listener. */
+    public static final class Fixture implements AutoCloseable {
+        public final ZmuxListener listener; public final ZmuxSession client, server;
+        public Fixture(ZmuxConfig cfg) throws Exception {
             this(cfg, new MemoryBootstrap());
         }
         private Fixture(ZmuxConfig cfg, MemoryBootstrap bootstrap) throws Exception {
             this(cfg, cfg, bootstrap.client(), listener -> bootstrap.firstRecord.thenRun(() -> bootstrap.admit(listener)));
         }
-        Fixture(ZmuxConfig cfg, PipeIo[] io) throws Exception {
+        public Fixture(ZmuxConfig cfg, PipeIo[] io) throws Exception {
             this(cfg, cfg, io);
         }
-        Fixture(ZmuxConfig clientConfig, ZmuxConfig serverConfig, PipeIo[] io) throws Exception {
+        public Fixture(ZmuxConfig clientConfig, ZmuxConfig serverConfig, PipeIo[] io) throws Exception {
             this(clientConfig, serverConfig, io[0], listener -> listener.adapter().handle(io[1], JoinHint.inBand(TestAddr.peer("bootstrap"))));
         }
         private Fixture(ZmuxConfig cfg, ZmuxConfig serverConfig, PipeIo io, Consumer<ZmuxListener> admit) throws Exception {
@@ -143,7 +128,7 @@ final class SessionTestSupport {
             ZmuxSession opened = null;
             try {
                 admit.accept(listener);
-                opened = Zmux.open(io, Role.CLIENT, cfg);
+                opened = Zmux.start(io, Role.CLIENT, cfg);
                 server = listener.accept(Duration.ofSeconds(30));
                 client = opened;
             } catch (Exception | Error failure) {
@@ -155,7 +140,7 @@ final class SessionTestSupport {
         }
         @Override public void close() throws IOException { close(null); }
 
-        void close(ManualClock clock) throws IOException {
+        public void close(ManualClock clock) throws IOException {
             client.close();
             server.close();
             try {
@@ -190,12 +175,12 @@ final class SessionTestSupport {
         }
     }
 
-    static CapacitySnapshot awaitCapacity(ZmuxSession session, Predicate<CapacitySnapshot> condition) throws Exception {
-        var capacity = session.capacity();
+    public static CapacitySnapshot awaitCapacity(ZmuxSession session, Predicate<CapacitySnapshot> condition) throws Exception {
+        var capacity = session.membership().capacity();
         long deadline = Watchdog.deadline();
         while (!condition.test(capacity)) {
             var last = capacity;
-            capacity = session.awaitCapacityChange(capacity.observed())
+            capacity = session.membership().capacityChanged(capacity.observed())
                     .get(Watchdog.remaining(deadline, "the awaited capacity", () -> last), TimeUnit.NANOSECONDS);
         }
         return capacity;
@@ -205,26 +190,26 @@ final class SessionTestSupport {
      * {@link #awaitCapacity(ZmuxSession, Predicate)} on a host clock: every turn first runs {@code pump}, which fires the
      * deadlines the session armed after the script's last move of the clock.
      */
-    static CapacitySnapshot awaitCapacity(ZmuxSession session, Predicate<CapacitySnapshot> condition, Runnable pump) throws Exception {
-        var capacity = session.capacity();
+    public static CapacitySnapshot awaitCapacity(ZmuxSession session, Predicate<CapacitySnapshot> condition, Runnable pump) throws Exception {
+        var capacity = session.membership().capacity();
         long deadline = Watchdog.deadline();
         while (!condition.test(capacity)) {
             var last = capacity;
             long left = Watchdog.remaining(deadline, "the awaited capacity", () -> last);
             pump.run();
-            var change = session.awaitCapacityChange(capacity.observed());
+            var change = session.membership().capacityChanged(capacity.observed());
             try {
                 capacity = change.get(Math.min(left, TimeUnit.MILLISECONDS.toNanos(20)), TimeUnit.NANOSECONDS);
             } catch (java.util.concurrent.TimeoutException slice) {
                 change.cancel(false);
-                capacity = session.capacity();
+                capacity = session.membership().capacity();
             }
         }
         return capacity;
     }
 
     /** Wait for the owner commands already queued, without requiring round-end publication. */
-    static void awaitOwners(ZmuxSession... sessions) throws IOException {
+    public static void awaitOwners(ZmuxSession... sessions) throws IOException {
         for (var session : sessions) session.run(op -> null);
     }
 
@@ -235,24 +220,24 @@ final class SessionTestSupport {
         assertTrue(done.await(timeout.toNanos(), TimeUnit.NANOSECONDS));
     }
 
-    static void awaitTurns(int turns, Executor... loops) throws InterruptedException {
+    public static void awaitTurns(int turns, Executor... loops) throws InterruptedException {
         for (int turn = 0; turn < turns; turn++) barrier(Duration.ofSeconds(5), loops);
     }
 
-    static void afterRound(ZmuxSession session) throws InterruptedException {
+    public static void afterRound(ZmuxSession session) throws InterruptedException {
         afterRound(session, Duration.ofSeconds(20));
     }
 
     /** The nested marker runs after the first task's round end, when stats are published. */
-    static void afterRound(ZmuxSession session, Duration timeout) throws InterruptedException {
+    public static void afterRound(ZmuxSession session, Duration timeout) throws InterruptedException {
         var loop = session.driver.loop();
         barrier(timeout, marker -> loop.execute(() -> loop.execute(marker)));
     }
 
-    record Pass<T>(T state, boolean settled) {}
+    public record Pass<T>(T state, boolean settled) {}
 
     /** Count consecutive settled passes with no state change, including the transition from the initial state. */
-    static <T> void quiesce(T previous, int passes, Callable<Pass<T>> sample, Function<T, ?> diagnostics) throws Exception {
+    public static <T> void quiesce(T previous, int passes, Callable<Pass<T>> sample, Function<T, ?> diagnostics) throws Exception {
         long deadline = Watchdog.deadline();
         int stable = 0;
         while (stable < passes) {
@@ -265,11 +250,11 @@ final class SessionTestSupport {
     }
 
     /** Both sides have received every record and the pending wakes held still for a whole pass. */
-    static void quiesce(Fixture fixture, ManualClock clock) throws Exception {
+    public static void quiesce(Fixture fixture, ManualClock clock) throws Exception {
         quiesce(fixture.client, fixture.server, clock);
     }
 
-    static void quiesce(ZmuxSession client, ZmuxSession server, ManualClock clock) throws Exception {
+    public static void quiesce(ZmuxSession client, ZmuxSession server, ManualClock clock) throws Exception {
         quiesce(null, 1, () -> {
             afterRound(server);
             afterRound(client);
@@ -280,7 +265,7 @@ final class SessionTestSupport {
         }, state -> state);
     }
 
-    @FunctionalInterface interface Wait { void await(CompletableFuture<?> ready) throws Exception; }
+    @FunctionalInterface public interface Wait { void await(CompletableFuture<?> ready) throws Exception; }
 
     /** A snapshot change wins a tie. Join and echo still pump an armed ACK when the operation finishes. */
     enum AckRace { SNAPSHOT, OPERATION }
@@ -298,17 +283,17 @@ final class SessionTestSupport {
         }
     }
 
-    static void awaitSnapshotOrAck(ManualClock clock, SessionControl control, SessionControl.Snapshot view) throws Exception {
-        awaitAckOrChange(clock, Duration.ofNanos(ManualClock.ACK_DELAY_NANOS), () -> control.awaitSnapshotChange(view),
+    public static void awaitSnapshotOrAck(ManualClock clock, SessionControl control, SessionControl.Snapshot view) throws Exception {
+        awaitAckOrChange(clock, Duration.ofNanos(ManualClock.ACK_DELAY_NANOS), () -> ControlTestAccess.changed(control, view),
                 AckRace.SNAPSHOT, ready -> ready.get(30, TimeUnit.SECONDS));
     }
 
-    static void awaitWithAcks(ManualClock clock, Duration delay, CompletableFuture<?> operation, Wait wait) throws Exception {
+    public static void awaitWithAcks(ManualClock clock, Duration delay, CompletableFuture<?> operation, Wait wait) throws Exception {
         while (!operation.isDone()) awaitAckOrChange(clock, delay, () -> operation, AckRace.OPERATION, wait);
     }
 
     /** {@link #observe(SessionControl, Predicate)} on a host clock, as {@link #awaitCapacity(ZmuxSession, Predicate, Runnable)}. */
-    static SessionControl.Snapshot observe(SessionControl control, Predicate<SessionControl.Snapshot> condition, Runnable pump)
+    public static SessionControl.Snapshot observe(SessionControl control, Predicate<SessionControl.Snapshot> condition, Runnable pump)
             throws Exception {
         var snapshot = control.snapshot();
         long deadline = Watchdog.deadline();
@@ -316,7 +301,7 @@ final class SessionTestSupport {
             var last = snapshot;
             long left = Watchdog.remaining(deadline, "the awaited control snapshot", () -> last);
             pump.run();
-            var change = control.awaitSnapshotChange(snapshot);
+            var change = ControlTestAccess.changed(control, snapshot);
             try {
                 snapshot = change.get(Math.min(left, TimeUnit.MILLISECONDS.toNanos(20)), TimeUnit.NANOSECONDS);
             } catch (java.util.concurrent.TimeoutException slice) {
@@ -327,13 +312,13 @@ final class SessionTestSupport {
         return snapshot;
     }
 
-    static SessionControl.Snapshot observe(SessionControl control, Predicate<SessionControl.Snapshot> condition) throws Exception {
+    public static SessionControl.Snapshot observe(SessionControl control, Predicate<SessionControl.Snapshot> condition) throws Exception {
         var snapshot = control.snapshot();
         long deadline = Watchdog.deadline();
         while (!condition.test(snapshot)) {
             var last = snapshot;
             try {
-                snapshot = control.awaitSnapshotChange(snapshot)
+                snapshot = ControlTestAccess.changed(control, snapshot)
                         .get(Watchdog.remaining(deadline, "the awaited control snapshot", () -> last), TimeUnit.NANOSECONDS);
             } catch (java.util.concurrent.TimeoutException timeout) {
                 throw Watchdog.expired("the awaited control snapshot", () -> last);
@@ -342,32 +327,31 @@ final class SessionTestSupport {
         return snapshot;
     }
 
-    static void leaveReceiveOnly(Fixture fixture) throws Exception {
+    public static void leaveReceiveOnly(Fixture fixture) throws Exception {
         add(fixture, new MemberSpec("receive", List.of(new AttachmentSpec(Directions.RECEIVE, PipeOptions.defaults()))));
         fixture.client.pipes().stream().filter(pipe -> pipe.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow().abort();
         awaitCapacity(fixture.client, capacity -> capacity.covered() == Directions.RECEIVE);
     }
 
-    static void leaveSendOnly(Fixture fixture) throws Exception {
+    public static void leaveSendOnly(Fixture fixture) throws Exception {
         add(fixture, new MemberSpec("send", List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()))));
         fixture.client.pipes().stream().filter(pipe -> pipe.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow().abort();
         awaitCapacity(fixture.client, capacity -> capacity.covered() == Directions.SEND);
     }
 
-    static SessionTarget sendRecoveryTarget(String candidate) {
+    public static SessionTarget sendRecoveryTarget(String candidate) {
         var quota = SessionTarget.Quota.builder("send").count(1).directions(Directions.SEND).candidates(List.of(candidate)).build();
-        return new SessionTarget(1, List.of(new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE)), List.of());
+        return SessionTarget.builder(1).groups(List.of(new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE, 1))).build();
     }
 
-    static CapacityChange change(ZmuxSession session, MemberSpec member, Set<MemberId> drain) throws IOException {
-        var capacity = session.capacity();
-        return session.beginChange(new ChangeRequest(capacity.policyRevision(), capacity.observed(), Duration.ofMinutes(1),
-                List.of(member), drain, 0));
+    public static CapacityChange change(ZmuxSession session, MemberSpec member, Set<MemberId> drain) throws IOException {
+        var capacity = session.membership().capacity();
+        return session.membership().beginChange(ChangeRequest.builder(capacity.policyRevision(), capacity.observed(), Duration.ofMinutes(1)).add(List.of(member)).drain(drain).build());
     }
 
-    static CarrierOpener memoryOpener(ZmuxListener listener, BiFunction<AttachmentSpec, io.zmux.carrier.PipeIo,
+    public static CarrierOpener memoryOpener(ZmuxListener listener, BiFunction<AttachmentSpec, io.zmux.carrier.PipeIo,
             io.zmux.carrier.PipeIo> edit) {
-        return (scope, request) -> {
+        return request -> {
             var carriers = new ArrayList<io.zmux.carrier.PipeIo>();
             for (var attachment : request.layout()) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -378,7 +362,7 @@ final class SessionTestSupport {
         };
     }
 
-    static Attempt.Result add(Fixture fixture, MemberSpec member) throws Exception {
+    public static Attempt.Result add(Fixture fixture, MemberSpec member) throws Exception {
         try (var change = change(fixture.client, member, Set.of())) {
             var result = change.startMember(0, memoryOpener(fixture.listener, (attachment, carrier) -> carrier))
                     .completion().get(Watchdog.DURATION.toNanos(), TimeUnit.NANOSECONDS);
@@ -393,11 +377,11 @@ final class SessionTestSupport {
      * Reports the carrier's second write (the joiner's Confirm, after its Hello) as taken at once
      * and delivers it delay later, as a socket does with bytes still in flight.
      */
-    static final class LateConfirm implements io.zmux.carrier.PipeWriter {
+    public static final class LateConfirm implements io.zmux.carrier.PipeWriter {
         final io.zmux.carrier.PipeWriter delegate; final java.util.concurrent.Executor delivery; final AtomicInteger writes = new AtomicInteger();
         final CompletableFuture<Void> delivered = new CompletableFuture<>();
-        LateConfirm(io.zmux.carrier.PipeWriter delegate, long delay) { this(delegate, CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS)); }
-        LateConfirm(io.zmux.carrier.PipeWriter delegate, java.util.concurrent.Executor delivery) {
+        public LateConfirm(io.zmux.carrier.PipeWriter delegate, long delay) { this(delegate, CompletableFuture.delayedExecutor(delay, TimeUnit.MILLISECONDS)); }
+        public LateConfirm(io.zmux.carrier.PipeWriter delegate, java.util.concurrent.Executor delivery) {
             this.delegate = delegate;
             this.delivery = delivery;
         }
@@ -420,4 +404,23 @@ final class SessionTestSupport {
         @Override public void abort(Throwable error) { delegate.abort(error); }
     }
 
+    public static void refused(ZmuxSession s, Runnable callback) { s.binding.afterStartRefused = callback; }
+    public static void hold(ZmuxSession s, java.util.concurrent.CountDownLatch gate) {
+        var once = new java.util.concurrent.atomic.AtomicBoolean();
+        s.binding.beforeStart = () -> {
+            if (!once.compareAndSet(false, true)) return;
+            boolean interrupted = false;
+            for (;;) {
+                try { gate.await(); break; } catch (InterruptedException e) { interrupted = true; }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
+        };
+    }
+    public static void defer(ZmuxSession s, java.util.function.Consumer<Runnable> callback) { s.binding.cancellationNotifier = callback; }
+    public static void expire(EventLoops loops, java.time.Duration interval, io.zmux.adapter.Handled handled) throws Exception {
+        ListenerStatsTest.expire(loops, interval, handled);
+    }
+    public static CompletableFuture<Void> advance(EventLoops loops, long nanos) {
+        return loops.next().advanceTimersForTests(nanos);
+    }
 }

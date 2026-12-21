@@ -24,7 +24,8 @@ final class RecordReceiver {
     interface Port {
         SessionState state();
 
-        boolean established();
+        /** The peer's parameters were processed: what follows them decodes. */
+        boolean peerKnown();
         /** The peer's validated parameter block identifies a zmux peer. */
         boolean peerIsZmux();
 
@@ -213,6 +214,7 @@ final class RecordReceiver {
 
     private void markClose(Pipe p) {
         p.in().readClose();
+        if (frame.code != 0) port.closingFrame(p, frame, null);
         port.closeRead();
     }
 
@@ -297,7 +299,7 @@ final class RecordReceiver {
                 idx++;
                 continue;
             }
-            if (!port.established()) {
+            if (!port.peerKnown()) {
                 port.failLocal(WireException.protocol("frame before transport parameters"));
                 return;
             }
@@ -335,7 +337,7 @@ final class RecordReceiver {
                 // The close wait: the record counts (it is acknowledged), acknowledgements and the peer's close apply;
                 // the streams failed at the close, so their frames are not applied.
                 switch (f.kind) {
-                    case PIPE_ACK, PIPE_PING, PIPE_ABANDON, PIPE_STATUS, MAX_DATA, MAX_STREAM_DATA -> port.closingFrame(p, f, buf);
+                    case CONNECTION_CLOSE, PIPE_ACK, PIPE_PING, PIPE_ABANDON, PIPE_STATUS, MAX_DATA, MAX_STREAM_DATA -> port.closingFrame(p, f, buf);
                     default -> { }
                 }
                 if (f.kind == FrameKind.CONNECTION_CLOSE) port.closeWaitDone();

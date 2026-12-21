@@ -19,7 +19,7 @@ package io.zmux;
  *     carrier whose ordinary first-message read failed
  * @param stallOverflow carriers decided with {@link AdmissionVerdict#STALL} that were closed at
  *     once because their source had its share of stalled carriers, or the listener's stalled carriers
- *     held half of {@link ListenerConfig#maxPending()}
+ *     held half of {@link ListenerLimits#maxPending()}
  * @param tooLarge message-framed carriers whose first message crossed its limit after deferral,
  *     or crossed a smaller {@link Admission#maxMessage()} limit in ordinary admission
  * @param peekTimedOut carriers whose decision was not taken within the peek timeout, the wait for

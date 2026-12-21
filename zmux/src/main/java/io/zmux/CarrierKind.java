@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.SessionController;
+
 import java.util.Locale;
 
 /** A kind of carrier that {@link SessionController#open} may use. */

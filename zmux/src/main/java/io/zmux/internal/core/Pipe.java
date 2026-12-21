@@ -67,20 +67,22 @@ final class Pipe {
 
     /** The carrier connection of lane 0, compared by identity (lanes). */
     private Object conn;
-    private Object receiveCarrier, sendCarrier;
+    private Object receiveCarrier;
+    private LossBaseline lossBaseline;
     long carrierMinimum = -1;
     long observedPriority;
     int observedClass;
 
-    void qualityCarriers(Object receive, Object send) {
-        receiveCarrier = receive;
-        sendCarrier = send;
-    }
+    void receiveCarrier(Object connection) { receiveCarrier = connection; }
 
-    Object qualityCarrier(boolean sending) {
-        Object physical = sending ? sendCarrier : receiveCarrier;
-        return physical != null ? physical : conn != null ? conn : this;
-    }
+    /** The physical carrier the pipe receives on, compared by identity. */
+    Object receiveCarrier() { return receiveCarrier != null ? receiveCarrier : conn != null ? conn : this; }
+
+    /** What the session's peer reports count the loss of the sending carrier from; null without counters or reports. */
+    LossBaseline lossBaseline() { return lossBaseline; }
+
+    void lossBaseline(LossBaseline baseline) { lossBaseline = baseline; }
+
     /** The kind of the pipe's carrier, null when undeclared. */
     private final io.zmux.CarrierKind carrier;
     private final InDir in;
@@ -95,7 +97,7 @@ final class Pipe {
     }
 
     /** Multipath side storage; null outside multipath. */
-    private Attach mp;
+    private volatile Attach mp;
     /** Record shaping of the outbound direction; null until a shaper was set. */
     private Shaping.PipeShape shape;
     private OutputObservation wireObservation = new OutputObservation();
@@ -307,6 +309,8 @@ final class Pipe {
             if (q == null) q = new QualityMonitor.PipeQ();
             return q;
         }
+        /** The directions awaiting credit that are bound to this pipe. */
+        final CreditHold creditHold = new CreditHold();
         private long records;
         private boolean failed;
         /** Own lanes of this direction the peer refused. */
@@ -557,20 +561,34 @@ final class Pipe {
      * backlog: the pipe's bytes unacknowledged ahead of it when sent, which a queue-proven range waited behind. The
      * batch spans [end - lead, end + rest) in send order, all sent at sent; the bytes after end elicit nothing. The
      * latest batch after it that elicits nothing (an acknowledgement alone) was sent at tailSent over
-     * [tailStart, tailEnd); tailEnd 0 when there is none.
+     * [tailStart, tailEnd); tailEnd 0 when there is none. limits are the delivery-window limits of the bytes the
+     * sample acknowledges, kept when batches are absorbed into it; merged: it absorbed earlier batches, which begin
+     * before end - lead.
      */
     record Sample(long end, long sent, long delivered, long deliveredAt, long firstSentAt, long epoch,
                   boolean bubble, long backlog, long queue, boolean probe,
-                  long lead, long rest, long tailStart, long tailEnd, long tailSent, boolean streamData, long unsentAhead) {
+                  long lead, long rest, long tailStart, long tailEnd, long tailSent, boolean streamData, long unsentAhead,
+                  int limits, boolean merged) {
         Sample(long end, long sent, long delivered, long deliveredAt, long firstSentAt, long epoch,
                boolean bubble, long backlog, long queue, boolean probe) {
-            this(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe, 0, 0, 0, 0, 0, false, 0);
+            this(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe, 0, 0, 0, 0, 0, false, 0, 0, false);
+        }
+
+        /** Whether the newest byte of this entry belongs to the sampled write itself. */
+        boolean containsTop(long top) {
+            return top + Math.max(lead, 1) > end && top <= end + rest;
         }
 
         /** This sample followed by a batch over [start, end) sent at sent that elicits nothing. */
         Sample withTail(long start, long tailEnd, long sent) {
             return new Sample(end, this.sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe,
-                    lead, rest, start, tailEnd, sent, streamData, unsentAhead);
+                    lead, rest, start, tailEnd, sent, streamData, unsentAhead, limits, merged);
+        }
+
+        /** This sample, which replaces an older one, with that one's limits kept. */
+        Sample absorbing(Sample older) {
+            return new Sample(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe,
+                    lead, rest, tailStart, tailEnd, tailSent, streamData, unsentAhead, limits | older.limits, true);
         }
     }
 

@@ -7,6 +7,7 @@ module io.zmux {
     requires static org.bouncycastle.provider;
 
     exports io.zmux;
+    exports io.zmux.control;
     exports io.zmux.adapter;
     exports io.zmux.carrier;
     exports io.zmux.helper;

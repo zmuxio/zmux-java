@@ -107,6 +107,9 @@ public record CoreConfig(
     public long rttEvidenceValidity() { return settings.rttEvidenceValidity; }
     public long minRttEvidenceValidity() { return settings.minRttEvidenceValidity; }
     public long queueDelayWindow() { return settings.queueDelayWindow; }
+    /** Whether this endpoint offers receive quality reports. */
+    public boolean peerQuality() { return local.has(TransportParams.PEER_QUALITY); }
+
     public long peerQualityMaxAge() { return settings.peerQualityMaxAge; }
     public long overflowDelay() { return settings.overflowDelay; }
     public boolean redundancy() { return settings.redundancy; }
@@ -154,9 +157,9 @@ public record CoreConfig(
     }
 
     /** The longest join deadline: no join timeout is longer. */
-    public static final long MAX_JOIN_DEADLINE = 60 * Time.SECOND;
+    public static final long MAX_JOIN_TIMEOUT = 60 * Time.SECOND;
     /** How long an endpoint keeps accepting the previous epoch after it starts using the new one: three maximum join deadlines. */
-    public static final long EPOCH_RETENTION = 3 * MAX_JOIN_DEADLINE;
+    public static final long EPOCH_RETENTION = 3 * MAX_JOIN_TIMEOUT;
 
     /** The default join timeout. */
     public static final long DEFAULT_JOIN_TIMEOUT = 10 * Time.SECOND;

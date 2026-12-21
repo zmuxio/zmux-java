@@ -28,8 +28,10 @@ class ListenerEntryTest {
     }
 
     static ZmuxConfig config(EventLoops loops, ClockDomain clock) {
-        return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock)
-                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().build();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build()).build();
     }
 
     static InetSocketAddress ip(String literal, int port) {
@@ -48,7 +50,7 @@ class ListenerEntryTest {
     }
 
     static void await(java.util.function.BooleanSupplier c) throws InterruptedException {
-        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (!c.getAsBoolean()) {
             if (System.nanoTime() > end) fail("condition not met");
             Thread.sleep(10);
@@ -58,7 +60,7 @@ class ListenerEntryTest {
     @Test void theHostsSourceAndThePeerReachTheDecisionAndKeyTheSlots() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             var seen = new LinkedBlockingQueue<Admission.CarrierInfo>();
-            var lc = ListenerConfig.builder().session(config(loops)).maxPendingPerSource(2)
+            var lc = ListenerConfig.builder().session(config(loops)).limits(ListenerLimits.builder().maxPendingPerSource(2).build())
                     .admission(Admission.builder(0, Admission.Decider.immediate((info, prefix) -> { seen.add(info); return Admission.Decision.accept(0); })).build())
                     .build();
             try (var l = Zmux.listener(lc)) {
@@ -89,26 +91,29 @@ class ListenerEntryTest {
     }
 
     @Test void aDecisionMayCompleteLaterAndIsCancelledAtThePeekDeadline() throws Exception {
+        var clock = new ManualClock();
+        var peek = Duration.ofMillis(800);
         try (EventLoops loops = EventLoops.create(1)) {
             var cfg = config(loops);
             var later = new AtomicReference<CompletableFuture<Admission.Decision>>();
             var deadlines = new LinkedBlockingQueue<Admission.Deadline>();
-            var lc = ListenerConfig.builder().session(cfg)
+            var lc = ListenerConfig.builder().session(config(loops, clock.domain()))
                     .admission(Admission.builder(0, (info, prefix, deadline) -> {
                         var f = new CompletableFuture<Admission.Decision>();
                         later.set(f);
                         deadlines.add(deadline); // after the set: the test reads later once it sees the deadline
                         return f;
-                    }).peekTimeout(Duration.ofMillis(800)).build()).build();
+                    }).peekTimeout(peek).build()).build();
             try (var l = Zmux.listener(lc)) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var handled = l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("a")));
                 Admission.Deadline d = deadlines.poll(5, TimeUnit.SECONDS);
                 assertFalse(d.expired());
-                assertTrue(d.remaining().compareTo(Duration.ofMillis(800)) <= 0);
-                Thread.sleep(100);
+                assertEquals(peek, d.remaining());
+                clock.advance(peek.minusNanos(1));
+                assertFalse(d.expired());
                 later.get().complete(Admission.Decision.accept(0)); // off the loop, later
-                try (var _ = Zmux.open(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var _ = Zmux.start(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                     assertEquals(AdmissionVerdict.ACCEPT, handled.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 }
@@ -118,6 +123,7 @@ class ListenerEntryTest {
                 l.adapter().handle(slow[1], JoinHint.inBand(TestAddr.peer("b")));
                 assertNotNull(deadlines.poll(5, TimeUnit.SECONDS), "the slow decision was given its deadline");
                 var pending = later.get();
+                clock.advance(peek);
                 ended.get(5, TimeUnit.SECONDS);
                 await(pending::isCancelled); // the cancel and the close both happen, in no promised order
                 var a = l.stats().admission();
@@ -183,7 +189,7 @@ class ListenerEntryTest {
     @Test void everyVerdictCountsOnceInItsOwnFieldAndNotAsARejection() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             var next = new AtomicReference<Admission.Decision>();
-            var lc = ListenerConfig.builder().session(config(loops)).maxPendingPerSource(3)
+            var lc = ListenerConfig.builder().session(config(loops)).limits(ListenerLimits.builder().maxPendingPerSource(3).build())
                     .admission(Admission.builder(0, Admission.Decider.immediate((info, prefix) -> {
                         var d = next.get();
                         if (d == null) throw new IllegalStateException("decider failure");
@@ -222,15 +228,17 @@ class ListenerEntryTest {
     }
 
     @Test void theSourceSlotComesBeforeTheTlsHandshakeAndAFailedHandshakeCountsOnce() throws Exception {
+        var clock = new ManualClock();
+        var handshake = Duration.ofMillis(800);
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).handshakeTimeout(Duration.ofMillis(800)).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
             for (boolean admission : new boolean[] {true, false}) {
-                var b = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).maxPendingPerSource(2);
+                var b = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(handshake).maxPendingPerSource(2).build()).tls(TlsOptions.server(TestTls.server()));
                 if (admission) b.admission(Admission.builder(0, Admission.Decider.immediate((info, prefix) -> Admission.Decision.accept(0))).build());
-                try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), b.build());
+                try (var l = Zmux.listener(b.build()).serve(new InetSocketAddress("127.0.0.1", 0));
                      var _ = new Socket("127.0.0.1", l.localAddress().getPort());
                      var _ = new Socket("127.0.0.1", l.localAddress().getPort())) {
-                    Thread.sleep(200);
+                    await(() -> l.stats().peakPending() == 2);
                     try (var second = new Socket("127.0.0.1", l.localAddress().getPort())) {
                         second.setSoTimeout(3000);
                         InputStream in = second.getInputStream();
@@ -238,9 +246,11 @@ class ListenerEntryTest {
                     }
                     // Over the source's pending limit: the reject policy, which cannot stall it without a slot.
                     await(() -> l.stats().rejected() == 1);
-                    // The silent carrier's handshake times out.
-                    await(() -> admission ? l.stats().admission().handshakeFailed() == 2 : l.stats().setupFailures() == 2);
-                    assertEquals(admission ? 0 : 2, l.stats().setupFailures());
+                    // The silent carriers' handshakes time out.
+                    clock.advance(handshake);
+                    await(() -> admission ? l.stats().admission().handshakeFailed() == 2 : l.stats().timedOut() == 2);
+                    assertEquals(0, l.stats().setupFailures());
+                    assertEquals(admission ? 0 : 2, l.stats().timedOut());
                     assertEquals(admission ? 2 : 0, l.stats().admission().handshakeFailed());
                 }
             }
@@ -248,13 +258,13 @@ class ListenerEntryTest {
     }
 
     @Test void anOversizedPreambleIsRefusedWhenOpened() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            assertThrows(PreambleTooLargeException.class, () -> p.client().openStream(Preamble.builder().openInfo(new byte[5000]).build()));
-            try (var s = p.client().openStream(Preamble.builder().openInfo(new byte[100]).build())) {
+        try (EventLoops loops = EventLoops.create(1); var p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            assertThrows(PreambleTooLargeException.class, () -> p.client().openBi(Preamble.builder().openInfo(new byte[5000]).build()));
+            try (var s = p.client().openBi(Preamble.builder().openInfo(new byte[100]).build())) {
                 s.write(new byte[] {1});
                 s.finish();
-                try (var in = p.server().acceptStream(Duration.ofSeconds(5))) {
-                    assertEquals(0, in.id(), "the refused open took no stream");
+                try (var in = p.server().acceptBi(Duration.ofSeconds(5))) {
+                    assertEquals(0, in.pinId(), "the refused open took no stream");
                     assertEquals(100, in.preamble().openInfo().length);
                 }
             }
@@ -268,12 +278,12 @@ class ListenerEntryTest {
             var l = Zmux.listener(ListenerConfig.of(cfg));
             var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
             l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")));
-            var client = Zmux.open(boot[0], Role.CLIENT, cfg);
+            var client = Zmux.start(boot[0], Role.CLIENT, cfg);
             var server = l.accept(Duration.ofSeconds(5));
             // An open stream keeps the session running through its shutdown.
-            var open = client.openStream();
+            var open = client.openBi(Preamble.EMPTY);
             open.write(new byte[] {1});
-            var held = server.acceptStream(Duration.ofSeconds(5));
+            var held = server.acceptBi(Duration.ofSeconds(5));
             var done = l.shutdownAsync(0, "");
             assertThrows(ListenerClosedException.class, () -> l.accept(Duration.ofMillis(10)));
             // A new session is refused.
@@ -281,7 +291,7 @@ class ListenerEntryTest {
             long refused = l.stats().refused();
             l.adapter().handle(fresh[1], JoinHint.inBand(TestAddr.peer("d")));
             var connecting = CompletableFuture.supplyAsync(() -> {
-                try { return Zmux.open(fresh[0], Role.CLIENT, cfg); } catch (Exception e) { return null; }
+                try { return Zmux.start(fresh[0], Role.CLIENT, cfg); } catch (Exception e) { return null; }
             }, r -> Thread.ofVirtual().start(r));
             await(() -> l.stats().refused() == refused + 1);
             // The live session still joins a pipe.

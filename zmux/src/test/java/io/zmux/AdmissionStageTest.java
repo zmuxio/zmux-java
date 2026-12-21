@@ -42,9 +42,15 @@ class AdmissionStageTest {
 
     private static ZmuxListener listener(EventLoops loops, Admission.Builder adm, Admission.Fallback fallback,
                                          boolean refuseStalls) {
-        var lc = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build()).maxPendingPerSource(2)
+        return listener(loops, ClockDomain.system(), adm, fallback, refuseStalls);
+    }
+
+    private static ZmuxListener listener(EventLoops loops, ClockDomain clock, Admission.Builder adm, Admission.Fallback fallback,
+                                         boolean refuseStalls) {
+        var lc = ListenerConfig.builder().session(ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock).build()).build()).limits(ListenerLimits.builder().maxPendingPerSource(2).build())
                 .admission(adm.build());
-        if (refuseStalls) lc.maxPending(1);
+        if (refuseStalls) lc.limits(ListenerLimits.builder().maxPending(1).build());
         if (fallback != null) lc.fallback(fallback);
         return Zmux.listener(lc.build());
     }
@@ -330,14 +336,18 @@ class AdmissionStageTest {
 
     /** A deferral whose upgrade or first message does not come by the head's deadline times out; the upgrade is cancelled. */
     @Test void aDeferralThatDoesNotCompleteInTimeTimesOut() throws Exception {
+        var clock = new ManualClock();
+        var peek = Duration.ofMillis(300);
         try (EventLoops loops = EventLoops.create(1)) {
             var calls = new AtomicInteger();
             var adm = deciding(1, calls, (info, prefix) -> info.stage() == Admission.Stage.HEAD
-                    ? new Admission.Decision(AdmissionVerdict.DEFER, 0) : Admission.Decision.accept(0)).peekTimeout(Duration.ofMillis(300));
-            try (var l = listener(loops, adm, null)) {
+                    ? new Admission.Decision(AdmissionVerdict.DEFER, 0) : Admission.Decision.accept(0)).peekTimeout(peek);
+            try (var l = listener(loops, clock.domain(), adm, null, false)) {
                 var up = new Up();
                 var ws = MemoryPipe.pair(Framing.MESSAGES);
                 var upgradeHandled = l.adapter().admitFirst(ws[1], request(), up, null);
+                SessionTestSupport.await(loops, () -> up.opened.get() == 1);
+                clock.advance(peek);
                 assertEquals(AdmissionVerdict.CLOSE, verdict(upgradeHandled));
                 assertThrows(java.util.concurrent.CancellationException.class, () -> up.stage.get(3, TimeUnit.SECONDS));
                 slotBack(l, upgradeHandled);
@@ -346,6 +356,8 @@ class AdmissionStageTest {
                 up2.stage.complete(null);
                 var silent = MemoryPipe.pair(Framing.MESSAGES);
                 var silentHandled = l.adapter().admitFirst(silent[1], request(), up2, null);
+                SessionTestSupport.await(loops, () -> up2.opened.get() == 1);
+                clock.advance(peek);
                 assertEquals(AdmissionVerdict.CLOSE, verdict(silentHandled));
                 slotBack(l, silentHandled);
                 assertEquals(2, calls.get(), "only the heads were decided");
@@ -393,11 +405,12 @@ class AdmissionStageTest {
             var flush = new CompletableFuture<Void>();
             var served = new AtomicInteger();
             var admission = deciding(0, new AtomicInteger(), (i,p) -> Admission.Decision.TAKEOVER)
-                    .peekTimeout(ending.equals("deadline") ? Duration.ofMillis(400) : LONG);
-            try (var loops = EventLoops.create(1); var l = listener(loops, admission, takeover -> {
+                    .peekTimeout(LONG);
+            var clock = new ManualClock();
+            try (var loops = EventLoops.create(1); var l = listener(loops, clock.domain(), admission, takeover -> {
                 served.incrementAndGet();
                 return CompletableFuture.completedFuture(null);
-            })) {
+            }, false)) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var h = l.adapter().handleRequest(pair[1], request(), true, null, new TestUpgrade(() -> {
                     opened.complete(null);
@@ -416,7 +429,10 @@ class AdmissionStageTest {
                         io.zmux.internal.spi.AdapterPorts.setup(h).interrupt();
                         assertThrows(java.io.InterruptedIOException.class, h::awaitSetup);
                     }
-                    case "deadline" -> assertThrows(java.net.SocketTimeoutException.class, h::awaitSetup);
+                    case "deadline" -> {
+                        clock.advance(LONG);
+                        assertThrows(java.net.SocketTimeoutException.class, h::awaitSetup);
+                    }
                     case "stop" -> { l.close(); assertThrows(ListenerClosedException.class, h::awaitSetup); }
                     default -> { flush.complete(null); h.awaitSetup(); }
                 }
@@ -711,9 +727,9 @@ class AdmissionStageTest {
                 }
                 return null;
             };
-            var lc = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
+            var lc = ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
                     .admission(deciding(3, calls, (info, prefix) -> Admission.Decision.FALLBACK).build()).fallback(fallback).build();
-            try (var l = Zmux.listen(new java.net.InetSocketAddress("127.0.0.1", 0), lc);
+            try (var l = Zmux.listener(lc).serve(new java.net.InetSocketAddress("127.0.0.1", 0));
                  SocketChannel c = SocketChannel.open(l.localAddress())) {
                 c.write(ByteBuffer.wrap(new byte[] {1, 2, 3}));
                 entered.get(30, TimeUnit.SECONDS);
@@ -758,15 +774,13 @@ class AdmissionStageTest {
             entered.complete(d);
             release.join();
             return CompletableFuture.completedFuture(Admission.Decision.accept(0));
-        }).peekTimeout(Duration.ofMillis(200));
-        try (var loops = EventLoops.create(1); var l = listener(loops, cfg, null)) {
+        }).peekTimeout(LONG);
+        var clock = new ManualClock();
+        try (var loops = EventLoops.create(1); var l = listener(loops, clock.domain(), cfg, null, false)) {
             var h = l.adapter().handle(MemoryPipe.pair(Framing.BYTE_STREAM)[1], hint());
             try {
                 var d = entered.get(3, TimeUnit.SECONDS);
-                var expired = new CompletableFuture<Void>();
-                CompletableFuture.delayedExecutor(d.remaining().toNanos(), TimeUnit.NANOSECONDS)
-                        .execute(() -> expired.complete(null));
-                expired.get(3, TimeUnit.SECONDS);
+                clock.advance(LONG);
                 assertTrue(d.expired());
                 var held = l.adapter().reserve(hint().source(), null);
                 assertNotNull(held);
@@ -790,7 +804,7 @@ class AdmissionStageTest {
             @Override public boolean cancel(boolean interrupt) { throw new IllegalStateException("cancel failed"); }
         };
         try (var loops = EventLoops.create(1);
-             var l = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build())
+             var l = Zmux.listener(ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
                      .inboundTransform((io, ctx) -> { entered.complete(null); return stage; }).build())) {
             var counted = new TakeoverTest.Counted();
             var h = l.adapter().handle(counted.wrap(MemoryPipe.pair(Framing.BYTE_STREAM)[1]), hint());
@@ -799,7 +813,7 @@ class AdmissionStageTest {
             assertThrows(java.io.InterruptedIOException.class, h::awaitSetup);
             h.closed().get(3, TimeUnit.SECONDS);
             assertTrue(stage.isCompletedExceptionally());
-            assertEquals(1, l.stats().setupFailures());
+            assertEquals(1, l.stats().refused());
             assertEquals(1, counted.readerCloses.get());
             assertEquals(1, counted.writerCloses.get());
         }
@@ -807,7 +821,8 @@ class AdmissionStageTest {
 
     @Test void anAcceptedCarriersLaterRefusalDoesNotCountAsAdmissionStallOverflow() throws Exception {
         try (var loops = EventLoops.create(1)) {
-            var config = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build()).maxPending(1)
+            var config = ListenerConfig.builder().session(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).limits(ListenerLimits.builder().maxPending(1).build())
                     .admission(deciding(0, new AtomicInteger(), (i, p) -> Admission.Decision.accept(0).withVariant("accepted")).build())
                     .inboundTransform((io, context) -> CompletableFuture.failedFuture(new CarrierRejectedException(0, null, "test refusal")))
                     .rejection(RejectInfo.Action.STALL).build();
@@ -828,7 +843,8 @@ class AdmissionStageTest {
         try (EventLoops loops = EventLoops.create(1)) {
             var next = new AtomicReference<Admission.Decision>();
             var calls = new AtomicInteger();
-            var lc = ListenerConfig.builder().session(ZmuxConfig.builder().eventLoops(loops).build()).maxPendingPerSource(8)
+            var lc = ListenerConfig.builder().session(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).limits(ListenerLimits.builder().maxPendingPerSource(8).build())
                     .admission(deciding(1, calls, (info, prefix) -> next.get()).maxPeek(8).maxMessage(4).stall(Duration.ofSeconds(20), Duration.ofSeconds(20)).build())
                     .fallback(t -> null).build();
             try (var l = Zmux.listener(lc)) {

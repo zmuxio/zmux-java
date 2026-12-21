@@ -15,8 +15,10 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(30)
 class PipeEventsTest {
     private static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                .noProbation().build();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build()).build();
     }
 
     /** Reads events until one matches, keeping the ones read before it in seen. */
@@ -34,10 +36,10 @@ class PipeEventsTest {
     @Test void stateEventsAreSeparateKindsAndPriorityChangesNameTheirSource() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             ZmuxConfig cfg = config(loops);
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any())) {
                 var sf = ex.submit((Callable<ZmuxSession>) listener::accept);
-                ZmuxSession c = Zmux.connect(listener.localAddress(), cfg), s = sf.get();
-                ZmuxPipe added = c.addPipe(listener.localAddress(), PipeOptions.builder().receivePriority(12).build());
+                ZmuxSession c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg), s = sf.get();
+                ZmuxPipe added = c.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.builder().receivePriority(12).build());
                 long id = added.id().value();
                 List<SessionEvent> seen = new ArrayList<>();
                 var a = await(c, SessionEvent.PipeAdded.class, e -> e.pipe().value() == id, seen);
@@ -49,7 +51,7 @@ class PipeEventsTest {
                 assertTrue(st.peerAttached());
                 assertEquals(RecordMode.SEALED, st.recordMode());
                 assertEquals("", st.variant());
-                assertTrue(c.pipeStats().stream().filter(x -> x.pipe().value() == 0).findFirst().orElseThrow().peerAttached());
+                assertTrue(c.observation().pipeStats().stream().filter(x -> x.pipe().value() == 0).findFirst().orElseThrow().peerAttached());
 
                 // A receive priority set on the joined pipe reaches the server as a request: source PEER there.
                 added.update(PipeUpdate.builder().receivePriority(5).build());
@@ -86,10 +88,10 @@ class PipeEventsTest {
     @Test void aPipeRetiredBeforeItsEventsAreReadHasNoPipeClosedButTheSummary() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             ZmuxConfig cfg = config(loops);
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any())) {
                 var sf = ex.submit((Callable<ZmuxSession>) listener::accept);
-                ZmuxSession c = Zmux.connect(listener.localAddress(), cfg), s = sf.get();
-                ZmuxPipe added = c.addPipe(listener.localAddress(), PipeOptions.defaults());
+                ZmuxSession c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg), s = sf.get();
+                ZmuxPipe added = c.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 long id = added.id().value();
                 added.awaitAttached(Duration.ofSeconds(10));
                 added.close();

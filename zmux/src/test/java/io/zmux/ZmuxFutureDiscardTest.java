@@ -2,6 +2,7 @@ package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -41,9 +42,11 @@ class ZmuxFutureDiscardTest {
     }
 
     @Test void aBodyThatFinishesAfterCancelHasItsValueClosed() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
         CountDownLatch proceed = new CountDownLatch(1);
         Resource r = new Resource();
         ZmuxFuture<Resource> f = ZmuxFuture.onThread("discard-test", () -> {
+            entered.countDown();
             // Ignores the interrupt, as a body that finished its last blocking step does.
             while (true) {
                 try { if (proceed.await(10, TimeUnit.SECONDS)) break; }
@@ -51,10 +54,37 @@ class ZmuxFutureDiscardTest {
             }
             return r;
         });
+        entered.await();
         assertTrue(f.cancel(true));
         proceed.countDown();
         assertTrue(r.closed.await(3, TimeUnit.SECONDS));
         assertTrue(f.isCancelled());
+    }
+
+    @Test void racingCancellationAndHandoffHaveExactlyOneOwner() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            var ready = new CompletableFuture<Thread>();
+            var release = new CompletableFuture<Void>();
+            var closes = new AtomicInteger();
+            AutoCloseable connection = closes::incrementAndGet;
+            var future = ZmuxFuture.onThread("dial-race", () -> {
+                ready.complete(Thread.currentThread());
+                release.join(); // Simulate a connect that succeeds even if interrupted.
+                return connection;
+            });
+            Thread worker = ready.get();
+            release.complete(null);
+            boolean cancelled = future.cancel(true);
+            worker.join();
+            if (cancelled) {
+                assertTrue(future.isCancelled());
+                assertEquals(1, closes.get());
+            } else {
+                assertSame(connection, future.get());
+                assertEquals(0, closes.get());
+                connection.close();
+            }
+        }
     }
 
     @Test void aPublishedValueIsNotClosed() throws Exception {

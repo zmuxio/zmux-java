@@ -46,7 +46,7 @@ public record DriverHooks(TraceSink tracer, LongPredicate allowWindowGrowth,
 
         default boolean allow(Transport c, io.zmux.RecordMode mode, Object peer) { return mode == io.zmux.RecordMode.SEALED; }
 
-        default io.zmux.AuthorizeJoin initialAuthorizer() { return null; }
+        default io.zmux.SessionPolicy initialPolicy() { return io.zmux.SessionPolicy.defaults(); }
 
         /** The acceptor's activation hook; null: no hold. */
         default io.zmux.BeforeActive beforeActive() { return null; }

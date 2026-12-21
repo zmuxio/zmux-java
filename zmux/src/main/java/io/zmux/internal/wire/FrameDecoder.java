@@ -264,29 +264,29 @@ public final class FrameDecoder {
     private void pipeQuality(Frame f, int start) throws WireException {
         f.kind = FrameKind.PIPE_QUALITY;
         f.seq = varint();
-        long count = varint();
-        if (!bad && (f.seq == 0 || count == 0)) throw WireException.frame(f.type, "invalid PIPE_QUALITY header");
         f.entriesPos = i;
+        long deliveries = qualityTable(f, start);
+        long losses = qualityTable(f, start);
+        if (!bad && (f.seq == 0 || (deliveries == 0 && losses == 0))) throw WireException.frame(f.type, "empty PIPE_QUALITY or zero sequence");
+        f.entriesEnd = i;
+    }
+
+    /** A count and that many rows of five integers: the Pipe ID, strictly increasing, the positive interval, and three counts. */
+    private long qualityTable(Frame f, int start) throws WireException {
+        long count = varint();
         long previous = -1;
         for (long k = 0; k < count && !bad; k++) {
             long pipe = varint(), interval = varint();
-            varint(); // Report Delay
-            varint(); // Delivered
-            varint(); // Load
-            long flags = varint();
-            if (bad) return;
-            if (pipe <= previous || interval == 0 || interval > FrameEncoder.MAX_QUALITY_INTERVAL || flags > 1) {
-                throw WireException.frame(f.type, "invalid PIPE_QUALITY entry");
-            }
-            if (flags == 1) {
-                varint(); // Sent
-                varint(); // Lost
-            }
+            varint();
+            varint();
+            varint();
+            if (bad) break;
+            if (pipe <= previous || interval == 0) throw WireException.frame(f.type, "invalid PIPE_QUALITY entry");
             if (i - start > FrameEncoder.MAX_QUALITY_SIZE) throw WireException.frame(f.type, "PIPE_QUALITY above size bound");
             previous = pipe;
         }
-        f.entriesEnd = i;
-        f.count = (int) count;
+        if (!bad && i - start > FrameEncoder.MAX_QUALITY_SIZE) throw WireException.frame(f.type, "PIPE_QUALITY above size bound");
+        return count;
     }
 
     private void datagramAck(Frame f, int start) throws WireException {

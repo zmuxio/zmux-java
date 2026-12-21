@@ -12,22 +12,21 @@ import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.join.RecordProtection;
 import io.zmux.internal.join.Sealer;
-import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.VarInt;
-import io.zmux.internal.core.Accounts;
 import io.zmux.internal.core.CarrierAdmission;
+import io.zmux.internal.core.HandshakePayer;
 import io.zmux.internal.core.HandshakePlans;
+import io.zmux.internal.core.HandshakeReceipts;
 import io.zmux.internal.join.Dispatch;
-import io.zmux.internal.join.Frames;
 import io.zmux.internal.join.Kdf;
 import io.zmux.internal.join.Mode;
+import io.zmux.internal.spi.SetupControl;
 import io.zmux.internal.join.Tlv;
 import io.zmux.internal.loop.PipeIoAccess;
 import io.zmux.internal.loop.Bootstrap;
 import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.ClockDomain;
 import io.zmux.internal.core.Time;
-import io.zmux.shaping.UnitClass;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.SocketAddress;
@@ -38,7 +37,35 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
-/** Runs Establish on carriers: the client's as a stage, the server's as a listener's inbound transform. */
+/**
+ * Runs Establish on carriers. On the server, install {@link #server(ServerConfig)} as
+ * the listener's inbound transform. On the client, pass the result of
+ * {@link #establish(PipeIo, ClientConfig)} to {@link io.zmux.Zmux#start}.
+ *
+ * <pre>{@code
+ * // Server. Keep nodeKey open while the listener uses it.
+ * var server = ServerConfig.builder(gate).staticKey(nodeKey).build();
+ * var listenerConfig = ListenerConfig.builder()
+ *         .session(config)
+ *         .inboundTransform(Seal.server(server))
+ *         .build();
+ *
+ * // Client. Obtain the pinned key ID and ticket credentials from your deployment.
+ * var client = ClientConfig.builder()
+ *         .anchor(new PinAnchor(nodeKeyId))
+ *         .psk(handle, psk)
+ *         .build();
+ * var protectedPipe = Seal.establish(carrier, client).get();
+ * var peer = Seal.peerOf(protectedPipe).orElseThrow();
+ * try (var session = Zmux.start(protectedPipe, Role.CLIENT, config)) {
+ *     // Open and accept streams.
+ * }
+ * }</pre>
+ *
+ * <p>A gate can select a static key per handle through its {@link Resolution}. A
+ * pre-shared-key-only server can omit the default static key. The client and server
+ * configurations each bound the peer's application data during the handshake.
+ */
 public final class Seal {
     /** Enough for a first record's classification; the listener itself bounds what follows. */
     private static final long MAX_RECORD = 1 << 20;
@@ -109,7 +136,7 @@ public final class Seal {
      * Its reason is local, finer than the protocol's classes: {@code profile_disabled}
      * (not among the accepted Profiles), {@code unknown_handle}, {@code auth},
      * {@code binding_unavailable} (Bound on a carrier without a Binding), {@code record_mode} (a mode not
-     * allowed), {@code gate_error} (a {@link Gate} call failed, its exception the cause), or another class of
+     * allowed), {@code gate_error} (a {@link Gate} call or the listener's offerConfig failed, its exception the cause, or the Handle has no static key), or another class of
      * the protocol, whose failure is the cause. The response and the way of refusing are the same for every
      * reason.
      */
@@ -158,9 +185,8 @@ public final class Seal {
      * The plan of a message under the limits, after its wait: the padding field that takes the message from its length to the
      * planned one, wire and noise being what it is without padding.
      */
-    private static int shape(HandshakeShaper s, io.zmux.shaping.ShapingLimits limits, io.zmux.shaping.ShapingBudget budget, PipeIo p,
-                             String message, int wire, int noise, ShapeCost cost) throws InterruptedIOException {
-        return shape(s, limits, budget, p, message, wire, noise, cost, nanos -> waitForShape(ClockDomain.system(), nanos));
+    private static int shape(HandshakeShaper s, HandshakePayer payer, PipeIo p, String message, int wire, int noise) throws InterruptedIOException {
+        return shape(s, payer, p, message, wire, noise, nanos -> waitForShape(ClockDomain.system(), nanos));
     }
 
     @FunctionalInterface
@@ -168,23 +194,33 @@ public final class Seal {
         void delay(long nanos) throws InterruptedIOException;
     }
 
-    static int shape(HandshakeShaper s, io.zmux.shaping.ShapingLimits limits, io.zmux.shaping.ShapingBudget budget, PipeIo p,
-                     String message, int wire, int noise, ShapeCost cost, ShapeWait clock) throws InterruptedIOException {
-        var plan = s == null ? null : HandshakePlans.ask(s,
-                new HandshakeShaper.View(p.carrier(), Profile.HANDSHAKE_ESTABLISH, message), () -> { });
-        plan = HandshakePlans.limited(plan == null ? HandshakeShaper.UnitPlan.NONE : plan, limits, budget);
+    static int shape(HandshakeShaper s, HandshakePayer payer, PipeIo p, String message, int wire, int noise, ShapeWait clock)
+            throws InterruptedIOException {
+        if (s == null) return Tlv.paddingField(HandshakePlans.NO_ITEM);
+        var plan = HandshakePlans.ask(s, new HandshakeShaper.View(p.carrier(), Profile.HANDSHAKE_ESTABLISH, message), () -> { });
+        plan = HandshakePlans.limited(plan == null ? HandshakeShaper.UnitPlan.NONE : plan, payer.limits(), payer.budget());
         long wait = HandshakePlans.delayNanos(plan);
         if (wait > 0) clock.delay(wait);
-        int room = Math.min(io.zmux.internal.join.Sealer.MAX_MESSAGE - noise, HandshakePlans.structuralRoom(wire));
+        int room = Math.min(Sealer.MAX_MESSAGE - noise, HandshakePlans.structuralRoom(wire));
         // The optional bytes are cut to what the plan's charge admits after the messages before this one.
-        if (s != null) room = (int) Math.min(room, cost.room(budget, limits, plan.charge()));
-        int baseline = Math.addExact(wire, p.capabilities().writeOverhead());
-        int item = HandshakePlans.fit(HandshakePlans.fill(plan, baseline, room));
-        int added = item == HandshakePlans.NO_ITEM ? 0 : HandshakePlans.itemSize(item);
-        cost.extra = added;
-        cost.charge = plan.charge();
-        cost.delay = wait;
+        room = (int) Math.min(room, payer.allowance(plan.charge()));
+        // The planned length counts what the carrier adds to the write.
+        int allowed = HandshakePlans.fill(plan, Math.addExact(wire, p.capabilities().writeOverhead()), room);
+        int item = HandshakePlans.fit(allowed);
+        payer.pay(plan.charge(), item == HandshakePlans.NO_ITEM ? 0 : HandshakePlans.itemSize(item), allowed, wait);
         return Tlv.paddingField(item);
+    }
+
+    /** Writes a message whose padding is paid for. */
+    private static void write(HandshakeIo io, byte[] message, HandshakePayer payer) throws IOException {
+        long dispatched = System.nanoTime();
+        io.write(message);
+        payer.written(dispatched, message.length);
+    }
+
+    /** The carrier of a handshake that completed, with what the messages of this end paid after those of the layers below. */
+    private static PipeIo paid(PipeIo pipe, HandshakePayer payer) {
+        return pipe.withCapabilities(caps -> caps.handshakeCost(HandshakeReceipts.join(pipe.capabilities().handshakeCost(), payer.receipts())));
     }
 
     private static void waitForShape(ClockDomain clock, long nanos) throws InterruptedIOException {
@@ -229,12 +265,12 @@ public final class Seal {
         // Message 1 carries application data only under a pre-shared key.
         EstablishPayload first = new EstablishPayload(null, profile.isPskBased() ? appData(c.appData(), 1, new AppDataSource.Known(profile, null, null)) : null, null, 0);
         int noise = Handshake.minLength(profile, 0) + first.length();
-        ShapeCost cost = new ShapeCost();
-        int pad = shape(c.shaper(), c.shapingLimits(), c.shapingBudget(), p, "hello", EstablishHello.headerLength(profile) + unit(p, noise), noise, cost);
+        var payer = new HandshakePayer(c.shapingBudget(), c.shapingLimits());
+        int pad = shape(c.shaper(), payer, p, "hello", EstablishHello.headerLength(profile) + unit(p, noise), noise);
         byte[] hello = hs.writeHello(first.withPadding(pad, false));
         HandshakeIo io = new HandshakeIo(p);
         try {
-            cost.write(io, hello, p.capabilities().writeOverhead());
+            write(io, hello, payer);
             EstablishClient.Reply reply;
             try {
                 reply = readUnit(io, b -> hs.readReply(b, 0, b.length));
@@ -265,11 +301,11 @@ public final class Seal {
             EstablishPayload last = new EstablishPayload(c.credential(), appData(c.appData(), 3, hs.known()), null, 0)
                     .withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
             noise = Handshake.minLength(profile, 2) + last.length();
-            pad = shape(c.shaper(), c.shapingLimits(), c.shapingBudget(), p, "finish", unit(p, noise), noise, cost);
-            cost.write(io, hs.writeFinish(last.withPadding(pad, false), c.signer()), p.capabilities().writeOverhead());
+            pad = shape(c.shaper(), payer, p, "finish", unit(p, noise), noise);
+            write(io, hs.writeFinish(last.withPadding(pad, false), c.signer()), payer);
             Established done = hs.finish();
             Peer peer = new Peer(reply.peerStatic(), reply.credential(), verdict, null, profile, c.mode(), hs.peerAppData(), profile.pqConfidential(), pqAuth, null);
-            return cost.attach(wrap(io, done, peer));
+            return paid(wrap(io, done, peer), payer);
         } catch (Throwable e) {
             io.fail(); // what the handshake held of the carrier goes with it
             throw e;
@@ -319,52 +355,6 @@ public final class Seal {
         }
     }
 
-    /**
-     * The messages an Establish wrote, paid for before the session exists from the accounts a new attachment starts
-     * with under the selected budget and limits. A handshake on a layered carrier adds to what the layers below it
-     * padded.
-     */
-    static final class ShapeCost {
-        final java.util.List<io.zmux.carrier.HandshakeCost.Unit> units = new java.util.ArrayList<>();
-        private Accounts accounts;
-        private Accounts.Scope scope;
-
-        int extra;
-        String charge;
-        long delay;
-
-        /** What the charge of this name, null: the default of handshake messages, admits for the next message. */
-        long room(io.zmux.shaping.ShapingBudget budget, io.zmux.shaping.ShapingLimits limits, String name) {
-            if (accounts == null) {
-                // The session clock does not run yet: the receipts transfer at attachment, in their own bins.
-                accounts = new Accounts(() -> 0);
-                accounts.install(budget, limits);
-                scope = accounts.attach();
-            }
-            return accounts.room(scope, accounts.chains(name, UnitClass.HANDSHAKE));
-        }
-
-        void write(HandshakeIo io, byte[] bytes, int fixed) throws IOException {
-            long dispatched = System.nanoTime();
-            io.write(bytes);
-            long baseline = (long) bytes.length + fixed - extra;
-            if (accounts != null) {
-                long payment = accounts.open(scope);
-                if (accounts.admit(payment, accounts.chains(charge, UnitClass.HANDSHAKE), extra, true, 0, 0) != extra) {
-                    throw new IllegalStateException("handshake layout exceeds shaping allowance");
-                }
-                accounts.commit(payment);
-                accounts.settle(payment, baseline, extra, false);
-            }
-            units.add(new io.zmux.carrier.HandshakeCost.Unit(dispatched, baseline, extra, charge, delay));
-        }
-
-        PipeIo attach(PipeIo pipe) {
-            var total = pipe.capabilities().handshakeCost().plus(new io.zmux.carrier.HandshakeCost(units));
-            return pipe.withHandshakeCost(total);
-        }
-    }
-
     /** The carrier of a finished handshake, with the carrier first bytes before any later byte. */
     private static PipeIo wrap(HandshakeIo io, Established done, Peer peer) {
         PipeIo.Exporter exporter = (label, context, length) -> {
@@ -393,6 +383,7 @@ public final class Seal {
     private static PipeIo server(PipeIo p, ServerConfig c, InboundTransform.Context context,
                                  java.util.function.BooleanSupplier cancelled) throws Exception {
         SocketAddress src = context.hint().source();
+        SetupControl setup = SetupControl.of(context);
         if (p.reader() == null || p.writer() == null) {
             throw new CarrierRejectedException(0, null, "invalid_config",
                     new SecureCarrierException(INVALID_CONFIG, "an Establish needs both halves"));
@@ -405,7 +396,7 @@ public final class Seal {
         }
         int wireProfile = 0;
         RecordMode mode = null;
-        boolean authenticated = false;
+        boolean authenticated = false, handedOver = false;
         byte[] psk = null; // the server's own copy of the Resolution's key, zeroed when the handshake ends
         try {
             var f = framing(p);
@@ -416,7 +407,7 @@ public final class Seal {
                 Dispatch.Result d = Dispatch.classify(io.buf, 0, io.buf.length, f, MAX_RECORD);
                 switch (d.kind()) {
                     case INCOMPLETE -> io.fill();
-                    case JOIN -> { return io.rest(null); }
+                    case JOIN -> { setup.existing(); return io.rest(null); }
                     case ESTABLISH -> { break loop; }
                     case RECORD -> {
                         // The one record that passes here is a lane's first.
@@ -425,13 +416,14 @@ public final class Seal {
                         b.put(io.buf).flip();
                         switch (CarrierAdmission.classify(b, 0, b.limit(), MAX_RECORD).kind()) {
                             case MORE -> io.fill();
-                            case LANE -> { return io.rest(null); }
+                            case LANE -> { setup.existing(); return io.rest(null); }
                             default -> throw new CarrierRejectedException(firstByte(io), null, "unknown_profile");
                         }
                     }
                     default -> throw new CarrierRejectedException(firstByte(io), null, "unknown_profile");
                 }
             }
+            setup.beginHandshake();
             EstablishHello h;
             while (true) {
                 try {
@@ -469,7 +461,7 @@ public final class Seal {
                 key = Objects.requireNonNullElse(resolved.staticKey(), key);
             }
             // Only a Handle can lack a key: the configuration requires the default for the Profiles without one.
-            if (key == null) throw refuse.of("no_static_key", null);
+            if (key == null) throw refuse.of("gate_error", new SecureCarrierException(INVALID_CONFIG, "no static key for this Handle"));
             byte[] keyId = KeyId.staticKeyId(key.publicKey());
             // A carrier without the Bound contract has no Binding to check it with, whatever the client mixed.
             byte[] binding;
@@ -490,7 +482,7 @@ public final class Seal {
             }
             boolean anonymous = !withPsk;
             if (!c.handshakeLimits().tryAcquire(anonymous)) throw refuse.of("handshake_capacity", null);
-            ShapeCost cost = new ShapeCost();
+            var payer = new HandshakePayer(c.shapingBudget(), c.shapingLimits());
             byte[] reply;
             boolean carriedFirstBytes;
             try {
@@ -518,14 +510,21 @@ public final class Seal {
                     var base = new EstablishPayload(cred, data, null, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
                     int floor = Sealer.MESSAGE_FLOOR;
                     int room = floor - (unit(p, floor) - floor) - Handshake.minLength(h.profile(), 1) - base.length() - FIRST_BYTES_ITEM;
-                    first = context.presenter().firstBytes(mode, h.handle(), room).orElse(null);
+                    try {
+                        first = setup.offer(mode, new HelloInfo(h.handle(), h.profile(), mode, keyId), room);
+                        if (first.length == 0) first = null;
+                    } catch (java.util.concurrent.CancellationException cut) {
+                        throw refuse.of("timeout", cut);
+                    } catch (RuntimeException failed) {
+                        throw refuse.of("gate_error", failed);
+                    }
                 }
                 EstablishPayload second = new EstablishPayload(cred, data, first, 0).withProof(c.signer() == null ? null : Proof.placeholder(c.signer()));
-                carriedFirstBytes = first != null && first.length != 0;
+                carriedFirstBytes = first != null;
                 int noise = Handshake.minLength(h.profile(), 1) + second.length();
                 int pad;
                 try {
-                    pad = shape(c.shaper(), c.shapingLimits(), c.shapingBudget(), p, "reply", unit(p, noise), noise, cost,
+                    pad = shape(c.shaper(), payer, p, "reply", unit(p, noise), noise,
                             nanos -> waitForShape(context.deadline().clockDomain(), nanos));
                 } catch (InterruptedIOException e) {
                     throw refuse.of("timeout", e);
@@ -545,7 +544,8 @@ public final class Seal {
             } catch (SecureCarrierException e) {
                 throw refuse.of(reason(e), e);
             }
-            cost.write(io, reply, p.capabilities().writeOverhead());
+            write(io, reply, payer);
+            if (carriedFirstBytes) setup.delivered();
             EstablishServer.Finish finish;
             try {
                 finish = readUnit(io, b -> hs.readFinish(b, 0, b.length));
@@ -569,46 +569,35 @@ public final class Seal {
             authenticated = true;
             List<AppData> clientData = c.anchor() != null ? AppData.verified(finish.appData()) : finish.appData();
             Peer early = new Peer(finish.peerStatic(), finish.credential(), verdict, null, h.profile(), mode, clientData, h.profile().pqConfidential(), pqAuth, keyId);
-            if (c.allowRecordMode() != null) {
-                boolean exporter = p.capabilities().exporter() != null;
-                if (!c.allowRecordMode().allow(new RecordPolicyInput(exporter, p.isCarrierSecure(), java.util.Optional.ofNullable(p.label()), true), mode, early)) throw refuse.of("record_mode", null);
-            }
-            // Commit is the last step that can fail: the deadline, the handshake completion and the deadline again
-            // (with the entry into commit) are judged first. No session keys are derived for a carrier already late.
-            if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()) {
-                throw refuse.of("timeout", null);
-            }
+            // No session keys are derived for a carrier already late.
+            if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()) throw refuse.of("timeout", null);
             Established done;
             try {
                 done = hs.finish();
             } catch (SecureCarrierException e) {
                 throw refuse.of(reason(e), e);
             }
-            if (cancelled.getAsBoolean() || context.deadline().cancelled() || context.deadline().expired()
-                    || !context.presenter().committing()) {
-                done.destroy();
-                throw refuse.of("timeout", null);
+            // From here the listener owns the carrier's end, and tells the client of a refusal if it has the parameters.
+            PipeIo inner = paid(wrap(io, done, early), payer);
+            handedOver = setup.authenticated(inner);
+            if (c.allowRecordMode() != null) {
+                boolean exporter = p.capabilities().exporter() != null;
+                if (!c.allowRecordMode().allow(new RecordPolicyInput(exporter, p.isCarrierSecure(), java.util.Optional.ofNullable(p.label()), true), mode, early)) throw refuse.of("record_mode", null);
             }
+            // The commit is the last step that can fail: the deadline is judged with the entry into it.
+            if (cancelled.getAsBoolean() || !setup.commit(Thread.currentThread()::interrupt)) throw refuse.of("timeout", null);
             Object value;
             try {
                 value = c.gate().commit(new CommitRequest(h.handle(), early), src);
             } catch (Exception failed) {
-                var rejection = refuse.of("commit", failed);
-                if (carriedFirstBytes) {
-                    try {
-                        writeRefusal(io, done, context.presenter(), failed);
-                    } catch (IOException | RuntimeException writeFailed) {
-                        // The admission failure remains the primary cause even if the carrier fails.
-                        rejection.addSuppressed(writeFailed);
-                    }
-                }
-                done.destroy();
-                throw rejection;
+                throw refuse.of("commit", failed);
             }
             // Accepted: no timeout, cancellation or later check refuses the carrier from here.
-            return cost.attach(wrap(io, done, early.withValue(value)));
+            Peer accepted = early.withValue(value);
+            setup.committed(accepted);
+            return PipeIoAccess.get().withCarrierPeer(inner, accepted);
         } catch (Throwable e) {
-            io.fail(); // what the handshake held of the carrier goes with it
+            if (!handedOver) io.fail(); // what the handshake held of the carrier goes with it
             if (!authenticated && e instanceof RuntimeException failed) {
                 throw new CarrierRejectedException(wireProfile, mode, "local_error", failed);
             }
@@ -616,26 +605,6 @@ public final class Seal {
         } finally {
             if (psk != null) java.util.Arrays.fill(psk, (byte) 0);
         }
-    }
-
-    /**
-     * Ends the unstarted session whose parameters message 2 carried: its CONNECTION_CLOSE (CONNECTION_REFUSED, or the
-     * application close of a {@link RefusalException}) is encoded by the session core with the carrier's shaping plan;
-     * this layer only protects and writes the record. Nothing is written when the session gives no record.
-     */
-    private static void writeRefusal(HandshakeIo carrier, Established done, InboundTransform.Presenter presenter,
-                                     Exception cause) throws IOException {
-        var refusal = cause instanceof RefusalException r ? r : null;
-        boolean application = refusal != null;
-        long code = application ? refusal.code() : TransportError.CONNECTION_REFUSED;
-        String reason = application ? refusal.reason() : "";
-        byte[] record = presenter.refusal(application, code, reason).orElse(null);
-        if (record == null) return;
-        if (done.sealer() != null) {
-            record = Frames.frame(carrier.messages() ? io.zmux.internal.join.Framing.MESSAGE : io.zmux.internal.join.Framing.STREAM,
-                    done.sealer().seal(record, 0, record.length));
-        }
-        carrier.write(record);
     }
 
     private interface Refuser {

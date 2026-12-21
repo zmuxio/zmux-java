@@ -1,17 +1,13 @@
 package io.zmux.http;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.Candidate;
+import io.zmux.control.Candidate;
 import io.zmux.CandidateOutcome;
 import io.zmux.CarrierKind;
 import io.zmux.ClockDomain;
 import io.zmux.PipeAuth;
-import io.zmux.SessionController;
-import io.zmux.SessionTarget;
-import io.zmux.CarrierOpener;
+import io.zmux.control.SessionController;
+import io.zmux.control.SessionTarget;
 import io.zmux.ZmuxConfig;
 import io.zmux.ZmuxSession;
 import io.zmux.shaping.ShapedPipe;
@@ -20,7 +16,6 @@ import io.zmux.shaping.ShaperFactory;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -49,7 +44,10 @@ class ModeHttpTest {
     }
 
     static Function<ZmuxConfig.Builder, ZmuxConfig.Builder> session(boolean multipath, ShaperFactory shaper) {
-        return b -> (multipath ? b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation() : b).shaper(shaper);
+        return b -> (multipath ? b
+                .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(io.zmux.Scheduling.builder().noProbation().build()) : b)
+                .shaping(io.zmux.ShapingConfig.builder().shaper(shaper).build());
     }
 
     /** The same, its sessions shaped by shaper. */
@@ -75,19 +73,16 @@ class ModeHttpTest {
 
     /** The HTTP kinds to url, by preference. */
     static List<Candidate> candidates(HttpCarrierClient c, URI url) {
-        return List.of(c.webSocketCandidate(WebSocketTest.ws(url), Map.of(), List.of()), c.streamingCandidate(url, Map.of()),
-                c.splitCandidate(url, Map.of()), c.exchangeCandidate(url.toString(), clientExchange()));
+        return List.of(c.webSocketCandidate("websocket", WebSocketTest.ws(url), Map.of(), List.of()), c.streamingCandidate("streaming", url, Map.of()),
+                c.splitCandidate("split", url, Map.of()), c.exchangeCandidate("exchange", url.toString(), clientExchange()));
     }
 
     static ZmuxSession open(ZmuxConfig config, List<Candidate> carriers) throws java.io.IOException {
-        var registrations = carriers.stream().map(carrier -> new SessionController.Candidate(carrier.kind().toString(),
-                carrier.kind().toString(), carrier.kind(), carrier.variant(), 0, false, true, List.of(),
-                (setup, request) -> new CarrierOpener.Opened(List.of(carrier.dialer().dial(request.credential(), request.timeout()))))).toList();
         var preparation = carriers.size() > 1 ? new PreparationClock() : null;
-        var options = SessionController.Options.of(java.util.UUID.randomUUID().toString(), registrations).withLimits(SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofSeconds(6))).withClockDomain(preparation == null ? ClockDomain.system() : new ClockDomain(preparation));
+        var options = SessionController.Options.builder(java.util.UUID.randomUUID().toString(), carriers).limits(SessionController.Limits.DEFAULT.withMaximumOpeners(1).withAttemptTimeout(Duration.ofSeconds(6))).clockDomain(preparation == null ? ClockDomain.system() : new ClockDomain(preparation)).build();
         try (var controller = new SessionController(options)) {
             try {
-                return controller.open(config, SessionTarget.empty()).session();
+                return controller.open(config, SessionTarget.builder(0).build()).session();
             } finally {
                 if (preparation != null) preparation.resume();
             }
@@ -153,7 +148,7 @@ class ModeHttpTest {
             for (Candidate k : candidates(c, f.base)) {
                 Seen client = new Seen();
                 server.pipes.clear();
-                var cfg = session(false, client).apply(ZmuxConfig.builder().eventLoops(f.loops)).build();
+                var cfg = session(false, client).apply(ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(f.loops).build())).build();
                 try (var s = open(cfg, List.of(k))) {
                     f.echo(s);
                     client.awaitKind(k.kind());

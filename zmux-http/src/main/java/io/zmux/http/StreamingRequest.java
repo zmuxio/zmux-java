@@ -39,7 +39,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * One streaming carrier ({@link HttpCarrierClient#pipe}) and the redirects of its request. Until
+ * One streaming carrier ({@link HttpCarrierClient#dial(URI, HttpDialOptions)}) and the redirects of its request. Until
  * the first response that is not a redirect the uplink bytes are kept, up to
  * {@link Redirects#MAX_REPLAY}; a redirect {@link Redirects#check} allows repeats the whole
  * request at the new URL on a new request, with a fresh credential, and sends the kept bytes
@@ -76,9 +76,9 @@ final class StreamingRequest {
     /** Writes made while redirecting, completed once the next request took them. */
     private final ArrayList<PipeWriter.Completion> deferred = new ArrayList<>(0);
     private PipeReader.Sink sink;
-    private boolean readerClosed, writerClosed, failed;
-    /** Why a redirect was refused: the carrier's error, reported by a write that fails after it. */
-    private Throwable refusal;
+    private boolean readerClosed, writerClosed;
+    /** The first failure survives a redirect even when no reader has started. */
+    private Throwable failure;
 
     private StreamingRequest(HttpCarrierClient client, URI url, Map<String, List<String>> headers, PipeOptions.Direction dir,
                              CarrierCredential credential, HttpTarget target) {
@@ -117,7 +117,7 @@ final class StreamingRequest {
     }
 
     private synchronized Channel carrierRequest() {
-        return redirecting || failed || current == null ? null : current.ch;
+        return redirecting || failure != null || current == null ? null : current.ch;
     }
 
     /** Opens the carrier at url (target's URL when there is a target). */
@@ -140,14 +140,13 @@ final class StreamingRequest {
             ch.close();
             throw e;
         }
-        PipeIo io = new PipeIo(r.reads ? r.new Reader() : null, r.writes ? r.new Writer() : null, Framing.BYTE_STREAM, "http " + dir,
-                Requests.connection(ch));
+        PipeIo io = PipeIo.of(r.reads ? r.new Reader() : PipeIo.NO_READER, r.writes ? r.new Writer() : PipeIo.NO_WRITER, Framing.BYTE_STREAM, "http " + dir, Requests.connection(ch), PipeIo.Capabilities.NONE);
         boolean h3 = Requests.h3(ch);
         if (dir != PipeOptions.Direction.BIDIRECTIONAL) {
-            return (h3 ? Requests.pipe(io, ch) : io.withReceiveMemory(BodyCarrier.RECEIVE_MEMORY)).withCarrier(CarrierKind.SPLIT);
+            return (h3 ? Requests.pipe(io, ch) : io.withCapabilities(caps -> caps.receiveMemory(BodyCarrier.RECEIVE_MEMORY))).withCarrier(CarrierKind.SPLIT);
         }
         io = Requests.pipe(io, ch);
-        if (io.capabilities().datagramChannel() != null) io = io.withDatagramChannel(r.new Datagrams());
+        if (io.capabilities().datagramChannel() != null) io = io.withCapabilities(caps -> caps.datagramChannel(r.new Datagrams()));
         return io.withCarrier(h3 ? CarrierKind.HTTP3 : CarrierKind.STREAMING);
     }
 
@@ -162,7 +161,7 @@ final class StreamingRequest {
                 .at(get ? Admission.Stage.HEAD : Admission.Stage.CARRIER, Framing.BYTE_STREAM, false);
         byte[] prefix = null;
         CarrierCredential.HeaderField field = null;
-        if (credential != null) {
+        if (credential != null && credential != CarrierCredential.NONE) {
             // Computed afresh for every request: a fresh prefix token.
             if (get) field = credential.header(info);
             else prefix = credential.prefix(info);
@@ -262,7 +261,7 @@ final class StreamingRequest {
         URI next;
         HttpRedirectException refused = null;
         synchronized (this) {
-            if (gen != generation || settled || failed) return false;
+            if (gen != generation || settled || failure != null) return false;
             next = null;
             try {
                 next = Redirects.follow(url, get ? "GET" : "POST", status, location, hops, true);
@@ -270,10 +269,8 @@ final class StreamingRequest {
                     throw new HttpRedirectException(status, next.toString(), "more than " + Redirects.MAX_REPLAY + " uplink bytes sent");
                 }
             } catch (HttpRedirectException e) {
-                failed = true;
+                failure = refused = e;
                 dropKept();
-                refused = e;
-                refusal = e;
             }
             if (refused == null) {
                 hops++;
@@ -304,6 +301,7 @@ final class StreamingRequest {
                 boolean closeReader, closeWriter;
                 Throwable why = null;
                 synchronized (this) {
+                    if (failure != null) { ch.close(); return; }
                     // Every byte kept so far, the writes made while redirecting among them, goes
                     // first on the new request, and later writes go to it: one step under the lock.
                     try {
@@ -338,15 +336,6 @@ final class StreamingRequest {
                     return;
                 }
                 carrierChanged();
-                boolean gone;
-                synchronized (this) { gone = failed; }
-                if (gone) {
-                    // Aborted while the request was made.
-                    if (writes) writerOf(nc).abort(new java.nio.channels.ClosedChannelException());
-                    if (reads) readerOf(nc).close();
-                    for (PipeWriter.Completion d : done) d.failed(new java.nio.channels.ClosedChannelException());
-                    return;
-                }
                 if (reads) {
                     if (closeReader) readerOf(nc).close();
                     else if (s != null) readerOf(nc).start(s);
@@ -370,26 +359,30 @@ final class StreamingRequest {
         return java.util.Objects.requireNonNull(c.writer(), "a writing request's carrier has a write half");
     }
 
-    /** The next request could not be made: the carrier fails. */
+    /** A detached request cannot deliver the failure of its replacement. */
     private void fail(Throwable cause) {
+        BodyCarrier c;
         PipeReader.Sink s;
         List<PipeWriter.Completion> done;
         synchronized (this) {
-            failed = true;
+            if (failure != null) return;
+            failure = cause;
+            c = redirecting ? null : current;
             redirecting = false;
             dropKept();
-            s = readerClosed ? null : sink;
+            s = c == null ? sink : null;
             sink = null;
             done = new ArrayList<>(deferred);
             deferred.clear();
         }
         carrierChanged();
+        if (c != null) writerOf(c).abort(cause);
         for (PipeWriter.Completion d : done) d.failed(cause);
         if (s != null) s.onError(cause);
     }
 
     private synchronized io.zmux.carrier.CarrierChannel datagramChannel() {
-        if (!accepted || failed || current == null) return null;
+        if (!accepted || failure != null || current == null) return null;
         var stream = io.zmux.http.internal.HttpTransport.stream(current.ch);
         return stream == null ? null : stream.datagrams();
     }
@@ -458,11 +451,14 @@ final class StreamingRequest {
         @Override public Channel carrierRequest() { return StreamingRequest.this.carrierRequest(); }
         @Override public void start(PipeReader.Sink s) {
             BodyCarrier c;
+            Throwable cause;
             synchronized (StreamingRequest.this) {
-                sink = s;
-                c = redirecting || failed ? null : current;
+                cause = failure;
+                if (cause == null) sink = s;
+                c = redirecting ? null : current;
             }
-            if (c != null) readerOf(c).start(s);
+            if (cause != null) s.onError(cause);
+            else if (c != null) readerOf(c).start(s);
         }
 
         @Override public void close() {
@@ -486,7 +482,7 @@ final class StreamingRequest {
             int gen;
             boolean keep;
             synchronized (StreamingRequest.this) {
-                if (failed) { done.failed(refusal != null ? refusal : new java.nio.channels.ClosedChannelException()); return; }
+                if (failure != null) { done.failed(failure); return; }
                 keep = kept != null && !settled;
                 if (keep) {
                     long n = batch.bytes();
@@ -523,11 +519,11 @@ final class StreamingRequest {
                     ChannelFuture replayed = null;
                     Throwable why;
                     synchronized (StreamingRequest.this) {
-                        if (kept && gen != generation && !StreamingRequest.this.failed) {
+                        if (kept && gen != generation && failure == null) {
                             if (redirecting) { deferred.add(done); return; }
                             replayed = currentOpening;
                         }
-                        why = refusal;
+                        why = failure;
                     }
                     if (replayed != null) replayed.addListener(result -> completeWrite(done, result.cause()));
                     else done.failed(why != null ? why : cause);
@@ -545,18 +541,7 @@ final class StreamingRequest {
         }
 
         @Override public void abort(Throwable cause) {
-            BodyCarrier c;
-            List<Completion> done;
-            synchronized (StreamingRequest.this) {
-                writerClosed = true;
-                failed = true;
-                dropKept();
-                c = redirecting ? null : current;
-                done = new ArrayList<>(deferred);
-                deferred.clear();
-            }
-            for (Completion d : done) d.failed(cause == null ? new java.nio.channels.ClosedChannelException() : cause);
-            if (c != null) writerOf(c).abort(cause);
+            fail(cause == null ? new java.nio.channels.ClosedChannelException() : cause);
         }
     }
 

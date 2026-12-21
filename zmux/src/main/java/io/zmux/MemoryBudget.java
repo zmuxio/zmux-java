@@ -2,7 +2,17 @@ package io.zmux;
 
 import java.util.function.Consumer;
 
-/** A thread-safe memory ledger shared by listeners and standalone sessions. */
+/**
+ * A thread-safe memory ledger shared by listeners and standalone sessions.
+ * Supply the same budget instance to their configuration builders to combine
+ * commitments. Per-listener receive-growth limits still apply.
+ *
+ * <p>Pressure pauses optional growth. Under persistent exhaustion a listener
+ * can reclaim the suspended session with the largest refundable balance.
+ * Inspect the budget's {@link #snapshot()} or the session's memory statistics
+ * for a detached reading. A busy pressure observer receives the latest
+ * transition in place of any pending notification.
+ */
 public final class MemoryBudget {
     final io.zmux.internal.memory.MemoryBudget ledger;
 

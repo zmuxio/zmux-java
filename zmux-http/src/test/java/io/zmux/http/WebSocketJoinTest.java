@@ -1,8 +1,5 @@
 package io.zmux.http;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import static org.junit.jupiter.api.Assertions.*;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -62,7 +59,9 @@ class WebSocketJoinTest {
     }
 
     @Test void aLateReplyReportLosesNothingOnMessages() throws Exception {
-        try (var f = new Fixture(b -> b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation(),
+        try (var f = new Fixture(b -> b
+                .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(io.zmux.Scheduling.builder().noProbation().build()),
                 b -> b, b -> b.webSocket(), false, null); var c = f.client(b -> b)) {
             var inner = f.endpoint.initializer(null, () -> new HostHandler(new java.util.concurrent.LinkedBlockingQueue<>()));
             var gate = new LateReply();
@@ -72,10 +71,10 @@ class WebSocketJoinTest {
                     ch.pipeline().addLast(inner);
                 }
             }).bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-            try (var client = Zmux.open(c.webSocketPipe(WebSocketTest.ws(f.base), Map.of(), List.of(), null), Role.CLIENT, f.config);
+            try (var client = Zmux.start(c.dial(WebSocketTest.ws(f.base), HttpDialOptions.webSocket(Map.of(), List.of())), Role.CLIENT, f.config);
                  var server = f.listener.accept(Duration.ofSeconds(5))) {
                 URI url = URI.create("ws://localhost:" + ((InetSocketAddress) late.localAddress()).getPort() + "/z");
-                ZmuxPipe pipe = client.addPipe(c.webSocketPipe(url, Map.of(), List.of(), null),
+                ZmuxPipe pipe = client.addPipe(c.dial(url, HttpDialOptions.webSocket(Map.of(), List.of())),
                         PipeOptions.builder().recordMode(RecordMode.SEALED).returnOnReply(true).build());
                 var release = gate.release.get(20, TimeUnit.SECONDS);
                 try { gate.confirm.get(20, TimeUnit.SECONDS); }

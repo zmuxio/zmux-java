@@ -16,10 +16,10 @@ class ClientCloseTest {
         var c = ExchangeTest.cfg().build();
         try (var f = Fixture.plain(b -> b.exchange(c))) {
             var hc = f.client(b -> b);
-            var session = Zmux.open(hc.exchangePipe(f.base.toString(), c), Role.CLIENT, f.config);
+            var session = Zmux.start(hc.dial(f.base.toString(), c), Role.CLIENT, f.config);
             var closing = hc.closeAsync();
             assertSame(closing.toCompletableFuture().get(10, TimeUnit.SECONDS), hc.closeAsync().get(1, TimeUnit.SECONDS));
-            assertThrows(CarrierClientClosedException.class, () -> hc.exchangePipe(f.base.toString(), c));
+            assertThrows(CarrierClientClosedException.class, () -> hc.dial(f.base.toString(), c));
             hc.close(); // after closeAsync: returns at once
             session.abort(0, "");
         }

@@ -14,7 +14,7 @@ import javax.crypto.spec.SecretKeySpec;
 import javax.net.ssl.SSLEngine;
 
 /**
- * The TLS exporter of a QUIC connection (RFC 8446 Section 7.5). The stack has no call for it, and its key log
+ * The TLS exporter of a QUIC connection (RFC 8446). The stack has no call for it, and its key log
  * has the exporter secret: {@link QuicClient} and {@link QuicServer} install {@link #KEYLOG} on their TLS
  * builder, and a host that builds its own codec for {@link QuicServer#serve} passes it to
  * {@code QuicSslContextBuilder.keylog}, which replaces any other key log. The secret stays in memory
@@ -56,7 +56,7 @@ public final class QuicExporter {
         }
     }
 
-    /** HKDF-Expand-Label (RFC 8446 Section 7.1) on the JDK's HMAC. */
+    /** HKDF-Expand-Label (RFC 8446) on the JDK's HMAC. */
     private static byte[] expandLabel(String mac, byte[] prk, String label, byte[] context, int length) throws GeneralSecurityException {
         byte[] full = ("tls13 " + label).getBytes(StandardCharsets.US_ASCII);
         ByteBuffer info = ByteBuffer.allocate(2 + 1 + full.length + 1 + context.length);

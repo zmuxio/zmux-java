@@ -24,11 +24,11 @@ class SecureCarrierTcpTest {
     private static final Duration WAIT = Duration.ofSeconds(5);
 
     private static ZmuxConfig.Builder multipath(ZmuxConfig.Builder b, PipeAuth auth) {
-        return b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(auth).noProbation();
+        return b.multipath(b.multipath().toBuilder().steadyAttachments(4).pipeAuth(auth).build()).scheduling(Scheduling.builder().noProbation().build());
     }
 
     private static ZmuxConfig.Builder config(EventLoops loops) {
-        return multipath(ZmuxConfig.builder().eventLoops(loops), PipeAuth.psk(PSK).withEndToEnd());
+        return multipath(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()), PipeAuth.builder().psk(PSK).endToEnd(true).build());
     }
 
     private static void bidi(ZmuxSession c, ZmuxSession s, int n) throws Exception {
@@ -36,13 +36,13 @@ class SecureCarrierTcpTest {
         new Random(n).nextBytes(data);
         try (var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var echo = ex.submit(() -> {
-                ZmuxStream st = s.acceptStream();
+                ZmuxStream st = s.acceptBi();
                 byte[] got = st.inputStream().readAllBytes();
                 st.write(got);
                 st.finish();
                 return null;
             });
-            ZmuxStream st = c.openStream();
+            ZmuxStream st = c.openBi(Preamble.EMPTY);
             st.write(data);
             st.finish();
             assertArrayEquals(data, st.inputStream().readAllBytes());
@@ -54,8 +54,8 @@ class SecureCarrierTcpTest {
     private static void addedPipeCarries(ZmuxSession c, ZmuxSession s, ZmuxPipe added, RecordMode mode) throws Exception {
         assertTrue(added.id().value() > 0);
         ListenerEntryTest.await(() -> s.pipes().size() == 2);
-        assertEquals(mode, c.pipeStats().stream().filter(p -> p.pipe().equals(added.id())).findFirst().orElseThrow().recordMode());
-        assertEquals(mode, s.pipeStats().stream().filter(p -> p.pipe().equals(added.id())).findFirst().orElseThrow().recordMode());
+        assertEquals(mode, c.observation().pipeStats().stream().filter(p -> p.pipe().equals(added.id())).findFirst().orElseThrow().recordMode());
+        assertEquals(mode, s.observation().pipeStats().stream().filter(p -> p.pipe().equals(added.id())).findFirst().orElseThrow().recordMode());
         c.pipes().stream().filter(p -> p.id().value() == 0).findFirst().orElseThrow().abort();
         ListenerEntryTest.await(() -> c.pipes().stream().noneMatch(p -> p.id().value() == 0));
         bidi(c, s, 1 << 18);
@@ -64,9 +64,9 @@ class SecureCarrierTcpTest {
     @Test void sealedByDefault() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
-                addedPipeCarries(c, s, c.addPipe(l.localAddress(), PipeOptions.defaults()), RecordMode.SEALED);
-                assertEquals(RecordMode.UNMANAGED, c.weakestRecordMode());
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                addedPipeCarries(c, s, c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()), RecordMode.SEALED);
+                assertEquals(RecordMode.UNMANAGED, c.info().weakestRecordMode());
             }
         }
     }
@@ -74,13 +74,14 @@ class SecureCarrierTcpTest {
     @Test void trustedOnlyWithBothEndsExplicit() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var strict = config(loops).build();
-            var trusting = config(loops).recordPolicy(x -> RecordMode.TRUSTED).allowRecordMode((x, m, p) -> m == RecordMode.TRUSTED).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(trusting)); var c = Zmux.connect(l.localAddress(), trusting); var s = l.accept(WAIT)) {
-                addedPipeCarries(c, s, c.addPipe(l.localAddress(), PipeOptions.defaults()), RecordMode.TRUSTED);
+            var trusting = config(loops)
+                    .security(SecurityConfig.builder().recordPolicy(x -> RecordMode.TRUSTED).allowRecordMode((x, m, p) -> m == RecordMode.TRUSTED).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(trusting)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, trusting); var s = l.accept(WAIT)) {
+                addedPipeCarries(c, s, c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()), RecordMode.TRUSTED);
             }
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(strict)); var c = Zmux.connect(l.localAddress(), strict); var s = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.of(strict)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, strict); var s = l.accept(WAIT)) {
                 var trusted = PipeOptions.builder().recordMode(RecordMode.TRUSTED).build();
-                assertThrows(IOException.class, () -> c.addPipe(l.localAddress(), trusted));
+                assertThrows(IOException.class, () -> c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), trusted));
                 ListenerEntryTest.await(() -> l.stats().rejected() == 1);
                 bidi(c, s, 1 << 10);
             }
@@ -89,13 +90,13 @@ class SecureCarrierTcpTest {
 
     @Test void boundOverTlsAndNeverOverPlainTcp() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = config(loops).allowRecordMode((x, m, p) -> m == RecordMode.BOUND).build();
+            var cfg = config(loops).security(SecurityConfig.builder().allowRecordMode((x, m, p) -> m == RecordMode.BOUND).build()).build();
             var tls = TlsOptions.client(TestTls.client(), "localhost").withSecure();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()).withSecure()).build());
-                 var c = Zmux.connectTls(l.localAddress(), tls, cfg); var s = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()).withSecure()).build()).serve(NetworkTest.any());
+                 var c = Zmux.start(Zmux.dialTls(l.localAddress(), tls, DialOptions.from(cfg)), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                 var bound = PipeOptions.builder().recordMode(RecordMode.BOUND).build();
-                addedPipeCarries(c, s, c.addTlsPipe(l.localAddress(), tls, bound), RecordMode.BOUND);
-                assertThrows(Exception.class, () -> c.addPipe(l.localAddress(), bound), "no Secure declaration");
+                addedPipeCarries(c, s, c.addPipe(Zmux.dialTls(l.localAddress(), tls, DialOptions.DEFAULT), bound), RecordMode.BOUND);
+                assertThrows(Exception.class, () -> c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), bound), "no Secure declaration");
             }
         }
     }
@@ -128,7 +129,7 @@ class SecureCarrierTcpTest {
             var cfg = config(loops).build();
             var infos = new CopyOnWriteArrayList<RejectInfo>();
             var close = ListenerConfig.builder().session(cfg).onReject(i -> infos.add(i)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), close); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(close).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 writeAll(ch, unknownHello());
                 assertEquals(0, readToEnd(ch));
                 assertEquals(1, infos.size());
@@ -136,7 +137,7 @@ class SecureCarrierTcpTest {
                 assertEquals(RecordMode.SEALED, infos.getFirst().recordMode());
             }
             var stall = ListenerConfig.builder().session(cfg).rejection(RejectInfo.Action.STALL).build();
-            try (var l = Zmux.listen(NetworkTest.any(), stall); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(stall).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 writeAll(ch, unknownHello());
                 ListenerEntryTest.await(() -> l.stats().rejected() == 1);
                 ch.configureBlocking(false);
@@ -165,7 +166,7 @@ class SecureCarrierTcpTest {
             var infos = new CopyOnWriteArrayList<RejectInfo>();
             var cfg = config(loops).build();
             var lc = ListenerConfig.builder().session(cfg).onReject(i -> infos.add(i)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT);
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT);
                  SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 var peer = (io.zmux.internal.wire.TransportParams) c.run(op -> c.core.peerParams());
                 var j = io.zmux.internal.join.Joiner.create(io.zmux.internal.join.Suite.AES, io.zmux.internal.join.Mode.SEALED,
@@ -183,7 +184,7 @@ class SecureCarrierTcpTest {
     @Test void anUnconfirmedCarrierIsEvictedByTheFifthAndHoldsNoPipe() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                 InetSocketAddress at = l.localAddress();
                 SocketChannel[] chs = new SocketChannel[5];
                 try {
@@ -213,8 +214,8 @@ class SecureCarrierTcpTest {
     @Test void pipeStatsListModesAndSessionCountsFailures() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var c = Zmux.connect(l.localAddress(), cfg); var s = l.accept(WAIT)) {
-                List<PipeStats> st = c.pipeStats();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                List<PipeStats> st = c.observation().pipeStats();
                 assertEquals(RecordMode.UNMANAGED, st.getFirst().recordMode());
                 assertEquals(0, c.stats().joinFailures());
                 assertEquals(0, s.stats().joinBatchDropped());

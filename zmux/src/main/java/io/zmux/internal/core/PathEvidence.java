@@ -17,8 +17,11 @@ public record PathEvidence(long generation, Optional<Timing> currentRtt, Optiona
     /** An RTT observation and its validity interval. */
     public record Timing(long sampledAt, long validUntil, Duration rtt) {}
 
-    /** Measured delivery over an acknowledged interval. */
-    public record Delivery(long start, long end, long bytes, double bytesPerSecond, long validUntil, io.zmux.PeerReceiveQuality.Load load) {}
+    /**
+     * Measured delivery over one window: start and end place it on the local clock, interval is its duration (on the
+     * peer's clock when the acknowledgements carried ACK Time), so end less interval need not be start.
+     */
+    public record Delivery(long start, long end, long interval, long bytes, double bytesPerSecond, long validUntil, io.zmux.PeerReceiveQuality.Load load) {}
 
     /** The directional health or measurement selected by a decision. */
     public enum Field { HEALTH, CURRENT_RTT, BASELINE_RTT, DELIVERY, LOSS, LOAD, QUEUE_DELAY }
@@ -33,7 +36,6 @@ public record PathEvidence(long generation, Optional<Timing> currentRtt, Optiona
         long validUntil();
         Object connection();
         long counterGeneration();
-        long start();
         long sent();
         long lost();
         Object source();

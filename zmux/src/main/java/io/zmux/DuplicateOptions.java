@@ -1,6 +1,14 @@
 package io.zmux;
 
-/** Application-verified endpoint identities and an optional best-effort route rejoin. The identities are copied in and out and compared by content. */
+/**
+ * Application-verified endpoint identities and an optional best-effort route rejoin. The identities are copied in and out and compared by content.
+ *
+ * <p>Resolve duplicate sessions only after verifying that they connect the same endpoints.
+ * Supply the same identities at the two endpoints in reverse local and peer order.
+ * For a symmetric carrier, designate its dialer before resolving duplicates. The
+ * stream role and dialer identity are independent. An optional rejoin is observed through
+ * the result and can be cancelled independently of duplicate resolution.
+ */
 public record DuplicateOptions(byte[] localIdentity, byte[] peerIdentity, Rejoin rejoin, Cancellation cancellation) {
     /** An exact member and carrier opener for a one-shot rejoin. */
     public record Rejoin(MemberSpec member, CarrierOpener opener) {

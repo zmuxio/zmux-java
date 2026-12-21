@@ -29,9 +29,9 @@ class AsyncApiTest {
     }
     @Test void fifoAsyncWritesAndSynchronousFinUseOneDirectionOwner() throws Exception {
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = get(pair.client().openStreamAsync());
-            var incoming = pair.server().acceptStreamAsync();
+             var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = get(pair.client().openBiAsync(Preamble.EMPTY));
+            var incoming = pair.server().acceptBiAsync();
             byte[] first = new byte[1 << 20], second = new byte[1 << 20];
             Arrays.fill(first, (byte) 17); Arrays.fill(second, (byte) 29);
             var one = ByteBuffer.wrap(first); var two = ByteBuffer.wrap(second);
@@ -43,14 +43,14 @@ class AsyncApiTest {
             assertArrayEquals(first, Arrays.copyOfRange(actual, 0, first.length));
             assertArrayEquals(second, Arrays.copyOfRange(actual, first.length, actual.length));
             assertEquals(one.limit(), one.position()); assertEquals(two.limit(), two.position());
-            assertEquals(sender.id(), get(sender.idAsync()));
+            assertEquals(sender.pinId(), get(sender.pinIdAsync()));
             assertFalse(a.cancel(true)); sender.close(); receiver.close();
         }
     }
     @Test void unidirectionalOpenAcceptAndAsyncFinShareCreditAndEof() throws Exception {
-        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var incoming = pair.server().acceptReceiveStreamAsync();
-            var sender = get(pair.client().openSendStreamAsync(Preamble.EMPTY));
+        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var incoming = pair.server().acceptUniAsync();
+            var sender = get(pair.client().openUniAsync(Preamble.EMPTY));
             var written = sender.writeAsync(ByteBuffer.wrap(new byte[] {3, 4, 5}));
             var fin = sender.finishAsync();
             var receiver = get(incoming);
@@ -59,16 +59,17 @@ class AsyncApiTest {
         }
     }
     @Test void cancelledAcceptAndCreditWaitDoNotConsumeAnotherStreamsSlot() throws Exception {
-        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).maxIncomingStreams(4).build())) {
-            var accept = pair.server().acceptStreamAsync(); assertTrue(accept.cancel(true));
+        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).maxIncomingStreams(4).build())) {
+            var accept = pair.server().acceptBiAsync(); assertTrue(accept.cancel(true));
             var held = new ArrayList<ZmuxStream>();
-            for (int i = 0; i < 4; i++) held.add(get(pair.client().openStreamAsync()));
+            for (int i = 0; i < 4; i++) held.add(get(pair.client().openBiAsync(Preamble.EMPTY)));
             var first = held.getFirst();
-            var waiting = pair.client().openStreamAsync(); assertTrue(waiting.cancel(true));
+            var waiting = pair.client().openBiAsync(Preamble.EMPTY); assertTrue(waiting.cancel(true));
             assertTrue(waiting.isCancelled()); first.close();
-            var next = get(pair.client().openStreamAsync());
+            var next = get(pair.client().openBiAsync(Preamble.EMPTY));
             get(next.writeAsync(ByteBuffer.wrap(new byte[] {8})));
-            var receiver = get(pair.server().acceptStreamAsync());
+            var receiver = get(pair.server().acceptBiAsync());
             ByteBuffer bytes = ByteBuffer.allocate(1); assertEquals(1, get(receiver.readAsync(bytes)));
             assertEquals(8, bytes.get(0)); next.close(); receiver.close();
             for (var stream : held) stream.close();
@@ -76,9 +77,9 @@ class AsyncApiTest {
     }
     @Test void concurrentCancellationAcknowledgementsDoNotLoseWakeupsOrConsumeData() throws Exception {
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
-             var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream(); sender.id();
-            var receiver = pair.server().acceptStream(); ByteBuffer abandoned = ByteBuffer.allocate(8);
+             var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY); sender.pinId();
+            var receiver = pair.server().acceptBi(); ByteBuffer abandoned = ByteBuffer.allocate(8);
             var pending = receiver.readAsync(abandoned);
             receiver.session.run(op -> true);
             var entered = new CountDownLatch(1); var proceed = new CountDownLatch(1);
@@ -99,7 +100,7 @@ class AsyncApiTest {
         }
     }
     @Test void decidedOutcomeRefusesCancellationButACallerCompletionStillWins() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             var entered = new CountDownLatch(1); var proceed = new CountDownLatch(1);
             var result = pair.client().async(op -> 42, null, null, Long.MAX_VALUE, raw -> {
                 assertFalse(io.zmux.internal.loop.SessionHost.onHostThread()); entered.countDown(); latch(proceed); return (Integer) raw;
@@ -112,9 +113,9 @@ class AsyncApiTest {
         }
     }
     @Test void aReadQueuedBehindAnotherTimesOutWithoutTouchingItsBuffer() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream(); sender.id();
-            var receiver = pair.server().acceptStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY); sender.pinId();
+            var receiver = pair.server().acceptBi();
             var first = receiver.readAsync(ByteBuffer.allocate(1));
             receiver.setReadTimeout(Duration.ofMillis(100));
             var destination = ByteBuffer.allocate(1); var next = receiver.readAsync(destination);
@@ -126,10 +127,10 @@ class AsyncApiTest {
         }
     }
     @Test void ownedChunkCancelledBehindAWriteIsReleasedOnceWithoutBeingRead() throws Exception {
-        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream(); sender.setSendBuffer(16384);
+        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY); sender.setSendBuffer(16384);
             var first = sender.writeAsync(ByteBuffer.allocate(4 << 20));
-            var receiver = pair.server().acceptStream();
+            var receiver = pair.server().acceptBi();
             var released = new AtomicInteger();
             var releaseObserved = new CountDownLatch(1);
             var chunk = Chunk.of(ByteBuffer.wrap(new byte[] {5, 6}), () -> {
@@ -144,11 +145,11 @@ class AsyncApiTest {
         }
     }
     @Test void aFailingWithdrawalCannotStrandTheRemainingPendingOperations() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             var withdrawn = new AtomicInteger();
             var first = pair.client().async(op -> Operation.PENDING,
                     op -> { withdrawn.incrementAndGet(); throw new IllegalStateException("withdraw"); }, null, Long.MAX_VALUE, raw -> raw);
-            var second = pair.client().acceptStreamAsync();
+            var second = pair.client().acceptBiAsync();
             pair.client().run(op -> true); pair.client().close();
             assertThrows(ExecutionException.class, () -> get(first));
             assertThrows(ExecutionException.class, () -> get(second));
@@ -157,16 +158,16 @@ class AsyncApiTest {
     }
 
     @Test void completionsNeverRunOnALoopAndADecidedOutcomeCannotBeCancelled() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var pending = pair.client().acceptStreamAsync();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var pending = pair.client().acceptBiAsync();
             var callback = pending.handle((value, error) -> { assertFalse(io.zmux.internal.loop.SessionHost.onHostThread()); return true; });
-            var opened = pair.server().openStream(); opened.write(new byte[] {1});
+            var opened = pair.server().openBi(Preamble.EMPTY); opened.write(new byte[] {1});
             assertTrue(get(callback)); assertFalse(pending.cancel(true)); assertFalse(pending.isCancelled());
         }
     }
 
     @Test void closingLoopWaitsForSynchronousAttemptBeforeReturningItsBuffer() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             var admissionStopped = new CountDownLatch(1);
             var proceed = new CountDownLatch(1);
             CompletableFuture<Object> outcome = new CompletableFuture<>();
@@ -202,9 +203,9 @@ class AsyncApiTest {
     }
 
     @Test void publicReadTimeoutLeavesNoLateAccessToTheBorrowedBuffer() throws Exception {
-        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream(); sender.id();
-            var receiver = pair.server().acceptStream(); receiver.setReadTimeout(Duration.ofMillis(10));
+        try (var loops = EventLoops.create(2); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY); sender.pinId();
+            var receiver = pair.server().acceptBi(); receiver.setReadTimeout(Duration.ofMillis(10));
             var destination = ByteBuffer.allocate(8); var timed = receiver.readAsync(destination);
             var failure = assertThrows(ExecutionException.class, () -> get(timed));
             assertInstanceOf(SocketTimeoutException.class, failure.getCause());
@@ -216,8 +217,8 @@ class AsyncApiTest {
     }
 
     @Test void readOnlyDestinationValidationIsSharedWithoutFailingTheSession() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream(); sender.id(); var receiver = pair.server().acceptStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY); sender.pinId(); var receiver = pair.server().acceptBi();
             var invalid = ByteBuffer.allocate(1).asReadOnlyBuffer();
             assertThrows(java.nio.ReadOnlyBufferException.class, () -> receiver.readAsync(invalid));
             assertThrows(java.nio.ReadOnlyBufferException.class, () -> receiver.read(invalid));
@@ -230,20 +231,20 @@ class AsyncApiTest {
 
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void submissionAfterLoopClosureReturnsOwnedChunksWithoutRegisteringWaiters() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream(); var released = new AtomicInteger();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY); var released = new AtomicInteger();
             loops.close();
             var chunk = Chunk.of(ByteBuffer.wrap(new byte[] {2}), released::incrementAndGet);
             var write = sender.writeChunkAsync(chunk);
             assertThrows(ExecutionException.class, () -> get(write)); assertEquals(1, released.get());
             assertThrows(IllegalStateException.class, chunk::remaining);
-            assertThrows(ExecutionException.class, () -> get(pair.client().acceptStreamAsync()));
+            assertThrows(ExecutionException.class, () -> get(pair.client().acceptBiAsync()));
             Leaks.none(loops); sender.close();
         }
     }
     @Test void writeOwnerNeverBlocksTryWriteAndHoldsFinishBehindAPendingWrite() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY);
             sender.setSendBuffer(16384);
             var pending = sender.writeAsync(ByteBuffer.allocate(4 << 20));
             assertEquals(0, sender.tryWrite(ByteBuffer.allocate(1)));
@@ -257,15 +258,15 @@ class AsyncApiTest {
         }
     }
     @Test void completionsOfOneStreamArriveInOrderAndCancellationNeverWaitsForTheLoop() throws Exception {
-        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var sender = pair.client().openStream();
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var sender = pair.client().openBi(Preamble.EMPTY);
             var order = new java.util.concurrent.ConcurrentLinkedQueue<Integer>();
             var writes = new ArrayList<CompletableFuture<Void>>();
             for (int i = 0; i < 200; i++) { int n = i; writes.add(sender.writeAsync(ByteBuffer.allocate(64)).thenRun(() -> order.add(n))); }
             for (var write : writes) get(write);
             assertEquals(java.util.stream.IntStream.range(0, 200).boxed().toList(), new ArrayList<>(order));
-            var receiver = pair.server().acceptStream();
-            var pending = pair.server().acceptStreamAsync(); pair.server().run(op -> true);
+            var receiver = pair.server().acceptBi();
+            var pending = pair.server().acceptBiAsync(); pair.server().run(op -> true);
             var entered = new CountDownLatch(1); var proceed = new CountDownLatch(1);
             pair.server().driver.executeCarrier(() -> { entered.countDown(); latch(proceed); });
             try { latch(entered); assertTrue(pending.cancel(true)); assertTrue(pending.isCancelled()); }

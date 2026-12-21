@@ -29,11 +29,11 @@ class CloseDeliveryTest {
         byte[] data = new byte[1 << 20];
         new java.util.Random(code).nextBytes(data);
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var st = client.openStream();
+            var st = client.openBi(Preamble.EMPTY);
             st.write(data);
-            var second = client.openStream();
+            var second = client.openBi(Preamble.EMPTY);
             second.write(new byte[] {1, 2, 3});
-            var in = server.acceptStream(Duration.ofSeconds(5));
+            var in = server.acceptBi(Duration.ofSeconds(5));
             assertNotNull(in);
             Future<byte[]> read = workers.submit(() -> {
                 var got = new java.io.ByteArrayOutputStream();
@@ -104,11 +104,11 @@ class CloseDeliveryTest {
         };
 
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            var dial = workers.submit(() -> Zmux.open(pair[0].withHalves(reader, writer), Role.CLIENT, cfg));
-            try (var peer = Zmux.open(pair[1], Role.SERVER, cfg);
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var dial = workers.submit(() -> Zmux.start(pair[0].withHalves(reader, writer), Role.CLIENT, cfg));
+            try (var peer = Zmux.start(pair[1], Role.SERVER, cfg);
                  var local = dial.get(5, TimeUnit.SECONDS)) {
-                var stream = local.openStream();
+                var stream = local.openBi(Preamble.EMPTY);
                 armed.set(true);
                 stream.write(new byte[] {1});
                 var write = blockedWrite.get(20, TimeUnit.SECONDS);
@@ -128,10 +128,10 @@ class CloseDeliveryTest {
 
     @Test void overTcp() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg))) {
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any())) {
                 for (long code : new long[] {0x2a, 0}) {
-                    var c = Zmux.connect(l.localAddress(), cfg);
+                    var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                     closeDelivers(c, l.accept(Duration.ofSeconds(5)), code, code == 0 ? "" : "bye");
                 }
             }
@@ -141,12 +141,12 @@ class CloseDeliveryTest {
     @Test void overTls() throws Exception {
         TestTls.init();
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var tls = TlsOptions.client(TestTls.client(), "localhost");
                 for (long code : new long[] {0x2a, 0}) {
-                    var c = Zmux.connectTls(l.localAddress(), tls, cfg);
+                    var c = Zmux.start(Zmux.dialTls(l.localAddress(), tls, DialOptions.from(cfg)), Role.CLIENT, cfg);
                     closeDelivers(c, l.accept(Duration.ofSeconds(5)), code, code == 0 ? "" : "bye");
                 }
             }

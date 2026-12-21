@@ -81,6 +81,7 @@ class AckSnapshotSplitTest {
         s = new Session(config.build(), 0);
         s.attachBootstrap(IO, IO);
         boot = s.pipes().get(0);
+        Poke.set(s, "paramsWritten", true);
         s.processPeerParams(tp.copy());
         Poke.set(boot.in().first().rx, "recs", 1L);
         Poke.set(boot.in().first().rx, "expectTp", false);

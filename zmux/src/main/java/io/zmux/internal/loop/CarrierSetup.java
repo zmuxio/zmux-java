@@ -217,6 +217,31 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
 
 
     public CarrierSetup() { this(State.PENDING, null, null); }
+    private SetupClock clock;
+
+    /** Starts the carrier's setup clock at its arrival; a later phase of the same arrival keeps the one it has. */
+    void clock(Supplier<SetupClock> arrival) {
+        if (clock() != null) return;
+        var made = arrival.get(); // reads the host's clock
+        synchronized (lock) { if (clock == null) clock = made; }
+    }
+
+    /** The one clock of this carrier's setup. */
+    SetupClock clock() {
+        synchronized (lock) { return clock; }
+    }
+
+    /** Runs expired on host, whose loop calls this, once the limit of the setup's step passes. */
+    public void watchLimit(SessionHost host, Runnable expired) { clock().watch(host, bound -> expired.run()); }
+
+    public void unwatchLimit() { clock().unwatch(); }
+
+    /** The nanoseconds left of the setup's step; Long.MAX_VALUE without a limit. */
+    public long remaining() {
+        var limits = clock();
+        return Math.max(0, io.zmux.internal.core.Time.sub(limits.deadline(), limits.now()));
+    }
+
     static CarrierSetup reservation() { return new CarrierSetup(State.RESERVED, null, null); }
     void reserveSlots(ListenerHub.AdmissionSlots.Lease guard) {
         synchronized (lock) {
@@ -257,7 +282,7 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
     private ListenerHub.AdmissionSlots.Lease retiringSlots;
 
     /** The admission lease can outlive the setup result until the attachment is released. */
-    public boolean holdsAdmissionSlotForTests() {
+    boolean holdsAdmissionSlot() {
         synchronized (lock) { return slots != null || retiringSlots != null; }
     }
 
@@ -595,15 +620,12 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
         return new Opening(step, listener);
     }
 
-    /** A slow accepted upgrade may still fail the live carrier. */
+    /** Opens an accepted carrier; false when that failed at once. A slow upgrade may still fail the live carrier. */
     boolean acceptedUpgrade(Transport carrier, io.zmux.adapter.Upgrade step, ListenerHub.Owner listener) {
         var opening = new Opening(step, listener);
         var upgrade = opening.ready;
         onResult(error -> { if (error != null) opening.cancel(error); });
-        if (upgrade.isCompletedExceptionally()) {
-            reject(carrier, null);
-            return false;
-        }
+        if (upgrade.isCompletedExceptionally()) return false;
         // A never-ending host stage must not keep the retired carrier's failure handler.
         CompletableFuture.anyOf(upgrade, closed().handle((v, e) -> null)).whenComplete((v, e) -> {
             if (e != null) carrier.loop().tryExecute(() -> connectionLost(carrier, e));
@@ -659,7 +681,10 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
         private final CarrierSetup setup;
         private Handoff(CarrierSetup setup) { this.setup = setup; }
         public void releasePending() { setup.releaseSlots(); }
-        public void commit() { setup.complete(Event.SUCCESS, null); }
+        public void commit() {
+            setup.complete(Event.SUCCESS, null);
+            synchronized (setup.lock) { setup.clock = null; } // the setup is over
+        }
         @Override public void close() { setup.refused(); }
     }
 
@@ -814,6 +839,9 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
         return true;
     }
 
+    /** Whether the host or the listener's stop ended the setup, whatever became of the carrier since. */
+    boolean withdrawn() { return withdrawal() != null; }
+
     private IOException withdrawal() {
         synchronized (lock) { return withdrawal; }
     }
@@ -936,6 +964,7 @@ public final class CarrierSetup implements io.zmux.internal.spi.AdapterPorts.Set
         }
         upShare.until(combined.closed());
         downShare.until(combined.closed());
+        combined.clock(up::clock); // the pair goes on under the uplink's, which took the earlier arrival
         combined.track(upCarrier.carrier);
         combined.track(downCarrier.carrier);
         combined.result.whenComplete((v, e) -> {

@@ -1,8 +1,5 @@
 package io.zmux.http;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
@@ -40,8 +37,10 @@ public final class WssInteropPeer {
 
     public static void run(String[] args, Consumer<ZmuxSession> script) throws Exception {
         try (var loops = EventLoops.create(2); var group = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory())) {
-            var config = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).maxIncomingUniStreams(16).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)))
-                    .pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((carrier, mode, peer) -> true).build();
+            var config = ZmuxConfig.builder()
+                    .runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).maxIncomingUniStreams(16)
+                    .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
+                    .security(io.zmux.SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build()).build();
             switch (args[0]) {
                 case "wss-server" -> server(config, group, script);
                 case "wss-client" -> client(args[1], config, group, script);
@@ -73,9 +72,9 @@ public final class WssInteropPeer {
         var tls = SslContextBuilder.forClient().sslProvider(SslProvider.JDK).protocols("TLSv1.3").trustManager(InsecureTrustManagerFactory.INSTANCE);
         try (var http = HttpCarrierClient.builder().group(group).tls(tls).timeout(Duration.ofSeconds(10)).build()) {
             URI url = URI.create("wss://" + addr + "/zmux");
-            ZmuxSession session = Zmux.open(http.webSocketPipe(url, Map.of(), List.of(), null), Role.CLIENT, config);
+            ZmuxSession session = Zmux.start(http.dial(url, HttpDialOptions.webSocket(Map.of(), List.of())), Role.CLIENT, config);
             printKeys(session);
-            session.addPipe(http.webSocketPipe(url, Map.of(), List.of(), null), PipeOptions.builder().recordMode(RecordMode.BOUND).build());
+            session.addPipe(http.dial(url, HttpDialOptions.webSocket(Map.of(), List.of())), PipeOptions.builder().recordMode(RecordMode.BOUND).build());
             script.accept(session);
             // The close frames go out before the event loops stop.
             Thread.sleep(300);
@@ -83,6 +82,6 @@ public final class WssInteropPeer {
     }
 
     private static void printKeys(ZmuxSession session) throws IOException {
-        System.out.println("KEYS " + HexFormat.of().formatHex(session.exportKeyingMaterial("EXPORTER-interop-app", new byte[0], 16)));
+        System.out.println("KEYS " + HexFormat.of().formatHex(session.security().exportKeyingMaterial("EXPORTER-interop-app", new byte[0], 16)));
     }
 }

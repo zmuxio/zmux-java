@@ -118,7 +118,7 @@ final class StreamPipe {
         };
         // The stream fails (a reset, the outer session's end) when its path fails, so a stall behind the outer
         // session's queues or rate limits never fails the nested pipe.
-        return PipeIo.of(reader, writer).withCarrierConn(stream.session.driver).withLaneOpener(this::openLane).withReportsFailure();
+        return PipeIo.of(reader, writer).withCarrierConn(stream.session.driver).withCapabilities(caps -> caps.laneOpener(this::openLane).reportsFailure(true));
     }
 
     private boolean post(Runnable task) { return stream.session.driver.executeCarrier(task); }
@@ -135,12 +135,12 @@ final class StreamPipe {
 
     private void write() {
         if (pending == null) return;
-        stream.session.core.sending().cancelWriteWait(stream.st, writable);
         try {
             while (index < pending.size()) {
                 StreamRecv.Chunk chunk = pending.get(index);
                 stream.session.core.sending().writeChunk(stream.st, chunk.data(), chunk.buf(), false);
-                if (chunk.data().hasRemaining()) { stream.session.core.sending().waitWrite(stream.st, writable, chunk.data().remaining(), chunk.buf()); return; }
+                if (chunk.data().hasRemaining()) { stream.session.core.sending().waitWrite(stream.st, writable, chunk.data().remaining()); return; }
+                stream.session.core.sending().cancelWriteWait(stream.st, writable);
                 chunk.buf().unref(); index++;
             }
             PipeWriter.Completion done = completion; pending = null; completion = null;

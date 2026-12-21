@@ -10,6 +10,7 @@ import io.zmux.internal.spi.CarrierProvider;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayDeque;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -76,6 +77,27 @@ final class CarrierSamplerTest {
         var reset = connection.read().orElseThrow();
         assertEquals(1, reset.generation());
         assertEquals(first.carrierId(), reset.carrierId());
+    }
+
+    @Test void aRequestSamplesInTheBackgroundAtMostOnceAnInterval() {
+        var connection = registry.attach(identity, provider(CarrierSource.NETTY_QUIC));
+        assertNull(connection.latest());
+        assertEquals(INTERVAL, connection.request());
+        assertEquals(INTERVAL, connection.request());
+        assertEquals(1, work.size(), "one sample under way");
+        work.remove().run();
+        clock.set(5);
+        respond(new QuicCounters(10, 1));
+        var first = connection.latest();
+        assertEquals(List.of(5L, 0L, 10L, 1L), List.of(first.at(), first.generation(), first.sent(), first.lost()));
+        assertEquals(INTERVAL - 5, connection.request(), "a second after the sample before");
+        assertTrue(work.isEmpty());
+        assertSame(first, connection.latest());
+        advance(connection, new QuicCounters(30, 2));
+        assertEquals(first.source(), connection.latest().source());
+        assertEquals(30, connection.latest().sent());
+        advance(connection, null);
+        assertNull(connection.latest(), "a sample without counts");
     }
 
     @Test void detachesAndDistinguishesReplacementFromAReattachment() {

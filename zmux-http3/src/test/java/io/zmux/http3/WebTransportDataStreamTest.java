@@ -98,28 +98,28 @@ class WebTransportDataStreamTest {
         try (var listener = Zmux.listener(ListenerConfig.builder().session(config).admission(admission).build());
              var endpoint = HttpEndpoint.builder(listener).webTransport().build();
              var server = Http3Server.bind(new InetSocketAddress("127.0.0.1", 0),
-                     QuicSslContextBuilder.forServer(H3TestSupport.kmf(), "changeit"), OPTIONS, endpoint, null);
+                     QuicSslContextBuilder.forServer(H3TestSupport.kmf(), "changeit"), OPTIONS, endpoint);
              var client = Http3Client.builder(
                      QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()), OPTIONS).timeout(LIMIT).build()) {
             URI target = URI.create("https://localhost:" + server.address().getPort() + "/wt");
             // A rejected CONNECT consumes ID 0. The next session uses quarter ID 1 and pipe ID 8.
             var refusal = assertThrows(ExecutionException.class,
-                    () -> Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT).get(5, SECONDS));
+                    () -> Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS));
             assertInstanceOf(QuicStreamResetException.class, refusal.getCause());
             assertEquals(1, decisions.get());
-            try (var wt = Http3Client.openWebTransportAsync(client, target, Map.of(), ticket, LIMIT).get(5, SECONDS)) {
+            try (var wt = Http3Client.dialWebTransportAsync(client, target, Map.of(), ticket, LIMIT).get(5, SECONDS)) {
                 assertEquals(4, wt.id());
                 assertEquals(2, decisions.get());
-                var pipe = wt.openPipeAsync().get(5, SECONDS);
+                var pipe = wt.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, SECONDS);
                 assertEquals(8, pipe.capabilities().datagramChannel().channelStreamId());
-                try (var sender = Zmux.open(pipe, Role.CLIENT, config);
+                try (var sender = Zmux.start(pipe, Role.CLIENT, config);
                      var receiver = listener.accept(LIMIT)) {
                     assertNotNull(receiver);
                     H3TestSupport.exchange(sender, receiver, 4097);
                     H3TestSupport.exchange(receiver, sender, 8193);
                     byte[] marker = {0x4a, 0x47, 0x32};
-                    sender.datagrams().send(ByteBuffer.wrap(marker));
-                    assertArrayEquals(marker, receiver.datagrams().receive());
+                    sender.datagrams().trySendDatagram(ByteBuffer.wrap(marker), io.zmux.DatagramSendOptions.INHERIT);
+                    assertArrayEquals(marker, receiver.datagrams().receiveDatagram());
                     assertEquals(1, receiver.stats().datagramsReceivedChannel());
                     assertTrue(wt.draining().cancel(false));
                     wt.drainAsync().get(5, SECONDS);
@@ -176,7 +176,7 @@ class WebTransportDataStreamTest {
             for (var test : List.of(Map.entry(403, Map.of("origin", List.of("https://example.invalid"))),
                     Map.entry(307, Map.<String, List<String>>of()))) {
                 var failure = assertThrows(ExecutionException.class,
-                        () -> Http3Client.openWebTransportAsync(client, target, test.getValue(), null, LIMIT).get(5, SECONDS));
+                        () -> Http3Client.dialWebTransportAsync(client, target, test.getValue(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS));
                 assertEquals(test.getKey().intValue(), assertInstanceOf(HttpStatusException.class, failure.getCause()).status());
                 assertEquals(Long.valueOf(Http3ErrorCode.H3_REQUEST_CANCELLED.code()), resets.poll(5, SECONDS));
             }
@@ -227,7 +227,7 @@ class WebTransportDataStreamTest {
              var client = HttpTransport.clientBuilder(new Http3ClientTransport(
                      QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()), OPTIONS, transport)).timeout(LIMIT).build()) {
             URI target = URI.create("https://localhost:" + server.address().getPort() + "/wt");
-            var opening = Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT);
+            var opening = Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT);
             Runnable failWrite = blocked.get(5, SECONDS);
             try {
                 assertFalse(opening.isDone());
@@ -274,11 +274,11 @@ class WebTransportDataStreamTest {
              var client = HttpTransport.clientBuilder(new Http3ClientTransport(
                      QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()), OPTIONS, transport)).timeout(LIMIT).build()) {
             URI target = URI.create("https://localhost:" + server.address().getPort() + "/wt");
-            try (var wt = Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT).get(5, SECONDS);
-                 var sender = Zmux.open(wt.openPipeAsync().get(5, SECONDS), Role.CLIENT, ZmuxConfig.defaults());
+            try (var wt = Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS);
+                 var sender = Zmux.start(wt.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, SECONDS), Role.CLIENT, ZmuxConfig.defaults());
                  var receiver = listener.accept(LIMIT)) {
                 assertNotNull(receiver);
-                var opening = wt.openPipeAsync();
+                var opening = wt.openPipeAsync(io.zmux.OpenRequest.bidi());
                 var gate = submitted.get(5, SECONDS);
                 assertTrue(opening.cancel(false));
                 long code = WebTransportStreamException.wireCode(PipeIo.CARRIER_FAILED);
@@ -303,12 +303,12 @@ class WebTransportDataStreamTest {
              var client = HttpTransport.clientBuilder(new Http3ClientTransport(
                      QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()), OPTIONS, transport)).timeout(LIMIT).build()) {
             URI target = URI.create("https://localhost:" + server.address().getPort() + "/wt");
-            try (var first = Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT).get(5, SECONDS);
-                 var sender = Zmux.open(first.openPipeAsync().get(5, SECONDS), Role.CLIENT, ZmuxConfig.defaults());
+            try (var first = Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS);
+                 var sender = Zmux.start(first.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, SECONDS), Role.CLIENT, ZmuxConfig.defaults());
                  var receiver = listener.accept(LIMIT)) {
                 assertNotNull(receiver);
                 var failure = assertThrows(ExecutionException.class,
-                        () -> Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT).get(5, SECONDS));
+                        () -> Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS));
                 assertEquals("single WebTransport session per connection", failure.getCause().getMessage());
                 first.drainAsync().get(5, SECONDS);
                 first.draining().get(5, SECONDS);
@@ -321,7 +321,7 @@ class WebTransportDataStreamTest {
                 assertEquals(new WebTransportSession.Close(41, "first", true), remote.closed().get(5, SECONDS));
             }
             var failure = assertThrows(ExecutionException.class,
-                    () -> Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT).get(5, SECONDS));
+                    () -> Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS));
             assertEquals("single WebTransport session per connection", failure.getCause().getMessage());
         }
     }
@@ -352,8 +352,8 @@ class WebTransportDataStreamTest {
              var client = Http3Client.builder(QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()),
                      OPTIONS).build()) {
             var target = URI.create("https://localhost:" + server.address().getPort() + "/wt");
-            try (var session = Http3Client.openWebTransportAsync(client, target, Map.of(), null, LIMIT).get(5, SECONDS)) {
-                var outgoing = session.openPipeAsync().get(5, SECONDS);
+            try (var session = Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS)) {
+                var outgoing = session.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, SECONDS);
                 H3TestSupport.write(outgoing.writer(), "TUN1payload");
                 var incoming = detached.get(5, SECONDS);
                 try {

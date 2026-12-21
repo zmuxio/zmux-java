@@ -127,15 +127,23 @@ public final class Frame {
         }
     }
 
-    /** Cursor over validated PIPE_QUALITY entries. */
+    /** Cursor over the two tables of a validated PIPE_QUALITY: the deliveries first, then the losses. */
     public static final class QualityEntries {
         private Frame frame;
         private int position;
-        public long pipe, interval, delay, delivered, load, flags, sent, lost;
+        private long left;
+        private boolean inLosses;
+        public long pipe, interval, delay;
+        /** Of a delivery entry. */
+        public long delivered, load;
+        /** Of a loss entry. */
+        public long sent, lost;
 
         public void reset(Frame f) {
             frame = f;
             position = f.entriesPos;
+            inLosses = false;
+            left = field();
         }
 
         private long field() {
@@ -144,16 +152,32 @@ public final class Frame {
             return value;
         }
 
-        public boolean next() {
-            if (position == frame.entriesEnd) return false;
+        private boolean entry() {
+            if (left == 0) return false;
+            left--;
             pipe = field();
             interval = field();
             delay = field();
+            return true;
+        }
+
+        public boolean nextDelivery() {
+            if (inLosses || !entry()) return false;
             delivered = field();
             load = field();
-            flags = field();
-            sent = flags == 1 ? field() : 0;
-            lost = flags == 1 ? field() : 0;
+            return true;
+        }
+
+        /** The next loss entry; every delivery entry must have been read. */
+        public boolean nextLoss() {
+            if (!inLosses) {
+                if (left != 0) throw new IllegalStateException("delivery entries left");
+                inLosses = true;
+                left = field();
+            }
+            if (!entry()) return false;
+            sent = field();
+            lost = field();
             return true;
         }
     }

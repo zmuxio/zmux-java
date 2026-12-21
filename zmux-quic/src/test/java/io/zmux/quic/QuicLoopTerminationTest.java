@@ -7,7 +7,11 @@ import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.quic.*;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.RuntimeConfig;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
 import java.net.InetSocketAddress;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -47,7 +51,7 @@ class QuicLoopTerminationTest {
     @Test void aTerminatedLoopLeavesTheHostRegistry() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var served = new CompletableFuture<EventLoop>();
             try (var listener = Zmux.listener(ListenerConfig.of(config))) {
                 QuicOptions options = QuicOptions.defaults();
@@ -65,8 +69,8 @@ class QuicLoopTerminationTest {
                         .streamHandler(QuicServer.streamHandler()).build();
                 Channel udp = new Bootstrap().group(group).channel(NioDatagramChannel.class).handler(codec)
                         .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-                try (var endpoint = new QuicClient(TestTls.client, options, null)) {
-                    endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", config).get(10, TimeUnit.SECONDS);
+                try (var endpoint = new QuicClient(TestTls.client, options)) {
+                    endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                     EventLoop loop = served.get(10, TimeUnit.SECONDS);
                     Map<?, ?> hosts = hosts();
                     assertTrue(hosts.containsKey(loop), "a served loop has its host");

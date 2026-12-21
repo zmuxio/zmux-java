@@ -42,8 +42,8 @@ final class Lifecycle {
     private final long[] maxOffered = new long[2];
     private boolean recheck;
     private boolean sent;
-    private boolean received;
-    private boolean closeWhenDone;
+    private volatile boolean received;
+    private volatile boolean closeWhenDone;
 
     Lifecycle(long handshakeDeadline, Runnable deadlineChanged) {
         handshake = handshakeDeadline;
@@ -57,10 +57,9 @@ final class Lifecycle {
         deadlineChanged.run();
     }
 
-    /** Moves a running handshake deadline to {@code deadline}; nothing once established or expired. */
-    void restartHandshake(long deadline) {
-        if (handshake == Time.NEVER) return;
-        handshake = deadline;
+    /** Replaces the handshake deadline. */
+    void handshakeEndsAt(long at) {
+        handshake = at;
         deadlineChanged.run();
     }
 
@@ -125,6 +124,10 @@ final class Lifecycle {
         return true;
     }
 
+    boolean inputDue(long now) {
+        return handshake <= now || linger <= now || (waitLanes && laneWait <= now);
+    }
+
     long deadline() {
         long t = Math.min(Math.min(Math.min(handshake, linger), handOff), readsCheck);
         if (waitLanes) t = Math.min(t, laneWait);
@@ -180,8 +183,8 @@ final class Lifecycle {
 
     /**
      * The wait ended at t (covered, the peer's CONNECTION_CLOSE, or its bound): stop holding.
-     * CONNECTION_CLOSE then gets its own hand-off bound, {@link Session#closeLimit} from t (SPEC.md
-     * 6.5 step 1: the wait comes before the hand-off, it does not consume it).
+     * CONNECTION_CLOSE then gets its own hand-off bound, {@link Session#closeLimit} from t:
+     * the wait comes before the hand-off, it does not consume it.
      */
     void lanesDone(long t) {
         if (!waitLanes) return;

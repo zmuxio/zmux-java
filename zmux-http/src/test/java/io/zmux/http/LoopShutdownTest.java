@@ -65,13 +65,13 @@ class LoopShutdownTest {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         HttpCarrierClient hc = HttpCarrierClient.builder().group(group).timeout(Duration.ofSeconds(5)).build();
         // A closed port: attempts fail and repeat, the carrier stays up until the group goes.
-        PipeIo p = hc.exchangePipe("http://127.0.0.1:9/x", ExchangeTest.cfg().build());
+        PipeIo p = hc.dial("http://127.0.0.1:9/x", ExchangeTest.cfg().build());
         assertEquals(1, hc.exchanges.size());
         assertTrue(group.shutdownGracefully(0, 0, TimeUnit.SECONDS).await(5, TimeUnit.SECONDS));
         assertCallsFailAtOnce(p);
         assertTrue(hc.exchanges.isEmpty(), "a refused call lets the carrier go");
         // A carrier opened on the terminated group fails the same way and is never counted.
-        PipeIo late = hc.exchangePipe("http://127.0.0.1:9/x", ExchangeTest.cfg().build());
+        PipeIo late = hc.dial("http://127.0.0.1:9/x", ExchangeTest.cfg().build());
         assertTrue(hc.exchanges.isEmpty());
         assertCallsFailAtOnce(late);
         assertDoesNotThrow(hc::close);
@@ -95,8 +95,8 @@ class LoopShutdownTest {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (var f = Fixture.plain(b -> b.exchange(c))) {
             HttpCarrierClient hc = HttpCarrierClient.builder().group(group).timeout(Duration.ofSeconds(5)).build();
-            PipeIo streaming = hc.pipe(f.base, java.util.Map.of(), io.zmux.PipeOptions.Direction.BIDIRECTIONAL, null);
-            PipeIo exchange = hc.exchangePipe(f.base.toString(), c);
+            PipeIo streaming = hc.dial(f.base, HttpDialOptions.streaming(java.util.Map.of(), io.zmux.PipeOptions.Direction.BIDIRECTIONAL));
+            PipeIo exchange = hc.dial(f.base.toString(), c);
             Draining s = new Draining(), x = new Draining();
             streaming.reader().start(s);
             exchange.reader().start(x);
@@ -125,7 +125,7 @@ class LoopShutdownTest {
     @Test void exchangeReaderFailsWhenTheGroupTerminates() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         HttpCarrierClient hc = HttpCarrierClient.builder().group(group).timeout(Duration.ofSeconds(5)).build();
-        PipeIo p = hc.exchangePipe("http://127.0.0.1:9/x", ExchangeTest.cfg().build());
+        PipeIo p = hc.dial("http://127.0.0.1:9/x", ExchangeTest.cfg().build());
         var failed = new java.util.concurrent.CompletableFuture<Throwable>();
         Recorded w = new Recorded();
         p.reader().start(new PipeReader.Sink() {
@@ -142,6 +142,6 @@ class LoopShutdownTest {
     }
 
     private static void assertThrowsClosed(HttpCarrierClient hc) {
-        org.junit.jupiter.api.Assertions.assertThrows(io.zmux.CarrierClientClosedException.class, () -> hc.exchangePipe("http://127.0.0.1:9/x", ExchangeTest.cfg().build()));
+        org.junit.jupiter.api.Assertions.assertThrows(io.zmux.CarrierClientClosedException.class, () -> hc.dial("http://127.0.0.1:9/x", ExchangeTest.cfg().build()));
     }
 }

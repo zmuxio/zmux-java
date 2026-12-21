@@ -1,7 +1,7 @@
 package io.zmux;
 
 /**
- * Where zmux writes its log lines: the per-session sink of {@link ZmuxConfig.Builder#logger(LogSink)} and
+ * Where zmux writes its log lines: the per-session sink of {@link Hooks.Builder#logger(LogSink)} and
  * {@link ListenerConfig.Builder#logger(LogSink)}, and the process-wide one of {@link ZmuxRuntime.Builder#log(LogSink)}.
  *
  * <p>zmux logs rarely: failed callbacks and hooks, failures inside the endpoint. A sink is called on whichever thread

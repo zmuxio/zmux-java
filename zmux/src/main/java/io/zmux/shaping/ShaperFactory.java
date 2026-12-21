@@ -14,7 +14,7 @@ public interface ShaperFactory {
 
     /**
      * The budget of the direction an end of {@code role} sends, for a session configured without
-     * {@link io.zmux.ZmuxConfig.Builder#shapingBudget}; null (the default) keeps Lightweight with no
+     * {@link io.zmux.ShapingConfig.Builder#budget}; null (the default) keeps Lightweight with no
      * cover account. {@link io.zmux.Role#AUTO} must give null.
      */
     default java.util.function.Supplier<ShapingBudget> budget(io.zmux.Role role) { return null; }

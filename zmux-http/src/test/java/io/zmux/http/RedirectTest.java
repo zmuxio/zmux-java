@@ -138,7 +138,7 @@ class RedirectTest {
         try (var f = Fixture.plain(b -> b.streaming()); var c = f.client(b -> b.http1());
              var front = new Front(f.base, 307, u -> "/z")) {
             // The session's first record goes up before the front answers: it is replayed at the new URL.
-            try (var s = Zmux.open(c.pipe(front.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(c.dial(front.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, f.config)) {
                 f.echo(s);
             }
             assertEquals(List.of("POST /old"), List.copyOf(front.seen));
@@ -183,7 +183,7 @@ class RedirectTest {
             all.next(); // the first connection's loop
             var second = all.next();
             second.execute(() -> { try { hold.await(); } catch (InterruptedException ignored) { } });
-            var pipe = c.pipe(front.base, Map.of(), PipeOptions.Direction.SEND_ONLY, null);
+            var pipe = c.dial(front.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.SEND_ONLY));
             var provider = assertInstanceOf(CarrierProvider.class, pipe.writer());
             Object original = provider.carrierIdentity();
             assertNotNull(original);
@@ -238,9 +238,52 @@ class RedirectTest {
     @Test void webSocketFollowsAScheme302() throws Exception {
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket(), false, null); var c = f.client(b -> b);
              var front = new Front(f.base, 302, u -> "/z")) {
-            try (var s = Zmux.open(c.webSocketPipe(WebSocketTest.ws(front.base), Map.of(), List.of(), null), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(c.dial(WebSocketTest.ws(front.base), HttpDialOptions.webSocket(Map.of(), List.of())), Role.CLIENT, f.config)) {
                 f.echo(s);
             }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void redirectFailureReachesReaderOnce(boolean startFirst, boolean otherHost) throws Exception {
+        var answer = new java.util.concurrent.CompletableFuture<String>();
+        var failure = new IOException("credential unavailable");
+        var credential = new io.zmux.CarrierCredential() {
+            private boolean first = true;
+            @Override public HeaderField header(io.zmux.Admission.CarrierInfo info) throws IOException {
+                if (!first) throw failure;
+                first = false;
+                return new HeaderField("X-Test", "first");
+            }
+            @Override public byte[] prefix(io.zmux.Admission.CarrierInfo info) { throw new AssertionError(); }
+        };
+        var loops = new io.netty.channel.MultiThreadIoEventLoopGroup(1, io.netty.channel.nio.NioIoHandler.newFactory());
+        try (var client = HttpCarrierClient.builder().group(loops).http1().build();
+             var front = new Front(null, 307, u -> answer.join())) {
+            var reader = client.dial(front.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.RECEIVE_ONLY).withCredential(credential)).reader();
+            var half = assertInstanceOf(Requests.CarrierHalf.class, reader);
+            var channel = half.carrierRequest();
+            var changes = new java.util.concurrent.CountDownLatch(otherHost ? 1 : 2);
+            var unwatch = half.watchCarrier(changes::countDown);
+            var sink = new LoopShutdownTest.ErrorSink();
+            try {
+                if (startFirst) reader.start(sink);
+                answer.complete(otherHost ? "http://other.example/z" : "/next");
+                changes.await();
+                if (!startFirst) reader.start(sink);
+                channel.closeFuture().sync();
+                channel.eventLoop().submit(() -> {}).sync();
+                assertEquals(1, sink.errors.size());
+                if (otherHost) assertEquals("another host", assertInstanceOf(HttpRedirectException.class, sink.errors.getFirst()).reason());
+                else assertSame(failure, sink.errors.getFirst());
+            } finally {
+                unwatch.run();
+                reader.close();
+            }
+        } finally {
+            answer.complete("/next");
+            loops.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
         }
     }
 
@@ -248,13 +291,13 @@ class RedirectTest {
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket().streaming(), false, null); var c = f.client(b -> b.http1());
              var away = new Front(f.base, 302, u -> "http://other.example/z");
              var loop = new Front(f.base, 307, u -> u + "x")) {
-            var e = assertThrows(HttpRedirectException.class, () -> c.webSocketPipe(WebSocketTest.ws(away.base), Map.of(), List.of(), null));
+            var e = assertThrows(HttpRedirectException.class, () -> c.dial(WebSocketTest.ws(away.base), HttpDialOptions.webSocket(Map.of(), List.of())));
             assertEquals("another host", e.reason());
-            e = assertThrows(HttpRedirectException.class, () -> c.webSocketPipe(WebSocketTest.ws(loop.base), Map.of(), List.of(), null));
+            e = assertThrows(HttpRedirectException.class, () -> c.dial(WebSocketTest.ws(loop.base), HttpDialOptions.webSocket(Map.of(), List.of())));
             assertEquals("too many redirects", e.reason());
             assertEquals(Redirects.DEFAULT_MAX + 1, loop.seen.size());
             // A streaming carrier opens at once and fails with the refusal: the dial reports it as refused.
-            var mode = c.streamingCandidate(away.base, Map.of());
+            var mode = c.streamingCandidate("streaming", away.base, Map.of());
             var me = assertThrows(CarrierChoiceException.class, () -> ModeHttpTest.open(f.config, List.of(mode)));
             assertEquals(io.zmux.CandidateOutcome.REFUSED, me.results().getFirst().outcome(), me.toString());
         }
@@ -264,18 +307,18 @@ class RedirectTest {
         try (var f = Fixture.plain(b -> b.streaming()); var c = f.client(b -> b.http1());
              var front = new Front(f.base, 308, u -> "/z")) {
             f.diagnostics = front::describe;
-            var cand = c.streamingCandidate(front.base, Map.of());
+            var cand = c.streamingCandidate("streaming", front.base, Map.of());
             try (var s = ModeHttpTest.open(f.config, List.of(cand))) {
                 f.echo(s);
             }
             String fin = front.base.resolve("/z").toString();
-            assertEquals(fin, cand.target().url());
+            assertEquals(fin, cand.target().orElseThrow().url());
             int before = front.seen.size();
             assertTrue(before > 0);
             try (var s = ModeHttpTest.open(f.config, List.of(cand))) {
                 f.echo(s);
             }
-            assertEquals(fin, cand.target().url());
+            assertEquals(fin, cand.target().orElseThrow().url());
             assertEquals(before, front.seen.size());
         }
     }
@@ -284,7 +327,7 @@ class RedirectTest {
         var c = ExchangeTest.cfg().build();
         try (var f = Fixture.plain(b -> b.exchange(c)); var hc = f.client(b -> b);
              var front = new Front(f.base, 307, u -> u.replaceFirst("^/old", "/z"))) {
-            try (var s = Zmux.open(hc.exchangePipe(front.base.toString(), c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(front.base.toString(), c), Role.CLIENT, f.config)) {
                 ExchangeTest.echo(f, s, 64 << 10);
             }
             // Followed per request: the next one starts at the configured URL again.
@@ -307,7 +350,7 @@ class RedirectTest {
 
     private static HttpRedirectException refusal(Fixture f, HttpCarrierClient hc, ExchangeConfig c, Front front) {
         var e = assertThrows(java.io.IOException.class, () -> {
-            try (var s = Zmux.open(hc.exchangePipe(front.base.toString(), c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(front.base.toString(), c), Role.CLIENT, f.config)) {
                 s.awaitClosed();
             }
         });

@@ -35,14 +35,13 @@ class TlsWithoutAlpnTest {
     }
 
     @Test void clientEntryPoints() {
-        same(() -> Zmux.connectTls(nowhere, client, cfg));
-        same(() -> Zmux.dialTlsPipe(nowhere, client, cfg));
-        same(() -> Zmux.connectTlsAsync(nowhere, client, cfg).get());
-        same(() -> Zmux.dialTlsPipeAsync(nowhere, client, cfg).get());
+        same(() -> Zmux.start(Zmux.dialTls(nowhere, client, DialOptions.from(cfg)), Role.CLIENT, cfg));
+        same(() -> Zmux.dialTls(nowhere, client, DialOptions.from(cfg)));
+        same(() -> Zmux.dialTlsAsync(nowhere, client, DialOptions.from(cfg)).get());
     }
 
     @Test void listenerEntryPoints() throws Exception {
         var loopback = new InetSocketAddress(InetAddress.getLoopbackAddress(), 0);
-        same(() -> Zmux.listen(loopback, ListenerConfig.builder().tls(TlsOptions.server(TestTls.server())).build()));
+        same(() -> Zmux.listener(ListenerConfig.builder().tls(TlsOptions.server(TestTls.server())).build()).serve(loopback));
     }
 }

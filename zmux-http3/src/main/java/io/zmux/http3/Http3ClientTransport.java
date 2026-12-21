@@ -36,10 +36,8 @@ import io.zmux.quic.QuicOptions;
 import io.zmux.quic.internal.QuicDatagrams;
 import io.zmux.quic.internal.QuicHandshake;
 import java.net.Inet6Address;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import java.net.UnknownHostException;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -354,26 +352,14 @@ final class Http3ClientTransport implements HttpTransport.Client {
         var connected = new CompletableFuture<Channel>();
         String host = uri.getHost();
         int port = uri.getPort() > 0 ? uri.getPort() : 443;
-        // JDK name resolution can block. The pool reserves this future immediately while a
-        // short-lived virtual thread resolves the address outside the reservation and I/O loop.
-        Thread resolver = Thread.ofVirtual().name("zmux-h3-resolve").unstarted(() -> {
-            if (connected.isDone()) return;
-            try {
-                InetAddress address = InetAddress.getByName(host);
-                if (!connected.isDone()) bind(group, host, new InetSocketAddress(address, port), track, connected, timeout);
-            } catch (UnknownHostException | RuntimeException failure) {
-                connected.completeExceptionally(failure);
-            }
-        });
-        connected.orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS).whenComplete((channel, failure) -> {
-            if (failure != null) resolver.interrupt();
-        });
-        resolver.start();
+        connected.orTimeout(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        io.zmux.internal.spi.Dial.resolve(InetSocketAddress.createUnresolved(host, port), connected,
+                (peer, failed) -> bind(group, host, peer, track, connected, timeout, failed));
         return connected;
     }
 
     private void bind(EventLoopGroup group, String host, InetSocketAddress peer, Consumer<Channel> track,
-                      CompletableFuture<Channel> connected, Duration timeout) {
+                      CompletableFuture<Channel> connected, Duration timeout, Consumer<Throwable> failed) {
         SocketProtocolFamily family = peer.getAddress() instanceof Inet6Address
                 ? SocketProtocolFamily.INET6 : SocketProtocolFamily.INET;
         var codec = Http3Streams.configure(dial.options, new QuicClientCodecBuilder())
@@ -386,14 +372,13 @@ final class Http3ClientTransport implements HttpTransport.Client {
         connected.whenComplete((channel, failure) -> {
             if (failure != null) udp.close();
         });
-        udp.closeFuture().addListener(ignored -> connected.completeExceptionally(new ClosedChannelException()));
         bind.addListener(bound -> {
-            if (!bound.isSuccess()) connected.completeExceptionally(bound.cause());
-            else if (!connected.isDone()) handshake(udp, peer, connected, timeout);
+            if (!bound.isSuccess()) failed.accept(bound.cause());
+            else if (!connected.isDone()) handshake(udp, peer, connected, timeout, failed);
         });
     }
 
-    private void handshake(Channel udp, InetSocketAddress peer, CompletableFuture<Channel> result, Duration timeout) {
+    private void handshake(Channel udp, InetSocketAddress peer, CompletableFuture<Channel> result, Duration timeout, Consumer<Throwable> failed) {
         try {
             QuicChannel.newBootstrap(udp)
                     .handler(new ChannelInitializer<QuicChannel>() {
@@ -403,7 +388,8 @@ final class Http3ClientTransport implements HttpTransport.Client {
                     })
                     .remoteAddress(peer).connect().addListener(connected -> {
                         if (!connected.isSuccess()) {
-                            result.completeExceptionally(connected.cause());
+                            udp.close();
+                            failed.accept(connected.cause());
                             return;
                         }
                         var connection = (QuicChannel) connected.getNow();

@@ -29,6 +29,13 @@ final class Forwarded implements Inbound {
     static final long AHEAD = InputCharge.BATCH;
 
     private final CarrierSetup.Bound binding;
+    private final javax.net.ssl.SSLSession tls;
+
+    /** Expose the original session only for a whole, unmodified TLS transport. */
+    static javax.net.ssl.SSLSession tlsSession(PipeIo input) {
+        return input.reader() instanceof Reader reader && input.writer() instanceof Writer writer
+                && reader.lower() == writer.lower() ? reader.tls() : null;
+    }
     /** The batch of the target's write, reused. */
     private final Batch batch = new Batch();
     private final AtomicBoolean started = new AtomicBoolean();
@@ -58,6 +65,7 @@ final class Forwarded implements Inbound {
     Forwarded(Transport c, byte[] replay, boolean ended, boolean graceful, boolean messages) {
         this.messages = messages;
         binding = CarrierSetup.binding(c);
+        tls = c.tlsSession();
         this.replay = replay;
         this.ended = ended;
         this.graceful = graceful;
@@ -80,12 +88,13 @@ final class Forwarded implements Inbound {
         boolean out = (binding.carrier.directions() & io.zmux.internal.core.Action.DIR_OUT) != 0;
         if (!in) { readerClosed = true; readerCalled = true; }
         if (!out) { writerClosed = true; writerCalled = true; }
-        PipeReader reader = in ? new Reader() : null;
-        PipeWriter writer = out ? new Writer() : null;
+        PipeReader reader = in ? new Reader() : PipeIo.NO_READER;
+        PipeWriter writer = out ? new Writer() : PipeIo.NO_WRITER;
         io.zmux.internal.core.CarrierInfo c = binding.carrier.info().carrier();
-        return PipeIo.of(reader, writer).withFraming(messages ? io.zmux.carrier.Framing.MESSAGES : io.zmux.carrier.Framing.BYTE_STREAM)
-                .withLabel(c.label()).withCarrier(c.kind()).withVariant(c.variant()).withCarrierConn(conn)
-                .withCapabilities(capabilities(binding.carrier, exporter, protocol, serverName, terminatedTls, outerSecurity));
+        var framing = messages ? io.zmux.carrier.Framing.MESSAGES : io.zmux.carrier.Framing.BYTE_STREAM;
+        return PipeIo.of(reader, writer, framing, c.label(), conn,
+                capabilities(binding.carrier, exporter, protocol, serverName, terminatedTls, outerSecurity))
+                .withCarrier(c.kind()).withVariant(c.variant());
     }
 
     /** Native record workspaces follow the managed halves through further attachments. */
@@ -100,6 +109,7 @@ final class Forwarded implements Inbound {
     }
 
     private final class Reader implements PipeReader {
+        javax.net.ssl.SSLSession tls() { return tls; }
         Transport lower() { return binding.carrier; }
 
         @Override public void start(Sink s) {

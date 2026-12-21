@@ -18,15 +18,15 @@ import org.junit.jupiter.api.Timeout;
 class ReadReadinessTest {
     private static ZmuxStream accepted(Pair p, ZmuxStream opened) throws Exception {
         opened.write("x".getBytes(UTF_8)); // the first frame, so that the peer accepts it
-        ZmuxStream s = p.server().acceptStream();
+        ZmuxStream s = p.server().acceptBi();
         byte[] one = new byte[1];
         assertEquals(1, s.read(one, 0, 1));
         return s;
     }
 
     @Test void dataIsReadableAndNothingIsConsumed() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             assertThrows(SocketTimeoutException.class, () -> s.awaitReadable(Duration.ZERO), "nothing yet: the bound is the only failure");
             c.write("hello".getBytes(UTF_8));
@@ -39,8 +39,8 @@ class ReadReadinessTest {
     }
 
     @Test void anOwnerDeadlineExpiresAnAlreadyRegisteredReadinessWait() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             var timeout = Duration.ofMinutes(1);
             s.setReadTimeout(timeout);
@@ -53,8 +53,8 @@ class ReadReadinessTest {
     }
 
     @Test void aFinIsReadyAndTheReadReportsItOnce() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             c.finish();
             s.awaitReadable(Duration.ofSeconds(10));
@@ -63,8 +63,8 @@ class ReadReadinessTest {
     }
 
     @Test void aResetIsReadyAndTheReadFailsWithIt() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             c.reset(7);
             s.awaitReadable(Duration.ofSeconds(10)); // the wait returns; the read reports the reset
@@ -74,8 +74,8 @@ class ReadReadinessTest {
     }
 
     @Test void aLocalStopIsReady() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             s.stop(3);
             s.awaitReadable(Duration.ofSeconds(10));
@@ -84,8 +84,8 @@ class ReadReadinessTest {
     }
 
     @Test void theSessionsEndWakesAnAlreadyRegisteredWaiter() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             var pending = waiting(s, Long.MAX_VALUE);
             assertFalse(pending.isDone());
@@ -96,8 +96,8 @@ class ReadReadinessTest {
     }
 
     @Test void tryReadSeparatesNothingNowFromTheEnd() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             ByteBuffer dst = ByteBuffer.allocate(16);
             assertEquals(0, s.tryRead(dst), "nothing readable now: 0, never a wait");
@@ -116,8 +116,8 @@ class ReadReadinessTest {
     }
 
     @Test void tryReadReportsAResetAsTheStreamsError() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             c.reset(9);
             s.awaitReadable(Duration.ofSeconds(10));
@@ -127,8 +127,8 @@ class ReadReadinessTest {
     }
 
     @Test void tryReadAfterALocalStopFails() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             s.stop(3);
             assertThrows(java.io.IOException.class, () -> s.tryRead(ByteBuffer.allocate(4)));
@@ -136,8 +136,8 @@ class ReadReadinessTest {
     }
 
     @Test void tryReadReturnsZeroWhileAnotherReadHoldsTheStream() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             var pending = s.readAsync(ByteBuffer.allocate(8)); // holds the read turn until data arrives
             assertEquals(0, s.tryRead(ByteBuffer.allocate(8)));
@@ -148,8 +148,8 @@ class ReadReadinessTest {
 
     /** A wait never queues behind a read: with the read stalled (its completion step waits for the completion thread), data is still reported. */
     @Test void awaitReadableDoesNotQueueBehindAReadInProgress() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream(), c2 = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY), c2 = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c), s2 = accepted(p, c2);
             var blocked = new java.util.concurrent.CountDownLatch(1);
             var release = new java.util.concurrent.CountDownLatch(1);
@@ -184,8 +184,8 @@ class ReadReadinessTest {
 
     /** Any number of registered waits proceed at once. */
     @Test void manyWaitersMayRegisterAtOnce() throws Exception {
-        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            ZmuxStream c = p.client().openStream();
+        try (var loops = EventLoops.create(1); Pair p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             ZmuxStream s = accepted(p, c);
             var waiters = new ArrayList<ZmuxFuture<Long>>();
             for (int i = 0; i < 8; i++) waiters.add(waiting(s, Long.MAX_VALUE));

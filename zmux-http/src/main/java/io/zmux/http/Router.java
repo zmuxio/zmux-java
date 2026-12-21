@@ -204,7 +204,8 @@ final class Router extends ChannelInboundHandlerAdapter implements HttpTransport
         boolean headOnly = !up;
         JoinHint hint = JoinHint.of(RequestHead.of(Requests.fields(r.headers())), ep.pairField, cls == HttpClass.UPLINK, Requests.peer(ch))
                 .withSource(Requests.source(ch, r, ep.trusted));
-        PipeIo io = Requests.pipe(new PipeIo(c.reader(), c.writer(), Framing.BYTE_STREAM, "http " + cls, Requests.connection(ch)), ch)
+        PipeIo io = Requests.pipe(PipeIo.of(up ? c.reader() : PipeIo.NO_READER, down ? c.writer() : PipeIo.NO_WRITER,
+                Framing.BYTE_STREAM, "http " + cls, Requests.connection(ch), PipeIo.Capabilities.NONE), ch)
                 .withCarrier(cls == HttpClass.BIDIRECTIONAL
                         ? (Requests.h3(ch) ? CarrierKind.HTTP3 : CarrierKind.STREAMING)
                         : CarrierKind.SPLIT);
@@ -346,14 +347,18 @@ final class Router extends ChannelInboundHandlerAdapter implements HttpTransport
         }
     }
 
-    @Override public java.time.Duration setupTimeout() { return ep.listener.adapter().firstRecordTimeout(); }
+    @Override public io.zmux.adapter.Slot reserve(HttpRequest head) {
+        var ch = ctx.channel();
+        return ep.listener.adapter().reserve(Requests.peer(ch), Requests.source(ch, head, ep.trusted));
+    }
 
-    @Override public io.zmux.adapter.Handled admitUpgrade(HttpRequest head, PipeIo first, io.zmux.adapter.Upgrade upgrade,
+    @Override public void earlyRefused() { ep.listener.adapter().countSetupFailure(); }
+
+    @Override public io.zmux.adapter.Handled admitUpgrade(io.zmux.adapter.Slot slot, HttpRequest head, PipeIo first, io.zmux.adapter.Upgrade upgrade,
             java.util.function.Function<java.util.function.BooleanSupplier, java.util.concurrent.CompletionStage<Void>> fallback) {
         var ch = ctx.channel();
-        var hint = new JoinHint("", false, Requests.source(ch, head, ep.trusted), Requests.peer(ch),
-                RequestHead.of(Requests.fields(head.headers())));
-        var handled = ep.listener.adapter().admitFirst(Requests.tlsPipe(first, ch), hint, upgrade, requestFallback(fallback));
+        var hint = new JoinHint("", false, slot.source(), slot.peer(), RequestHead.of(Requests.fields(head.headers())));
+        var handled = slot.admitFirst(Requests.tlsPipe(first, ch), hint, upgrade, requestFallback(fallback));
         trackH3Setup(handled);
         withdrawOnClose(ch, handled);
         return handled;

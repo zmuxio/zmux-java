@@ -18,7 +18,7 @@ class OpenCreditTest {
 
     @Test void creditCountsIdentifiersEverOpened() throws Exception {
         Session s = new Session(CoreConfig.defaults(), 0);
-        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "state", SessionState.ACTIVE);
+        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "established", true); Poke.set(s, "state", SessionState.ACTIVE);
         limit(s, 2);
         List<Stream> open = new ArrayList<>();
         for (int i = 0; i < 2; i++) open.add(s.streams.openStream(true));
@@ -28,7 +28,6 @@ class OpenCreditTest {
         for (Stream st : open) {
             Poke.set(st.snd, "state", Stream.SEND_DATA_RECVD);
             Poke.set(st.rcv, "state", Stream.RECV_DATA_READ);
-            Poke.set(st, "releasedSend", true); Poke.set(st, "releasedRecv", true);
             s.streams.maybeDiscard(st);
             assertTrue((boolean) Poke.get(st, "discarded"));
         }

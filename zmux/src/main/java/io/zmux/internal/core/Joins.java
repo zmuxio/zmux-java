@@ -811,6 +811,8 @@ public final class Joins {
         final OutputObservation output = new OutputObservation();
         /** The attachment's pipe took output, and with it the accounts its handshake started. */
         private boolean adopted;
+        /** What the carrier brings; held from the admission of the Hello to the confirmation. */
+        private HandshakeAdmission admitted = HandshakeAdmission.NONE;
 
         private final JoinPipe pipe;
         private final Mode mode;
@@ -856,14 +858,21 @@ public final class Joins {
             return payload.firstBatch() == null ? 0 : payload.firstBatch().length;
         }
 
-        /** The pipe of the attachment takes output. */
+        void admitted(HandshakeAdmission admission) {
+            admitted = admission;
+            output.accounts(admission.scope());
+        }
+
+        /** The pipe of the attachment takes output, and the attachment what its carrier brings. */
         private OutputObservation adopt() {
             adopted = true;
+            admitted.transfer(output);
             return output;
         }
 
         @Override public void close() {
-            // An attachment that will not exist ends the accounts its Reply or Establish receipts started.
+            // An attachment that will not exist gives back what its carrier brought and ends the accounts of its Reply.
+            if (!adopted) admitted.cancel();
             if (!adopted && output.accounts() != null) output.accounts().end();
             if (release == null) return;
             acceptor = null;
@@ -1061,18 +1070,18 @@ public final class Joins {
     public record Confirmed(JoinResult result, Result protection, String reason) {}
 
     /** The only commit that installs the attachment of an accepted Reply. */
-    Confirmed confirmJoin(PeerJoin pj, boolean activationHeld) {
+    Confirmed confirmJoin(PeerJoin pj, boolean activationHeld, long completedAt) {
         PendingPeerJoin join = takePending(pj);
         if (join == null) return new Confirmed(JoinResult.CLOSE, null, "session_closed");
         try (pj) {
-            return confirm(pj, join, activationHeld);
+            return confirm(pj, join, activationHeld, completedAt);
         }
     }
 
-    private Confirmed confirm(PeerJoin pj, PendingPeerJoin join, boolean activationHeld) {
+    private Confirmed confirm(PeerJoin pj, PendingPeerJoin join, boolean activationHeld, long completedAt) {
         if (port.isClosing()) return new Confirmed(JoinResult.CLOSE, null, "session_closed");
         if (!currentAuthorization(pj)) return new Confirmed(JoinResult.CLOSE, null, "authorization_changed");
-        if (port.now() >= join.deadline()) return new Confirmed(JoinResult.CLOSE, null, "expired");
+        if (completedAt >= join.deadline()) return new Confirmed(JoinResult.CLOSE, null, "expired");
         if (!currentEpoch(pj)) return new Confirmed(JoinResult.CLOSE, null, "stale_or_replayed");
         if (!pj.acceptor.confirmed()) return new Confirmed(JoinResult.CLOSE, null, "confirmation_failed");
         Result protection;

@@ -55,7 +55,7 @@ class DatagramSendBytesTest {
     }
 
     private static DatagramSendOptions duplicate(int n) {
-        return new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(n), null, false);
+        return DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(n)).distinct(false).build();
     }
 
     private static RecordWriter writer() {
@@ -114,7 +114,7 @@ class DatagramSendBytesTest {
     @Test void independenceIsItsOwnCategory() throws Exception {
         var s = session(1 << 20, 2, 2);
         var dg = s.datagrams();
-        var distinct = new DatagramSendOptions(null, null, new DatagramSendOptions.Copies.Duplicate(2), null, true);
+        var distinct = DatagramSendOptions.builder().copies(new DatagramSendOptions.Copies.Duplicate(2)).distinct(true).build();
         dg.enqueueSingle(null, 0, new byte[10], Time.NEVER, distinct, null);
         assertTrue(dg.write(writer(), pipe(s, 0), 7));
         assertEquals(1, s.stats().datagramCopyIndependenceDropped());
@@ -151,8 +151,7 @@ class DatagramSendBytesTest {
     @Test void aNativeOriginalCountsOnceWhileItsCopiesArePlanned() throws Exception {
         for (var c : new int[][] {{2, 200, 1}, {1, 200, 0}, {2, 199, 0}}) {
             var s = nativeSession(c[0], c[1]);
-            var native_ = new DatagramSendOptions(null, DatagramSendOptions.Carriage.REQUIRE_NATIVE,
-                    new DatagramSendOptions.Copies.Duplicate(2), null, false);
+            var native_ = DatagramSendOptions.builder().carriage(DatagramSendOptions.Carriage.REQUIRE_NATIVE).copies(new DatagramSendOptions.Copies.Duplicate(2)).distinct(false).build();
             s.datagrams().enqueueSingle(null, 0, new byte[100], Time.NEVER, native_, null);
             var tickets = new java.util.ArrayList<Datagrams.ChannelSent>();
             s.pollChannel(pipe(s, 0).id, new java.util.ArrayList<>(), tickets, 0);
@@ -165,8 +164,8 @@ class DatagramSendBytesTest {
 
     @Test void configuration() {
         var b = io.zmux.ZmuxConfig.builder();
-        assertThrows(IllegalArgumentException.class, () -> b.datagramSendBytes(0));
-        assertThrows(IllegalArgumentException.class, () -> b.datagramSendBytes(-1));
+        assertThrows(IllegalArgumentException.class, () -> b.datagram(io.zmux.DatagramConfig.builder().sendBytes(0).build()));
+        assertThrows(IllegalArgumentException.class, () -> b.datagram(io.zmux.DatagramConfig.builder().sendBytes(-1).build()));
         assertEquals(1L << 20, io.zmux.ZmuxConfig.DEFAULT_DATAGRAM_SEND_BYTES);
     }
 }

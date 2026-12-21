@@ -6,7 +6,7 @@ public final class CapacityChangeException extends ZmuxException {
     public enum Reason { STALE_POLICY, BLOCKED_CAPACITY, UNKNOWN_MEMBER, EXPIRED }
     private final Reason reason;
 
-    CapacityChangeException(Reason reason) {
+    public CapacityChangeException(Reason reason) {
         super(reason.name().toLowerCase(java.util.Locale.ROOT));
         this.reason = reason;
     }

@@ -83,6 +83,8 @@ public final class QuicPool implements AutoCloseable {
     private final HashSet<Request> requests = new HashSet<>();
     private Opening opening;
     private static final class Opening {
+        final io.zmux.CarrierCredential credential;
+        Opening(io.zmux.CarrierCredential credential) { this.credential = credential; }
         final CompletableFuture<Entry> ready = new CompletableFuture<>();
         CompletableFuture<ConnectionCarrier> nativeDial;
         boolean cancelled;
@@ -130,7 +132,7 @@ public final class QuicPool implements AutoCloseable {
         private final InetSocketAddress address;
         private final String serverName;
         private Limits limits = Limits.defaults();
-        private io.zmux.CarrierCredential credential;
+        private io.zmux.CarrierCredential credential = io.zmux.CarrierCredential.NONE;
         private PoolPolicy policy;
         private java.util.function.LongSupplier clock = System::nanoTime;
         private java.util.function.Consumer<Throwable> decisionRejected;
@@ -186,7 +188,9 @@ public final class QuicPool implements AutoCloseable {
         long total;
         boolean retiring;
         volatile java.util.concurrent.ScheduledFuture<?> expiry;
-        Entry(ConnectionCarrier carrier, long fate, long now) {
+        final io.zmux.CarrierCredential credential;
+        Entry(ConnectionCarrier carrier, long fate, long now, io.zmux.CarrierCredential credential) {
+            this.credential = credential;
             this.carrier = carrier; this.fate = fate; born = now; idleSince = now;
         }
     }
@@ -194,7 +198,9 @@ public final class QuicPool implements AutoCloseable {
         final CompletableFuture<PipeIo> result = new CompletableFuture<>();
         volatile CompletableFuture<PipeIo> stream;
         boolean stopped;
-        Request() {
+        final io.zmux.CarrierCredential credential;
+        Request(io.zmux.CarrierCredential credential) {
+            this.credential = credential;
             result.whenComplete((value,error) -> {
                 CompletableFuture<ConnectionCarrier> unused = null;
                 synchronized (QuicPool.this) {
@@ -248,17 +254,18 @@ public final class QuicPool implements AutoCloseable {
     }
 
     /** Opens one pooled carrier. Cancellation reclaims its stream; joined carriers outlive this call and pool close. */
-    public io.zmux.ZmuxFuture<PipeIo> openPipeAsync() {
-        Request request = new Request(); boolean rejected;
+    public io.zmux.ZmuxFuture<PipeIo> openPipeAsync(io.zmux.OpenRequest input) {
+        input.requireDuplex();
+        Request request = new Request(input.poolCredential(credential)); boolean rejected;
         synchronized (this) { rejected = closed; if (!rejected) requests.add(request); }
         var notification = ConnectionCarrier.offLoop(request.result, client.completions(), QuicPool::discard);
         if (rejected) request.result.completeExceptionally(new io.zmux.CarrierFailedException("QUIC pool closed")); else acquire(request, true);
         return QuicClient.future(notification);
     }
 
-    /** {@link #openPipeAsync()}, waiting for the pipe input. */
-    public PipeIo openPipe() throws IOException {
-        return QuicClient.await(openPipeAsync());
+    /** {@link #openPipeAsync}, waiting for the pipe input. */
+    public PipeIo openPipe(io.zmux.OpenRequest input) throws IOException {
+        return QuicClient.await(openPipeAsync(input));
     }
     private static void discard(PipeIo pipe) {
         try { if (pipe.reader() != null) pipe.reader().close(); }
@@ -286,12 +293,12 @@ public final class QuicPool implements AutoCloseable {
                 for (int i=0;i<entries.size();) {
                     Entry entry = entries.get(i); expire(entry);
                     if (entry.retiring && entry.active == 0) { entries.remove(i); idle.add(entry); continue; }
-                    if (!entry.retiring && room(entry) > 0 && (best == null || room(entry) > room(best))) best = entry;
+                    if (entry.credential == request.credential && !entry.retiring && room(entry) > 0 && (best == null || room(entry) > room(best))) best = entry;
                     i++;
                 }
                 if (best != null && !due) { best.active++; best.pending++; lease = new Lease(best); }
                 else {
-                    if (opening == null) { opening = new Opening(); opening.background = best != null; dial = true; }
+                    if (opening == null) { opening = new Opening(request.credential); opening.background = best != null; dial = true; }
                     opening.waiters.add(request);
                     waiting = opening; diverted = best != null;
                     if (diverted && opening.background) opening.diverted.add(request);
@@ -305,7 +312,7 @@ public final class QuicPool implements AutoCloseable {
         if (lease != null) { open(request,lease); return; }
         var shared = waiting; boolean fallback = diverted;
         shared.ready.whenComplete((entry,error) -> {
-            if (error instanceof CancellationException) acquire(request, policyDial);
+            if (shared.credential != request.credential || error instanceof CancellationException) acquire(request, policyDial);
             else if (error != null && fallback) acquire(request, false); // a connection had room
             else if (error != null) request.result.completeExceptionally(error);
             else acquire(request, true);
@@ -322,7 +329,7 @@ public final class QuicPool implements AutoCloseable {
         synchronized (this) { dialed = true; lastDial = clock.getAsLong(); }
         // Keep the Opening published until this factory returns a handle and cancellation is propagated.
         CompletableFuture<ConnectionCarrier> dialing;
-        try { dialing = client.connectCarrier(address,serverName,credential,ConnectionCarrier.POOLED).toCompletableFuture(); }
+        try { dialing = client.connectCarrier(address,serverName,shared.credential,ConnectionCarrier.POOLED).toCompletableFuture(); }
         catch (RuntimeException error) {
             synchronized (this) { if (opening == shared) opening = null; failures++; }
             shared.ready.completeExceptionally(error); maintain(); return;
@@ -342,7 +349,7 @@ public final class QuicPool implements AutoCloseable {
                 carrier.dispose(); synchronized (this) { if (opening == shared) opening = null; }
                 shared.ready.completeExceptionally(new io.zmux.CarrierFailedException("fate group namespace exhausted")); return;
             }
-            Entry entry = new Entry(carrier, fate, clock.getAsLong()); boolean adopted;
+            Entry entry = new Entry(carrier, fate, clock.getAsLong(), shared.credential); boolean adopted;
             synchronized (this) {
                 adopted = !closed && !shared.cancelled && opening == shared;
                 if (opening == shared) opening = null;
@@ -371,7 +378,7 @@ public final class QuicPool implements AutoCloseable {
                     accepted = !closed && !request.stopped && !request.result.isDone();
                     if (accepted) requests.remove(request);
                 }
-                if (!accepted || !request.result.complete(pipe.withFateGroup(lease.entry.fate))) discard(pipe);
+                if (!accepted || !request.result.complete(pipe.withCapabilities(caps -> caps.fateGroup(lease.entry.fate)))) discard(pipe);
             }
         });
         if (request.result.isDone()) stream.cancel(false);
@@ -473,7 +480,7 @@ public final class QuicPool implements AutoCloseable {
                 if (entry.retiring && entry.active == 0) { entries.remove(i); idle.add(entry); } else i++;
             }
             looks++;
-            if (dueLocked(now) && opening == null) { start = opening = new Opening(); start.background = true; }
+            if (dueLocked(now) && opening == null) { start = opening = new Opening(credential); start.background = true; }
         }
         idle.forEach(QuicPool::dispose);
         reportRejected();

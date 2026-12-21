@@ -16,36 +16,36 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(40)
 class NestedSessionTest {
     static Pair tcp(ZmuxConfig config) throws Exception {
-        try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config))) {
-            ZmuxSession client = Zmux.connect(listener.localAddress(), config);
+        try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(NetworkTest.any())) {
+            ZmuxSession client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config);
             return new Pair(client, listener.accept(Duration.ofSeconds(5)));
         }
     }
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void nestedSessionsUseOwnedBuffersAndPreserveOuterOwnership() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             for (boolean tcp : new boolean[] {false, true}) try (var outer = tcp ? tcp(config) : Pair.memory(config)) {
                 var accepting = workers.submit(() -> {
-                    ZmuxStream stream = outer.server().acceptStream();
+                    ZmuxStream stream = outer.server().acceptBi();
                     assertTrue(stream.preamble().isPipeCarrier());
-                    return Zmux.open(stream.asPipe(), Role.SERVER, config);
+                    return Zmux.start(Zmux.streamPipe(stream), Role.SERVER, config);
                 });
-                var carrier = outer.client().openPipeStream();
-                try (var client = Zmux.open(carrier, Role.CLIENT, config);
+                var carrier = outer.client().openPipeStream(Preamble.EMPTY);
+                try (var client = Zmux.start(carrier, Role.CLIENT, config);
                      var server = accepting.get(5, TimeUnit.SECONDS)) {
                     assertSame(outer.client().driver.loop(), client.driver.loop());
                     assertSame(outer.server().driver.loop(), server.driver.loop());
                     byte[] payload = new byte[2 << 20]; new Random(12).nextBytes(payload);
                     var reader = workers.submit(() -> {
-                        try (var stream = server.acceptStream()) {
+                        try (var stream = server.acceptBi()) {
                             for (Chunk chunk; (chunk = stream.readChunk(65536)) != null;) stream.writeChunk(chunk);
                             stream.finish();
                         }
                         return null;
                     });
-                    try (var stream = client.openStream()) {
-                        var writing = workers.submit(() -> { stream.writeChunk(ByteBuffer.wrap(payload)); stream.finish(); return null; });
+                    try (var stream = client.openBi(Preamble.EMPTY)) {
+                        var writing = workers.submit(() -> { stream.writeChunk(Chunk.of(ByteBuffer.wrap(payload))); stream.finish(); return null; });
                         ByteArrayOutputStream received = new ByteArrayOutputStream();
                         for (Chunk chunk; (chunk = stream.readChunk(65536)) != null;) {
                             try (Chunk owned = chunk) { received.writeBytes(owned.copy()); }
@@ -56,9 +56,9 @@ class NestedSessionTest {
                     client.close(); server.close(); client.awaitClosed(); server.awaitClosed();
                 }
                 // Closing the inner session does not close its outer session.
-                try (var stream = outer.client().openStream()) {
+                try (var stream = outer.client().openBi(Preamble.EMPTY)) {
                     stream.write(new byte[] {7}); stream.finish();
-                    try (var peer = outer.server().acceptStream(Duration.ofSeconds(5)); Chunk chunk = peer.readChunk(1)) {
+                    try (var peer = outer.server().acceptBi(Duration.ofSeconds(5)); Chunk chunk = peer.readChunk(1)) {
                         chunk.withBuffer(data -> assertEquals(7, data.get()));
                     }
                 }
@@ -68,17 +68,17 @@ class NestedSessionTest {
     }
     @Test void openPipeStreamCarriesOpenInfoAndApplicationTlvs() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (var outer = Pair.memory(config)) {
                 var accepted = new CompletableFuture<ZmuxStream>();
                 var accepting = workers.submit(() -> {
-                    ZmuxStream stream = outer.server().acceptStream(Duration.ofSeconds(5));
+                    ZmuxStream stream = outer.server().acceptBi(Duration.ofSeconds(5));
                     accepted.complete(stream);
-                    return Zmux.open(stream.asPipe(), Role.SERVER, config);
+                    return Zmux.start(Zmux.streamPipe(stream), Role.SERVER, config);
                 });
                 var tlv = new Preamble.Tlv(0x1001, new byte[] {9, 8});
-                var carrier = outer.client().openPipeStream("dst:7".getBytes(UTF_8), java.util.List.of(tlv));
-                try (var _ = Zmux.open(carrier, Role.CLIENT, config); var _ = accepting.get(5, TimeUnit.SECONDS)) {
+                var carrier = outer.client().openPipeStream(Preamble.builder().openInfo("dst:7".getBytes(UTF_8)).tlv(tlv).build());
+                try (var _ = Zmux.start(carrier, Role.CLIENT, config); var _ = accepting.get(5, TimeUnit.SECONDS)) {
                     Preamble p = accepted.get().preamble();
                     assertTrue(p.isPipeCarrier());
                     assertArrayEquals("dst:7".getBytes(UTF_8), p.openInfo());
@@ -92,16 +92,19 @@ class NestedSessionTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void nestedLanesShareAnOuterCreditLeaseAndDoNotWait() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).maxIncomingStreams(6).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config));
-                 var client = Zmux.connect(listener.localAddress(), config);
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2)
+                            .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).maxIncomingStreams(6).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config);
                  var server = listener.accept(Duration.ofSeconds(5))) {
-                PipeIo first = client.openPipeStream();
+                PipeIo first = client.openPipeStream(Preamble.EMPTY);
                 assertThrows(ExecutionException.class, () -> first.capabilities().laneOpener().open()
                         .toCompletableFuture().get(2, TimeUnit.SECONDS)); // A single TCP path gains no independence.
-                client.addPipe(listener.localAddress(), PipeOptions.defaults());
+                client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 {
-                    PipeIo second = client.openPipeStream();
+                    PipeIo second = client.openPipeStream(Preamble.EMPTY);
                     var cancelled = new CompletableFuture<Void>();
                     client.driver.executeCarrier(() -> {
                         for (int i = 0; i < 16; i++) first.capabilities().laneOpener().open().toCompletableFuture().cancel(true);
@@ -132,34 +135,38 @@ class NestedSessionTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void nestedLanesCarryIndependentStreamsOverMultipathOuterSession() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var outerConfig = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
-            var innerConfig = ZmuxConfig.builder().eventLoops(loops).maxLanes(4).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(outerConfig));
-                 var outerClient = Zmux.connect(listener.localAddress(), outerConfig);
+            var outerConfig = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
+            var innerConfig = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().maxLanes(4).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(outerConfig)).serve(NetworkTest.any());
+                 var outerClient = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, outerConfig);
                  var outerServer = listener.accept(Duration.ofSeconds(5));
                  var innerListener = Zmux.listener(ListenerConfig.of(innerConfig))) {
-                outerClient.addPipe(listener.localAddress(), PipeOptions.defaults());
+                outerClient.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 var routing = workers.submit(() -> {
                     try {
-                        while (true) innerListener.adapter().handle(outerServer.acceptStream().asPipe(), JoinHint.inBand(TestAddr.peer("nested"))).closed();
+                        while (true) innerListener.adapter().handle(Zmux.streamPipe(outerServer.acceptBi()), JoinHint.inBand(TestAddr.peer("nested"))).closed();
                     } catch (IOException expected) { return null; }
                 });
-                try (var client = Zmux.open(outerClient.openPipeStream(), Role.CLIENT, innerConfig);
+                try (var client = Zmux.start(outerClient.openPipeStream(Preamble.EMPTY), Role.CLIENT, innerConfig);
                      var server = innerListener.accept(Duration.ofSeconds(5))) {
-                    client.ping();
+                    client.observation().ping();
                     long ackDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                    while (client.pipeStats().getFirst().bytesAcked().orElse(0) == 0 && System.nanoTime() < ackDeadline) Thread.sleep(10);
-                    assertTrue(client.pipeStats().getFirst().bytesAcked().orElse(0) > 0, "lane 0 must be acknowledged before requesting lanes");
+                    while (client.observation().pipeStats().getFirst().bytesAcked().orElse(0) == 0 && System.nanoTime() < ackDeadline) Thread.sleep(10);
+                    assertTrue(client.observation().pipeStats().getFirst().bytesAcked().orElse(0) > 0, "lane 0 must be acknowledged before requesting lanes");
                     // Keep several directions live at once, to request lanes after lane 0 is acknowledged.
                     var streams = new java.util.ArrayList<ZmuxStream>();
                     var peers = new java.util.ArrayList<ZmuxStream>();
                     for (int i = 0; i < 8; i++) {
-                        var stream = client.openStream();
+                        var stream = client.openBi(Preamble.EMPTY);
                         try { stream.write(new byte[] {(byte)i}); }
                         catch (IOException e) { throw new AssertionError("outer=" + outerClient.error() + "/" + outerServer.error()
                                 + " inner=" + client.error() + "/" + server.error(), e); }
                         streams.add(stream);
-                        var peer = server.acceptStream(Duration.ofSeconds(5));
+                        var peer = server.acceptBi(Duration.ofSeconds(5));
                         ByteBuffer b = ByteBuffer.allocate(1); assertEquals(1, peer.read(b)); peers.add(peer);
                     }
                     long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -181,11 +188,13 @@ class NestedSessionTest {
 
     @Test void addingAPipeThroughTheSameSessionIsRejectedWithoutBreakingTheSession() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
             try (var outer = Pair.memory(config)) {
-                var carrier = outer.client().openPipeStream();
+                var carrier = outer.client().openPipeStream(Preamble.EMPTY);
                 assertThrows(PipeRefusedException.class, () -> outer.client().addPipe(carrier, PipeOptions.defaults()));
-                assertNotNull(outer.client().ping());
+                assertNotNull(outer.client().observation().ping());
             }
             Leaks.none(loops);
         }

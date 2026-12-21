@@ -19,7 +19,7 @@ class ListenerLimitsTest {
         var initial = ListenerLimits.builder().sessionReceiveGrowthLimit(16).build();
         try (var loops = EventLoops.create(1);
              var listener = Zmux.listener(ListenerConfig.builder()
-                     .session(ZmuxConfig.builder().eventLoops(loops).build()).limits(initial).build())) {
+                     .session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).limits(initial).build())) {
             assertEquals(16, listener.limits().sessionReceiveGrowthLimit());
             var budget = listener.hub.prepare(CoreConfig.defaults()).budget();
             var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(32, 32, 2, 0, 0, 0, 0, 1, 1, 1));
@@ -47,8 +47,8 @@ class ListenerLimitsTest {
         assertThrows(IllegalArgumentException.class, () -> ListenerLimits.builder().firstRecordTimeout(Duration.ZERO));
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var cfg = ListenerResourcesTest.config(loops);
-            var lc = ListenerConfig.builder().session(cfg).noMaxPending().build();
-            try (var listener = Zmux.listen(NetworkTest.any(), lc)) {
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().noMaxPending().build()).build();
+            try (var listener = Zmux.listener(lc).serve(NetworkTest.any())) {
                 assertEquals(lc.limits().toBuilder().sourcePrefixV4(32).sourcePrefixV6(64).build(), listener.limits(), "unset prefixes read back as their defaults");
                 assertTrue(listener.limits().maxPending().isEmpty());
                 var changed = listener.limits().toBuilder().maxPending(5).firstRecordTimeout(Duration.ofSeconds(1)).build();
@@ -57,7 +57,7 @@ class ListenerLimitsTest {
                 assertEquals(Duration.ofSeconds(1), listener.adapter().firstRecordTimeout());
 
                 var accepted = ex.submit((Callable<ZmuxSession>) listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cfg); var s = accepted.get();
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = accepted.get();
                 c.pipes().getFirst().abort();
                 SessionTestSupport.awaitEvent(SessionEvent.SessionSuspended.class, s::nextEvent);
                 assertFalse(s.isClosed());
@@ -74,19 +74,19 @@ class ListenerLimitsTest {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var cfg = ListenerResourcesTest.config(loops);
             var lc = ListenerConfig.builder().session(cfg).memoryBudget(MemoryBudget.unlimited().onPressure(event -> events.add(new long[] {event.used(), event.limit()}))).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var listener = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var original = listener.limits();
                 assertEquals(Long.MAX_VALUE, lc.memoryBudget().limit());
                 var accepted = ex.submit((Callable<ZmuxSession>) listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cfg); var s = accepted.get();
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = accepted.get();
                 var valid = original.toBuilder().maxPending(5).maxSuspended(0)
                         .firstRecordTimeout(Duration.ofSeconds(1)).build();
                 assertThrows(IllegalArgumentException.class, () -> lc.memoryBudget().setLimit(0));
                 assertEquals(original, listener.limits());
                 assertEquals(original.firstRecordTimeout(), listener.adapter().firstRecordTimeout());
                 assertTrue(events.isEmpty());
-                var w = c.openStream(); w.write(new byte[] {42});
-                var held = s.acceptStream();
+                var w = c.openBi(Preamble.EMPTY); w.write(new byte[] {42});
+                var held = s.acceptBi();
                 byte[] value = new byte[1];
                 assertEquals(1, held.read(value, 0, 1));
                 assertEquals(42, value[0]);

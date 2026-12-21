@@ -1,5 +1,7 @@
 package io.zmux;
 
+import io.zmux.control.SessionTarget;
+
 import java.util.List;
 
 /** A session owner's view of direction coverage, members and occupied capacity. */
@@ -10,6 +12,11 @@ public record CapacitySnapshot(long observed, long policyRevision, long authGene
     public CapacitySnapshot {
         members = List.copyOf(members);
         topology = java.util.Map.copyOf(topology);
+    }
+
+    /** Effective carrier lease limit, with automatic limits based on the initial envelope. */
+    public int effectiveCarrierLimit() {
+        return io.zmux.internal.core.CoreSessionPolicy.carrierLimit(limits, envelope);
     }
 
     /** Number of held attachments, including those still reporting healthy probes. */

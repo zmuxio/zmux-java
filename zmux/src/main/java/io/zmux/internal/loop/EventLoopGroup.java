@@ -50,11 +50,15 @@ public final class EventLoopGroup implements AutoCloseable {
         return Shared.GROUP.next();
     }
 
-    /** The next loop for a new session. */
+    /** Reject new work before acquiring a carrier. */
+    public void checkOpen() {
+        if (closed) throw new IllegalStateException("event loop group closed");
+    }
+
     public EventLoop next() {
         int i = Math.floorMod(next.getAndIncrement(), loops.length);
         synchronized (lock) {
-            if (closed) throw new IllegalStateException("event loop group closed");
+            checkOpen();
             if (loops[i] == null) {
                 loops[i] = new EventLoop(THREAD_PREFIX + id + "-" +  started++, daemon, idleBufferBytes);
                 SessionHost.hostThread(loops[i].thread(), true);

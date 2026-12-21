@@ -9,6 +9,7 @@ import java.util.List;
  * A snapshot of a session, as of its loop's last round. Cumulative counts only
  * increase; gauges are current values; RTTs are null before the first sample.
  *
+ * @param drainOutcome the local drain result, pending until decided
  * @param carrier the carrier kind a carrier choice chose (the latest, after a switch); null for a
  *     session not dialed in a mode
  * @param carrierCandidates the tries of the mode's candidates in order, joins included: the latest 64
@@ -45,7 +46,7 @@ import java.util.List;
  * @param qualityEntriesAboveDeliveryBound PIPE_QUALITY entries discarded at the cumulative delivery bound, plus frames the sender must not have sent
  * @param joinBatchDropped frames of a Hello's or a Reply's first batch dropped
  * @param logLinesDropped log lines not delivered because a logger queue or hand-off was full; always 0 here: the
- *     {@link LogSink} of {@link ZmuxConfig.Builder#logger} is called directly, never through a queue
+ *     {@link LogSink} of {@link io.zmux.Hooks.Builder#logger} is called directly, never through a queue
  * @param smoothedRtt pipe 0's estimate outside multipath, the primary pipe's in a multipath session
  * @param minRtt the minimum RTT
  * @param latestRtt the latest sample
@@ -76,7 +77,7 @@ import java.util.List;
  * @param capsuleBytesSent payload bytes of capsulesSent (capsule header and context ID excluded)
  * @param capsulesDroppedSend packet-stream capsules dropped before they were committed, by cause
  */
-public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCandidates,
+public record SessionStats(DrainOutcome drainOutcome, CarrierKind carrier, List<CandidateResult> carrierCandidates,
                            long bytesSent, long bytesReceived, long recordsSent, long recordsReceived,
                            long bytesWritten, long bytesRead, long datagramBytesSent, long datagramBytesReceived,
                            long streamsOpenedLocal, long streamsOpenedRemote, long streamsActive, long streamCreditWaits,
@@ -143,11 +144,11 @@ public record SessionStats(CarrierKind carrier, List<CandidateResult> carrierCan
         java.util.Objects.requireNonNull(datagramSendDrops);
     }
 
-    static SessionStats of(io.zmux.internal.core.SessionStats.Snapshot s, CarrierKind carrier, List<CandidateResult> tries,
+    static SessionStats of(DrainOutcome outcome, io.zmux.internal.core.SessionStats.Snapshot s, CarrierKind carrier, List<CandidateResult> tries,
                            long now) {
         var g = s.gauges();
         long suspended = s.suspendedTotal() + (s.suspendedSince() >= 0 ? Math.max(0, now - s.suspendedSince()) : 0);
-        return new SessionStats(carrier, tries, s.bytesSent(), s.bytesReceived(), s.recordsSent(), s.recordsReceived(),
+        return new SessionStats(outcome, carrier, tries, s.bytesSent(), s.bytesReceived(), s.recordsSent(), s.recordsReceived(),
                 s.appBytesWritten(), s.appBytesRead(), s.datagramBytesSent(), s.datagramBytesReceived(),
                 s.streamsOpenedLocal(), s.streamsOpenedRemote(), g.streamsActive(), s.streamCreditWaits(),
                 s.datagramsSent(), s.datagramsReceived(), s.datagramsSentChannel(), s.datagramsReceivedChannel(),

@@ -1,5 +1,8 @@
 package io.zmux;
 
+import io.zmux.helper.Splice;
+import io.zmux.helper.SpliceOptions;
+
 import static org.junit.jupiter.api.Assertions.*;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -13,9 +16,9 @@ import org.junit.jupiter.api.Timeout;
 class CompletionBlockingTest {
     /** A stream pair whose server side is accepted: the client writes a byte first. */
     private static ZmuxStream[] accepted(Pair pair) throws Exception {
-        ZmuxStream c = pair.client().openStream();
+        ZmuxStream c = pair.client().openBi(Preamble.EMPTY);
         c.write(new byte[] {1});
-        ZmuxStream s = pair.server().acceptStream(Duration.ofSeconds(3));
+        ZmuxStream s = pair.server().acceptBi(Duration.ofSeconds(3));
         assertEquals(1, s.inputStream().read());
         return new ZmuxStream[] {c, s};
     }
@@ -33,7 +36,7 @@ class CompletionBlockingTest {
     }
 
     @Test void aBlockingReadBehindAPendingAsyncReadOfTheSameDirectionThrowsInsteadOfDeadlocking() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             ZmuxStream[] target = accepted(pair), trigger = accepted(pair);
             var pending = target[0].readAsync(ByteBuffer.allocate(8)); // holds the client's read turn, waiting for data
             assertFalse(pending.isDone());
@@ -47,7 +50,7 @@ class CompletionBlockingTest {
     }
 
     @Test void ordinaryBlockingCallsStillWorkOnTheCompletionThread() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             ZmuxStream[] target = accepted(pair), trigger = accepted(pair);
             var done = onCompletionThread(trigger[0], trigger[1], () -> {
                 target[0].write(new byte[] {5}); // a blocking write
@@ -62,9 +65,9 @@ class CompletionBlockingTest {
     }
 
     @Test void aBlockingWriteBehindAPendingAsyncWriteThrows() throws Exception {
-        var config = ZmuxConfig.builder().initialStreamReceiveWindow(16 * 1024)
-                .maxStreamReceiveWindow(16 * 1024).sendBuffer(16 * 1024);
-        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(config.eventLoops(loops).build())) {
+        var config = ZmuxConfig.builder()
+                .windows(Windows.builder().initialStreamReceiveWindow(16 * 1024).maxStreamReceiveWindow(16 * 1024).sendBuffer(16 * 1024).build());
+        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(config.runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             ZmuxStream[] target = accepted(pair), trigger = accepted(pair);
             var pending = target[0].writeAsync(ByteBuffer.allocate(1 << 20)); // the peer reads nothing: it waits for credit
             assertFalse(pending.isDone());
@@ -80,15 +83,15 @@ class CompletionBlockingTest {
     }
 
     @Test void aRefusedSpliceLeavesBothStreamsToTheApplication() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             ZmuxStream[] target = accepted(pair), other = accepted(pair), trigger = accepted(pair);
             var pending = target[0].readAsync(ByteBuffer.allocate(8));
             assertFalse(pending.isDone());
             // target as the first and as the second stream of the splice: both refused, neither stream kept by a carrier.
-            var first = onCompletionThread(trigger[0], trigger[1], () -> Zmux.splice(target[0], other[0]));
+            var first = onCompletionThread(trigger[0], trigger[1], () -> Splice.splice(target[0], other[0], SpliceOptions.DEFAULT));
             assertInstanceOf(CompletionThreadBlockedException.class,
                     assertThrows(java.util.concurrent.ExecutionException.class, () -> first.get(5, TimeUnit.SECONDS)).getCause());
-            var second = onCompletionThread(trigger[0], trigger[1], () -> Zmux.splice(other[0], target[0]));
+            var second = onCompletionThread(trigger[0], trigger[1], () -> Splice.splice(other[0], target[0], SpliceOptions.DEFAULT));
             assertInstanceOf(CompletionThreadBlockedException.class,
                     assertThrows(java.util.concurrent.ExecutionException.class, () -> second.get(5, TimeUnit.SECONDS)).getCause());
             target[1].write(new byte[] {9});

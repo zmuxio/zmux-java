@@ -18,7 +18,9 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class LivenessTest {
     static ZmuxConfig.Builder multipath(ZmuxConfig.Builder b) {
-        return b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return b
+                .multipath(b.multipath().toBuilder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     /** Records what a session writes to one carrier. */
@@ -100,25 +102,27 @@ class LivenessTest {
         var delay = Duration.ofMillis(1);
         var firstDelay = ShapingTest.firstDelay(delay.toNanos(), false);
         try (EventLoops loops = EventLoops.create(2)) {
-            var ccfg = multipath(ZmuxConfig.builder().eventLoops(loops).clockDomain(domain))
-                    .recordPolicy(c -> RecordMode.TRUSTED).build();
-            var scfg = multipath(ZmuxConfig.builder().eventLoops(loops).clockDomain(domain))
-                    .allowRecordMode((c, m, p) -> true)
-                    .shaper(pipe -> pipe.id().equals(PipeId.BOOTSTRAP) ? null : firstDelay.create(pipe)).build();
+            var ccfg = multipath(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build()))
+                    .security(SecurityConfig.builder().recordPolicy(c -> RecordMode.TRUSTED).build()).build();
+            var scfg = multipath(ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build()))
+                    .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build())
+                    .shaping(ShapingConfig.builder().shaper(pipe -> pipe.id().equals(PipeId.BOOTSTRAP) ? null : firstDelay.create(pipe)).build()).build();
             try (var l = Zmux.listener(ListenerConfig.of(scfg))) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("peer"))).closed();
-                try (var c = Zmux.open(boot[0], Role.CLIENT, ccfg); var s = l.accept()) {
-                    try (var sent = c.openStream()) {
+                try (var c = Zmux.start(boot[0], Role.CLIENT, ccfg); var s = l.accept()) {
+                    try (var sent = c.openBi(Preamble.EMPTY)) {
                         sent.write(new byte[]{7});
                         sent.finish();
-                        try (var received = s.acceptStream()) {
-                            assertArrayEquals(new byte[]{7}, received.readAll(16));
+                        try (var received = s.acceptBi()) {
+                            assertArrayEquals(new byte[]{7}, received.readToEnd(16));
                         }
                     }
                     var m = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var rec = new Recorder(m[1].writer());
-                    l.adapter().handle(new PipeIo(m[1].reader(), rec, Framing.BYTE_STREAM, "memory", null), JoinHint.inBand(TestAddr.peer("peer"))).closed();
+                    l.adapter().handle(PipeIo.of(m[1].reader(), rec).withLabel("memory"), JoinHint.inBand(TestAddr.peer("peer"))).closed();
                     c.addPipe(m[0].withHalves(m[0].reader(), after(rec.wrote, m[0].writer())), PipeOptions.defaults());
                     assertTrue(startsWithParameters(rec.writes.peek()), "the listener presents parameters first");
                     clock.whenDueBy(delay.toNanos()).get();

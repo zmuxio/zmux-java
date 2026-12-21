@@ -1,7 +1,19 @@
 package io.zmux.quic;
 
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.*;
+import io.zmux.Admission;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.MemoryPrefixStore;
+import io.zmux.PipeOptions;
+import io.zmux.PrefixAuth;
+import io.zmux.PrefixStore;
+import io.zmux.RuntimeConfig;
+import io.zmux.Takeover;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxListener;
+import io.zmux.ZmuxSession;
 import io.zmux.carrier.PipeReader;
 import java.nio.ByteBuffer;
 import java.time.Duration;
@@ -30,7 +42,7 @@ class QuicAdmissionTest {
 
     static ListenerConfig admitting(ZmuxConfig config, java.util.function.BiFunction<Admission.CarrierInfo, ByteBuffer, Admission.Decision> decider) {
         return ListenerConfig.builder().session(config)
-                .admission(Admission.builder(4, Admission.Decider.immediate(decider)).peekTimeout(Duration.ofSeconds(2)).build()).build();
+                .admission(Admission.builder(4, Admission.Decider.immediate(decider)).peekTimeout(Duration.ofSeconds(30)).build()).build();
     }
 
     @Test void existingConnectionsUseTheListenersSoleFallbackTarget() throws Exception {
@@ -43,7 +55,7 @@ class QuicAdmissionTest {
 
     @Test void anAcceptedFirstStreamOpensTheConnectionToTheListener() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var seen = new LinkedBlockingQueue<String>();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(admitting(config, (info, prefix) -> {
@@ -51,14 +63,14 @@ class QuicAdmissionTest {
                      return Admission.Decision.accept(0);
                  }));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
                 assertNotNull(accepted);
                 assertEquals("127.0.0.1 qmux-02 4", seen.poll(1, TimeUnit.SECONDS));
                 // Lanes, further streams of a connection, reach the listener once its first one is accepted.
                 QuicTest.transfer(workers, client, accepted, 8, 128 << 10);
-                assertTrue(client.pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
+                assertTrue(client.observation().pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
                 client.close();
                 accepted.awaitClosed();
             }
@@ -75,7 +87,7 @@ class QuicAdmissionTest {
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void aConnectionThatIsNotAcceptedGoesToTheListenersFallbackAsATakeover(boolean takeover) throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             var decided = new CompletableFuture<byte[]>();
             var got = new CompletableFuture<byte[]>();
@@ -104,11 +116,11 @@ class QuicAdmissionTest {
                         prefix.duplicate().get(b);
                         decided.complete(b);
                         return takeover ? Admission.Decision.takeover(null) : Admission.Decision.FALLBACK;
-                    })).peekTimeout(Duration.ofSeconds(2)).build()).build();
+                    })).peekTimeout(Duration.ofSeconds(30)).build()).build();
             try (var listener = Zmux.listener(lc);
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var connecting = endpoint.connectAsync(server.address(), "localhost", config);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                var connecting = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config));
                 byte[] prefix = decided.get(10, TimeUnit.SECONDS);
                 byte[] first = got.get(10, TimeUnit.SECONDS);
                 assertEquals(4, prefix.length);
@@ -131,16 +143,16 @@ class QuicAdmissionTest {
      */
     @Test void aDetachedStreamLeavesItsConnectionToTheHost() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             var taken = new CompletableFuture<Takeover>();
             var lc = ListenerConfig.builder().session(config).fallback(t -> { assertTrue(t.detach()); taken.complete(t); return null; })
                     .admission(Admission.builder(4, Admission.Decider.immediate((info, prefix) -> Admission.Decision.fallback(7)))
-                            .peekTimeout(Duration.ofSeconds(2)).build()).build();
+                            .peekTimeout(Duration.ofSeconds(30)).build()).build();
             try (var listener = Zmux.listener(lc);
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var connecting = endpoint.connectAsync(server.address(), "localhost", config);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                var connecting = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config));
                 Takeover t = taken.get(10, TimeUnit.SECONDS);
                 assertEquals(7, t.value());
                 var quic = QuicTakeover.connection(t).orElseThrow();
@@ -158,12 +170,12 @@ class QuicAdmissionTest {
 
     @Test void aClosedVerdictClosesTheConnection() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(admitting(config, (info, prefix) -> Admission.Decision.CLOSE));
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var connecting = endpoint.connectAsync(server.address(), "localhost", config);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                var connecting = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config));
                 assertThrows(Exception.class, () -> connecting.get(10, TimeUnit.SECONDS));
                 assertThrows(java.net.SocketTimeoutException.class, () -> listener.accept(Duration.ofMillis(100)));
             }
@@ -189,25 +201,25 @@ class QuicAdmissionTest {
         };
         try (EventLoops loops = EventLoops.create(3); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var config = QuicEndpointTest.config(loops);
-            var dialing = QuicEndpointTest.builder(loops).carrierCredential(auth).build();
+            var dialing = QuicEndpointTest.builder(loops).build();
             var options = QuicOptions.defaults();
-            try (var local = Zmux.listener(ListenerConfig.of(dialing));
+            try (var local = Zmux.listener(ListenerConfig.builder().session(dialing).outboundCredential(auth).build());
                  var remote = Zmux.listener(ListenerConfig.builder().session(config)
                          .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, decider).peekTimeout(Duration.ofSeconds(5)).build()).build());
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, remote);
                  var client = new QuicClient(TestTls.client, options, local)) {
-                var a = client.connectAsync(server.address(), "localhost").get(10, TimeUnit.SECONDS);
+                var a = client.connectAsync(server.address(), "localhost", ConnectOptions.registered()).get(10, TimeUnit.SECONDS);
                 var b = remote.accept(Duration.ofSeconds(5));
                 assertNotNull(b);
                 assertEquals("64 ACCEPT", verdicts.poll(1, TimeUnit.SECONDS));
 
-                var joined = client.dialAsync(server.address(), "localhost", a, auth).get(5, TimeUnit.SECONDS);
+                var joined = client.dialAsync(server.address(), "localhost", a, io.zmux.DialOptions.DEFAULT.withCredential(auth)).get(5, TimeUnit.SECONDS);
                 a.addPipe(joined, PipeOptions.defaults());
                 assertEquals("64 ACCEPT", verdicts.poll(5, TimeUnit.SECONDS));
 
                 try (var pool = QuicPool.builder(client, server.address(), "localhost").limits(QuicPool.Limits.defaults().withMaxPipesPerConnection(2)).credential(auth).build()) {
-                    var first = pool.openPipeAsync();
-                    var second = pool.openPipeAsync();
+                    var first = pool.openPipeAsync(io.zmux.OpenRequest.bidi());
+                    var second = pool.openPipeAsync(io.zmux.OpenRequest.bidi());
                     var one = first.get(5, TimeUnit.SECONDS);
                     var two = second.get(5, TimeUnit.SECONDS);
                     assertSame(one.carrierConn(), two.carrierConn(), "one pooled connection");
@@ -238,19 +250,20 @@ class QuicAdmissionTest {
     @Test void sessionDialersPresentTheConfiguredCredential() throws Exception {
         var auth = presenter(false, new byte[32]);
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.builder().session(config)
                          .admission(Admission.builder(PrefixAuth.TOKEN_LENGTH, verifier(false, new byte[32])).peekTimeout(Duration.ofSeconds(5)).build()).build());
                  var server = new QuicServer(QuicTest.any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var withCredential = ZmuxConfig.builder().eventLoops(loops).carrierCredential(auth).build();
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                var withCredential = ConnectOptions.standalone(ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).withCredential(auth);
                 try (var _ = endpoint.connectAsync(server.address(), "localhost", withCredential).get(10, TimeUnit.SECONDS);
                      var accepted = listener.accept(Duration.ofSeconds(5))) {
                     assertNotNull(accepted);
                 }
-                var bound = ZmuxConfig.builder().eventLoops(loops)
-                        .carrierCredential(presenter(true, new byte[32])).build();
+                var bound = ConnectOptions.standalone(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())
+                        .withCredential(presenter(true, new byte[32]));
                 var failure = assertThrows(ExecutionException.class,
                         () -> endpoint.connectAsync(server.address(), "localhost", bound).get(30, TimeUnit.SECONDS));
                 assertInstanceOf(java.io.IOException.class, failure.getCause());

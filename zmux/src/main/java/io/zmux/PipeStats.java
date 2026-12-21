@@ -13,6 +13,13 @@ import java.util.OptionalLong;
  * positions, IDs, rates and points in time). Rates are bytes per second; {@link #deliveryRate()} is a sender
  * estimate, not guaranteed bandwidth. Points in time are {@link System#nanoTime()} values. The
  * pipe's addresses are carrier metadata, not statistics.
+ *
+ * <p>Loss bytes are sent bytes still unacknowledged when a pipe fails; lost records
+ * are estimated using the mean record size. Carrier samples can be shared by pipes on
+ * the same native connection. A missing count means the transport did not report it.
+ * A zero count is a measurement. Samples are cached in the {@code System.nanoTime()}
+ * time domain. A stats read can request a background refresh and returns the existing
+ * sample immediately. Rates are in bytes per second.
  */
 public abstract sealed class PipeStats permits io.zmux.internal.diag.PipeSnapshot {
     /** Only the library's snapshot implementation can extend this class. */

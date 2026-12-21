@@ -41,7 +41,10 @@ public final class AdapterPorts {
         /** Takes a slot of source; false when there is none. */
         io.zmux.internal.loop.CarrierSetup reserve(InetSocketAddress source);
 
-        /** Gives a reserved slot back, counted as a failed outer handshake. */
+        /** The outer handshake of a reserved slot's carrier completed. */
+        void outerComplete(io.zmux.internal.loop.CarrierSetup setup);
+
+        /** Gives a reserved slot back, counted as a failed outer handshake, or as a timeout once its limit passed. */
         void handshakeFailed(io.zmux.internal.loop.CarrierSetup setup);
 
         /** Hands over a carrier whose slot is held. */
@@ -127,13 +130,30 @@ public final class AdapterPorts {
         void onFinished(Runnable callback);
     }
 
+    /** A reserved slot for an adapter that watches its connection's outer handshake, by the listener's clock. */
+    public record Reservation(Listener port, io.zmux.internal.loop.CarrierSetup setup) {
+        /** The handshake completed: the connection's first carrier is due. */
+        public void outerComplete() { port.outerComplete(setup); }
+
+        /** Runs expired on host, whose loop calls this, once the limit of the step under way passes. */
+        public void watch(io.zmux.internal.loop.SessionHost host, Runnable expired) { setup.watchLimit(host, expired); }
+
+        /** Ends the watch, on its loop, before the slot is used. */
+        public void unwatch() { setup.unwatchLimit(); }
+
+        /** The nanoseconds left of the step under way, for an adapter without a host; Long.MAX_VALUE without a limit. */
+        public long remaining() { return setup.remaining(); }
+
+        public void onFinished(Runnable callback) { setup.onFinished(callback); }
+    }
+
     /** Builds the views; io.zmux.adapter installs it when its classes initialise. */
     public interface Views {
         ListenerAdapter listener(Listener port);
 
         SessionAdapter session(Session port);
         Setup setup(io.zmux.adapter.Handled handled);
-        Setup reservation(io.zmux.adapter.Slot slot);
+        Reservation reservation(io.zmux.adapter.Slot slot);
         CarrierBudget carrierBudget(ListenerAdapter listener);
     }
 
@@ -161,7 +181,7 @@ public final class AdapterPorts {
 
     public static CarrierBudget carrierBudget(ListenerAdapter listener) { return views().carrierBudget(listener); }
 
-    public static Setup reservation(io.zmux.adapter.Slot slot) { return views().reservation(slot); }
+    public static Reservation reservation(io.zmux.adapter.Slot slot) { return views().reservation(slot); }
 
     public static Setup setup(io.zmux.adapter.Handled handled) { return views().setup(handled); }
 

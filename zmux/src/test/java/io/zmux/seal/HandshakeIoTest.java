@@ -3,7 +3,6 @@ package io.zmux.seal;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.zmux.Chunk;
-import io.zmux.carrier.Framing;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeReader;
@@ -26,7 +25,7 @@ class HandshakeIoTest {
             @Override public void close() {}
             @Override public void abort(Throwable cause) {}
         };
-        HandshakeIo io = new HandshakeIo(new PipeIo(r, w, Framing.BYTE_STREAM, "test", null));
+        HandshakeIo io = new HandshakeIo(PipeIo.of(r, w).withLabel("test"));
         for (int i = 0; i < 2; i++) sink[0].onChunk(Chunk.of(ByteBuffer.allocate(8), released::incrementAndGet), consumed::incrementAndGet);
         io.fail();
         assertEquals(2, released.get());
@@ -48,7 +47,7 @@ class HandshakeIoTest {
             @Override public void close() {}
             @Override public void abort(Throwable cause) {}
         };
-        HandshakeIo io = new HandshakeIo(new PipeIo(r, w, Framing.BYTE_STREAM, "test", null));
+        HandshakeIo io = new HandshakeIo(PipeIo.of(r, w).withLabel("test"));
         PipeIo rest = io.rest(null);
         // Records the peer sent right behind its reply, held for a session that never takes them.
         for (int i = 0; i < 2; i++) sink[0].onChunk(Chunk.of(ByteBuffer.allocate(8), released::incrementAndGet), consumed::incrementAndGet);

@@ -73,7 +73,7 @@ class ArrivalEstimateTest {
         assertFalse(metrics.open(p));
         assertEquals(0, metrics.queued(p));
         Poke.set(p.out().pace, "gated", false);
-        Poke.set(tx, "writing", true);
+        Poke.set(tx, "active", new Batch());
         Poke.set(tx, "inCall", 4096L);
         s.tx.setUnsent(0, 0, 1024);
         assertEquals(5120, metrics.queued(p));
@@ -223,7 +223,7 @@ class ArrivalEstimateTest {
         assertTrue(rtt.inflated());
         assertEquals(1e6, scheduler.placementRate(q));
         var control = new Pipe.Sample(1, 0, 0, 0, 0, 0, true, 0, 0, true);
-        var data = new Pipe.Sample(1, 0, 0, 0, 0, 0, true, 0, 0, false, 1, 0, 0, 0, 0, true, 20000);
+        var data = new Pipe.Sample(1, 0, 0, 0, 0, 0, true, 0, 0, false, 1, 0, 0, 0, 0, true, 20000, 0, false);
         assertEquals(0, re.acknowledge(3e6, control, false, rtt, 100 * MS, true, 0));
         assertEquals(2e6, re.value());
         re.acknowledge(120, data, false, rtt, 60 * MS, false, 0);

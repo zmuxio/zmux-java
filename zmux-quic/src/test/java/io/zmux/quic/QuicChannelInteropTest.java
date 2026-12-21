@@ -3,7 +3,12 @@ package io.zmux.quic;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.Preamble;
+import io.zmux.Zmux;
+import io.zmux.ZmuxSession;
+import io.zmux.ZmuxStream;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -90,26 +95,26 @@ class QuicChannelInteropTest {
             var config = QuicChannelTest.config(loops);
             Duration d = Duration.ofMillis(40);
             try (var relay = lossy ? new QuicChannelTest.LossyRelay(server, d) : null;
-                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
-                ZmuxSession c = endpoint.connectAsync(lossy ? relay.address() : server, "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+                ZmuxSession c = endpoint.connectAsync(lossy ? relay.address() : server, "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 try {
                     int n = 20;
                     for (int i = 0; i < n; i++) {
-                        c.datagrams().send(ByteBuffer.wrap(QuicChannelTest.stamp(i)));
-                        assertEquals(i, c.datagrams().receive(Duration.ofSeconds(5))[8]);
+                        c.datagrams().trySendDatagram(ByteBuffer.wrap(QuicChannelTest.stamp(i)), io.zmux.DatagramSendOptions.INHERIT);
+                        assertEquals(i, c.datagrams().receiveDatagram(Duration.ofSeconds(5))[8]);
                     }
                     if (lossy) {
-                        ZmuxStream st = c.openStream();
+                        ZmuxStream st = c.openBi(Preamble.EMPTY);
                         Future<byte[]> echo = workers.submit(() -> QuicTest.read(st));
                         st.write(ByteBuffer.wrap(new byte[] {1}));
                         relay.arm(2);
                         st.write(ByteBuffer.wrap(new byte[QuicChannelTest.BURST]));
                         QuicChannelTest.awaitDropped(relay, 2);
-                        for (int i = 0; i < 10; i++) c.datagrams().send(ByteBuffer.wrap(QuicChannelTest.stamp(i)));
+                        for (int i = 0; i < 10; i++) c.datagrams().trySendDatagram(ByteBuffer.wrap(QuicChannelTest.stamp(i)), io.zmux.DatagramSendOptions.INHERIT);
                         // The echoes come back while the burst's lost data is held at the relay.
                         int echoed = 0;
                         for (; echoed < 10; echoed++) {
-                            try { c.datagrams().receive(Duration.ofSeconds(2)); }
+                            try { c.datagrams().receiveDatagram(Duration.ofSeconds(2)); }
                             catch (java.net.SocketTimeoutException e) { break; }
                         }
                         relay.release();
@@ -143,7 +148,7 @@ class QuicChannelInteropTest {
                 ZmuxSession s = listener.accept(Duration.ofSeconds(20));
                 assertNotNull(s);
                 Future<?> echo = workers.submit(() -> {
-                    for (;;) s.datagrams().send(ByteBuffer.wrap(s.datagrams().receive()));
+                    for (;;) s.datagrams().trySendDatagram(ByteBuffer.wrap(s.datagrams().receiveDatagram()), io.zmux.DatagramSendOptions.INHERIT);
                 });
                 try {
                     assertStats(peer.expect("STATS "), 20);

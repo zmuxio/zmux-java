@@ -6,7 +6,8 @@ package io.zmux.internal.core;
  *
  * @param id stream ID, or pipe ID for PIPE_STATUS and PIPE_ABANDON
  * @param val PRIORITY_UPDATE or PIPE_STATUS sequence number; for a prefix repair, the source pipe ID
- *     plus one when the original stream was credit-blocked, or -1 otherwise. For fresh STREAM bytes, -2.
+ *     plus one when the original stream was credit-blocked, or -1 otherwise. For fresh STREAM bytes, -2; for a redundant
+ *     copy of bytes sent on another pipe, -3.
  */
 record FrameDesc(Kind kind, boolean bidi, boolean fin, long id, long off, long n, long val) {
     enum Kind {
@@ -34,6 +35,13 @@ record FrameDesc(Kind kind, boolean bidi, boolean fin, long id, long off, long n
     static FrameDesc originalStream(long id, long off, long n, boolean fin) {
         return new FrameDesc(Kind.STREAM, false, fin, id, off, n, -2);
     }
+
+    static FrameDesc copy(long id, long off, long n, boolean fin) {
+        return new FrameDesc(Kind.STREAM, false, fin, id, off, n, -3);
+    }
+
+    /** A redundant copy: it neither proves nor disproves a backlog of the pipe that carries it. */
+    boolean copy() { return kind == Kind.STREAM && val == -3; }
 
     static FrameDesc stream(long id, long off, long n, boolean fin) {
         return new FrameDesc(Kind.STREAM, false, fin, id, off, n, 0);

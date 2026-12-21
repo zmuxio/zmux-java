@@ -8,7 +8,7 @@ public final class DialAfterException extends IOException {
     private final String candidate;
     private final long retryAt;
 
-    DialAfterException(String candidate, long retryAt) {
+    public DialAfterException(String candidate, long retryAt) {
         super("host requires a later start for " + candidate);
         this.candidate = candidate;
         this.retryAt = retryAt;

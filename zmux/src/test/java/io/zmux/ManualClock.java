@@ -14,7 +14,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.LongConsumer;
 
 /** Manual time shared by splice owners, sessions and host scripts. Callbacks run outside the clock lock. */
-public final class ManualClock implements SpliceClock {
+public final class ManualClock {
     /** The sessions' default zmux_max_ack_delay. */
     public static final long ACK_DELAY_NANOS = 25_000_000L;
 
@@ -50,16 +50,16 @@ public final class ManualClock implements SpliceClock {
     public static ManualClock eagerHost() { return new ManualClock(Mode.EAGER_HOST); }
 
     /** Cache ranking must never start a timer. */
-    static ManualClock cacheOnly(Instant origin) { return new ManualClock(Mode.CACHE_ONLY, origin); }
+    public static ManualClock cacheOnly(Instant origin) { return new ManualClock(Mode.CACHE_ONLY, origin); }
 
-    @Override public long now() { synchronized (lock) { return now; } }
+    public long now() { synchronized (lock) { return now; } }
     public Instant wallTime() { return origin.plusNanos(now()); }
 
     /** Each independent splice domain takes its origin at creation. Host fixtures reuse their original domain. */
     public ClockDomain domain() { return hostDomain != null ? hostDomain : domain(ignored -> {}); }
 
     /** Reports each absolute deadline after arming it. */
-    ClockDomain domain(LongConsumer scheduled) {
+    public ClockDomain domain(LongConsumer scheduled) {
         // ClockDomain converts a deadline to a delay. Add it to that same thread's reading,
         // even if the driver of the test advances the clock before schedule runs.
         // Keep this reading local to both the thread and the domain (separate origins).
@@ -92,7 +92,7 @@ public final class ManualClock implements SpliceClock {
         });
     }
 
-    void afterNextRead(Runnable hook) { synchronized (lock) { afterRead = hook; } }
+    public void afterNextRead(Runnable hook) { synchronized (lock) { afterRead = hook; } }
 
     public List<Long> pending() { synchronized (lock) { return timers.stream().map(Timer::at).sorted().toList(); } }
 
@@ -103,7 +103,7 @@ public final class ManualClock implements SpliceClock {
     }
 
     /** An owner may arm only its earliest wake. Any wake through the requested deadline lets us make progress. */
-    CompletableFuture<Void> whenDueBy(long by) {
+    public CompletableFuture<Void> whenDueBy(long by) {
         synchronized (lock) {
             if (!timers.isEmpty() && timers.peek().at <= by) return CompletableFuture.completedFuture(null);
             var armed = new CompletableFuture<Void>();
@@ -112,7 +112,7 @@ public final class ManualClock implements SpliceClock {
         }
     }
 
-    @Override public Runnable schedule(long at, Runnable task) { return arm(at, task, false); }
+    public Runnable schedule(long at, Runnable task) { return arm(at, task, false); }
 
     private Runnable arm(long at, Runnable task, boolean deferOverdue) {
         Timer timer;
@@ -133,16 +133,16 @@ public final class ManualClock implements SpliceClock {
     public void jump(Duration duration) { synchronized (lock) { now += duration.toNanos(); } }
 
     /** The first pending wake strictly before the target, including overdue host timers. */
-    Long before(long target) {
+    public Long before(long target) {
         synchronized (lock) {
             return timers.isEmpty() || timers.peek().at >= target ? null : timers.peek().at;
         }
     }
 
-    interface Settle { void run() throws Exception; }
+    public interface Settle { void run() throws Exception; }
 
     /** Settle each wake before moving on, so an ACK can reach the other loop before its stall deadline. */
-    void advanceInSteps(Duration duration, Settle settle) throws Exception {
+    public void advanceInSteps(Duration duration, Settle settle) throws Exception {
         long target = now() + duration.toNanos();
         for (;;) {
             Long next = before(target);
@@ -162,7 +162,7 @@ public final class ManualClock implements SpliceClock {
         return true;
     }
 
-    void advance(Duration duration) { advance(duration.toNanos(), true); }
+    public void advance(Duration duration) { advance(duration.toNanos(), true); }
 
     public void advance(long target) { advance(target, false); }
 
@@ -195,7 +195,7 @@ public final class ManualClock implements SpliceClock {
 
     public void advance(Map<String, Object> step) { advance(micros(step.get("at_us")).toNanos()); }
 
-    void apply(ZmuxSession session) throws java.io.IOException {
+    public void apply(ZmuxSession session) throws java.io.IOException {
         session.run(op -> { session.core.handleTimeout(now()); return null; });
     }
 

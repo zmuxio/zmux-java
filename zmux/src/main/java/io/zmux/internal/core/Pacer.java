@@ -169,12 +169,12 @@ final class Pacer {
     }
 
     /** A batch of bytes positions went out on p. */
-    void onSent(Pipe p, long bytes, long now) {
+    void onSent(Pipe p, long bytes, long paced, long now) {
         Limiter l = p.out().pace.lim;
         if (l == null) return;
         long srtt = srttOf(p);
         double rate = p.out().snd.re().value();
-        l.settle(now, bytes, rate, srtt, params);
+        l.settle(now, bytes, paced, rate, srtt, params);
         l.refresh(now, inFlight(p), rate, srtt, params);
         schedule(p, l);
     }

@@ -53,13 +53,14 @@ public final class Http3Client {
     }
 
     /** Opens an owned draft-16 session. The setup timeout covers the entire CONNECT attempt. */
-    public static ZmuxFuture<WebTransportSession> openWebTransportAsync(
+    public static ZmuxFuture<WebTransportSession> dialWebTransportAsync(
             HttpCarrierClient client, URI target, Map<String, List<String>> headers,
             CarrierCredential credential, Duration timeout) {
         Objects.requireNonNull(client, "client");
         if (!(HttpTransport.transport(client) instanceof Http3ClientTransport transport)) {
             throw new IllegalArgumentException("WebTransport requires an Http3Client");
         }
+        Objects.requireNonNull(credential);
         if (Objects.requireNonNull(timeout, "timeout").isNegative() || timeout.isZero()) {
             throw new IllegalArgumentException("positive WebTransport setup timeout required");
         }

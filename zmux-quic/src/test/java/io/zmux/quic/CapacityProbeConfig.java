@@ -1,6 +1,13 @@
 package io.zmux.quic;
 
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.MultipathConfig;
+import io.zmux.PipeAuth;
+import io.zmux.RuntimeConfig;
+import io.zmux.Scheduler;
+import io.zmux.Scheduling;
+import io.zmux.ZmuxConfig;
 import java.math.BigInteger;
 import java.time.Duration;
 import java.util.Locale;
@@ -65,12 +72,15 @@ record CapacityProbeConfig(UdpBottleneck.Config link, int repetitions, int bytes
     }
 
     ZmuxConfig sessionConfig(EventLoops loops, int independentLinks) {
-        var builder = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).scheduler(scheduler).noProbation();
+        var builder = ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(8).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().scheduler(scheduler).noProbation().build());
         Plan plan = plan(independentLinks);
         if (windows == Windows.BDP) {
-            builder.initialStreamReceiveWindow(plan.streamWindow()).maxStreamReceiveWindow(plan.streamWindow())
-                    .initialConnectionReceiveWindow(plan.connectionWindow()).maxConnectionReceiveWindow(plan.connectionWindow())
-                    .sendBuffer(plan.sendBuffer());
+            builder
+                    .windows(io.zmux.Windows.builder().initialStreamReceiveWindow(plan.streamWindow()).maxStreamReceiveWindow(plan.streamWindow())
+                            .initialConnectionReceiveWindow(plan.connectionWindow()).maxConnectionReceiveWindow(plan.connectionWindow()).sendBuffer(plan.sendBuffer()).build());
         }
         return builder.build();
     }

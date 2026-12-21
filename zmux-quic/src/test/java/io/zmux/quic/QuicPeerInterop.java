@@ -4,7 +4,17 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.netty.handler.codec.quic.QuicSslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
-import io.zmux.*;
+import io.zmux.EventLoops;
+import io.zmux.ListenerConfig;
+import io.zmux.MultipathConfig;
+import io.zmux.PipeAuth;
+import io.zmux.Preamble;
+import io.zmux.RuntimeConfig;
+import io.zmux.SecurityConfig;
+import io.zmux.SessionError;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxSession;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -38,9 +48,13 @@ class QuicPeerInterop {
     }
 
     private static ZmuxConfig config(EventLoops loops, boolean exporter) {
-        var b = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).maxIncomingUniStreams(16)
-                .allowRecordMode((carrier, mode, peer) -> true);
-        return (exporter ? b.pipeAuth(PipeAuth.exporter().withEndToEnd()) : b.pipeAuth(PipeAuth.psk(PSK).withEndToEnd())).build();
+        var b = ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                .multipath(MultipathConfig.builder().steadyAttachments(4).build()).maxIncomingUniStreams(16)
+                .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build());
+        return (exporter ? b
+                .multipath(MultipathConfig.builder().pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build()) : b
+                .multipath(MultipathConfig.builder().pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build())).build();
     }
 
     private static InetSocketAddress address(String text) {
@@ -49,20 +63,20 @@ class QuicPeerInterop {
     }
 
     private static String command(ZmuxSession session, String command, byte[] body) throws Exception {
-        try (var stream = session.openStream(Preamble.builder().openInfo(command.getBytes(StandardCharsets.UTF_8)).build())) {
+        try (var stream = session.openBi(Preamble.builder().openInfo(command.getBytes(StandardCharsets.UTF_8)).build())) {
             if (body.length > 0) stream.write(body, 0, body.length);
             stream.finish();
-            return new String(stream.readAll(1 << 20), StandardCharsets.UTF_8);
+            return new String(stream.readToEnd(1 << 20), StandardCharsets.UTF_8);
         }
     }
 
     private static void echo(ZmuxSession session, int size) throws Exception {
         byte[] bytes = new byte[size];
         new java.util.Random(size).nextBytes(bytes);
-        try (var stream = session.openStream(Preamble.builder().openInfo("echo".getBytes(StandardCharsets.UTF_8)).build());
+        try (var stream = session.openBi(Preamble.builder().openInfo("echo".getBytes(StandardCharsets.UTF_8)).build());
              var jobs = Executors.newVirtualThreadPerTaskExecutor()) {
             var writing = jobs.submit(() -> { stream.write(bytes, 0, bytes.length); stream.finish(); return null; });
-            assertArrayEquals(bytes, stream.readAll(size + 1L));
+            assertArrayEquals(bytes, stream.readToEnd(size + 1L));
             writing.get(20, TimeUnit.SECONDS);
         }
     }
@@ -87,7 +101,7 @@ class QuicPeerInterop {
     }
 
     private static void exporterKeys(ZmuxSession session, String theirs) throws Exception {
-        assertEquals(theirs, HexFormat.of().formatHex(session.exportKeyingMaterial("EXPORTER-interop-app", new byte[0], 16)));
+        assertEquals(theirs, HexFormat.of().formatHex(session.security().exportKeyingMaterial("EXPORTER-interop-app", new byte[0], 16)));
     }
 
     private static void client(boolean exporter) throws Exception {
@@ -96,13 +110,13 @@ class QuicPeerInterop {
              var loops = EventLoops.create(2)) {
             var remote = address(peer.expect("LISTEN "));
             var tls = QuicSslContextBuilder.forClient().trustManager(InsecureTrustManagerFactory.INSTANCE).applicationProtocols("qmux-02");
-            try (var client = new QuicClient(tls, OPTIONS, null)) {
-                ZmuxSession first = client.connectAsync(remote, "localhost", config(loops, exporter)).get(10, TimeUnit.SECONDS);
+            try (var client = new QuicClient(tls, OPTIONS)) {
+                ZmuxSession first = client.connectAsync(remote, "localhost", ConnectOptions.standalone(config(loops, exporter))).get(10, TimeUnit.SECONDS);
                 var firstReports = exporter ? reports(peer, "ESTABLISHED", "KEYS ") : reports(peer, "ESTABLISHED");
                 echo(first, 4 << 20);
                 if (exporter) exporterKeys(first, firstReports.get("KEYS "));
                 closeByPeer(first, peer);
-                ZmuxSession second = client.connectAsync(remote, "localhost", config(loops, exporter)).get(10, TimeUnit.SECONDS);
+                ZmuxSession second = client.connectAsync(remote, "localhost", ConnectOptions.standalone(config(loops, exporter))).get(10, TimeUnit.SECONDS);
                 assertTrue(command(second, "early", "early-data".getBytes(StandardCharsets.UTF_8)).startsWith("early=early-data;replayable="));
                 var secondReports = exporter ? reports(peer, "ESTABLISHED", "KEYS ") : reports(peer, "ESTABLISHED");
                 echo(second, 1 << 20);
@@ -127,9 +141,9 @@ class QuicPeerInterop {
                 closeByPeer(first, peer);
                 ZmuxSession second = listener.accept(Duration.ofSeconds(20));
                 assertNotNull(second);
-                try (var stream = second.acceptStream(Duration.ofSeconds(10))) {
+                try (var stream = second.acceptBi(Duration.ofSeconds(10))) {
                     assertEquals("early", new String(stream.preamble().openInfo(), StandardCharsets.UTF_8));
-                    assertEquals("early-data", new String(stream.readAll(1 << 16), StandardCharsets.UTF_8));
+                    assertEquals("early-data", new String(stream.readToEnd(1 << 16), StandardCharsets.UTF_8));
                     stream.write("ok".getBytes(StandardCharsets.UTF_8));
                     stream.finish();
                 }

@@ -162,7 +162,7 @@ public final class Datagrams {
     }
 
     /** A logical datagram waiting for its first dispatch. */
-    static final class Out extends NativeWork {
+    public static final class Out extends NativeWork {
         final byte[] payload;
         final int offset, length;
         final ReadBuf owner;
@@ -260,7 +260,8 @@ public final class Datagrams {
         Shaping.DatagramHold hold() { return hold; }
         void hold(Shaping.DatagramHold next) { hold = next; }
         final CoDel codel = new CoDel();
-        private long bytes, nativeBytes;
+        private long bytes;
+        private long nativeBytes;
         private int nativeCount;
     }
 
@@ -386,7 +387,7 @@ public final class Datagrams {
 
     void endPackets() {
         packetDepth--;
-        if (backing instanceof io.zmux.internal.memory.SharedMemory.Receive account) account.endSettlement();
+        if (backing instanceof io.zmux.internal.memory.SharedMemory.Receive account) account.endSettlement(null);
     }
 
     private void releaseOriginal(Out out) {
@@ -406,7 +407,19 @@ public final class Datagrams {
         }
     }
 
+    private volatile long fixedBytes;
+    private volatile int fixedEntries;
+    private ArrayDeque<Out> ingress;
+    private long stagedDrops;
+    private long pendingBytes;
+
+    private void publishFixed() {
+        fixedBytes = nativeInFlightBytes + copyBytes + capsuleBytes - evictableBytes;
+        fixedEntries = copyCount + nativeInFlight + capsuleCount - (queues == null ? 0 : queues.evictable.size());
+    }
+
     private void balances() {
+        publishFixed();
         if (backing instanceof io.zmux.internal.memory.SharedMemory.Receive ledger)
             ledger.packets(nativeInFlightBytes + queuedBytes + copyBytes + capsuleBytes,
                     receivedBytes, receivedEntries, descriptorBytes(), cfg.datagrams() ? descriptorCapacity() : 0);
@@ -475,6 +488,9 @@ public final class Datagrams {
     private long peerMaxRecord;
     private boolean sequenced;
     private long nextSequence;
+    private volatile boolean sequenceExhausted;
+
+    boolean sequenceExhausted() { return sequenceExhausted; }
     private DatagramFeedback feedback;
 
     DatagramFeedback feedback() {
@@ -524,6 +540,7 @@ public final class Datagrams {
     private long dispatched(Pipe pipe, boolean channel) {
         if (!sequenced) return -1;
         long sequence = nextSequence++;
+        if (sequence == VarInt.MAX) sequenceExhausted = true;
         if (pipe != null) feedback().dispatched(pipe.id, channel, sequence, clock.getAsLong());
         return sequence;
     }
@@ -645,14 +662,31 @@ public final class Datagrams {
     boolean admitPayload(Stream st, long context, byte[] payload, ByteBuffer source, int offset, int length,
                       long deadline, DatagramSendOptions options, CarrierCharge charge, boolean wait) throws CoreException {
         beginPackets();
-        try { return capture(st, context, payload, source, offset, length, deadline, options, charge, wait); }
-        finally { endPackets(); }
+        try {
+            return capture(st, context, payload, source, offset, length, deadline, options, charge, wait);
+        } catch (CoreException failure) {
+            recordRefusal(failure);
+            throw failure;
+        } finally {
+            endPackets();
+        }
     }
 
     private boolean capture(Stream st, long context, byte[] payload, ByteBuffer source, int offset, int length,
                             long deadline, DatagramSendOptions options, CarrierCharge charge, boolean wait) throws CoreException {
         long capacity = ENTRY_BYTES + (payload == null ? length : payload.length);
         if (!fund(capacity, wait)) return false;
+        var next = captureFunded(st, context, payload, source, offset, length, deadline, options, charge, capacity);
+        try {
+            queueCaptured(next);
+            return true;
+        } finally {
+            if (next.owner != null) next.owner.unref();
+        }
+    }
+
+    private Out captureFunded(Stream st, long context, byte[] payload, ByteBuffer source, int offset, int length,
+                              long deadline, DatagramSendOptions options, CarrierCharge charge, long capacity) {
         ReadBuf root = null;
         try {
             if (payload == null) {
@@ -663,14 +697,88 @@ public final class Datagrams {
                 root = new ReadBuf(ByteBuffer.wrap(payload), ignored -> backing.release(ENTRY_BYTES), (int) ENTRY_BYTES);
                 root.prepaid(backing, false);
             }
-            var next = new Out(payload, offset, length, root, st, context, deadline, options, charge);
-            makeRoom(st, length);
-            enqueue(queuedFlow(st), next);
-            return true;
-        } finally {
+            return new Out(payload, offset, length, root, st, context, deadline, options, charge);
+        } catch (RuntimeException | Error failure) {
             if (root != null) root.unref();
             else if (backing != null) backing.release(capacity);
+            throw failure;
         }
+    }
+
+    private void queueCaptured(Out next) {
+        makeRoom(next.st, next.length);
+        enqueue(queuedFlow(next.st), next);
+    }
+
+    /** Producer side of the send queue. The driver serializes only insertion and removal. */
+    public void offerStaged(Out next) throws CoreException {
+        if (!fitsOriginal(next.st, next.length, 0, 0)) throw CoreException.datagramDropped(CoreException.DatagramDrop.QUEUE_OVERFLOW);
+        if (ingress == null) ingress = new ArrayDeque<>();
+        // Apply the per-stream bound before global eviction, as makeRoom does on the owner.
+        if (next.st != null && next.st.pendingPackets() > 0 && !fitsStream(next.st, next.length, true)) {
+            int count = ingress.size();
+            while (count-- > 0) {
+                Out old = ingress.remove();
+                if (old.st == next.st && !fitsStream(next.st, next.length, true)) {
+                    pendingBytes -= old.length;
+                    old.st.adjustPending(-1, -old.length);
+                    old.release();
+                    stagedDrops++;
+                } else ingress.add(old);
+            }
+        }
+        while (!ingress.isEmpty() && !fitsOriginal(null, next.length, ingress.size(), pendingBytes)) {
+            Out old = pollStaged();
+            old.release();
+            stagedDrops++;
+        }
+        ingress.add(next);
+        pendingBytes += next.length;
+        if (next.st != null) next.st.adjustPending(1, next.length);
+    }
+
+    public int stagedCount() { return ingress.size(); }
+
+    public long takeStagedDrops() {
+        long result = stagedDrops;
+        stagedDrops = 0;
+        return result;
+    }
+
+    public Out pollStaged() {
+        Out next = ingress.remove();
+        pendingBytes -= next.length;
+        if (next.st != null) next.st.adjustPending(-1, -next.length);
+        return next;
+    }
+
+    public void recordEvictions(long dropped) {
+        for (long i = 0; i < dropped; i++) countDrop(CoreException.DatagramDrop.QUEUE_OVERFLOW);
+    }
+
+    Out stage(Stream st, long context, ByteBuffer source, long deadline, DatagramSendOptions options) throws CoreException {
+        int length = source.remaining();
+        long capacity = ENTRY_BYTES + length;
+        fundImmediate(capacity);
+        return captureFunded(st, context, null, source, 0, length, deadline, options, null, capacity);
+    }
+
+    public void discardStaged(Out next) {
+        next.release();
+    }
+
+    void transfer(Out next) {
+        beginPackets();
+        try {
+            if (sendFits(next.st, 1, next.length, false)) queueCaptured(next);
+            else stats.datagramSendDrop(CoreException.DatagramDrop.QUEUE_OVERFLOW);
+        } finally { endPackets(); }
+    }
+
+    /** Records a terminal refusal on the session owner, including refusals posted by a staging caller. */
+    public void recordRefusal(CoreException failure) {
+        if (failure.reason() == CoreException.Reason.MEMORY_BUDGET) stats.packetResourceRefusal();
+        else if (failure.reason() == CoreException.Reason.DATAGRAM_DROPPED) countDrop(failure.datagramDrop());
     }
 
     private long memoryNeed;
@@ -684,16 +792,23 @@ public final class Datagrams {
                     && !account.reserve(capacity)) {
                 var decision = account.decide(capacity, capacity);
                 if (decision == io.zmux.internal.memory.SharedMemory.Decision.IMPOSSIBLE
-                        || decision == io.zmux.internal.memory.SharedMemory.Decision.ENDED) throw resourceRefusal();
+                        || decision == io.zmux.internal.memory.SharedMemory.Decision.ENDED) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
                 memoryNeed = capacity;
                 return false;
             }
-        } else if (backing != null && !backing.reserve(capacity)) throw resourceRefusal();
+        } else if (backing != null && !backing.reserve(capacity)) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
         return true;
     }
 
+    private void fundImmediate(long capacity) throws CoreException {
+        if (backing instanceof io.zmux.internal.memory.SharedMemory.Receive account
+                ? !account.tryReservePacket(capacity) : backing != null && !backing.reserve(capacity))
+            throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
+    }
+
     ReadBuf packetRoot(int capacity, boolean wait, boolean capsule) throws CoreException {
-        if (!fund(ENTRY_BYTES + capacity, wait)) return null;
+        if (!wait) fundImmediate(ENTRY_BYTES + capacity);
+        else if (!fund(ENTRY_BYTES + capacity, true)) return null;
         try {
             var ledger = capsule && backing instanceof io.zmux.internal.memory.SharedMemory.Receive account ? account : null;
             var root = new ReadBuf(ByteBuffer.allocate(capacity), backing == null ? null : ignored -> {
@@ -715,11 +830,6 @@ public final class Datagrams {
                 st, entry.context, deadline, options, null));
     }
 
-    CoreException resourceRefusal() {
-        stats.packetResourceRefusal();
-        return CoreException.of(CoreException.Reason.MEMORY_BUDGET);
-    }
-
     void admitCapsule(PacketSend.Flow flow, PacketSend.Entry entry) {
         makeRoom(flow.st, entry.length());
         capsuleBytes += entry.length();
@@ -728,11 +838,15 @@ public final class Datagrams {
         if (entry.evictable) {
             queues().evictable.put(entry, flow);
             evictableBytes += entry.length();
+            publishFixed();
         }
     }
 
     void protectCapsule(PacketSend.Entry entry) {
-        if (queues().evictable.remove(entry) != null) evictableBytes -= entry.length();
+        if (queues().evictable.remove(entry) != null) {
+            evictableBytes -= entry.length();
+            publishFixed();
+        }
     }
 
     void removeCapsule(PacketSend.Entry entry) {
@@ -844,13 +958,19 @@ public final class Datagrams {
         long grant = ENTRY_BYTES * payloads.length;
         for (var chunk : payloads) if (!shareable(chunk)) grant += chunk.data().remaining();
         beginPackets();
-        try { enqueueFunded(st, context, payloads, deadline, options, charges, grant); }
-        finally { endPackets(); }
+        try {
+            enqueueFunded(st, context, payloads, deadline, options, charges, grant);
+        } catch (CoreException failure) {
+            recordRefusal(failure);
+            throw failure;
+        } finally {
+            endPackets();
+        }
     }
 
     private void enqueueFunded(Stream st, long context, StreamRecv.Chunk[] payloads, long deadline,
                                DatagramSendOptions options, CarrierCharge[] charges, long grant) throws CoreException {
-        if (backing != null && !backing.reserve(grant)) throw resourceRefusal();
+        fund(grant, false);
         Out[] staged = null;
         try {
             staged = new Out[payloads.length];
@@ -898,19 +1018,22 @@ public final class Datagrams {
         });
     }
 
+    private boolean fitsStream(Stream st, long bytes, boolean pending) {
+        int entries = st.nativeCount() + (pending ? st.pendingPackets() : 0);
+        long held = st.nativeBytes() + (pending ? st.pendingPacketBytes() : 0);
+        long limit = cfg.datagramStreamBytes();
+        return entries < cfg.datagramStreamQueue() && (entries == 0 || limit < 0 || bytes <= limit - held);
+    }
+
+    private boolean fitsOriginal(Stream st, long bytes, int staged, long stagedBytes) {
+        if (st != null && !fitsStream(st, bytes, false)) return false;
+        int fixed = fixedEntries + staged;
+        return fixed < cfg.datagramSendQueue() && (fixed == 0 || bytes <= cfg.datagramSendBytes() - fixedBytes - stagedBytes);
+    }
+
     boolean sendFits(Stream st, int count, long bytes, boolean group) {
+        if (!group) return fitsOriginal(st, bytes, 0, 0);
         long held = sendBytes();
-        if (!group) {
-            if (st != null) {
-                var flow = streamFlow(st);
-                long limit = cfg.datagramStreamBytes();
-                if (flow != null && (flow.nativeCount >= cfg.datagramStreamQueue()
-                        || (flow.nativeCount > 0 && limit >= 0 && bytes > limit - flow.nativeBytes))) return false;
-            }
-            int fixed = copyCount + nativeInFlight + capsuleCount - queues().evictable.size();
-            return fixed < cfg.datagramSendQueue() && (fixed == 0
-                    || bytes <= cfg.datagramSendBytes() - (held - queuedBytes - evictableBytes));
-        }
         boolean bytesFit = bytes <= cfg.datagramSendBytes() - held;
         if (count > cfg.datagramSendQueue() - sendOccupancy() || !bytesFit) return false;
         if (st == null) return true;
@@ -919,11 +1042,15 @@ public final class Datagrams {
     }
 
     CoreException reject(CoreException.DatagramDrop reason) {
+        countDrop(reason);
+        return CoreException.datagramDropped(reason);
+    }
+
+    private void countDrop(CoreException.DatagramDrop reason) {
         switch (reason) {
             case LIMITER -> limitedSend();
             default -> stats.datagramSendDrop(reason);
         }
-        return CoreException.datagramDropped(reason);
     }
 
     private void enqueue(SendFlow flow, Out next) {
@@ -1474,6 +1601,7 @@ public final class Datagrams {
             if (flow != null) {
                 flow.nativeCount++;
                 flow.nativeBytes += out.length;
+                if (out.st != null) out.st.publishNative(flow.nativeCount, flow.nativeBytes);
             }
             tracked = true;
             if (flow != null) queues().nativeFlows.put(out.st, flow);
@@ -1544,6 +1672,7 @@ public final class Datagrams {
         stats.datagramBytesSent(payload);
         if (st != null) {
             st.datagramCounters().datagramSent(1, payload);
+            st.refreshDatagramStats();
         }
     }
 
@@ -1567,6 +1696,7 @@ public final class Datagrams {
             if (flow != null) {
                 flow.nativeBytes -= ticket.payload;
                 if (--flow.nativeCount == 0) queues().nativeFlows.remove(ticket.stream);
+                if (ticket.stream != null) ticket.stream.publishNative(flow.nativeCount, flow.nativeBytes);
             }
             try {
                 ticket.completeCharge(accepted);
@@ -1592,7 +1722,7 @@ public final class Datagrams {
         if (memoryNeed != 0 && backing instanceof io.zmux.internal.memory.SharedMemory.Receive account) {
             w.registeredAgain();
             queues().memoryW.add(w);
-            account.await(w, memoryNeed, retry);
+            account.register(w, memoryNeed, memoryNeed, 0, false, retry);
             memoryNeed = 0;
         } else waitSend(w);
     }
@@ -1662,7 +1792,7 @@ public final class Datagrams {
                     if (!accept(null, end - pos)) return;
                     hold(flow - 1, sequence, context, payload(f, pos, end), until, channel);
                 } finally { endPackets(); }
-            } else if (stream == null || stream.discarded || stream.rcv.stopped()) {
+            } else if (stream == null || stream.datagramsEnded() || stream.rcv.stopped()) {
                 dropReceived();
             } else {
                 receiveFrame(f, pos, end, stream, sequence, context, channel);
@@ -1800,7 +1930,7 @@ public final class Datagrams {
     }
 
     private boolean queue(Stream st, long sequence, byte[] e, Incoming q, Arrival order) {
-        if (st != null && (st.discarded || st.rcv.stopped() || st.datagramReceiveLifetime() == 0)) {
+        if (st != null && (st.datagramsEnded() || st.rcv.stopped() || st.datagramReceiveLifetime() == 0)) {
             releaseEntry(e, true);
             dropped(st);
             return false;
@@ -1832,7 +1962,7 @@ public final class Datagrams {
         byte[] bytes = p.payload;
         Stream st = p.stream;
         if (drop || closing || expiryOf(bytes) <= clock.getAsLong()
-                || (st != null && (st.discarded || st.rcv.stopped()))) {
+                || (st != null && (st.datagramsEnded() || st.rcv.stopped()))) {
             if (drop) stats.datagramDroppedLimit();
             evict(incoming(st), bytes);
             return false;
@@ -1861,7 +1991,10 @@ public final class Datagrams {
 
     private void dropped(Stream st) {
         dropReceived();
-        if (st != null) st.datagramCounters().datagramDropped();
+        if (st != null) {
+            st.datagramCounters().datagramDropped();
+            st.refreshDatagramStats();
+        }
     }
 
     private void dropStreamHead(Stream st, PerStream ps) {
@@ -2000,6 +2133,7 @@ public final class Datagrams {
         if (!ps.q.isEmpty()) ps.waiters.wakeFirst(outbox);
         stats.datagramBytesReceived(data.length);
         st.datagramCounters().datagramReturned(data.length);
+        st.refreshDatagramStats();
     }
 
     /** Datagrams of st queued for the application (test instrumentation). */

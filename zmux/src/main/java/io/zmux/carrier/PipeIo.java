@@ -19,8 +19,17 @@ import java.util.concurrent.CompletionStage;
  * by identity), or null; an adapter that wraps another pipe input keeps it. {@link #carrier()} is the kind of
  * carrier the pipe runs over, or null (raw TCP or TLS, or unknown); the pipe's events, statistics and
  * {@link io.zmux.shaping.ShapedPipe} report it. {@link #variant()} is a short label of the host for the transform the
- * carrier runs, "" for none, set by a {@link io.zmux.Candidate}, a {@link io.zmux.Admission.Decision} or the host;
- * zmux only reports it, in statistics, {@link io.zmux.shaping.ShapedPipe} and {@link io.zmux.CarrierCache} keys.
+ * carrier runs, "" for none, set by a {@link io.zmux.control.Candidate}, a {@link io.zmux.Admission.Decision} or the host;
+ * zmux only reports it, in statistics, {@link io.zmux.shaping.ShapedPipe} and {@link io.zmux.control.CarrierCache} keys.
+ *
+ * <p>Use {@link #split} when the underlying transport needs a separate stream in each direction.
+ * A capability on one half only applies to that half unless the split contract combines it.
+ * Keep the connection identity when wrapping a stream that shares an underlying connection
+ * with other carriers. Where the transport provides a stable fate group, set it in the
+ * capabilities so joins can inherit it when the application leaves the group unset.
+ * Use {@link PipeChannel} to adapt blocking channels. Use {@link io.zmux.ZmuxSession#openPipeStream}
+ * or {@link io.zmux.Zmux#streamPipe} to hand a bidirectional stream over as a nested carrier.
+ * Closing the nested session leaves the outer session available.
  */
 public final class PipeIo {
     /** Application error used when a carrier fails without a graceful end. */
@@ -82,21 +91,29 @@ public final class PipeIo {
     private final Object peer;
     private final RecordProtection records;
 
-    /**
-     * A pipe input of no declared kind, without optional capabilities.
-     *
-     * @param reader the receiving half, or null
-     * @param writer the sending half, or null; one of the two is required
-     * @param framing how records travel on the carrier
-     * @param label a name for statistics and logs, or null
-     * @param carrierConn the identity of the carrier's multi-stream connection, or null
-     */
-    public PipeIo(PipeReader reader, PipeWriter writer, Framing framing, String label, Object carrierConn) {
-        this(reader, writer, framing, label, carrierConn, Capabilities.NONE, null, "", null, null, null);
+    /** Absent receiving half for a send-only input. */
+    public static final PipeReader NO_READER = new PipeReader() {
+        @Override public void start(Sink sink) { throw new IllegalStateException("send-only input"); }
+        @Override public void close() {}
+    };
+
+    /** Absent sending half for a receive-only input. */
+    public static final PipeWriter NO_WRITER = new PipeWriter() {
+        @Override public void write(OutboundBatch batch, Completion done) { throw new IllegalStateException("receive-only input"); }
+        @Override public void close() {}
+    };
+
+    /** Creates an input with explicit framing, connection identity and capabilities. */
+    public static PipeIo of(PipeReader reader, PipeWriter writer, Framing framing, String label, Object carrierConn,
+                            Capabilities capabilities) {
+        return new PipeIo(Objects.requireNonNull(reader), Objects.requireNonNull(writer), framing, label, carrierConn,
+                capabilities, null, "", null, null, null);
     }
 
     private PipeIo(PipeReader reader, PipeWriter writer, Framing framing, String label, Object carrierConn, Capabilities capabilities,
                    CarrierKind carrier, String variant, RecordMode recordMode, Object peer, RecordProtection records) {
+        if (reader == NO_READER) reader = null;
+        if (writer == NO_WRITER) writer = null;
         if (reader == null && writer == null) throw new IllegalArgumentException("a pipe input needs a half");
         this.reader = reader;
         this.writer = writer;
@@ -111,9 +128,9 @@ public final class PipeIo {
         this.records = records;
     }
 
-    /** A byte-stream pipe input of two halves. */
+    /** A byte stream. Use {@link #NO_READER} or {@link #NO_WRITER} for an absent half. */
     public static PipeIo of(PipeReader reader, PipeWriter writer) {
-        return new PipeIo(reader, writer, Framing.BYTE_STREAM, null, null);
+        return of(reader, writer, Framing.BYTE_STREAM, null, null, Capabilities.NONE);
     }
 
     public PipeReader reader() { return reader; }
@@ -132,10 +149,10 @@ public final class PipeIo {
 
     public String variant() { return variant; }
 
-    /** Whether this carrier declares the Bound contract ({@link #withCarrierSecure}). */
+    /** Whether this carrier declares the Bound contract ({@link PipeIo.Capabilities.Builder#carrierSecure}). */
     public boolean isCarrierSecure() { return capabilities.isCarrierSecure(); }
 
-    /** Whether this process terminates this carrier's completed TLS or QUIC handshake ({@link #withTerminatedTls}). */
+    /** Whether this process terminates this carrier's completed TLS or QUIC handshake ({@link PipeIo.Capabilities.Builder#terminatedTls}). */
     public boolean isTerminatedTls() { return capabilities.isTerminatedTls(); }
 
     private PipeIo with(Framing f, String l, Object conn, Capabilities c, CarrierKind k, String v) {
@@ -165,82 +182,11 @@ public final class PipeIo {
     /** This pipe input with capabilities c. */
     public PipeIo withCapabilities(Capabilities c) { return with(framing, label, carrierConn, c, carrier, variant); }
 
-    public PipeIo withLaneOpener(LaneOpener opener) { return withCapabilities(capabilities.toBuilder().laneOpener(opener).build()); }
-
-    public PipeIo withExporter(Exporter exporter) { return withCapabilities(capabilities.toBuilder().exporter(exporter).build()); }
-
-    public PipeIo withReceiveMemory(long bytes) { return withCapabilities(capabilities.toBuilder().receiveMemory(bytes).build()); }
-
-    /** The authenticated application protocol selected by the carrier handshake. */
-    public PipeIo withProtocol(String protocol) { return withCapabilities(capabilities.toBuilder().applicationProtocol(protocol).build()); }
-
-    /** The server name (SNI) the client sent in the carrier's TLS or QUIC handshake. */
-    public PipeIo withServerName(String name) { return withCapabilities(capabilities.toBuilder().serverName(name).build()); }
-
-    /** A pooled connection's default wire fate group, used when join options leave it unset. */
-    public PipeIo withFateGroup(long group) { return withCapabilities(capabilities.toBuilder().fateGroup(group).build()); }
-
-    /**
-     * The fixed number of bytes each write on the carrier adds below it (a wrapping layer's record header and tag,
-     * say), 0 to {@link #MAX_WRITE_OVERHEAD}; handed to shaping as {@link io.zmux.shaping.ShapedPipe#writeOverhead()}.
-     *
-     * @throws IllegalArgumentException outside that range
-     */
-    public PipeIo withWriteOverhead(int bytes) { return withCapabilities(capabilities.toBuilder().writeOverhead(bytes).build()); }
-
-    /**
-     * The largest record the carrier takes, at least {@link #MIN_RECORD} bytes of Size (0: the carrier's default): zmux
-     * builds this pipe's records, on each of its lanes, and sizes datagrams within it, beside the peer's
-     * {@code max_record_size}, a TLS carrier's record limit and zmux's own (the smallest applies). Under a transform
-     * with record overhead (Sealed) the limit less the overhead must still reach {@link #MIN_RECORD}, or adding the
-     * pipe fails. For a carrier with a small datagram or message size, say.
-     *
-     * @throws IllegalArgumentException neither 0 nor at least {@link #MIN_RECORD}
-     */
-    public PipeIo withMaxRecord(int bytes) { return withCapabilities(capabilities.toBuilder().maxRecord(bytes).build()); }
-
-    /**
-     * Whether this process terminates the carrier's TLS or QUIC handshake and it has completed (a carrier whose
-     * handshake has not completed counts as without TLS). It is no proof of an end-to-end handshake: an intermediary
-     * may have opened this one. The exporter is {@link Capabilities#exporter()} alone.
-     */
-    public PipeIo withTerminatedTls(boolean terminated) { return withCapabilities(capabilities.toBuilder().terminatedTls(terminated).build()); }
-
-    /** The actual outer transport of a prefix presentation. */
-    public PipeIo withOuterSecurity(io.zmux.Admission.OuterSecurity security) {
-        return withCapabilities(capabilities.toBuilder().outerSecurity(security).build());
-    }
-
-    /**
-     * Whether this carrier meets the Bound contract, record confidentiality and integrity included; an exporter alone
-     * is no such declaration.
-     */
-    public PipeIo withCarrierSecure() { return withCapabilities(capabilities.toBuilder().carrierSecure(true).build()); }
-
-    /**
-     * Declares that this carrier reports its own failure: when the path under it fails, its reads or writes fail (an
-     * error, a reset, an unexpected end), as a stream of an outer zmux session does when that session's liveness ends
-     * it ({@link io.zmux.ZmuxSession#openPipeStream}). Stall detection then never fails the pipe: a carrier queued behind
-     * a rate limit stalls without being dead, and its own end is the failure signal. The pipe still turns suspect and is
-     * avoided and probed while it stalls; the pipe's own {@link io.zmux.PipeLiveness.Builder#deadTimeout} overrides it.
-     * A transform may keep it when it fails whenever the carrier below it fails; {@link #split} keeps it only when both
-     * halves report it.
-     */
-    public PipeIo withReportsFailure() { return withCapabilities(capabilities.toBuilder().reportsFailure(true).build()); }
-
-    /** Declares a datagram channel on this pipe alongside its reliable halves. */
-    public PipeIo withDatagramChannel(CarrierChannel channel) {
-        return withCapabilities(capabilities.toBuilder().datagramChannel(channel).build());
-    }
-
-    /** Identifies the physical source of each half for local accounting. */
-    public PipeIo withAccountingSources(CarrierHalfSource receive, CarrierHalfSource send) {
-        return withCapabilities(capabilities.toBuilder().accountingSources(receive, send).build());
-    }
-
-    /** The cost of an earlier handshake on this carrier. */
-    public PipeIo withHandshakeCost(HandshakeCost cost) {
-        return withCapabilities(capabilities.toBuilder().handshakeCost(cost).build());
+    /** Applies a group of capability changes to a copy, preserving all other capabilities. */
+    public PipeIo withCapabilities(java.util.function.Consumer<Capabilities.Builder> configure) {
+        var builder = capabilities.toBuilder();
+        configure.accept(builder);
+        return withCapabilities(builder.build());
     }
 
     @Override
@@ -314,7 +260,7 @@ public final class PipeIo {
                 .carrierSecure(uc.isCarrierSecure() && dc.isCarrierSecure() && up != null && down != null)
                 // Both halves must report it: a plain half (a raw connection) can stall silently beside one that does.
                 .reportsFailure(uc.reportsFailure() && dc.reportsFailure())
-                .handshakeCost(uc.handshakeCost().plus(dc.handshakeCost()))
+                .handshakeCost(io.zmux.internal.core.HandshakeReceipts.join(uc.handshakeCost(), dc.handshakeCost()))
                 .accountingSources((upReads ? uc : dc).receiveSource(), (upWrites ? uc : dc).sendSource()).build();
         return new PipeIo(upReads ? uplink.reader : downlink.reader, upWrites ? uplink.writer : downlink.writer,
                 uplink.framing, uplink.label, same && uplink.carrierConn != null ? uplink.carrierConn
@@ -332,7 +278,7 @@ public final class PipeIo {
     }
 
     /**
-     * The exporter of the carrier's innermost end-to-end handshake (RFC 8446 Section 7.5): the one source of its
+     * The exporter of the carrier's innermost end-to-end handshake (RFC 8446): the one source of its
      * keying material, read when it is needed (a session reads it when the peer's parameters arrive, a join on its
      * own carrier). It returns null while that handshake is incomplete, may be called from any thread, and must not
      * block.
@@ -347,7 +293,7 @@ public final class PipeIo {
      * by connection identity, not per stream. Immutable.
      */
     public static final class Capabilities {
-        static final Capabilities NONE = new Builder().build();
+        public static final Capabilities NONE = new Builder().build();
 
         private final LaneOpener laneOpener;
         private final Exporter exporter;
@@ -435,16 +381,16 @@ public final class PipeIo {
         /** The largest record Size the carrier takes, 0 or at least {@link #MIN_RECORD}; 0: the carrier's default. */
         public int maxRecord() { return maxRecord; }
 
-        /** See {@link PipeIo#withTerminatedTls}. */
+        /** See {@link PipeIo.Capabilities.Builder#terminatedTls}. */
         public boolean isTerminatedTls() { return terminatedTls; }
 
-        /** See {@link PipeIo#withOuterSecurity}. */
+        /** See {@link PipeIo.Capabilities.Builder#outerSecurity}. */
         public io.zmux.Admission.OuterSecurity outerSecurity() { return outerSecurity; }
 
-        /** See {@link PipeIo#withCarrierSecure}. */
+        /** See {@link PipeIo.Capabilities.Builder#carrierSecure}. */
         public boolean isCarrierSecure() { return secure; }
 
-        /** See {@link PipeIo#withReportsFailure}. */
+        /** See {@link PipeIo.Capabilities.Builder#reportsFailure}. */
         public boolean reportsFailure() { return reportsFailure; }
 
         public HandshakeCost handshakeCost() { return handshakeCost; }
@@ -468,7 +414,7 @@ public final class PipeIo {
             private io.zmux.Admission.OuterSecurity outerSecurity = io.zmux.Admission.OuterSecurity.CLEAR;
             private boolean secure;
             private boolean reportsFailure;
-            private HandshakeCost handshakeCost = HandshakeCost.ZERO;
+            private HandshakeCost handshakeCost = HandshakeCost.none();
             private CarrierChannel datagramChannel;
             private CarrierHalfSource receiveSource, sendSource;
 
@@ -545,11 +491,7 @@ public final class PipeIo {
 
             public Builder reportsFailure(boolean on) { reportsFailure = on; return this; }
 
-            /**
-             * The padding bytes a handshake run on the carrier before this input added.
-             *
-             * @throws IllegalArgumentException when negative
-             */
+            /** What the handshakes that ran on the carrier before this input wrote and paid for, as the layer below reports it. */
             public Builder handshakeCost(HandshakeCost cost) {
                 handshakeCost = Objects.requireNonNull(cost, "cost");
                 return this;

@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.spi.SetupControl;
 import io.zmux.carrier.PipeIo;
 import java.util.Objects;
 import java.util.Optional;
@@ -15,25 +16,34 @@ import java.util.concurrent.CompletionStage;
  * ({@link JoinHint#pairing()} is set and the transform receives both halves together),
  * on the listener's event loop: it must not block, and returns a stage that completes later
  * when the layer takes time (a handshake run on a virtual thread, say). The carrier keeps its
- * slots of {@link ListenerConfig#maxPendingPerSource()} and {@link ListenerConfig#maxPending()} meanwhile, and the session's handshake
- * timeout bounds it: a stage not complete by the deadline is cancelled ({@code
- * toCompletableFuture().cancel(false)}) and the carrier closed, as when the listener closes.
- * The first-record timeout runs from its completion.
+ * slots of {@link ListenerLimits#maxPendingPerSource()} and {@link ListenerLimits#maxPending()} meanwhile. A transform
+ * shares the interval of the first record ({@link ListenerLimits#firstRecordTimeout()}); the handshake of
+ * {@link io.zmux.seal.Seal#server} runs to the listener's {@link ListenerLimits#handshakeTimeout()} instead, and the
+ * first record is due again from its end. A stage not complete by the deadline is cancelled ({@code
+ * toCompletableFuture().cancel(false)}), as when the listener closes, and the carrier closed, which counts in {@link
+ * ListenerStats#timedOut()}. From the commit of a secure handshake on, the stage is not cancelled, as its result says
+ * whether the host took the client: {@link Admission.Deadline#cancelled()} then tells a layer that the listener closed.
  *
  * <p>The carrier given is a pipe input of the carrier's framing, with every byte the
  * admission read and did not skip in front of its input; it is the listener's to close when
  * the transform fails, and the transform's (or the returned layer's) otherwise. The result must
  * have the same halves (directions) and framing; the listener sets the carrier's kind, label
- * and fate group on it, and keeps its other properties ({@link PipeIo#withWriteOverhead}, the
+ * and fate group on it, and keeps its other properties ({@link PipeIo.Capabilities.Builder#writeOverhead}, the
  * exporter of the layer's own handshake). A transform that throws, a stage that fails, a null
  * result or one of another kind closes the carrier and counts in {@link
- * ListenerStats#setupFailures()}. Once a transform was called the carrier counts as taken
+ * ListenerStats#setupFailures()}, or in {@link ListenerStats#timedOut()} once its deadline passed; a
+ * {@link CarrierRejectedException} counts in {@link ListenerStats#rejected()}. Once a transform was called the carrier counts as taken
  * ({@link io.zmux.adapter.Handled#taken()}): an HTTP entry no longer hands a refused carrier to the
  * host, as the layer may have read and written on it.
  *
  * <p>A layer must map every write on the pipe input it returns to exactly one write on the
  * carrier, never merging writes: on a message carrier one message each. {@link
  * io.zmux.carrier.PipeChannel} presents a pipe input as a blocking channel that keeps this.
+ *
+ * <p>Transformation runs after admission and before session processing, with the
+ * unskipped prefix replayed. Keep the halves and framing, and map each transformed write
+ * to one underlying write. Declare the extra per-write bytes in the carrier's capabilities.
+ * The listener retains its source slot until the bounded stage hands off or is withdrawn.
  */
 @FunctionalInterface
 public interface InboundTransform {
@@ -45,71 +55,42 @@ public interface InboundTransform {
      */
     CompletionStage<PipeIo> transform(PipeIo carrier, Context context);
 
-    /**
-     * What a transform knows of its carrier.
-     *
-     * @param hint the carrier's hint: its addresses and request, and, for a paired split
-     *     carrier, its pairing
-     * @param admitted the value of the admission that accepted the carrier ({@link
-     *     Admission.Decision#value()}); empty without one
-     * @param deadline when the transform is due
-     * @param presenter the first bytes of the session the carrier would start, for a layer whose
-     *     handshake carries them
-     */
-    record Context(JoinHint hint, Optional<Object> admitted, Admission.Deadline deadline, Presenter presenter) {
-        public Context {
-            Objects.requireNonNull(hint, "hint");
-            Objects.requireNonNull(admitted, "admitted");
-            Objects.requireNonNull(deadline, "deadline");
-            Objects.requireNonNull(presenter, "presenter");
+    /** What a transform knows of its carrier. */
+    final class Context {
+        private final JoinHint hint;
+        private final Object admitted;
+        private final Admission.Deadline deadline;
+        private final SetupControl control;
+
+        static { SetupControl.access(new SetupControl.Access() {
+            @Override public Context context(JoinHint hint, Object admitted, Admission.Deadline deadline, SetupControl control) {
+                return new Context(hint, admitted, deadline, control);
+            }
+            @Override public SetupControl control(Context context) { return context.control; }
+        }); }
+
+        /**
+         * @param hint the carrier's hint: its addresses and request, and, for a paired split carrier, its pairing
+         * @param admitted the value of the admission that accepted the carrier ({@link Admission.Decision#value()});
+         *     null without one
+         * @param deadline when the transform is due
+         */
+        public Context(JoinHint hint, Object admitted, Admission.Deadline deadline) {
+            this(hint, admitted, deadline, SetupControl.NONE);
         }
 
-    }
+        private Context(JoinHint hint, Object admitted, Admission.Deadline deadline, SetupControl control) {
+            this.hint = Objects.requireNonNull(hint, "hint");
+            this.admitted = admitted;
+            this.deadline = Objects.requireNonNull(deadline, "deadline");
+            this.control = control;
+        }
 
-    /**
-     * The start of the zmux byte stream of the session a carrier would start, for a layer whose
-     * handshake can carry it before it completes (secure-carrier message 2 item 3): the listener's
-     * parameters go out at the earliest point the carrier allows (SPEC.md Section 6.1 rule 4).
-     */
-    @FunctionalInterface
-    interface Presenter {
-        /** Presents nothing: the listener writes its parameters once the layer completes. */
-        Presenter NONE = (mode, pskIdentity, room) -> Optional.empty();
-
-        /**
-         * At most room bytes that begin the session's byte stream once the layer completes with a
-         * first pipe of mode, which the layer sends inside its handshake and the session then never
-         * writes; empty when none go now (the listener writes them at completion, as without a
-         * presenter). They depend on no byte of the carrier, only on what the listener's session
-         * configuration already knows of it. Called at most once, from the layer's own thread, not a
-         * listener loop: it waits for the listener. Bytes once given are the layer's to send. They
-         * include the record Size on byte streams. A message-framed carrier or a Sealed first pipe
-         * presents the first record's Frames field.
-         *
-         * @param pskIdentity the PSK identity (Handle) the layer's handshake has read, null without one;
-         *     the session configuration sees it ({@link Admission.CarrierInfo#sealPskIdentity()})
-         */
-        Optional<byte[]> firstBytes(RecordMode mode, byte[] pskIdentity, int room);
-
-        /**
-         * The CONNECTION_CLOSE that ends the session whose first bytes {@link #firstBytes} gave, when the layer
-         * refuses the carrier after sending them: encoded by that session as the close of a session that never
-         * started, with its shaping plan, in the framing the first bytes had (a Sealed first pipe: the record's
-         * Frames field, for the layer to protect). Empty when no first bytes were given or nothing goes out.
-         * Called at most once, from the layer's own thread; the session is gone afterwards.
-         *
-         * @param application an application close (a refusal error's code and reason) rather than CONNECTION_REFUSED
-         * @param code the application error code, or the transport error code
-         * @param reason the reason phrase, truncated to the protocol's limit
-         */
-        default Optional<byte[]> refusal(boolean application, long code, String reason) { return Optional.empty(); }
-
-        /**
-         * The layer is about to run the last step of its handshake that can fail (secure-carrier {@code Gate.Commit}):
-         * from here the listener's handshake deadline no longer ends the carrier, so that a carrier whose host state
-         * was committed is never refused afterwards. False when the listener already ended the carrier; the layer
-         * then refuses it without committing. Called at most once, from the layer's own thread.
-         */
-        default boolean committing() { return true; }
+        /** The carrier's hint. */
+        public JoinHint hint() { return hint; }
+        /** The value of the admission that accepted the carrier. */
+        public Optional<Object> admitted() { return Optional.ofNullable(admitted); }
+        /** When the transform is due; it moves when a handshake the listener knows of begins. */
+        public Admission.Deadline deadline() { return deadline; }
     }
 }

@@ -1,5 +1,6 @@
 package io.zmux.internal.buffer;
 
+import io.zmux.internal.memory.SharedMemory.Receive;
 import java.util.function.Predicate;
 import java.util.function.Consumer;
 
@@ -50,7 +51,7 @@ public final class ReceiveLoans {
      * a successful acquisition takes the caller's source reference. On failure the caller
      * still owns it.
      */
-    public synchronized ReadBuf acquire(ReadBuf source, boolean move) {
+    public ReadBuf acquire(ReadBuf source, boolean move) {
         return acquire(source, move, null, null, null);
     }
 
@@ -59,11 +60,11 @@ public final class ReceiveLoans {
      * commits the source read only on success. The same replacement-credit reservation backs
      * the moved reference, which no longer occupies an application loan slot.
      */
-    public synchronized ReadBuf transfer(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
+    public ReadBuf transfer(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
         return acquire(source, move, java.util.Objects.requireNonNull(fits), null, null);
     }
 
-    public synchronized ReadBuf take(ReadBuf source, boolean move, Runnable reader, Runnable wake) {
+    public ReadBuf take(ReadBuf source, boolean move, Runnable reader, Runnable wake) {
         return acquire(source, move, null, reader, wake);
     }
 
@@ -77,31 +78,40 @@ public final class ReceiveLoans {
     }
 
     private ReadBuf acquirePinned(ReadBuf source, boolean move, Predicate<ReadBuf> fits, Runnable request, Runnable wake) {
-        if (slots >= slotLimit || !roots.pin(source, limit)) {
-            borrowLimitFailures++;
-            return null;
+        Receive account = budget instanceof Receive a ? a : null;
+        Receive.Loan result;
+        synchronized (this) {
+            if (slots >= slotLimit || !roots.pin(source, limit)) {
+                borrowLimitFailures++;
+                return null;
+            }
+            peakBorrowed = Math.max(peakBorrowed, roots.bytes());
+            long before = funded.bytes();
+            funded.pin(source, Long.MAX_VALUE);
+            long replacement = source.claimsReceiveCredit() ? funded.bytes() - before : 0;
+            if (account != null) result = account.borrow(replacement, DESCRIPTOR, request, wake);
+            else result = budget == null || budget.reserveLoan(replacement, DESCRIPTOR)
+                    ? Receive.Loan.GRANTED : Receive.Loan.REFUSED;
+            if (result.granted()) slots++;
+            else {
+                funded.unpin(source);
+                roots.unpin(source);
+            }
         }
-        peakBorrowed = Math.max(peakBorrowed, roots.bytes());
-        long before = funded.bytes();
-        funded.pin(source, Long.MAX_VALUE);
-        long replacement = source.claimsReceiveCredit() ? funded.bytes() - before : 0;
-        boolean granted = (request != null && budget instanceof io.zmux.internal.memory.SharedMemory.Receive account)
-                ? account.borrow(replacement, DESCRIPTOR, request, wake)
-                : budget == null || budget.reserveLoan(replacement, DESCRIPTOR);
-        if (!granted) {
-            funded.unpin(source);
-            roots.unpin(source);
+        if (!result.granted()) {
+            if (account != null) account.publishLoan(result);
             return null;
         }
         boolean success = false;
         try {
+            if (account != null) account.publishLoan(result);
             if (fits != null && !fits.test(source)) return null;
             Consumer<ReadBuf> returnedTo = fits == null ? release : transferred;
             ReadBuf lease = move && source.moveIntoLoan(returnedTo) ? source : source.alias(returnedTo, move);
             if (fits != null && lease == source) lease.allowTransfer(this);
             source.external(true);
-            if (fits == null) slots++;
-            else {
+            if (fits != null) synchronized (this) {
+                slots--;
                 roots.unpin(source);
                 transferredRoots += source.root().capacity();
             }
@@ -109,21 +119,28 @@ public final class ReceiveLoans {
             return lease;
         } finally {
             if (!success) {
-                roots.unpin(source);
-                removeFunding(source);
+                long refund;
+                synchronized (this) {
+                    slots--;
+                    roots.unpin(source);
+                    refund = unpin(source);
+                }
+                if (budget != null) budget.releaseLoan(refund, DESCRIPTOR);
             }
         }
     }
 
     private void release(ReadBuf lease, boolean moved) {
+        long refund;
         synchronized (this) {
             if (!moved) {
                 roots.unpin(lease);
                 slots--;
             }
             lease.external(false);
-            removeFunding(lease);
+            refund = unpin(lease);
         }
+        if (budget != null) budget.releaseLoan(refund, DESCRIPTOR);
         returned();
     }
 
@@ -139,10 +156,10 @@ public final class ReceiveLoans {
     /** The accounting stays live for external leases after the session owner stops. */
     public void stopNotifications() { returned = null; }
 
-    private void removeFunding(ReadBuf lease) {
+    private long unpin(ReadBuf lease) {
         long before = funded.bytes();
         funded.unpin(lease);
-        if (budget != null) budget.releaseLoan(lease.claimsReceiveCredit() ? before - funded.bytes() : 0, DESCRIPTOR);
+        return lease.claimsReceiveCredit() ? before - funded.bytes() : 0;
     }
 
     /** Borrow checks refused for the lease capacity or slot bound (test instrumentation). */

@@ -32,10 +32,11 @@ class ListenerStatsTest {
         var initial = Duration.ofHours(1);
         clock.advance(initial);
         var delay = Duration.ofMillis(1);
-        var firstRecord = ListenerConfig.DEFAULT_FIRST_RECORD_TIMEOUT;
+        var firstRecord = ListenerLimits.DEFAULT_FIRST_RECORD_TIMEOUT;
         try (var loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(domain)
-                    .shaper(ShapingTest.firstDelay(delay.toNanos(), false)).build();
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
+                    .shaping(ShapingConfig.builder().shaper(ShapingTest.firstDelay(delay.toNanos(), false)).build()).build();
             try (var listener = Zmux.listener(ListenerConfig.of(cfg))) {
                 var carrier = GlobalBoundTest.handle(listener, "unclassified");
                 carrier.sink.get();
@@ -67,8 +68,8 @@ class ListenerStatsTest {
     @Test void everyPipeInputCountsOnceInOneOutcome() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var deadline = Duration.ofMinutes(1);
-            var cfg = ZmuxConfig.builder().eventLoops(loops).handshakeTimeout(deadline).build();
-            var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(deadline).maxPendingPerSource(2).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(deadline).firstRecordTimeout(deadline).maxPendingPerSource(2).build()).build();
             int inputs = 0;
             try (var l = Zmux.listener(lc)) {
                 assertEquals(0, l.stats().peakPending());
@@ -76,18 +77,17 @@ class ListenerStatsTest {
                 var up = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var down = MemoryPipe.pair(Framing.BYTE_STREAM);
                 String token = SplitBootstrapTest.token(1);
-                l.adapter().handle(PipeIo.of(up[1].reader(), null), JoinHint.pair(token, true, TestAddr.peer("a"))).closed();
+                l.adapter().handle(PipeIo.of(up[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(token, true, TestAddr.peer("a"))).closed();
                 // Its halves arrive together: each holds a slot of its source until it waits for the other.
-                l.adapter().handle(PipeIo.of(null, down[1].writer()), JoinHint.pair(token, false, TestAddr.peer("a2"))).closed();
+                l.adapter().handle(PipeIo.of(PipeIo.NO_READER, down[1].writer()), JoinHint.pair(token, false, TestAddr.peer("a2"))).closed();
                 inputs++;
-                var connecting = ex.submit(() -> Zmux.open(PipeIo.split(PipeIo.of(null, up[0].writer()), PipeIo.of(down[0].reader(), null)),
-                        Role.CLIENT, cfg));
+                var connecting = ex.submit(() -> Zmux.start(PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()), PipeIo.of(down[0].reader(), PipeIo.NO_WRITER)), Role.CLIENT, cfg));
                 try (var client = connecting.get(5, TimeUnit.SECONDS); var server = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(server);
                     SessionTestSupport.await(loops, () -> l.stats().sessions() == 1);
                     assertEquals(2, l.stats().peakPending(), "both halves held slots before the session");
                     // The token again: a replayed half, rejected.
-                    l.adapter().handle(PipeIo.of(null, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()),
+                    l.adapter().handle(PipeIo.of(PipeIo.NO_READER, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()),
                             JoinHint.pair(token, false, TestAddr.peer("b"))).closed().get(20, TimeUnit.SECONDS);
                     inputs++;
                     assertEquals(1, l.stats().rejected());
@@ -130,7 +130,7 @@ class ListenerStatsTest {
 
     @Test void aStalledCarrierCountsInTheAdmissionWhenDecided() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var deadline = Duration.ofMinutes(1);
             var lc = ListenerConfig.builder().session(cfg)
                     .admission(Admission.builder(0, Admission.Decider.immediate((info, prefix) -> Admission.Decision.STALL))
@@ -157,13 +157,14 @@ class ListenerStatsTest {
      */
     @Test void aFirstRecordThatIsNoHelloIsRejectedAndLeavesTheSessionAlone() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops)
-                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(8))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
-            var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(Duration.ofSeconds(10)).build();
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(8).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()).build();
             try (var l = Zmux.listener(lc)) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("peer"))).closed();
-                try (var c = Zmux.open(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var c = Zmux.start(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                     byte[] tag = {(byte) 0x9a, 0x24, (byte) 0xde, 0x36};
                     byte[][] records = {
@@ -181,10 +182,10 @@ class ListenerStatsTest {
                         assertEquals(0, l.stats().joins(), "record " + n);
                     }
                     assertFalse(s.closed().isDone() || c.closed().isDone(), "the session is not affected");
-                    try (var st = c.openStream()) {
+                    try (var st = c.openBi(Preamble.EMPTY)) {
                         st.write(new byte[] {7, 8, 9});
                         st.finish();
-                        try (var in = s.acceptStream(Duration.ofSeconds(5))) { assertArrayEquals(new byte[] {7, 8, 9}, in.readAll(16)); }
+                        try (var in = s.acceptBi(Duration.ofSeconds(5))) { assertArrayEquals(new byte[] {7, 8, 9}, in.readToEnd(16)); }
                     }
                 }
             }

@@ -82,7 +82,7 @@ public final class QualityBand {
         /** No least time between two reports. */
         public Builder noMinInterval() { minInterval = null; return this; }
 
-        /** The band; a band with both halves off is refused (clearing is {@link ZmuxSession#clearQualityBand()}). */
+        /** The band; a band with both halves off is refused (clearing is {@link ZmuxSession.Observation#clearQualityBand()}). */
         public QualityBand build() {
             if (rtt == null && rateRatio == 0) throw new IllegalArgumentException("quality band with both halves off");
             return new QualityBand(this);

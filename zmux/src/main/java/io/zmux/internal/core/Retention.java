@@ -547,7 +547,7 @@ final class Retention {
             }
             if (!w.stream(st, start, fragment, fin, false)) return;
             copyBudget.copy(port.now(), n);
-            w.logFrame(FrameDesc.stream(st.id, start, n, fin));
+            w.logFrame(FrameDesc.copy(st.id, start, n, fin));
             st.payloadSent(start, n);
             w.spendData(n);
 

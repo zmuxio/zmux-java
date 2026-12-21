@@ -36,7 +36,7 @@ class NextBatchHTest {
         var runner = replay("multipath/epoch/answerer_switches_on_peer_join.ndjson", 12);
         var limits = runner.s.sessionPolicy().limits();
         runner.s.setSessionPolicy(new CoreSessionPolicy(1,
-                new CapacityLimits(limits.steadyAttachments(), limits.joinHeadroom(), limits.localCarriers(), 1)), false);
+                CapacityLimits.builder().steadyAttachments(limits.steadyAttachments()).joinHeadroom(limits.joinHeadroom()).localCarriers(limits.localCarriers()).pendingPeerJoins(1).build()), false);
         assertEquals(0, runner.s.epoch());
         return runner;
     }
@@ -119,6 +119,19 @@ class NextBatchHTest {
         assertNotNull(runner.s.pipes().get(6));
     }
 
+    @Test void completedConfirmationSurvivesDelayedPublication() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            var runner = answerer();
+            var pending = prepare(runner, 1, 4);
+            long deadline = runner.s.now() + Time.SECOND;
+            var reply = claim(runner.s, pending.join(), deadline);
+            readConfirmation(pending, reply);
+            long completedAt = runner.s.now();
+            runner.s.setNow(deadline);
+            assertEquals(Joins.JoinResult.ACCEPTED, runner.s.confirmJoin(pending.join(), false, completedAt).result());
+        }
+    }
+
     @Test void confirmationAtTheDeadlineReleasesThePendingSlot() throws Exception {
         var runner = answerer();
         var pending = prepare(runner, 1, 4);
@@ -140,11 +153,11 @@ class NextBatchHTest {
         var limits = CapacityLimits.defaults();
         assertEquals(1, limits.steadyAttachments());
         assertEquals(8, limits.joinHeadroom());
-        assertEquals(18, limits.localCarriers());
+        assertEquals(0, limits.localCarriers());
         assertEquals(4, limits.pendingPeerJoins());
         session.setSessionPolicy(new CoreSessionPolicy(2, limits), false);
 
-        for (int i = 0; i < limits.localCarriers(); i++) assertTrue(session.acquireCarriers(1));
+        for (int i = 0; i < session.effectiveCarrierLimit(); i++) assertTrue(session.acquireCarriers(1));
         assertFalse(session.acquireCarriers(1));
         for (int i = 0; i < limits.pendingPeerJoins(); i++) assertTrue(session.acquireJoinAuthorization());
         assertFalse(session.acquireJoinAuthorization());
@@ -160,7 +173,8 @@ class NextBatchHTest {
         var initial = session.sessionPolicy().limits();
         var reduced = new CoreSessionPolicy(2, CapacityLimits.defaults().withSteadyAttachments(1).withJoinHeadroom(0));
         session.setSessionPolicy(reduced, false);
-        session.setSessionPolicy(reduced, false);
+        assertThrows(IllegalArgumentException.class, () -> session.setSessionPolicy(reduced, false));
+        assertEquals(2 * initial.attachmentLimit(), session.effectiveCarrierLimit());
         assertEquals(reduced, session.sessionPolicy());
         assertThrows(IllegalArgumentException.class, () -> session.setSessionPolicy(
                 new CoreSessionPolicy(3, CapacityLimits.defaults().withSteadyAttachments(initial.attachmentLimit() + 1).withJoinHeadroom(0)), true));

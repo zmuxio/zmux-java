@@ -32,6 +32,15 @@ import javax.crypto.Mac;
  * if cancellation or a lost commit receipt prevents acceptance from reaching the caller.
  * The {@link Verifier} allows up to one second to resolve an uncertain commit receipt.
  * Obtain a new ticket for a retry after an uncertain outcome.
+ *
+ * <p>Share one {@link PrefixStore} across listeners in the same admission domain. The store
+ * owns outer-key rotation, ticket and nonce state. Use independent random keys for the
+ * domain and tickets and a fresh ID per ticket. The verifier can hand supported input
+ * back to its host with the prefix replayed when a policy selects fallback.
+ * Configure both peers for the same presentation form. An encrypted request head carries
+ * the token in the agreed header. A byte stream begins with its binary token and a
+ * message carrier uses its first binary message. A channel-bound presentation uses the
+ * actual carrier's completed handshake exporter.
  */
 public final class PrefixAuth implements CarrierCredential, AutoCloseable {
     public static final int TOKEN_LENGTH = 64;

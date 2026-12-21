@@ -24,6 +24,13 @@ import java.util.Optional;
  * the pipe's reader started or it wrote, the socket view is no longer offered; once the socket view was taken, the
  * pipe's halves fail. Each half is closed once, whoever closes it: the host, or zmux when the stage completes without
  * a detach; a half the host closed is not closed again.
+ *
+ * <p>The host can use the carrier while the fallback stage is running. The replayed
+ * prefix is included in the pipe view; a message carrier replays the complete first
+ * message. For plain TCP the host can instead take the blocking socket view before
+ * using the pipe. Detach before the stage completes if the host will keep the carrier,
+ * and then close the entire transport under the host's ownership. Withdrawal can close
+ * an attached carrier before the stage finishes.
  */
 public interface Takeover {
     /** The carrier's metadata, as the decider saw it last. */

@@ -51,12 +51,11 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
     default Throwable inputError() { return null; }
 
     /**
-     * On the owner: applies the input that already arrived (what the socket or the adapter holds) before a timer
-     * judges the peer, bounded by what could have been waiting. A socket is read when its last read was capped, or
-     * when {@code late}: owner work ran after the last select, so input may have arrived that no select reported.
+     * Applies a bounded batch of available input before a due peer verdict.
+     * A preceding select cannot cover arrivals during other handlers.
      * Nothing by default: a carrier that hands every record over as it arrives has nothing held back.
      */
-    default void readPending(boolean late) {}
+    default void readPending() {}
 
     /** Carrier halves present; lane identifiers are independent in each direction. */
     int directions();
@@ -140,7 +139,7 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
     default Object carrierPeer() { return null; }
 
     /** The padding bytes a handshake run on the carrier before this transport added. */
-    default io.zmux.carrier.HandshakeCost handshakeCost() { return io.zmux.carrier.HandshakeCost.ZERO; }
+    default io.zmux.carrier.HandshakeCost handshakeCost() { return io.zmux.carrier.HandshakeCost.none(); }
 
     /** Whether this carrier has an exporter, whether or not its value exists yet. */
     default boolean exporterPresent() { return false; }
@@ -156,6 +155,12 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
 
     /** The datagram channel of the carrier, the same as its info's; null when it has none. */
     default CarrierChannel channel() { return null; }
+
+    /**
+     * Receives the channel's datagrams from now on and keeps up to entries of them with bytes in all, charged to
+     * memory, for the session that takes the channel. Without a channel nothing happens.
+     */
+    default void holdDatagrams(io.zmux.internal.memory.SharedMemory memory, int entries, long bytes) {}
 
     /** Opens an independent outbound lane on the same connection, or null when the carrier cannot. */
     default java.util.concurrent.CompletionStage<io.zmux.carrier.PipeIo> openLane() { return null; }
@@ -209,7 +214,7 @@ public sealed interface Transport extends AttachmentRelease.Resource, CarrierPro
 
     /** Register the transport before sealing can fail and close the returned wrapper. */
     static Transport of(SessionHost host, io.zmux.carrier.PipeIo io, AttachmentRelease attachment) {
-        Transport t = claim(io);
+        Transport t = io.reader() instanceof Bootstrap.SocketInput socket ? socket.claim(io, host) : claim(io);
         if (t == null) t = new ExternalTransport(host, io);
         else if (t.loop() != host) t = CarrierSetup.moveUnowned(t, host);
         if (t != null && attachment != null) attachment.track(t);

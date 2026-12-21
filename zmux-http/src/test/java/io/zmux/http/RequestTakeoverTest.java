@@ -81,7 +81,7 @@ class RequestTakeoverTest {
             for (boolean h1 : new boolean[] {true, false}) {
                 try (var c = f.client(b -> h1 ? b.http1() : b.http2())) {
                     String v = h1 ? "HTTP/1.1" : "HTTP/2";
-                    PipeIo client = c.pipe(f.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null);
+                    PipeIo client = c.dial(f.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
                     var down = reading(client.reader());
                     write(client.writer(), "TUN1hello");
                     Takeover t = taken.poll(5, TimeUnit.SECONDS);

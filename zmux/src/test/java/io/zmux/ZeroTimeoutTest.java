@@ -17,35 +17,34 @@ class ZeroTimeoutTest {
 
     @Test void zeroAndNegativeWaitsTakeWhatIsReady() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build();
-            try (ZmuxListener l = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
-                    ListenerConfig.builder().session(cfg).build());
-                 ZmuxSession c = Zmux.connect(l.localAddress(), cfg); ZmuxSession s = l.accept(Duration.ofSeconds(5))) {
+            ZmuxConfig cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build();
+            try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).build()).serve(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                 ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); ZmuxSession s = l.accept(Duration.ofSeconds(5))) {
                 // accept: nothing pending
-                assertThrows(SocketTimeoutException.class, () -> s.acceptStream(Duration.ZERO));
-                assertThrows(SocketTimeoutException.class, () -> s.acceptStream(Duration.ofNanos(1)));
-                assertThrows(SocketTimeoutException.class, () -> s.acceptStream(Duration.ofSeconds(-1)));
+                assertThrows(SocketTimeoutException.class, () -> s.acceptBi(Duration.ZERO));
+                assertThrows(SocketTimeoutException.class, () -> s.acceptBi(Duration.ofNanos(1)));
+                assertThrows(SocketTimeoutException.class, () -> s.acceptBi(Duration.ofSeconds(-1)));
                 // session datagrams
-                assertThrows(SocketTimeoutException.class, () -> s.datagrams().receive(Duration.ZERO));
-                c.datagrams().send(ByteBuffer.allocate(3));
-                assertEquals(3, s.datagrams().receive(Duration.ofSeconds(5)).length);
-                c.datagrams().send(ByteBuffer.allocate(4));
+                assertThrows(SocketTimeoutException.class, () -> s.datagrams().receiveDatagram(Duration.ZERO));
+                c.datagrams().trySendDatagram(ByteBuffer.allocate(3), DatagramSendOptions.INHERIT);
+                assertEquals(3, s.datagrams().receiveDatagram(Duration.ofSeconds(5)).length);
+                c.datagrams().trySendDatagram(ByteBuffer.allocate(4), DatagramSendOptions.INHERIT);
                 long end = System.nanoTime() + FAST.toNanos();
                 byte[] got = null;
                 while (got == null && System.nanoTime() < end) {
-                    try { got = s.datagrams().receive(Duration.ZERO); } catch (SocketTimeoutException again) { Thread.onSpinWait(); }
+                    try { got = s.datagrams().receiveDatagram(Duration.ZERO); } catch (SocketTimeoutException again) { Thread.onSpinWait(); }
                 }
                 assertNotNull(got, "a queued datagram is returned by a zero wait");
                 assertEquals(4, got.length);
 
                 // stream datagrams
-                ZmuxStream st = c.openStream(); st.flush();
-                ZmuxStream peer = s.acceptStream(Duration.ofSeconds(5));
+                ZmuxStream st = c.openBi(Preamble.EMPTY); st.flush();
+                ZmuxStream peer = s.acceptBi(Duration.ofSeconds(5));
                 long t0 = System.nanoTime();
                 assertThrows(SocketTimeoutException.class, () -> peer.receiveDatagram(Duration.ZERO));
                 assertThrows(SocketTimeoutException.class, () -> peer.receiveDatagram(Duration.ofSeconds(-5)));
                 assertTrue(System.nanoTime() - t0 < FAST.toNanos(), "zero waits return at once");
-                st.sendDatagram(7, ByteBuffer.allocate(5));
+                st.trySendDatagram(7, ByteBuffer.allocate(5), DatagramSendOptions.INHERIT);
                 StreamDatagram d = null;
                 end = System.nanoTime() + FAST.toNanos();
                 while (d == null && System.nanoTime() < end) {

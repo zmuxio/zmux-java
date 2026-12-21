@@ -30,7 +30,7 @@ class PeerAttachedTest {
             for (ZmuxPipe q : f.client.pipes()) if (q.id().value() == 0) q.awaitAttached(WAIT);
             for (ZmuxPipe q : f.server.pipes()) q.awaitAttached(WAIT);
             ZmuxPipe p = lateJoin(f, 300, NO_WAIT);
-            var attached = p.attached().orTimeout(WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            var attached = p.waitAttached().orTimeout(WAIT.toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
             assertFalse(held(f.server, p), "the Confirm is still held");
             assertFalse(attached.isDone(), "attached before the acceptor read the Confirm");
             attached.get(3, TimeUnit.SECONDS);
@@ -68,7 +68,7 @@ class PeerAttachedTest {
             f.listener.adapter().handle(pair[1], JoinHint.inBand(null));
             ZmuxPipe p = f.client.addPipe(PipeIo.of(pair[0].reader(), confirm), NO_WAIT);
             var late = deliver.get(5, TimeUnit.SECONDS);
-            var waiting = p.attached();
+            var waiting = p.waitAttached();
             p.abort();
             var e = assertThrows(ExecutionException.class, () -> waiting.get(5, TimeUnit.SECONDS));
             assertInstanceOf(PipeAbortedException.class, e.getCause());
@@ -98,18 +98,18 @@ class PeerAttachedTest {
         try (EventLoops loops = EventLoops.create(2); var f = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 4))) {
             ZmuxPipe slow = lateJoin(f, 1_000, NO_WAIT);
             assertThrows(SocketTimeoutException.class, () -> slow.awaitAttached(Duration.ofMillis(50)));
-            var cancelled = slow.attached();
+            var cancelled = slow.waitAttached();
             cancelled.cancel(false);
             assertTrue(cancelled.isCancelled());
 
-            var gone = slow.attached();
+            var gone = slow.waitAttached();
             slow.close();
             var e = assertThrows(ExecutionException.class, () -> gone.get(3, TimeUnit.SECONDS));
             assertInstanceOf(PipeGoneException.class, e.getCause());
             assertThrows(PipeGoneException.class, () -> slow.awaitAttached(WAIT));
 
             ZmuxPipe other = lateJoin(f, 1_000, NO_WAIT);
-            var ended = other.attached();
+            var ended = other.waitAttached();
             f.client.close();
             var c = assertThrows(ExecutionException.class, () -> ended.get(3, TimeUnit.SECONDS));
             assertInstanceOf(java.io.IOException.class, c.getCause());

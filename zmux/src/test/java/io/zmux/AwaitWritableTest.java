@@ -12,9 +12,21 @@ import org.junit.jupiter.api.Timeout;
 /** awaitWritable is ready exactly when tryWrite takes bytes: the send buffer's room, not credit. */
 @Timeout(30)
 class AwaitWritableTest {
+    @Test void observersAcceptDefaultOrExplicitTimeoutButRejectNull() throws Exception {
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(NonBlockingCallsTest.small(loops))) {
+            var stream = pair.client().openBi(Preamble.EMPTY);
+            assertTrue(stream.awaitWritable() > 0);
+            assertTrue(stream.awaitSendCapacity(1) > 0);
+            assertTrue(stream.awaitWritable(Duration.ZERO) > 0);
+            assertTrue(stream.awaitSendCapacity(1, Duration.ofSeconds(10)) > 0);
+            assertThrows(NullPointerException.class, () -> stream.awaitWritable(null));
+            assertThrows(NullPointerException.class, () -> stream.awaitSendCapacity(1, null));
+        }
+    }
+
     @Test void readyMeansTryWriteTakesBytes() throws Exception {
         try (var loops = EventLoops.create(1); var pair = Pair.memory(NonBlockingCallsTest.small(loops))) {
-            var s = pair.client().openStream();
+            var s = pair.client().openBi(Preamble.EMPTY);
             ByteBuffer src = ByteBuffer.allocate(1 << 20);
             // Without credit coming back the buffer fills: every ready wait is followed by a
             // write that takes at least what it reported, until no write takes anything.
@@ -37,7 +49,7 @@ class AwaitWritableTest {
             }
             src.clear();
             assertEquals(0, s.tryWrite(src), "still full");
-            var r = pair.server().acceptStream(Duration.ofSeconds(5));
+            var r = pair.server().acceptBi(Duration.ofSeconds(5));
             Thread reader = Thread.ofVirtual().start(() -> {
                 byte[] b = new byte[64 << 10];
                 try {

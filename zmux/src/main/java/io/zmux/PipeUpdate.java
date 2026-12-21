@@ -25,7 +25,7 @@ import java.util.Objects;
  *   <li>{@code liveness}: set, the pipe's {@link PipeLiveness} as a whole; cleared, the session's.
  *   <li>{@code qualityBand}: set, the pipe's own quality event band ({@link QualityBand}, outbound
  *       pipes only), or off ({@link Builder#noQualityBand()}: no reports for this pipe whatever the session's band
- *       is); cleared, the session's ({@link ZmuxSession#setQualityBand}).
+ *       is); cleared, the session's ({@link ZmuxSession.Observation#setQualityBand}).
  * </ul>
  *
  * One update applies all its settings together (one that changes both receive settings sends one

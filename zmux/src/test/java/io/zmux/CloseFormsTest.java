@@ -14,12 +14,12 @@ class CloseFormsTest {
         try (var loops = EventLoops.create(2); var pair = Pair.memory(NonBlockingCallsTest.small(loops))) {
             var client = pair.client();
             var server = pair.server();
-            var st = client.openStream();
+            var st = client.openBi(Preamble.EMPTY);
             st.write(new byte[NonBlockingCallsTest.WINDOW]);
             st.flush(); // Fill the peer's window before queueing the suffix.
             st.write(new byte[NonBlockingCallsTest.WINDOW]);
-            try (var incoming = server.acceptStream()) {
-                assertEquals(st.id(), incoming.id());
+            try (var incoming = server.acceptBi()) {
+                assertEquals(st.pinId(), incoming.pinId());
                 client.run(op -> {
                     assertTrue(client.core.flushable(), "the suffix is held by the peer's fixed credit");
                     client.close(0x2a, "first"); // Installs the first close before handing the flush to a worker.
@@ -34,7 +34,7 @@ class CloseFormsTest {
     }
 
     @Test void aCloseAfterAnAbortReturnsAtOnceAndChangesNothing() throws Exception {
-        try (EventLoops loops = EventLoops.create(2); var p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (EventLoops loops = EventLoops.create(2); var p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             p.client().abort(7, "abort");
             p.client().close(0x2a, "close");
             p.client().close();
@@ -44,11 +44,11 @@ class CloseFormsTest {
     }
 
     @Test void aCloseBehindAFullPeerWindowGivesUpTheDataWithinTheBound() throws Exception {
-        try (EventLoops loops = EventLoops.create(2); var p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
-            var st = p.client().openStream();
+        try (EventLoops loops = EventLoops.create(2); var p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            var st = p.client().openBi(Preamble.EMPTY);
             st.setSendBuffer(8L << 20);
             st.write(new byte[4 << 20]); // The server never reads: its windows hold most of it back.
-            var in = p.server().acceptStream(Duration.ofSeconds(5));
+            var in = p.server().acceptBi(Duration.ofSeconds(5));
             assertNotNull(in);
             assertEquals(true, p.client().run(op -> p.client().core.flushable()));
             p.client().close(0x2a, "bye");
@@ -58,7 +58,7 @@ class CloseFormsTest {
     }
 
     @Test void codesAndReasonsAreChecked() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (EventLoops loops = EventLoops.create(1); var p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             assertThrows(IllegalArgumentException.class, () -> p.client().close(-1, ""));
             assertThrows(IllegalArgumentException.class, () -> p.client().close(1L << 62, ""));
             assertThrows(NullPointerException.class, () -> p.client().close(1, null));
@@ -71,7 +71,7 @@ class CloseFormsTest {
 
     /** A 5000-byte reason of 3-byte characters is cut at a character boundary at or below 1024 bytes, locally and on the wire. */
     @Test void aLongMultiByteReasonIsCutAtACharacter() throws Exception {
-        try (EventLoops loops = EventLoops.create(1); var p = Pair.memory(ZmuxConfig.builder().eventLoops(loops).build())) {
+        try (EventLoops loops = EventLoops.create(1); var p = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             String reason = "\u20ac".repeat(1667); // 5001 bytes of UTF-8
             p.client().close(0x2a, reason);
             String cut = "\u20ac".repeat(341); // 1023 bytes: the 342nd character would end at 1026
@@ -99,7 +99,7 @@ class CloseFormsTest {
     @Test void aCloseStillWritingWhenThePeerEndedClosesGracefully() throws Exception {
         try (var loops = EventLoops.create(2)) {
             var clock = new ManualClock();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
             var gate = new NonBlockingCallsTest.Gate();
             var pipes = MemoryPipe.pair(Framing.BYTE_STREAM);
             var end = new CompletableFuture<Void>();
@@ -117,7 +117,7 @@ class CloseFormsTest {
             pipes[1] = gate.wrap(pipes[1].withHalves(watched, pipes[1].writer()));
             try (var pair = Pair.open(pipes, cfg, cfg)) {
                 var server = pair.server();
-                pair.client().ping(Duration.ofSeconds(20));
+                pair.client().observation().ping(Duration.ofSeconds(20));
                 gate.holdCompletions();
                 try {
                     CloseLingerTest.closeOnOwner(server, 7, "server");

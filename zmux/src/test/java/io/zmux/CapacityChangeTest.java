@@ -1,5 +1,11 @@
 package io.zmux;
 
+import io.zmux.control.Candidate;
+import io.zmux.control.ManageOptions;
+import io.zmux.control.SessionControl;
+import io.zmux.control.SessionController;
+import io.zmux.control.SessionTarget;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.carrier.Framing;
@@ -25,14 +31,13 @@ public final class CapacityChangeTest {
     @Timeout(60)
     void aConfirmedMemberThatLostItsAttachmentEndsTheBatch(boolean replacement) throws Exception {
         try (var loops = EventLoops.create(2);
-             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)).withStabilityHold(Duration.ofHours(1))).build())) {
-            var initial = fixture.client.capacity();
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).multipath(SessionTestSupport.paths(3).steadyAttachments(3).stabilityHold(Duration.ofHours(1)).build()).build())) {
+            var initial = fixture.client.membership().capacity();
             var base = initial.members().getFirst().id();
             var spec = new MemberSpec("replacement", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())));
-            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofHours(1),
-                    List.of(spec), replacement ? Set.of(base) : Set.of(), 0);
-            try (var change = fixture.client.beginChange(request)) {
-                Attempt attempt = change.startMember(0, (setup, args) -> {
+            var request = ChangeRequest.builder(initial.policyRevision(), initial.observed(), Duration.ofHours(1)).add(List.of(spec)).drain(replacement ? Set.of(base) : Set.of()).build();
+            try (var change = fixture.client.membership().beginChange(request)) {
+                Attempt attempt = change.startMember(0, args -> {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     return new CarrierOpener.Opened(List.of(pair[0]));
@@ -54,14 +59,13 @@ public final class CapacityChangeTest {
     @Timeout(60)
     void aReplacementCommitsWhenItsDrainedMemberAlreadyLeft() throws Exception {
         try (var loops = EventLoops.create(2);
-             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)).withStabilityHold(Duration.ofHours(1))).build())) {
-            var initial = fixture.client.capacity();
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).multipath(SessionTestSupport.paths(3).steadyAttachments(3).stabilityHold(Duration.ofHours(1)).build()).build())) {
+            var initial = fixture.client.membership().capacity();
             var old = initial.members().getFirst();
             var spec = new MemberSpec("replacement", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())));
-            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofHours(1),
-                    List.of(spec), Set.of(old.id()), 0);
-            try (var change = fixture.client.beginChange(request)) {
-                Attempt attempt = change.startMember(0, (setup, args) -> {
+            var request = ChangeRequest.builder(initial.policyRevision(), initial.observed(), Duration.ofHours(1)).add(List.of(spec)).drain(Set.of(old.id())).build();
+            try (var change = fixture.client.membership().beginChange(request)) {
+                Attempt attempt = change.startMember(0, args -> {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     return new CarrierOpener.Opened(List.of(pair[0]));
@@ -89,16 +93,16 @@ public final class CapacityChangeTest {
         var clock = ManualClock.eagerHost();
         try (var loops = EventLoops.create(2);
              var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 6)
-                     .clockDomain(clock.domain())
-                     .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(6))
-                             .withStabilityHold(hold)).build())) {
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                     .multipath(SessionTestSupport.paths(6).steadyAttachments(6)
+                             .stabilityHold(hold).build()).build())) {
             var open = SessionTestSupport.memoryOpener(fixture.listener, (_, carrier) -> carrier);
             var split = new MemberSpec("old", List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
                     new AttachmentSpec(Directions.RECEIVE, PipeOptions.defaults())));
-            var initial = fixture.client.capacity();
-            var add = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofSeconds(30), List.of(split), Set.of(), 0);
+            var initial = fixture.client.membership().capacity();
+            var add = ChangeRequest.builder(initial.policyRevision(), initial.observed(), Duration.ofSeconds(30)).add(List.of(split)).build();
             Attempt.Result old;
-            try (var change = fixture.client.beginChange(add)) {
+            try (var change = fixture.client.membership().beginChange(add)) {
                 old = change.startMember(0, open).completion().get(10, TimeUnit.SECONDS);
                 assertEquals(Attempt.Disposition.CONFIRMED, old.disposition());
                 assertEquals(CapacityChange.Status.COMMITTED, change.commit().status());
@@ -108,19 +112,17 @@ public final class CapacityChangeTest {
             var opened = new CompletableFuture<Void>();
             var confirm = new CompletableFuture<Void>();
             var duplex = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
-            var candidate = new SessionController.Candidate("replacement", "replacement", CarrierKind.STREAMING,
-                    "", 0, false, false, duplex, (setup, args) -> {
+            var candidate = Candidate.builder("replacement", CarrierKind.STREAMING, args -> {
                         opened.complete(null);
                         confirm.join();
-                        return open.open(setup, args);
-                    });
+                        return open.open(args);
+                    }).canStart(false).layout(duplex).build();
             var quota = SessionTarget.Quota.builder("replacement").count(1).directions(Directions.BOTH)
                     .candidates(List.of(candidate.id())).build();
-            var group = new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE);
-            var target = new SessionTarget(1, List.of(group),
-                    List.of(new SessionTarget.Replacement("retire-old", Set.of(old.member()), 0, List.of())));
-            try (var controller = new SessionController(SessionController.Options.of("stale-retirement", List.of(candidate))
-                    .withClockDomain(clock.domain()))) {
+            var group = new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE, 1);
+            var target = SessionTarget.builder(1).groups(List.of(group)).replace(List.of(new SessionTarget.Replacement("retire-old", Set.of(old.member()), 0, List.of()))).build();
+            try (var controller = new SessionController(SessionController.Options.builder("stale-retirement", List.of(candidate))
+                    .clockDomain(clock.domain()).build())) {
                 SessionControl control = null;
                 SessionControl.Snapshot progress = null;
                 long retiredAt = 0;
@@ -139,7 +141,7 @@ public final class CapacityChangeTest {
                             case "call/pool/replace" -> {
                                 assertEquals("old", HostContract.object(step.get("args")).get("member"));
                                 assertNull(control, "replacement intent already installed");
-                                control = controller.manage(fixture.client, target);
+                                control = controller.manage(fixture.client, target, ManageOptions.DEFAULT);
                             }
                             case "carrier/replacement/confirm" -> {
                                 opened.get(10, TimeUnit.SECONDS);
@@ -197,20 +199,20 @@ public final class CapacityChangeTest {
 
     @Test @Timeout(60) void aSplitMemberConsumesTwoAttachmentsButSharesOnePhysicalConnection() throws Exception {
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 3))) {
-            var initial = fixture.client.capacity();
+            var initial = fixture.client.membership().capacity();
             var spec = new MemberSpec("split", List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
                     new AttachmentSpec(Directions.RECEIVE, PipeOptions.defaults())));
-            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofSeconds(45), List.of(spec), Set.of(), 0);
-            var observed = fixture.client.awaitCapacityChange(initial.observed());
-            try (var change = fixture.client.beginChange(request)) {
+            var request = ChangeRequest.builder(initial.policyRevision(), initial.observed(), Duration.ofSeconds(45)).add(List.of(spec)).build();
+            var observed = fixture.client.membership().capacityChanged(initial.observed());
+            try (var change = fixture.client.membership().beginChange(request)) {
                 // Progress on the bootstrap pipe can also advance the observation revision.
                 var snapshot = observed.get(30, TimeUnit.SECONDS);
                 while (snapshot.reserved() != 2) {
-                    snapshot = fixture.client.awaitCapacityChange(snapshot.observed()).get(30, TimeUnit.SECONDS);
+                    snapshot = fixture.client.membership().capacityChanged(snapshot.observed()).get(30, TimeUnit.SECONDS);
                 }
                 var opening = new java.util.concurrent.CompletableFuture<Void>();
                 Object physical = new Object();
-                Attempt attempt = change.startMember(0, (setup, args) -> {
+                Attempt attempt = change.startMember(0, args -> {
                     opening.join();
                     var opened = new ArrayList<PipeIo>();
                     for (int i = 0; i < args.layout().size(); i++) {
@@ -246,13 +248,13 @@ public final class CapacityChangeTest {
     @Test @Timeout(60) void aChangeAddingAHeldMemberCommitsWithoutServing() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
-                SessionTestSupport.configBuilder(loops, 3).clockDomain(clock.domain()).build())) {
+                SessionTestSupport.configBuilder(loops, 3).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build())) {
             SessionTestSupport.quiesce(fixture, clock);
-            var initial = fixture.client.capacity();
+            var initial = fixture.client.membership().capacity();
             var spec = new MemberSpec("held", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.builder().hold(true).build())));
-            var request = new ChangeRequest(initial.policyRevision(), initial.observed(), Duration.ofSeconds(45), List.of(spec), Set.of(), 0);
-            try (var change = fixture.client.beginChange(request)) {
-                Attempt attempt = change.startMember(0, (setup, args) -> {
+            var request = ChangeRequest.builder(initial.policyRevision(), initial.observed(), Duration.ofSeconds(45)).add(List.of(spec)).build();
+            try (var change = fixture.client.membership().beginChange(request)) {
+                Attempt attempt = change.startMember(0, args -> {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     fixture.listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     return new CarrierOpener.Opened(List.of(pair[0]));
@@ -274,10 +276,10 @@ public final class CapacityChangeTest {
                 SessionTestSupport.quiesce(fixture, clock);
                 long before = held.stats().orElseThrow().bytesSent();
                 var incoming = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-                    try { return SessionTest.readAll(fixture.server.acceptStream()); } catch (Exception e) { throw new RuntimeException(e); }
+                    try { return SessionTest.readAll(fixture.server.acceptBi()); } catch (Exception e) { throw new RuntimeException(e); }
                 });
                 byte[] data = new byte[256 << 10];
-                var stream = fixture.client.openStream();
+                var stream = fixture.client.openBi(Preamble.EMPTY);
                 stream.write(data);
                 stream.finish();
                 SessionTestSupport.quiesce(fixture, clock);
@@ -287,7 +289,7 @@ public final class CapacityChangeTest {
                 SessionTestSupport.quiesce(fixture, clock);
                 assertTrue(held.stats().orElseThrow().bytesSent() - before < 4096);
                 assertTrue(held.held());
-                assertEquals(initial.covered(), fixture.client.capacity().covered());
+                assertEquals(initial.covered(), fixture.client.membership().capacity().covered());
             }
         }
     }

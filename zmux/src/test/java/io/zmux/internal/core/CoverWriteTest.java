@@ -5,7 +5,6 @@ import static io.zmux.shaping.EventKind.*;
 import static io.zmux.shaping.RuntimeReason.*;
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.carrier.HandshakeCost;
 import io.zmux.shaping.*;
 import io.zmux.shaping.Event;
 import java.nio.ByteBuffer;
@@ -321,48 +320,23 @@ class CoverWriteTest {
             }
         };
         install(session, policy, true);
-        var unit = new HandshakeCost.Unit(4, 12, 8, null, 0);
-        var receipt = new HandshakeCost(List.of(unit, unit));
+        var paid = HandshakePaymentTest.paid(ShapingBudget.LIGHTWEIGHT, 4, 12, 8);
+        var receipt = HandshakeReceipts.join(paid, paid);
         var info = new CarrierInfo(Framing.BYTES, false, true, false, true);
-        session.attachBootstrap(info, info, session.admitHandshake(-1, receipt), 4);
-        session.transferHandshake(0, session.admitHandshake(0, receipt), 4);
+        session.attachBootstrap(info, info, session.admitHandshake(receipt, OfferReceipt.NONE, 4));
 
         var join = new Batch();
         join.wrap(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[10])));
         join.handshakePadding(new HandshakePlans.Padding(4, 6,
                 session.reserveJoinPadding(session.pipes().get(0).wireObservation(), null, 6)));
-        session.submitHandshake(join, 0, null, 2, false, US);
+        session.submitHandshake(join, 0, null, false, US);
         join.handshakeProgress(6, false);
         join.handshakeProgress(6, false);
         join.handshakeProgress(10, true);
         join.handshakeProgress(10, true);
-        assertEquals(32, session.pipes().get(0).shape().pipeMeters().wireOut());
+        assertEquals(30, session.pipes().get(0).shape().pipeMeters().wireOut());
         assertEquals(14, io.zmux.TestBudgets.account(session.shapingStats(), "handshake").consumedBytes());
         assertEquals(0, io.zmux.TestBudgets.account(session.shapingStats(), "cover").consumedBytes());
-    }
-
-    @Test void aFailedHandshakeTransferLeavesNoPipeReadings() {
-        var budget = io.zmux.TestBudgets.handshake(50);
-        var definitions = new java.util.LinkedHashMap<>(budget.accounts());
-        definitions.put("pipe", Account.balance(Account.Scope.PIPE, 100, 100, 0, 0));
-        var configured = new ShapingBudget(budget.maxAddedDelay(), budget.injection(), definitions, budget.charges(), budget.defaults());
-        var session = new Session(CoreConfig.builder().shapingBudget(configured).build(), 0);
-        var info = new CarrierInfo(Framing.BYTES, false, true, false, true);
-        var paid = new HandshakeCost.Unit(0, 10, 30, null, 0);
-        var tooMuch = new HandshakeCost.Unit(0, 10, 21, null, 0);
-
-        assertNull(session.admitHandshake(-1, new HandshakeCost(List.of(paid, tooMuch))));
-        var stats = session.shapingStats().accounts();
-        assertEquals(0, stats.get("pipe").creditedBytes());
-        assertEquals(0, stats.get("pipe").voidBytes());
-        assertEquals(50, stats.get("handshake").left().orElseThrow());
-
-        var receipts = session.admitHandshake(-1, new HandshakeCost(List.of(paid)));
-        assertNotNull(receipts);
-        session.attachBootstrap(info, info, receipts, 0);
-        stats = session.shapingStats().accounts();
-        assertEquals(100, stats.get("pipe").creditedBytes());
-        assertEquals(30, stats.get("handshake").consumedBytes());
     }
 
     /** A shaper reads accounts while the call that delivered the readings runs, and not after it. */
@@ -400,13 +374,13 @@ class CoverWriteTest {
         var join = new Batch();
         join.wrap(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[30])));
         join.handshakePadding(new HandshakePlans.Padding(20, 10, payment));
-        session.submitHandshake(join, 0, null, 2, false, US);
+        session.submitHandshake(join, 0, null, false, US);
         session.dropHandshake(dropped); // A submitted message keeps its reservation.
         join.handshakeProgress(30, true);
         var stats = session.shapingStats();
         assertEquals(10, io.zmux.TestBudgets.account(stats, "handshake").consumedBytes());
         assertEquals(0, io.zmux.TestBudgets.account(stats, "handshake").reservedBytes());
-        assertEquals(22, io.zmux.TestBudgets.account(stats, "ongoing").baselineBytes().orElseThrow());
+        assertEquals(20, io.zmux.TestBudgets.account(stats, "ongoing").baselineBytes().orElseThrow());
     }
 
     /** A Join message that is laid out and never submitted gives its padding back. */

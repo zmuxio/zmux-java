@@ -13,7 +13,7 @@ import java.io.IOException;
  * throws {@link CompletionThreadBlockedException} (see {@link ZmuxFuture}).
  */
 public abstract sealed class ZmuxException extends IOException
-        permits SessionClosedException, StreamException, PipeException, NotNegotiatedException,
+        permits DrainIncompleteException, SessionClosedException, StreamException, PipeException, NotNegotiatedException,
         DatagramTooLargeException, NotEstablishedException, CapacityChangeException,
         JoinPendingException, JoinSecretSetException, NoExporterException, NoEligibleCandidateException, ListenerClosedException,
         CarrierChoiceException, CarrierRejectedException, CarrierFailedException, CarrierClientClosedException, CallbackFailedException, HttpRedirectException, HttpStatusException,

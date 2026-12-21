@@ -2,7 +2,8 @@ package io.zmux;
 
 /** One budget cut. Idle allocator capacity is reclaimable and excluded from committed bytes. */
 public record MemorySnapshot(long limit, boolean pressure, long sequence, long pressureCoalesced,
-                             long idleCache, SessionMemory totals) {
+                             long idleCache, SessionMemory totals,
+                             long waitingConsumers, long waitingObservers, long offeredBytes, long protectedBytes) {
     public long generation() { return totals.generation(); }
     public long committed() { return totals.committed(); }
     public boolean overflow() { return totals.overflow(); }

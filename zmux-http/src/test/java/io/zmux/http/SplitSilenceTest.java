@@ -1,7 +1,6 @@
 package io.zmux.http;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
+import io.zmux.control.ManageOptions;
 
 import io.zmux.PipeLiveness;
 import io.zmux.Liveness;
@@ -38,15 +37,18 @@ class SplitSilenceTest {
     }
 
     @Test void aSilencedDownlinkFailsTheUnacknowledgedUplinkAndTheControllerRejoins() throws Exception {
-        java.util.function.UnaryOperator<io.zmux.ZmuxConfig.Builder> mp = b -> b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4)).withStabilityHold(Duration.ZERO)).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation()
-                .resumeTimeout(Duration.ofSeconds(30)).liveness(Liveness.builder().probeInterval(Duration.ofSeconds(1)).build());
+        java.util.function.UnaryOperator<io.zmux.ZmuxConfig.Builder> mp = b -> b
+                .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4)
+                        .stabilityHold(Duration.ZERO)
+                        .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(30)).build())
+                .scheduling(io.zmux.Scheduling.builder().noProbation().liveness(Liveness.builder().probeInterval(Duration.ofSeconds(1)).build()).build());
         try (var f = new Fixture(mp, b -> b, b -> b.streaming(), false, null);
              var px = new TestProxy(f.base, TestProxy.Profile.PASS); var c = f.client(b -> b)) {
-            var s = Zmux.open(c.pipe(px.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config);
+            var s = Zmux.start(c.dial(px.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, f.config);
             var server = f.listener.accept(Duration.ofSeconds(5));
             var options = PipeOptions.builder().liveness(PipeLiveness.builder().probeInterval(Duration.ofSeconds(1)).build()).build();
             try (var controller = SplitJoinTest.controller(c, px.base, options);
-                 var run = controller.manage(s, SplitJoinTest.target())) {
+                 var run = controller.manage(s, SplitJoinTest.target(), ManageOptions.DEFAULT)) {
                 var first = SplitJoinTest.member(s, member -> member.stable() == Directions.BOTH);
                 var boot = s.pipes().getFirst().id();
                 px.silenceResponses();

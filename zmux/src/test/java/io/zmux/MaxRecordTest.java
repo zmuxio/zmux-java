@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-/** {@link PipeIo#withMaxRecord} caps the records zmux writes on that pipe and the datagrams it sizes. */
+/** {@link PipeIo.Capabilities.Builder#maxRecord} caps the records zmux writes on that pipe and the datagrams it sizes. */
 @Timeout(45)
 class MaxRecordTest {
     static final int CAP = PipeIo.MIN_RECORD;
@@ -18,8 +18,10 @@ class MaxRecordTest {
     static final int SEAL = 16;
 
     static ZmuxConfig config(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                .noProbation().enableDatagrams(true).build();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build()).enableDatagrams(true).build();
     }
 
     /** The pipe input with its writer recording the largest message (one record on a message carrier). */
@@ -47,16 +49,16 @@ class MaxRecordTest {
      * record of plain bytes; one byte more is refused.
      */
     static void capped(ZmuxSession sender, ZmuxSession receiver, AtomicInteger largest, AtomicInteger records, int plain, int cap) throws Exception {
-        int max = sender.datagrams().maxPayload();
+        int max = sender.datagrams().maxDatagramPayload();
         assertTrue(max > 0 && max <= plain - 3, "max datagram payload " + max);
-        sender.datagrams().send(ByteBuffer.allocate(max));
-        assertEquals(max, receiver.datagrams().receive(Duration.ofSeconds(5)).length);
-        assertThrows(DatagramTooLargeException.class, () -> sender.datagrams().send(ByteBuffer.allocate(max + 1)));
+        sender.datagrams().trySendDatagram(ByteBuffer.allocate(max), DatagramSendOptions.INHERIT);
+        assertEquals(max, receiver.datagrams().receiveDatagram(Duration.ofSeconds(5)).length);
+        assertThrows(DatagramTooLargeException.class, () -> sender.datagrams().trySendDatagram(ByteBuffer.allocate(max + 1), DatagramSendOptions.INHERIT));
         int before = records.get();
         byte[] data = new byte[50_000];
-        try (var s = sender.openStream()) {
+        try (var s = sender.openBi(Preamble.EMPTY)) {
             s.write(data); s.finish();
-            try (var t = receiver.acceptStream(Duration.ofSeconds(5))) {
+            try (var t = receiver.acceptBi(Duration.ofSeconds(5))) {
                 assertEquals(data.length, SessionTest.readAll(t).length);
             }
         }
@@ -66,13 +68,13 @@ class MaxRecordTest {
 
     @Test void rejectsOutOfRange() {
         var io = MemoryPipe.pair(Framing.MESSAGES)[0];
-        assertThrows(IllegalArgumentException.class, () -> io.withMaxRecord(-1));
-        assertThrows(IllegalArgumentException.class, () -> io.withMaxRecord(1));
-        assertThrows(IllegalArgumentException.class, () -> io.withMaxRecord(1000));
-        assertThrows(IllegalArgumentException.class, () -> io.withMaxRecord(PipeIo.MIN_RECORD - 1));
-        assertEquals(PipeIo.MIN_RECORD, io.withMaxRecord(PipeIo.MIN_RECORD).capabilities().maxRecord());
+        assertThrows(IllegalArgumentException.class, () -> io.withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(-1)));
+        assertThrows(IllegalArgumentException.class, () -> io.withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(1)));
+        assertThrows(IllegalArgumentException.class, () -> io.withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(1000)));
+        assertThrows(IllegalArgumentException.class, () -> io.withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(PipeIo.MIN_RECORD - 1)));
+        assertEquals(PipeIo.MIN_RECORD, io.withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(PipeIo.MIN_RECORD)).capabilities().maxRecord());
         // No upper bound: a large cap is reduced by the peer's and zmux's own limits.
-        assertEquals(1 << 20, io.withMaxRecord(1 << 20).capabilities().maxRecord());
+        assertEquals(1 << 20, io.withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(1 << 20)).capabilities().maxRecord());
         assertEquals(0, io.capabilities().maxRecord());
     }
 
@@ -83,7 +85,7 @@ class MaxRecordTest {
             try (var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var pair = MemoryPipe.pair(Framing.MESSAGES);
                 b.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("open")));
-                try (var client = Zmux.open(recorded(pair[0].withMaxRecord(CAP), largest, records), Role.CLIENT, cfg);
+                try (var client = Zmux.start(recorded(pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)), largest, records), Role.CLIENT, cfg);
                      var server = b.accept(Duration.ofSeconds(5))) {
                     capped(client, server, largest, records, CAP, CAP);
                 }
@@ -97,8 +99,8 @@ class MaxRecordTest {
             var largest = new AtomicInteger(); var records = new AtomicInteger();
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var pair = MemoryPipe.pair(Framing.MESSAGES);
-                b.adapter().handle(recorded(pair[1].withMaxRecord(CAP), largest, records), JoinHint.inBand(TestAddr.peer("accepted")));
-                try (var client = a.open(pair[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
+                b.adapter().handle(recorded(pair[1].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)), largest, records), JoinHint.inBand(TestAddr.peer("accepted")));
+                try (var client = a.start(pair[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
                     capped(server, client, largest, records, CAP, CAP);
                 }
             }
@@ -112,10 +114,10 @@ class MaxRecordTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.MESSAGES);
                 b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
+                try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
                     b.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("joined")));
-                    var joined = client.addPipe(recorded(pair[0].withMaxRecord(CAP + SEAL), largest, records), PipeOptions.defaults()); // Sealed, as the PSK asks
+                    var joined = client.addPipe(recorded(pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP + SEAL)), largest, records), PipeOptions.defaults()); // Sealed, as the PSK asks
                     assertEquals(PipeState.Outbound.ACTIVE, joined.state().orElseThrow().outbound());
                     // The bootstrap pipe goes, so the stream bytes travel on the capped pipe.
                     client.pipes().stream().filter(p -> !p.id().equals(joined.id())).findFirst().orElseThrow().abort();
@@ -135,10 +137,10 @@ class MaxRecordTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.MESSAGES);
                 b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
+                try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
-                    b.adapter().handle(recorded(pair[1].withMaxRecord(carrier), serverLargest, serverRecords), JoinHint.inBand(TestAddr.peer("joined")));
-                    var joined = client.addPipe(recorded(pair[0].withMaxRecord(carrier), largest, records),
+                    b.adapter().handle(recorded(pair[1].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(carrier)), serverLargest, serverRecords), JoinHint.inBand(TestAddr.peer("joined")));
+                    var joined = client.addPipe(recorded(pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(carrier)), largest, records),
                             PipeOptions.builder().recordMode(RecordMode.SEALED).build());
                     assertEquals(RecordMode.SEALED, joined.stats().orElseThrow().recordMode());
                     long until = System.nanoTime() + 5_000_000_000L;
@@ -159,10 +161,10 @@ class MaxRecordTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.MESSAGES);
                 b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
+                try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
                     b.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("joined")));
-                    assertThrows(IllegalArgumentException.class, () -> client.addPipe(pair[0].withMaxRecord(CAP),
+                    assertThrows(IllegalArgumentException.class, () -> client.addPipe(pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)),
                             PipeOptions.builder().recordMode(RecordMode.SEALED).build()));
                     assertEquals(1, client.pipes().size());
                     assertFalse(server.isClosed(), "only the pipe is refused");
@@ -181,19 +183,19 @@ class MaxRecordTest {
             var largest = new AtomicInteger(); var records = new AtomicInteger();
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.MESSAGES);
-                b.adapter().handle(bootstrap[1].withMaxRecord(CAP), JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = a.open(recorded(bootstrap[0].withMaxRecord(CAP), largest, records), Role.CLIENT);
+                b.adapter().handle(bootstrap[1].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)), JoinHint.inBand(TestAddr.peer("bootstrap")));
+                try (var client = a.start(recorded(bootstrap[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)), largest, records), Role.CLIENT);
                      var server = b.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
-                    b.adapter().handle(pair[1].withMaxRecord(CAP + SEAL), JoinHint.inBand(TestAddr.peer("joined")));
-                    client.addPipe(recorded(pair[0].withMaxRecord(CAP + SEAL), largest, records), PipeOptions.builder().recordMode(RecordMode.SEALED).build());
+                    b.adapter().handle(pair[1].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP + SEAL)), JoinHint.inBand(TestAddr.peer("joined")));
+                    client.addPipe(recorded(pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP + SEAL)), largest, records), PipeOptions.builder().recordMode(RecordMode.SEALED).build());
                     ListenerEntryTest.await(() -> {
-                        try { return client.epoch() == 1 && server.epoch() == 1; } catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+                        try { return client.security().epoch() == 1 && server.security().epoch() == 1; } catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
                     });
                     byte[] data = new byte[200_000];
-                    try (var s = client.openStream()) {
+                    try (var s = client.openBi(Preamble.EMPTY)) {
                         s.write(data); s.finish();
-                        try (var t = server.acceptStream(Duration.ofSeconds(5))) {
+                        try (var t = server.acceptBi(Duration.ofSeconds(5))) {
                             assertEquals(data.length, SessionTest.readAll(t).length);
                         }
                     }
@@ -214,16 +216,16 @@ class MaxRecordTest {
             var largest = new AtomicInteger(); var records = new AtomicInteger();
             try (var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var pair = MemoryPipe.pair(Framing.MESSAGES);
-                b.adapter().handle(pair[1].withMaxRecord(CAP), JoinHint.inBand(TestAddr.peer("open")));
-                try (var client = Zmux.open(recorded(pair[0].withMaxRecord(CAP), largest, records), Role.CLIENT, cfg);
+                b.adapter().handle(pair[1].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)), JoinHint.inBand(TestAddr.peer("open")));
+                try (var client = Zmux.start(recorded(pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.maxRecord(CAP)), largest, records), Role.CLIENT, cfg);
                      var server = b.accept(Duration.ofSeconds(5))) {
-                    var tooLarge = assertThrows(PreambleTooLargeException.class, () -> client.openStream(Preamble.builder().openInfo(new byte[5000]).build()));
+                    var tooLarge = assertThrows(PreambleTooLargeException.class, () -> client.openBi(Preamble.builder().openInfo(new byte[5000]).build()));
                     assertEquals(4096, tooLarge.max(), "the peer's bound, within the record floor");
                     int info = 4000; // with its TLV header, near the 4096-byte bound
-                    try (var s = client.openStream(Preamble.builder().openInfo(new byte[info]).build())) {
+                    try (var s = client.openBi(Preamble.builder().openInfo(new byte[info]).build())) {
                         s.write(new byte[CAP * 2]); s.finish();
-                        try (var t = server.acceptStream(Duration.ofSeconds(5))) {
-                            assertEquals(0, t.id(), "the refused open took no stream");
+                        try (var t = server.acceptBi(Duration.ofSeconds(5))) {
+                            assertEquals(0, t.pinId(), "the refused open took no stream");
                             assertEquals(info, t.preamble().openInfo().length);
                             assertEquals(CAP * 2, SessionTest.readAll(t).length);
                         }

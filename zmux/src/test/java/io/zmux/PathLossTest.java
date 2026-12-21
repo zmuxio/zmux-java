@@ -44,16 +44,17 @@ class PathLossTest {
     void aSilentFailedPreferredPipeReinjectsOnTheRemainingCarrier(Scheduler policy) throws Exception {
         var clock = new ManualClock();
         try (EventLoops loops = EventLoops.create(3)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3)))
-                    .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).scheduler(policy).noProbation()
-                    .liveness(Liveness.builder().suspectFloor(Duration.ofMillis(50)).deadTimeout(Duration.ofSeconds(1)).build())
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .scheduling(Scheduling.builder().scheduler(policy).noProbation()
+                            .liveness(Liveness.builder().suspectFloor(Duration.ofMillis(50)).deadTimeout(Duration.ofSeconds(1)).build()).build())
                     .build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
                  var proxy = new Blackhole(listener.localAddress())) {
-                var c = Zmux.connect(proxy.address(), cfg);
+                var c = Zmux.start(Zmux.dial(proxy.address(), DialOptions.DEFAULT), Role.CLIENT, cfg);
                 var s = listener.accept();
-                try (var stream = c.openStream()) {
+                try (var stream = c.openBi(Preamble.EMPTY)) {
                     stream.setRedundant(false);
                     var preferred = c.pipes().getFirst();
                     byte[] data = new byte[4096];
@@ -64,8 +65,7 @@ class PathLossTest {
                     stream.write(data);
                     stream.flush();
                     proxy.dropped.get();
-                    var backup = c.addPipe(listener.localAddress(),
-                            PipeOptions.builder().sendPriority(1).receivePriority(1).build());
+                    var backup = c.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.builder().sendPriority(1).receivePriority(1).build());
                     long backupBefore = backup.stats().orElseThrow().bytesSent();
 
                     SessionTestSupport.afterRound(c);
@@ -78,7 +78,7 @@ class PathLossTest {
                     }
                     assertEquals(PipeState.Outbound.SUSPECT, preferred.state().orElseThrow().outbound());
 
-                    try (var peer = s.acceptStream()) {
+                    try (var peer = s.acceptBi()) {
                         byte[] received = peer.inputStream().readNBytes(data.length);
                         assertArrayEquals(data, received);
                         peer.write(MessageDigest.getInstance("SHA-256").digest(received));

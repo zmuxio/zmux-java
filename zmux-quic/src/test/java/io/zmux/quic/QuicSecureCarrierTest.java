@@ -3,7 +3,22 @@ package io.zmux.quic;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.*;
+import io.zmux.ListenerConfig;
+import io.zmux.MultipathConfig;
+import io.zmux.PipeAuth;
+import io.zmux.PipeOptions;
+import io.zmux.PipeStats;
+import io.zmux.Preamble;
+import io.zmux.PrefixAuth;
+import io.zmux.RecordMode;
+import io.zmux.Scheduling;
+import io.zmux.SecurityConfig;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxListener;
+import io.zmux.ZmuxPipe;
+import io.zmux.ZmuxSession;
+import io.zmux.ZmuxStream;
 import io.zmux.carrier.PipeIo;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -20,7 +35,10 @@ class QuicSecureCarrierTest {
     @BeforeAll static void tls() throws Exception { TestTls.init(); }
 
     private static ZmuxConfig config() {
-        return ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).noProbation().pipeAuth(PipeAuth.exporter().withEndToEnd()).allowRecordMode((c, m, p) -> true).build();
+        return ZmuxConfig.builder()
+                .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build())
+                .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
     }
 
     private static void echo(ZmuxSession c, ZmuxSession s) throws Exception {
@@ -28,13 +46,13 @@ class QuicSecureCarrierTest {
         new java.util.Random(3).nextBytes(data);
         Thread t = Thread.ofVirtual().start(() -> {
             try {
-                ZmuxStream st = s.acceptStream();
+                ZmuxStream st = s.acceptBi();
                 byte[] got = QuicTest.read(st);
                 st.write(got);
                 st.finish();
             } catch (Exception ignored) { /* The client's read fails. */ }
         });
-        ZmuxStream st = c.openStream();
+        ZmuxStream st = c.openBi(Preamble.EMPTY);
         st.write(data);
         st.finish();
         assertArrayEquals(data, QuicTest.read(st));
@@ -65,8 +83,8 @@ class QuicSecureCarrierTest {
         ZmuxConfig plain = ZmuxConfig.builder().build();
         try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(plain).admission(QuicAdmissionTest.verifier(true, key).admission().build()).build());
              QuicServer server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), l);
-             QuicClient client = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
-            ZmuxSession c = client.connectAsync(server.address(), "localhost", ZmuxConfig.builder().carrierCredential(auth).build()).get(10, TimeUnit.SECONDS);
+             QuicClient client = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+            ZmuxSession c = client.connectAsync(server.address(), "localhost", ConnectOptions.standalone(ZmuxConfig.defaults()).withCredential(auth)).get(10, TimeUnit.SECONDS);
             ZmuxSession s = l.accept(WAIT);
             assertNotNull(s);
             assertEquals(QuicAdmissionTest.TICKET_ID, PrefixAuth.boundPrincipal(s).orElseThrow());
@@ -75,7 +93,7 @@ class QuicSecureCarrierTest {
             byte[] other = new byte[32];
             other[0] = 1;
             var refused = QuicAdmissionTest.presenter(true, other);
-            var denied = client.connectAsync(server.address(), "localhost", ZmuxConfig.builder().carrierCredential(refused).build());
+            var denied = client.connectAsync(server.address(), "localhost", ConnectOptions.standalone(ZmuxConfig.defaults()).withCredential(refused));
             assertThrows(java.net.SocketTimeoutException.class, () -> l.accept(Duration.ofMillis(500)), "another key's token is not admitted");
             denied.cancel(true);
         }
@@ -85,8 +103,8 @@ class QuicSecureCarrierTest {
         ZmuxConfig cfg = config();
         try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).build());
              QuicServer server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), l);
-             QuicClient client = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
-            ZmuxSession c = client.connectAsync(server.address(), "localhost", cfg).get(10, TimeUnit.SECONDS);
+             QuicClient client = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+            ZmuxSession c = client.connectAsync(server.address(), "localhost", ConnectOptions.standalone(cfg)).get(10, TimeUnit.SECONDS);
             ZmuxSession s = l.accept(WAIT);
             assertTrue(c.adapter().isJoinReady(), "the exporter of the key log is the session's secret");
             echo(c, s);
@@ -101,7 +119,7 @@ class QuicSecureCarrierTest {
                     PipeOptions.builder().recordMode(RecordMode.BOUND).build());
             assertEquals(RecordMode.BOUND, bound.stats().orElseThrow().recordMode());
             echo(c, s);
-            for (var ps : c.pipeStats()) {
+            for (var ps : c.observation().pipeStats()) {
                 if (ps.pipe().equals(sealed.id())) assertTrue(ps.lanesOut() <= 1, "a Sealed pipe has no lanes");
             }
             c.close();
@@ -118,17 +136,21 @@ class QuicSecureCarrierTest {
             @Override public io.zmux.seal.Credential credential(byte[] h, io.zmux.seal.Profile p, byte[] keyId, java.net.SocketAddress src) { return null; }
             @Override public Object commit(io.zmux.seal.CommitRequest a, java.net.SocketAddress src) { return "q"; }
         };
-        ZmuxConfig cfg = ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).noProbation().allowRecordMode((c, m, p) -> true).build();
-        var lc = ListenerConfig.builder().session(cfg).inboundTransform(io.zmux.seal.Seal.server(io.zmux.seal.ServerConfig.builder(gate, node).allowRecordMode((c, m, p) -> c.isSecure()).build())).build();
+        ZmuxConfig cfg = ZmuxConfig.builder()
+                .multipath(MultipathConfig.builder().steadyAttachments(4).build())
+                .scheduling(Scheduling.builder().noProbation().build())
+                .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
+        var lc = ListenerConfig.builder().session(cfg).inboundTransform(io.zmux.seal.Seal.server(io.zmux.seal.ServerConfig.builder(gate).staticKey(node)
+                        .allowRecordMode((c, m, p) -> c.isSecure()).build())).build();
         for (RecordMode mode : java.util.List.of(RecordMode.SEALED, RecordMode.BOUND)) {
             try (ZmuxListener l = Zmux.listener(lc);
                  QuicServer server = new QuicServer(QuicTest.any(), TestTls.server, QuicOptions.defaults(), l);
-                 QuicClient client = new QuicClient(TestTls.client, QuicOptions.defaults(), null)) {
-                ZmuxSession c = client.connectAsync(server.address(), "localhost", cfg, p -> io.zmux.seal.Seal.establish(p,
-                        io.zmux.seal.ClientConfig.builder().allowPskOnly(true).psk(hp.handle(), hp.psk()).mode(mode).build())).toCompletableFuture().get(10, TimeUnit.SECONDS);
+                 QuicClient client = new QuicClient(TestTls.client, QuicOptions.defaults())) {
+                ZmuxSession c = client.connectAsync(server.address(), "localhost", ConnectOptions.standalone(cfg).withLayer(p -> io.zmux.seal.Seal.establish(p,
+                        io.zmux.seal.ClientConfig.builder().allowPskOnly(true).psk(hp.handle(), hp.psk()).mode(mode).build()))).toCompletableFuture().get(10, TimeUnit.SECONDS);
                 ZmuxSession s = l.accept(WAIT);
-                assertEquals(mode, c.weakestRecordMode());
-                assertEquals(mode, s.weakestRecordMode());
+                assertEquals(mode, c.info().weakestRecordMode());
+                assertEquals(mode, s.info().weakestRecordMode());
                 echo(c, s);
                 c.close();
             }

@@ -26,8 +26,10 @@ public final class StreamTable {
         /** The session's terminal error, or null. */
         SessionError error();
 
-        /** Whether the peer's parameters arrived. */
+        /** Both parameter blocks are exchanged: the local one written, the peer's processed. */
         boolean established();
+        /** The peer's parameters were processed. */
+        boolean peerKnown();
         boolean earlySending();
 
         /** The peer's parameters once established. */
@@ -60,9 +62,10 @@ public final class StreamTable {
     }
 
     private static final class LocalCount {
-        private long next;
-        private long reserved;
-        private long limit;
+        private volatile long next;
+        // Pinned IDs and reservations (including opens in transit to this owner).
+        private final java.util.concurrent.atomic.AtomicLong used = new java.util.concurrent.atomic.AtomicLong();
+        private volatile long limit;
         private long blocked;
     }
 
@@ -106,7 +109,7 @@ public final class StreamTable {
     private final WaitList[] openW = {new WaitList(), new WaitList()};
     private final java.util.LinkedHashSet<Stream> provisional = new java.util.LinkedHashSet<>();
     private long openLocalBidiRecv;
-    private boolean greaseFirst;
+    private volatile boolean greaseFirst;
 
     StreamTable(CoreConfig cfg, SessionStats stats, Outbox outbox, Lifecycle life, Datagrams dg,
                 ConnFlow conn, StreamScheduler sched, ControlQueue ctl, Port port,
@@ -163,7 +166,7 @@ public final class StreamTable {
     ArrayList<Stream> snapshot() { return streams.valuesSnapshot(); }
 
     /** Whether no stream, live or provisional, remains. */
-    boolean isEmpty() { return streams.isEmpty() && provisional.isEmpty(); }
+    boolean isEmpty() { return streams.isEmpty() && provisional.isEmpty() && !openPending(); }
 
     /** The local streams, provisional ones last. */
     List<Stream> locals() {
@@ -183,7 +186,7 @@ public final class StreamTable {
     boolean streamsBlockedAtLimit(int t) { return loc[t].blocked == loc[t].limit + 1; }
 
     /** The local streams of type t holding stream-count credit. */
-    long reserved(int t) { return loc[t].reserved; }
+    long reserved(int t) { return loc[t].used.get() - loc[t].next; }
 
     /** Whether a local stream of type t may take an identifier now. */
     boolean idAvailable(int t) { return loc[t].next < loc[t].limit; }
@@ -270,11 +273,7 @@ public final class StreamTable {
         for (int t = 0; t < 2; t++) {
             ArrayDeque<Stream> q = acceptQ(t);
             for (Stream st; (st = q.poll()) != null; ) {
-                if (st.hasRecv) {
-                    long d = st.rcv.clearBuffer() + (st.rcv.pushOff() - st.rcv.readOff());
-                    if (d > 0) bufSub(d);
-                    StreamRecv.releaseBuffer(st);
-                }
+                port.stopRecv(st, 0);
                 dg.dropStream(st);
             }
         }
@@ -299,7 +298,7 @@ public final class StreamTable {
 
     /** Sets the initial credit from the peer's parameters and the receive window from the local ones. */
     void applyPeerParams(Stream st) {
-        if ((!port.established() && !port.earlySending()) || !st.idSet) return;
+        if ((!port.peerKnown() && !port.earlySending()) || !st.idSet) return;
         TransportParams peer = port.peer();
         if (st.hasSend) {
             if (StreamSend.raiseCredit(st, !st.bidi ? peer.maxStreamDataUni : st.local ? peer.maxStreamDataBidiRemote : peer.maxStreamDataBidiLocal))
@@ -365,24 +364,80 @@ public final class StreamTable {
     public Stream openStream(boolean bidi) throws CoreException { return openStream(bidi, null); }
 
     public Stream openStream(boolean bidi, Waiter request) throws CoreException {
+        return admit(bidi, request, null);
+    }
+
+    private volatile boolean openingStopped;
+
+    boolean openPending() { return reserved(0) + reserved(1) > provisional.size(); }
+
+    public void registerOpen(Stream stream) {
+        if (!stream.idSet) provisional.add(stream);
+    }
+
+    private void reservationReturned() {
+        wakeOpeners();
+        life.streamGone();
+    }
+
+    public void abandonOpen(Stream stream) {
+        conn.materialize(stream.bidi, true, -1);
+        stream.snd.backing().close(() -> conn.releaseStreams(1, stream.bidi, true));
+    }
+
+    void stopOpening() { openingStopped = true; }
+
+    /** The caller owns the new stream until admission publishes it in the provisional set. */
+    public Stream prepare(boolean bidi) { return new Stream(bidi, true); }
+
+    public void tryOpen(Stream prepared) throws CoreException {
+        var account = conn.receiveAccount();
+        if (account == null) {
+            admit(prepared.bidi, null, prepared);
+            return;
+        }
+        // The slot and its send floor must be claimed together before teardown can close the account.
+        if (!account.tryBeginSettlement()) {
+            openCheck();
+            throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
+        }
+        try {
+            admit(prepared.bidi, null, prepared);
+        } finally {
+            account.endSettlement(null);
+        }
+    }
+
+    /** Only the credit reservation is shared. The owner alone updates the provisional set. */
+    private Stream admit(boolean bidi, Waiter request, Stream prepared) throws CoreException {
         openCheck();
         int t = Stream.typeIndex(bidi);
-        if ((port.established() || port.earlySending()) && !openRoom(t)) {
-            markStreamsBlocked(t);
-            throw CoreException.of(CoreException.Reason.STREAM_LIMIT);
+        var count = loc[t];
+        while (true) {
+            long used = count.used.get();
+            if ((port.established() || port.earlySending()) && used >= count.limit) {
+                if (prepared == null) markStreamsBlocked(t);
+                throw CoreException.of(CoreException.Reason.STREAM_LIMIT);
+            }
+            if (count.used.compareAndSet(used, used + 1)) break;
         }
-        // A retry consumes the open grant held under this operation identity.
-        if (conn.reserveOpen(bidi, request) == 0) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
-        loc[t].reserved++;
-        Stream st = newStream(bidi, true);
-        provisional.add(st);
+        try {
+            openCheck();
+            if (conn.reserveOpen(bidi, request) == 0) throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
+        } catch (CoreException failure) {
+            count.used.decrementAndGet();
+            if (prepared != null) port.memoryCommand(this::reservationReturned);
+            throw failure;
+        }
+        Stream st = materialize(prepared == null ? prepare(bidi) : prepared);
+        if (prepared == null) registerOpen(st);
         return st;
     }
 
     private void openCheck() throws CoreException {
         SessionError err = port.error();
         if (err != null) throw CoreException.session(err);
-        if (life.goAwayReceived() || life.closeWhenDone()) throw CoreException.stream(StreamError.of(StreamError.Kind.GOING_AWAY, 0));
+        if (openingStopped || life.goAwayReceived() || life.closeWhenDone()) throw CoreException.stream(StreamError.of(StreamError.Kind.GOING_AWAY, 0));
     }
 
     public boolean openImpossible(boolean bidi) { return conn.openImpossible(bidi); }
@@ -420,7 +475,7 @@ public final class StreamTable {
      * Whether the peer's stream count admits one more reservation: the limit counts
      * identifiers ever opened, so the allocated ones and the reserved ones are both below it.
      */
-    private boolean openRoom(int t) { return loc[t].next + loc[t].reserved < loc[t].limit; }
+    private boolean openRoom(int t) { return loc[t].used.get() < loc[t].limit; }
 
     /** Wakes every open waiter (GOAWAY, shutdown). */
     void wakeOpenWaiters() {
@@ -448,7 +503,7 @@ public final class StreamTable {
     }
 
     /** Queues STREAMS_BLOCKED once per limit. */
-    void markStreamsBlocked(int t) {
+    public void markStreamsBlocked(int t) {
         if (!port.established()) return;
         LocalCount lc = loc[t];
         if (lc.blocked != lc.limit + 1) {
@@ -459,10 +514,13 @@ public final class StreamTable {
     }
 
     private Stream newStream(boolean bidi, boolean local) {
-        conn.materialize(bidi, local, 1);
-        var st = new Stream(bidi, local);
+        return materialize(new Stream(bidi, local));
+    }
+
+    private Stream materialize(Stream st) {
+        conn.materialize(st.bidi, st.local, 1);
         // Peer stream count credit does not promise outgoing payload storage.
-        if (st.hasSend) st.snd.backing(conn.newBacking(local));
+        if (st.hasSend) st.snd.backing(conn.newBacking(st.local));
         return st;
     }
 
@@ -481,9 +539,9 @@ public final class StreamTable {
         int t = Stream.typeIndex(st.bidi);
         st.id = candidateId(st);
         stats.streamOpened(true);
-        loc[t].next++;
+        loc[t].next = (st.id >>> 2) + 1;
         st.idSet = true;
-        if (provisional.remove(st) && loc[t].reserved > 0) loc[t].reserved--;
+        provisional.remove(st);
         if (st.bidi) {
             openLocalBidiRecv++;
             conn.bufferCap(bufferCap());
@@ -515,14 +573,16 @@ public final class StreamTable {
     /** The preamble bound before the peer's parameters. */
     static final int FLOOR_PREAMBLE = 1024;
     /** The session's GREASE TLV, chosen once before its first use; it goes in the first preamble sent. */
-    private Preamble.Tlv grease;
+    private static final java.util.concurrent.atomic.AtomicReferenceFieldUpdater<StreamTable, Preamble.Tlv> GREASE =
+            java.util.concurrent.atomic.AtomicReferenceFieldUpdater.newUpdater(StreamTable.class, Preamble.Tlv.class, "grease");
+    private volatile Preamble.Tlv grease;
     /** Whether {@link #grease} is chosen; a chosen null means none. */
-    private boolean greaseChosen;
+    private volatile boolean greaseChosen;
 
     private Preamble.Tlv grease() {
         if (!greaseChosen) {
-            grease = cfg.test().enabled() ? cfg.test().greaseTlv()
-                    : new Preamble.Tlv(0x21 + 0x1fL * cfg.random().nextInt(1000), new byte[0]);
+            GREASE.compareAndSet(this, null, cfg.test().enabled() ? cfg.test().greaseTlv()
+                    : new Preamble.Tlv(0x21 + 0x1fL * cfg.random().nextInt(1000), new byte[0]));
             greaseChosen = true;
         }
         return grease;
@@ -534,7 +594,7 @@ public final class StreamTable {
      * floor before either, and never above {@link #MAX_PREAMBLE}.
      */
     int preambleLimit() {
-        long peerMax = port.established() ? port.peer().maxPreambleSize : FLOOR_PREAMBLE;
+        long peerMax = port.peerKnown() ? port.peer().maxPreambleSize : FLOOR_PREAMBLE;
         if (peerMax <= 0) peerMax = FLOOR_PREAMBLE;
         // The offset-0 STREAM frame carries the whole preamble: within the record floor it fits every pipe, now or later.
         return (int) Math.min(peerMax, MAX_PREAMBLE);
@@ -612,16 +672,23 @@ public final class StreamTable {
         return st.hasSend && !st.idSet && !st.openWant && !st.snd.finWritten() && st.snd.queueEnd() == 0;
     }
 
+    private java.util.function.Consumer<Stream> onDiscard;
+
+    /** Detaches driver indexes when a stream leaves the table. */
+    public void onDiscard(java.util.function.Consumer<Stream> listener) { onDiscard = listener; }
+
     /** A provisional stream that never emitted a frame is gone. */
     void unopenedGone(Stream st) {
         provisional.remove(st);
+        st.endDatagrams();
+        if (onDiscard != null) onDiscard.accept(st);
         life.streamGone();
     }
 
     /** Returns the stream-count reservation of a stream that never took an identifier. */
     void unreserve(Stream st) {
         int t = Stream.typeIndex(st.bidi);
-        if (loc[t].reserved > 0) loc[t].reserved--;
+        loc[t].used.decrementAndGet();
         retireBacking(st, () -> {
             conn.releaseStreams(1, st.bidi, true);
             wakeOpeners();
@@ -630,7 +697,7 @@ public final class StreamTable {
 
     private void beforeFirstFrame(Stream st) throws CoreException {
         if (!st.local || st.idSet || st.openWant) throw CoreException.of(CoreException.Reason.TOO_LATE);
-        if (port.established() && !port.features().preamble()) throw CoreException.of(CoreException.Reason.NOT_NEGOTIATED);
+        if (port.peerKnown() && !port.features().preamble()) throw CoreException.of(CoreException.Reason.NOT_NEGOTIATED);
     }
 
     /** Sets OPEN_INFO before the first frame. */
@@ -711,6 +778,7 @@ public final class StreamTable {
         }
         if (!port.features().priority()) throw CoreException.of(CoreException.Reason.NOT_NEGOTIATED);
         if (!st.bidi && st.local) throw CoreException.of(CoreException.Reason.INVALID);
+        if (st.discarded) return;
         StreamSend.requestPriority(st, urgency, incremental);
         ctl.stream(st, ControlQueue.PRIORITY);
     }
@@ -806,8 +874,6 @@ public final class StreamTable {
     /** Rejects a peer stream with ZMUX_REJECTED on both parts without offering it. */
     private void stackReject(Stream st) {
         st.stackReject = true;
-        st.releasedRecv = true;
-        st.releasedSend = true;
         if (st.hasSend) port.rejectSend(st);
         port.stopRecv(st, TransportError.REJECTED);
     }
@@ -952,54 +1018,29 @@ public final class StreamTable {
 
     // ---- release and discard ----
 
-    /** Drops every handle: an unfinished sending part is reset with ZMUX_CANCELLED and an unread receiving part stopped with code 0 (EXTENSIONS.md 7.4). */
+    /** Abandons any unfinished directions and drops datagrams nobody can read anymore. */
     public void release(Stream st) {
-        release(st, false);
-        // The handle is gone: nothing reads the datagrams a stream kept after it ended.
-        dg.dropStream(st);
-    }
-
-    /**
-     * The application is done with both parts of st (the end read, its own end finished): released as if the
-     * handle were closed, except that the datagrams that reached it before its end stay readable until the
-     * handle is released ({@link #release}); later ones are dropped, as for any ended stream.
-     */
-    public void releaseEnded(Stream st) {
-        release(st, true);
-    }
-
-    private void release(Stream st, boolean ended) {
-        st.keepDatagrams = ended;
-        // A sending part the application did not finish: abandoned, never a clean end (EXTENSIONS.md 7.4).
         if (st.hasSend && !st.snd.finWritten() && !st.snd.reset()) port.reset(st, TransportError.CANCELLED);
-        st.releasedSend = true;
-        if (st.hasRecv && st.rcv.state() != Stream.RECV_DATA_READ && st.rcv.state() != Stream.RECV_RESET_READ) {
-            port.stopRecv(st, 0);
-            maybeDiscard(st);
-        }
-        st.releasedRecv = true;
-        maybeDiscard(st);
+        if (st.hasRecv) port.stopRecv(st, 0);
+        dg.dropStream(st);
     }
 
     /** Declines an accepted stream before reading. */
     public void reject(Stream st) {
+        if (st.discarded) return;
         if (st.hasSend && !st.snd.reset()) port.rejectSend(st);
-        st.releasedSend = true;
-        if (st.hasRecv) {
-            st.releasedRecv = true;
-            port.stopRecv(st, TransportError.REJECTED);
-        }
-        maybeDiscard(st);
+        if (st.hasRecv) port.stopRecv(st, TransportError.REJECTED);
     }
 
-    /** Discards the stream's state once both parts are terminal and it was released. */
+    /** Discards the stream's state when delivery and acknowledgement are complete, independently of handle lifetime. */
     void maybeDiscard(Stream st) {
-        if (st.discarded || !st.idSet) return;
+        if (st.discarded) return;
         boolean sendDone = !st.hasSend || st.snd.state() == Stream.SEND_DATA_RECVD || st.snd.state() == Stream.SEND_RESET_RECVD;
         boolean recvDone = !st.hasRecv || st.rcv.state() == Stream.RECV_DATA_READ || st.rcv.state() == Stream.RECV_RESET_READ;
-        boolean released = (st.releasedSend && st.releasedRecv) || st.stackReject;
-        if (!st.local && !st.offered && !st.stackReject) released = false;
-        if (!sendDone || !recvDone || !released) return;
+        // A flow stops admitting datagrams when the application ends both parts, even while FIN awaits its ACK.
+        if ((recvDone || st.rcv.stopped()) && (sendDone || st.snd.finWritten() || st.snd.reset())) st.endDatagrams();
+        if (!st.idSet || !sendDone || !recvDone) return;
+        if (!st.local && !st.accepted && !st.stackReject && port.error() == null) return;
         st.released(st.stats());
         st.discarded = true;
         drainUpdate(st);
@@ -1007,6 +1048,7 @@ public final class StreamTable {
         sched.remove(st);
         ctl.remove(st);
         port.discarded(st);
+        if (onDiscard != null) onDiscard.accept(st);
         if (st.hasRecv) {
             long d = st.rcv.clearBuffer();
             if (d > 0) bufSub(d);
@@ -1036,7 +1078,7 @@ public final class StreamTable {
                 wakeOpeners();
             });
         }
-        if (st.keepDatagrams) dg.endStream(st); else dg.dropStream(st);
+        dg.endStream(st);
         life.streamGone();
     }
 
@@ -1067,12 +1109,13 @@ public final class StreamTable {
         for (Stream st : provisional) releaseBuffers(st);
     }
 
-    private static void releaseBuffers(Stream st) {
+    private void releaseBuffers(Stream st) {
         if (st.released() == null) st.released(st.stats());
         if (st.hasRecv) StreamRecv.releaseBuffer(st);
         if (st.hasSend) {
             st.snd.dropQueue();
             st.snd.backing().close(() -> {});
+            conn.refresh(st);
         }
     }
 

@@ -12,6 +12,7 @@ import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeWriter;
 import io.zmux.http.internal.HttpTransport;
 import io.zmux.internal.spi.CarrierProvider;
+import io.zmux.internal.spi.ServerNames;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -123,9 +124,9 @@ final class Requests {
      * process (a terminating proxy) is not seen here and declares nothing.
      */
     static PipeIo pipe(PipeIo io, Channel ch) {
-        io = io.withReceiveMemory(BodyCarrier.RECEIVE_MEMORY);
+        io = io.withCapabilities(caps -> caps.receiveMemory(BodyCarrier.RECEIVE_MEMORY));
         var stream = HttpTransport.stream(ch);
-        if (stream != null && io.reader() != null && io.writer() != null) io = io.withDatagramChannel(stream.datagrams());
+        if (stream != null && io.reader() != null && io.writer() != null) io = io.withCapabilities(caps -> caps.datagramChannel(stream.datagrams()));
         return tlsPipe(io, ch);
     }
 
@@ -133,15 +134,14 @@ final class Requests {
         SSLEngine e = tls(ch);
         if (e == null) return io;
         PipeIo.Exporter x = exporter(ch, e);
-        String sni = "";
-        if (e.getSession() instanceof ExtendedSSLSession s) {
-            for (var n : s.getRequestedServerNames()) if (n instanceof javax.net.ssl.SNIHostName h) { sni = h.getAsciiName(); break; }
-        }
+        var stream = HttpTransport.stream(ch);
+        String sni = stream != null ? stream.serverName() : ServerNames.of(e);
         // Use the request's evidence, including for an HTTP/3 request buffered during the handshake.
         var security = outerSecurity(ch);
         if (sni.isEmpty() && e.getUseClientMode() && e.getPeerHost() != null) sni = e.getPeerHost();
-        io = io.withExporter(x).withServerName(sni).withOuterSecurity(security).withTerminatedTls(security.encrypted());
-        return security.permitsBinding() ? io.withCarrierSecure() : io;
+        io = io.withCapabilities(io.capabilities().toBuilder().exporter(x).serverName(sni)
+                .outerSecurity(security).terminatedTls(security.encrypted()).build());
+        return security.permitsBinding() ? io.withCapabilities(caps -> caps.carrierSecure(true)) : io;
     }
 
     static io.zmux.Admission.OuterSecurity outerSecurity(Channel ch) {

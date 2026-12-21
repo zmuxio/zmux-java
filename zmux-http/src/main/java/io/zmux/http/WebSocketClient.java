@@ -84,7 +84,7 @@ final class WebSocketClient {
         try {
             HttpHeaders h = new DefaultHttpHeaders();
             headers.forEach((k, vs) -> { for (String v : vs) h.add(k, v); });
-            if (credential != null) {
+            if (credential != null && credential != CarrierCredential.NONE) {
                 var e = Requests.tls(ch);
                 var info = new Admission.CarrierInfo(Connections.address(url), Connections.address(url), "", e == null ? "" : url.getHost(), Requests.exporter(ch), RequestHead.of(Map.of()), Requests.exporter(ch) != null, io.zmux.Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, io.zmux.Admission.OuterSecurity.CLEAR)
                         .withOuterSecurity(Requests.outerSecurity(ch))
@@ -109,8 +109,8 @@ final class WebSocketClient {
             ch.pipeline().addLast(new Handler(hs, frames, done, sent));
             hs.handshake(ch, sent).addListener(f -> { if (!f.isSuccess()) done.completeExceptionally(f.cause()); });
             String protocol = http.await(done, "websocket handshake");
-            return Requests.pipe(new PipeIo(c.reader(), c.writer(), Framing.MESSAGES, "websocket", Requests.connection(ch)), ch)
-                    .withProtocol(protocol)
+            return Requests.pipe(PipeIo.of(c.reader(), c.writer(), Framing.MESSAGES, "websocket", Requests.connection(ch), PipeIo.Capabilities.NONE), ch)
+                    .withCapabilities(caps -> caps.applicationProtocol(protocol))
                     .withCarrier(CarrierKind.WEBSOCKET);
         } catch (IOException | RuntimeException e) {
             ch.close();

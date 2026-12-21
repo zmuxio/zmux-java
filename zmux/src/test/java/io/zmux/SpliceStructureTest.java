@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 class SpliceStructureTest {
     /** The direction's plain fields, all read and written only on the splice's serial context. */
     private static final Set<String> SERIAL = Set.of(
-            "closeRead", "closeWrite", "settings", "readStage", "endStage", "writeKind", "read", "write", "terminal", "dgReceive",
+            "closeRead", "closeWrite", "settings", "readStage", "endStage", "writeKind", "read", "pinnedRead", "write", "terminal", "dgReceive",
             "grant", "inputPermit", "memberPermit", "writePermit", "memberCharge", "memberChargeOffset", "writeCharge",
             "direct", "batch", "batchSettings", "directEnd", "active",
             "dgActive", "dgSend", "collected", "compacted", "readCopy", "readingSize", "inputHooks", "inputAt", "inputStart", "inputGeneration",
@@ -27,7 +27,7 @@ class SpliceStructureTest {
 
     @Test void everyPlainFieldOfADirectionIsSerialContextState() throws Exception {
         Set<String> plain = new TreeSet<>();
-        for (Field f : Class.forName("io.zmux.Splice$Direction").getDeclaredFields()) {
+        for (Field f : Class.forName("io.zmux.helper.Splice$Direction").getDeclaredFields()) {
             int m = f.getModifiers();
             if (!f.isSynthetic() && !Modifier.isStatic(m) && !Modifier.isFinal(m) && !Modifier.isVolatile(m)) plain.add(f.getName());
         }

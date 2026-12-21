@@ -10,12 +10,12 @@ import org.junit.jupiter.api.Timeout;
 @Timeout(60)
 class RelayTest {
     static ZmuxConfig.Builder multipath(int pipes) {
-        return ZmuxConfig.builder().sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(pipes))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation();
+        return ZmuxConfig.builder()
+                .multipath(MultipathConfig.builder().steadyAttachments(pipes).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
-    static ZmuxConfig config(EventLoops loops, ZmuxConfig.Builder m) { return m.eventLoops(loops).build(); }
-
-
+    static ZmuxConfig config(EventLoops loops, ZmuxConfig.Builder m) { return m.runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(); }
 
     static <T extends SessionEvent> T event(ZmuxSession s, Class<T> kind, java.util.function.Predicate<T> match) throws Exception {
         while (true) {
@@ -28,9 +28,10 @@ class RelayTest {
     @Test void anIdlePipeIntoABlackHoleEventuallyFails() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops, multipath(4));
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var relay = new TcpRelay(listener.localAddress());
-                 var client = Zmux.connect(listener.localAddress(), cfg); var server = listener.accept(Duration.ofSeconds(5))) {
-                var pipe = client.addPipe(relay.address(), PipeOptions.builder().liveness(PipeLiveness.builder().probeInterval(Duration.ofSeconds(1)).build()).build());
+            try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var relay = new TcpRelay(listener.localAddress());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var server = listener.accept(Duration.ofSeconds(5))) {
+                var pipe = client.addPipe(Zmux.dial(relay.address(), DialOptions.DEFAULT), PipeOptions.builder()
+                                .liveness(PipeLiveness.builder().probeInterval(Duration.ofSeconds(1)).build()).build());
                 pipe.awaitAttached();
                 relay.blackhole = true;
                 event(client, SessionEvent.PipeFailed.class, e -> e.pipe().equals(pipe.id()));
@@ -39,7 +40,5 @@ class RelayTest {
             Leaks.none(loops);
         }
     }
-
-
 
 }

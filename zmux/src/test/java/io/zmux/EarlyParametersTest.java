@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.zmux.internal.core.CarrierAdmission;
+import io.zmux.internal.wire.TransportError;
 import io.zmux.internal.wire.TransportParams;
 import io.zmux.internal.wire.VarInt;
 import io.zmux.seal.Seal;
@@ -57,16 +58,25 @@ class EarlyParametersTest {
 
     @Test void aPerPeerConfigurationChosenByServerNameShapesTheParametersSentAtCompletion() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var base = ZmuxConfig.builder().eventLoops(loops);
-            var a = base.maxIdleTimeout(Duration.ofSeconds(31)).build();
-            var b = ZmuxConfig.builder().eventLoops(loops).maxIdleTimeout(Duration.ofSeconds(37)).build();
+            var base = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build());
+            var a = base.timeouts(Timeouts.builder().maxIdleTimeout(Duration.ofSeconds(31)).build()).build();
+            var b = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .timeouts(Timeouts.builder().maxIdleTimeout(Duration.ofSeconds(37)).build()).build();
             var asked = new CopyOnWriteArrayList<String>();
             var lc = ListenerConfig.builder().session(b).tls(TlsOptions.server(TestTls.server()))
-                    .sessionConfigs((info, admitted) -> { asked.add(info.serverName()); return "a.test".equals(info.serverName()) ? a : b; }).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+                    .offerConfig(request -> {
+                        String name = request.identity().info().serverName();
+                        asked.add(name);
+                        return "a.test".equals(name) ? a : b;
+                    }).build();
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 for (String name : new String[] {"a.test", "b.test"}) {
                     var addr = l.localAddress();
-                    try (var sock = (javax.net.ssl.SSLSocket) TestTls.client().getSocketFactory().createSocket(addr.getAddress(), addr.getPort())) {
+                    // Its own session cache: a JSSE client that resumes a session asks for that session's name, not for its own.
+                    var context = javax.net.ssl.SSLContext.getInstance("TLSv1.3");
+                    TestTls.initializeClient(context);
+                    try (var sock = (javax.net.ssl.SSLSocket) context.getSocketFactory().createSocket(addr.getAddress(), addr.getPort())) {
                         var p = sock.getSSLParameters();
                         p.setServerNames(List.of(new javax.net.ssl.SNIHostName(name)));
                         sock.setSSLParameters(p);
@@ -75,7 +85,6 @@ class EarlyParametersTest {
                         // Nothing sent: the parameters come at completion, from the configuration the hook chose.
                         var params = parameters(firstRecord(sock.getInputStream()));
                         assertEquals(name.equals("a.test") ? 31_000 : 37_000, params.maxIdleTimeoutMillis, name);
-                        sock.getSession().invalidate(); // the next carrier makes a full handshake, with its own server name
                     }
                 }
                 assertEquals(List.of("a.test", "b.test"), asked, "asked once per carrier, before classification");
@@ -83,15 +92,55 @@ class EarlyParametersTest {
         }
     }
 
+    /** A client that resumes the session of one name and asks for another is the client of the name it asks for. */
+    @Test void aResumedHandshakeHasTheServerNameItAsksFor() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(openssl("version").waitFor() == 0, "openssl: a JSSE client cannot ask for another name");
+        var ticket = java.nio.file.Files.createTempFile("session", ".pem");
+        try (EventLoops loops = EventLoops.create(1)) {
+            var asked = new java.util.concurrent.LinkedBlockingQueue<String>();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()))
+                    .offerConfig(request -> {
+                        asked.add(request.identity().info().serverName());
+                        return cfg;
+                    }).build();
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
+                String at = "127.0.0.1:" + l.localAddress().getPort();
+                var first = openssl("s_client", "-connect", at, "-servername", "a.test", "-sess_out", ticket.toString());
+                try {
+                    assertEquals("a.test", asked.poll(20, java.util.concurrent.TimeUnit.SECONDS));
+                    long end = System.nanoTime() + 20_000_000_000L;
+                    while (!java.nio.file.Files.readString(ticket).contains("END SSL SESSION")) {
+                        assertTrue(System.nanoTime() - end < 0, "no session ticket");
+                        Thread.sleep(10);
+                    }
+                } finally { first.destroyForcibly(); }
+                var second = openssl("s_client", "-connect", at, "-servername", "b.test", "-sess_in", ticket.toString());
+                try { assertEquals("b.test", asked.poll(20, java.util.concurrent.TimeUnit.SECONDS)); }
+                finally { second.destroyForcibly(); }
+            }
+        } finally { java.nio.file.Files.deleteIfExists(ticket); }
+    }
+
+    private static Process openssl(String... args) {
+        var command = new java.util.ArrayList<>(List.of("openssl"));
+        command.addAll(List.of(args));
+        try {
+            return new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
+        } catch (java.io.IOException missing) {
+            throw new org.opentest4j.TestAbortedException("openssl is not installed", missing);
+        }
+    }
+
     private static ServerConfig sealServer() {
-        return ServerConfig.builder(SealTest.gate(null), SealTest.NODE).allowRecordMode((c, m, p) -> true).build();
+        return ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).allowRecordMode((c, m, p) -> true).build();
     }
 
     @Test void aPreSharedKeyProfileCarriesTheParametersInMessageTwo() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).build();
+            ZmuxConfig cfg = SealTest.sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sealServer())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 SealTestAccess.handshakeUpToFinish(ch);
                 byte[] first = SealTestAccess.heldFirstBytes();
                 assertNotNull(first, "message 2 carries the parameters");
@@ -102,11 +151,11 @@ class EarlyParametersTest {
 
     @Test void profileFourSendsTheParametersAtCompletion() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).build();
-            var server = ServerConfig.builder(SealTest.gate(null), SealTest.NODE).allowRecordMode((c, m, p) -> true)
+            ZmuxConfig cfg = SealTest.sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
+            var server = ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).allowRecordMode((c, m, p) -> true)
                     .acceptedProfiles(io.zmux.seal.Profile.XXHFS_CHACHA, io.zmux.seal.Profile.XXHFS_AES).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 assertNull(SealTestAccess.profileFourReplyFirstBytes(ch), "message 2 of XXhfs knows no carrier first bytes");
             }
         }
@@ -114,12 +163,12 @@ class EarlyParametersTest {
 
     @Test void aLocatorInMessageTwoIsUnusableBeforeMessageThree() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true)
-                    .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).build();
+            ZmuxConfig cfg = SealTest.sessions(loops)
+                    .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).multipath(SealTest.paths().steadyAttachments(4).build()).build();
             var reasons = new CopyOnWriteArrayList<String>();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sealServer()))
                     .onReject(i -> reasons.add(i.reason())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 SealTestAccess.handshakeUpToFinish(ch);
                 byte[] first = SealTestAccess.heldFirstBytes();
                 assertNotNull(first);
@@ -152,39 +201,43 @@ class EarlyParametersTest {
         return got.toByteArray();
     }
 
-    /** A record that holds CONNECTION_CLOSE with NO_ERROR, after an optional padding of other records. */
-    private static void assertNoErrorClose(byte[] after) {
+    /** A CONNECTION_CLOSE with code, after any records without one. */
+    private static void assertClose(long code, byte[] after) {
         assertTrue(after.length > 2, "a CONNECTION_CLOSE follows the parameters");
         ByteBuffer b = ByteBuffer.wrap(after);
         int at = VarInt.lengthOf(b.get(0));
-        assertEquals(io.zmux.internal.wire.FrameType.CLOSE_TRANSPORT, VarInt.get(b, at, after.length), "CONNECTION_CLOSE");
+        for (int record = 0; VarInt.get(b, at, after.length) != io.zmux.internal.wire.FrameType.CLOSE_TRANSPORT; ) {
+            record = at + (int) VarInt.get(b, record, after.length);
+            assertTrue(record < after.length, "CONNECTION_CLOSE");
+            at = record + VarInt.lengthOf(b.get(record));
+        }
         at += VarInt.lengthOf(b.get(at));
-        assertEquals(0, VarInt.get(b, at, after.length), "NO_ERROR");
+        assertEquals(code, VarInt.get(b, at, after.length));
     }
 
     @Test void aCarrierRefusedAfterItsParametersGetsConnectionCloseFirst() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
                  var sock = new java.net.Socket(l.localAddress().getAddress(), l.localAddress().getPort())) {
                 sock.setSoTimeout(5000);
                 parameters(firstRecord(sock.getInputStream()));
                 // Not zmux: refused at classification, after the parameters it already has.
                 sock.getOutputStream().write("GET / HTTP/1.1\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-                assertNoErrorClose(rest(sock.getInputStream()));
+                assertClose(TransportError.PROTOCOL_VIOLATION, rest(sock.getInputStream()));
             }
         }
     }
 
     @Test void aListenerClosingBeforeClassificationSendsConnectionCloseAfterTheParameters() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
             try (var sock = new java.net.Socket(l.localAddress().getAddress(), l.localAddress().getPort())) {
                 sock.setSoTimeout(5000);
                 parameters(firstRecord(sock.getInputStream()));
                 l.close();
-                assertNoErrorClose(rest(sock.getInputStream()));
+                assertClose(TransportError.NO_ERROR, rest(sock.getInputStream()));
             } finally {
                 l.close();
             }
@@ -224,8 +277,8 @@ class EarlyParametersTest {
             }
         };
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
             try {
                 listener.adapter().handle(io.zmux.carrier.PipeIo.of(input, output), JoinHint.inBand(TestAddr.peer("client")));
                 var sink = reader.get(5, java.util.concurrent.TimeUnit.SECONDS);
@@ -241,7 +294,7 @@ class EarlyParametersTest {
                 first.complete().run();
                 var close = writes.poll(5, java.util.concurrent.TimeUnit.SECONDS);
                 assertNotNull(close, "the pending parameters write must be followed by CONNECTION_CLOSE");
-                assertNoErrorClose(close.bytes());
+                assertClose(TransportError.NO_ERROR, close.bytes());
                 close.complete().run();
                 syncLoop(loop);
                 assertTrue(!readerClosed.isDone(), "the receiving half must stay open until peer EOF");
@@ -263,8 +316,10 @@ class EarlyParametersTest {
 
     @Test void aShapedSessionSendsItsParametersThroughItsFirstRecordPlan() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).shaper(ShapingTest.firstDelay(50_000_000L, false)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .shaping(ShapingConfig.builder().shaper(ShapingTest.firstDelay(50_000_000L, false)).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
                  var sock = new java.net.Socket(l.localAddress().getAddress(), l.localAddress().getPort())) {
                 sock.setSoTimeout(5000);
                 // Nothing sent: the shaped first record, held by its plan, still comes before any.
@@ -275,16 +330,21 @@ class EarlyParametersTest {
 
     @Test void aPerPeerConfigurationChosenByPskIdentityShapesTheParametersOfMessageTwo() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig a = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).maxIdleTimeout(Duration.ofSeconds(31)).build();
-            ZmuxConfig b = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).maxIdleTimeout(Duration.ofSeconds(37)).build();
+            ZmuxConfig a = SealTest.sessions(loops)
+                    .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build())
+                    .timeouts(Timeouts.builder().maxIdleTimeout(Duration.ofSeconds(31)).build()).build();
+            ZmuxConfig b = SealTest.sessions(loops)
+                    .security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build())
+                    .timeouts(Timeouts.builder().maxIdleTimeout(Duration.ofSeconds(37)).build()).build();
             var seen = new CopyOnWriteArrayList<Boolean>();
             var lc = ListenerConfig.builder().session(b).inboundTransform(Seal.server(sealServer()))
-                    .sessionConfigs((info, admitted) -> {
-                        boolean known = info.sealPskIdentity().map(id -> java.util.Arrays.equals(id, SealTest.HP.handle())).orElse(false);
+                    .offerConfig(request -> {
+                        boolean known = request.layer().orElseThrow() instanceof io.zmux.seal.HelloInfo hello
+                                && java.util.Arrays.equals(hello.handle(), SealTest.HP.handle());
                         seen.add(known);
                         return known ? a : b;
                     }).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 SealTestAccess.handshakeUpToFinish(ch);
                 assertEquals(31_000, parameters(SealTestAccess.heldFirstBytes()).maxIdleTimeoutMillis);
                 assertEquals(List.of(true), seen, "asked once, with the identity of message 1");
@@ -294,35 +354,30 @@ class EarlyParametersTest {
 
     @Test void aSealCarrierRefusedAfterTheParametersOfMessageTwoGetsConnectionClose() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true).build();
+            ZmuxConfig cfg = SealTest.sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sealServer())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); SocketChannel ch = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 SealTestAccess.handshakeUpToFinish(ch);
                 assertNotNull(SealTestAccess.heldFirstBytes());
                 SealTestAccess.finishWith(ch, null);
                 // A Trusted first pipe: what follows message 3 is plain records. Not zmux: refused.
                 ch.write(ByteBuffer.wrap("GET / HTTP/1.1\r\n\r\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
-                assertNoErrorClose(rest(ch.socket().getInputStream()));
+                assertClose(TransportError.PROTOCOL_VIOLATION, rest(ch.socket().getInputStream()));
             }
         }
     }
 
     @Test void aMessageCarrierTakesTheParametersOfMessageTwoARecordEach() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            // Hold the listener's first-record timeout while the client returns from Establish.
-            // The sessions need their own running timers for the echo.
-            var clock = new ManualClock();
-            var sessions = SealTest.sessions(loops).allowRecordMode((c, m, p) -> true);
-            var cfg = sessions.build();
-            var lc = ListenerConfig.builder().session(sessions.clockDomain(clock.domain()).build())
-                    .sessionConfigs((info, admitted) -> cfg).inboundTransform(Seal.server(sealServer())).build();
+            var cfg = SealTest.sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(30)).build())
+                    .inboundTransform(Seal.server(sealServer())).build();
             try (var l = Zmux.listener(lc)) {
                 for (var mode : new RecordMode[] {RecordMode.SEALED, RecordMode.TRUSTED}) {
                     var pair = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.MESSAGES);
                     l.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
                     var established = SealTest.establish(pair[0], SealTest.client().mode(mode).build());
-                    clock.whenDueBy(lc.firstRecordTimeout().toNanos()).get(5, java.util.concurrent.TimeUnit.SECONDS);
-                    try (var c = Zmux.open(established, Role.CLIENT, cfg);
+                    try (var c = Zmux.start(established, Role.CLIENT, cfg);
                          var s = l.accept(Duration.ofSeconds(10))) {
                         SealTest.echo(c, s);
                     }
@@ -345,14 +400,14 @@ class EarlyParametersTest {
     }
 
     /** The wire length of the listener's first record, the parameters, with the session shaped by f under limits. */
-    private static FirstRecordSize shapedFirstRecord(io.zmux.shaping.ShaperFactory f, io.zmux.shaping.ShapingBudget budget) throws Exception {
+    private static FirstRecordSize shapedFirstRecord(io.zmux.shaping.ShaperFactory f, java.util.function.Supplier<io.zmux.shaping.ShapingBudget> budget) throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             // A fixed session clock: the overhead ledger is a function of it alone.
-            var b = ZmuxConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain());
+            var b = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain()).build());
             if (f != null) {
-                b.shaper(f).shapingBudget(() -> budget);
+                b.shaping(b.shaping().toBuilder().shaper(f).budget(budget).build());
             }
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(b.build()));
+            try (var l = Zmux.listener(ListenerConfig.of(b.build())).serve(NetworkTest.any());
                  var sock = new java.net.Socket(l.localAddress().getAddress(), l.localAddress().getPort())) {
                 sock.setSoTimeout(5000);
                 byte[] record = firstRecord(sock.getInputStream());
@@ -366,13 +421,8 @@ class EarlyParametersTest {
         // A budget that never caps: the record is exactly pad_to on the wire, its Size field
         // included (a plain TCP carrier: no AEAD, no carrier framing).
         var open = TestBudgets.window(10, 1_000_000, 1_000_000, Duration.ofMillis(2));
-        assertEquals(300, shapedFirstRecord(ShapingTest.planShaper(p -> p.padTo(300)), open).onWire());
-        // A budget that caps: 20 bytes of added overhead, whatever the baseline.
-        var tight = TestBudgets.window(10, 0, 20, Duration.ofMillis(2));
-        var capped = shapedFirstRecord(ShapingTest.planShaper(p -> p.padTo(300)), tight);
-        assertEquals(capped.unshaped() + CAPPED_EXTRA, capped.onWire(), "the cap truncates the padding exactly");
+        assertEquals(300, shapedFirstRecord(ShapingTest.planShaper(p -> p.padTo(300)), () -> open).onWire());
+        // The budget is a session's: an offer comes before one and asks for none.
+        assertEquals(300, shapedFirstRecord(ShapingTest.planShaper(p -> p.padTo(300)), () -> { throw new AssertionError("budget asked"); }).onWire());
     }
-
-    /** The overhead the 20-byte floor lets the first record add, as measured on the wire. */
-    private static final int CAPPED_EXTRA = 20;
 }

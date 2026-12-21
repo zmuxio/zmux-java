@@ -27,7 +27,7 @@ final class SymmetricState {
         h = Kdf.hash(h, data);
     }
 
-    /** HKDF of Noise Section 4.3 with three outputs. */
+    /** HKDF of Noise with three outputs. */
     private byte[][] hkdf3(byte[] ikm) {
         byte[] okm = Kdf.expand(Kdf.hmac(ck, ikm), new byte[0], 3 * h.length);
         return new byte[][] {

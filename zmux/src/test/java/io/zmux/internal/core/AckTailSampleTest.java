@@ -231,4 +231,39 @@ class AckTailSampleTest {
         assertFalse(rate.hasSample());
         assertEquals(RateEstimator.INITIAL, rate.value());
     }
+
+    @Test void eachPromptPrefixMovesBothClocks() {
+        var ps = pipe.out().snd;
+        for (int i = 1; i <= 20; i++) {
+            var write = new WriteHandoff();
+            write.addRecord(998, true, true);
+            long prefix = lane.tx.pos() + write.position();
+            write.addRecord(998, true, true);
+            send(lane, write, i * MS);
+            ack(prefix, 0, (i + 1) * MS);
+            assertEquals(i * MS, ps.firstSentAt());
+            assertEquals((i + 1) * MS, ps.deliveredAt());
+            if (i > 1) assertEquals(2_000_000, ps.re().value());
+        }
+    }
+
+    @Test void anotherWriteCannotProveAQueue() {
+        tailQueue(false);
+    }
+
+    @Test void anUntimedTailCannotProveAQueue() {
+        tailQueue(true);
+    }
+
+    private void tailQueue(boolean unknown) {
+        ack(send(100, true, 0), 0, MS);
+        send(5000, true, MS);
+        send(1000, true, 10 * MS);
+        // The clock may give different writes the same timestamp.
+        long tail = send(100, false, 10 * MS);
+        if (unknown) send(100, false, 19 * MS);
+        ack(tail, 0, 20 * MS);
+        assertEquals(unknown ? MS : 10 * MS, pipe.out().snd.rtt().latest());
+        assertFalse(pipe.out().snd.re().measured());
+    }
 }

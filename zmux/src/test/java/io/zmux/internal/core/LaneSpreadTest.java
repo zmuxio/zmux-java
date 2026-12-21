@@ -18,7 +18,7 @@ class LaneSpreadTest {
         Session s = new Session(CoreConfig.defaults(), 0);
         var info = new CarrierInfo(Framing.BYTES, false, false, true, false);
         s.pipes().attachBootstrap(info, info);
-        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "state", SessionState.ACTIVE);
+        Poke.set(s, "peerSeen", true); Poke.set(s, "paramsWritten", true); Poke.set(s, "established", true); Poke.set(s, "state", SessionState.ACTIVE);
         s.peer().maxLanes = limit; s.peer().maxStreamDataBidiRemote = 8L * MB;
         s.streams.peerLimits(16, 0); s.conn.sendLimit(64L * MB);
         Poke.set(s, "feat", new Features(false, false, false, false, false, false, true, false, true, true, false, false, false, false, false));

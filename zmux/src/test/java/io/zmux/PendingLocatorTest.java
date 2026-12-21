@@ -28,7 +28,7 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(60)
 class PendingLocatorTest {
-    private static final Duration HANDSHAKE = Duration.ofSeconds(5);
+    private static final Duration PENDING_JOIN = Duration.ofSeconds(5);
 
     /** The client's writes on its bootstrap carrier, held from the listener until release: each completes at once. */
     private static final class Held implements PipeWriter {
@@ -67,14 +67,14 @@ class PendingLocatorTest {
     private static void run(Scenario scenario) throws Exception {
         try (EventLoops loops = EventLoops.create(1); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var clock = new ManualClock();
-            var cfg = SessionTestSupport.configBuilder(loops, 4).handshakeTimeout(HANDSHAKE).clockDomain(clock.domain()).build();
-            var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(Duration.ofMinutes(10)).build();
+            var cfg = SessionTestSupport.configBuilder(loops, 4).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().pendingJoinTimeout(PENDING_JOIN).firstRecordTimeout(Duration.ofMinutes(10)).build()).build();
             try (var l = Zmux.listener(lc)) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var held = new Held(boot[0].writer());
                 l.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("client")));
                 // The client is established on the listener's early parameters: its own are held.
-                try (var client = Zmux.open(boot[0].withHalves(boot[0].reader(), held), Role.CLIENT, cfg)) {
+                try (var client = Zmux.start(boot[0].withHalves(boot[0].reader(), held), Role.CLIENT, cfg)) {
                     var second = MemoryPipe.pair(Framing.BYTE_STREAM);
                     l.adapter().handle(second[1], JoinHint.inBand(TestAddr.peer("client")));
                     var join = workers.submit(() -> client.addPipe(second[0], PipeOptions.defaults()));
@@ -100,15 +100,15 @@ class PendingLocatorTest {
         run((l, loops, clock, held, join) -> {
             // The carrier that presented the session ends before its first record: no session.
             held.close();
-            var failed = assertThrows(ExecutionException.class, () -> join.get(HANDSHAKE.toSeconds() - 1, TimeUnit.SECONDS));
+            var failed = assertThrows(ExecutionException.class, () -> join.get(PENDING_JOIN.toSeconds() - 1, TimeUnit.SECONDS));
             assertInstanceOf(java.io.IOException.class, failed.getCause());
             assertEquals(0, l.hub.joinsAwaitingLocator());
         });
     }
 
-    @Test void aJoinForASessionNeverConfirmedFailsAtItsHandshakeTimeout() throws Exception {
+    @Test void aJoinForASessionNeverConfirmedFailsAtThePendingJoinTimeout() throws Exception {
         run((l, loops, clock, held, join) -> {
-            clock.advance(HANDSHAKE.minusNanos(1));
+            clock.advance(PENDING_JOIN.minusNanos(1));
             SessionTestSupport.await(loops, () -> true);
             assertEquals(1, l.hub.joinsAwaitingLocator(), "before the timeout");
             clock.advance(Duration.ofNanos(1));

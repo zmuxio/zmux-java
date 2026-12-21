@@ -12,7 +12,7 @@ import java.io.IOException;
  * <p>The hook must honour {@link ActivePoint#cancellation()} and return promptly; it must not wait for this session's own
  * sending. Its duration counts against the peer's liveness budget. The attachment already settled the Join, so the
  * Join deadline no longer applies; the cancellation fires only when the session ends or
- * {@link ZmuxConfig.Builder#beforeActiveTimeout} passes, and a listener stop does not cancel it. The session's
+ * {@link Hooks.Builder#beforeActiveTimeout} passes, and a listener stop does not cancel it. The session's
  * close and wait do not wait for a held pipe, whose carrier is closed after the hook returns.
  */
 @FunctionalInterface

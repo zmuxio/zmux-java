@@ -12,8 +12,8 @@ public final class MemoryPipe {
     public static PipeIo[] pair(Framing framing) {
         End a = new End(), b = new End();
         return new PipeIo[] {
-            new PipeIo(a, new Out(b, framing), framing, "memory", null),
-            new PipeIo(b, new Out(a, framing), framing, "memory", null)
+            PipeIo.of(a, new Out(b, framing)).withFraming(framing).withLabel("memory"),
+            PipeIo.of(b, new Out(a, framing)).withFraming(framing).withLabel("memory")
         };
     }
 

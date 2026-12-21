@@ -20,17 +20,17 @@ class ListenerShutdownStuckTest {
     @Test void shutdownAsyncReturnsAtOnceWithStuckPeers() throws Exception {
         try (EventLoops serverLoops = EventLoops.create(1); EventLoops clientLoops = EventLoops.create(1)) {
             var established = new CountDownLatch(PEERS);
-            var config = ZmuxConfig.builder().eventLoops(serverLoops).maxIncomingStreams(0).maxIncomingUniStreams(0)
-                    .tracer(new Tracer() {
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(serverLoops).build()).maxIncomingStreams(0).maxIncomingUniStreams(0)
+                    .hooks(Hooks.builder().tracer(new Tracer() {
                         @Override public void established(SessionId session) { established.countDown(); }
-                    }).build();
-            var l = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0),
-                    ListenerConfig.builder().session(config).backlog(PEERS).noMaxPending().maxPendingPerSource(PEERS).build());
+                    }).build()).build();
+            var l = Zmux.listener(ListenerConfig.builder().session(config).backlog(PEERS).limits(ListenerLimits.builder().noMaxPending().maxPendingPerSource(PEERS).build()).build()).serve(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
             List<ZmuxSession> peers = new ArrayList<>();
             var stuck = new CountDownLatch(1);
             try {
-                ZmuxConfig cc = ZmuxConfig.builder().eventLoops(clientLoops).build();
-                for (int i = 0; i < PEERS; i++) peers.add(Zmux.connect(l.localAddress(), cc));
+                ZmuxConfig cc = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(clientLoops).build()).build();
+                for (int i = 0; i < PEERS; i++) peers.add(Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cc));
                 established.await();
                 var queued = new CompletableFuture<Integer>();
                 assertTrue(serverLoops.next().tryExecute(() -> queued.complete(l.queued.get())));
@@ -60,16 +60,17 @@ class ListenerShutdownStuckTest {
     @Test void cancellingALaterShutdownBoundsTheRunningOne() throws Exception {
         try (EventLoops serverLoops = EventLoops.create(1); EventLoops clientLoops = EventLoops.create(1)) {
             var clock = new ManualClock();
-            var config = ZmuxConfig.builder().eventLoops(serverLoops).clockDomain(clock.domain()).build();
-            var l = Zmux.listen(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), ListenerConfig.of(config));
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(serverLoops).clockDomain(clock.domain()).build()).build();
+            var l = Zmux.listener(ListenerConfig.of(config)).serve(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
             var stuck = new CountDownLatch(1);
-            ZmuxSession peer = Zmux.connect(l.localAddress(), ZmuxConfig.builder().eventLoops(clientLoops).build());
+            ZmuxSession peer = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(clientLoops).build()).build());
             try {
                 ZmuxSession accepted = l.accept();
                 assertNotNull(accepted);
-                try (var sent = peer.openStream()) {
+                try (var sent = peer.openBi(Preamble.EMPTY)) {
                     sent.write(new byte[] {7});
-                    try (var received = accepted.acceptStream()) {
+                    try (var received = accepted.acceptBi()) {
                         assertEquals(1, received.read(new byte[1], 0, 1));
                         holdPeerLoop(peer, stuck);
                         try {
@@ -77,7 +78,10 @@ class ListenerShutdownStuckTest {
                             var bounded = l.shutdownAsync(0, "bounded");
                             assertFalse(first.isDone());
                             assertTrue(bounded.cancel(false));
-                            first.get(30, TimeUnit.SECONDS);
+                            assertTrue(bounded.isCancelled());
+                            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                                    () -> first.get(30, TimeUnit.SECONDS));
+                            assertInstanceOf(DrainIncompleteException.class, failure.getCause());
                             assertTrue(l.isClosed());
                             var closingAt = new CompletableFuture<Long>();
                             accepted.driver.loop().execute(() -> closingAt.complete(accepted.core.now()));

@@ -8,7 +8,18 @@ import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.quic.*;
 import io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import io.zmux.quic.internal.QuicHandshake;
-import io.zmux.*;
+import io.zmux.Admission;
+import io.zmux.EventLoops;
+import io.zmux.ListenerClosedException;
+import io.zmux.ListenerConfig;
+import io.zmux.ListenerLimits;
+import io.zmux.Preamble;
+import io.zmux.RuntimeConfig;
+import io.zmux.Takeover;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxPipe;
+import io.zmux.ZmuxSession;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
@@ -27,7 +38,7 @@ class QuicServeTest {
     @Test void anEstablishedConnectionIsAdmittedOnceAndServedUntilItEnds() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).alpn(java.util.List.of("another-protocol")).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).protocols(java.util.List.of("another-protocol")).build()).build();
             var decisions = new AtomicInteger();
             var attachments = new AtomicInteger();
             var attached = new CompletableFuture<java.util.Map.Entry<ZmuxSession, ZmuxPipe>>();
@@ -67,8 +78,8 @@ class QuicServeTest {
                         .streamHandler(QuicServer.streamHandler()).build();
                 Channel udp = new Bootstrap().group(group).channel(NioDatagramChannel.class).handler(codec)
                         .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-                try (var endpoint = new QuicClient(TestTls.client, options, null)) {
-                    ZmuxSession client = endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", config)
+                try (var endpoint = new QuicClient(TestTls.client, options)) {
+                    ZmuxSession client = endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", ConnectOptions.standalone(config))
                             .toCompletableFuture().get(10, TimeUnit.SECONDS);
                     ZmuxSession accepted = listener.accept(Duration.ofSeconds(10));
                     var attachment = attached.get(5, TimeUnit.SECONDS);
@@ -79,10 +90,10 @@ class QuicServeTest {
                     assertEquals(java.util.Optional.of("q"), accepted.admitted());
                     assertEquals(java.util.List.of(Admission.OuterSecurity.EARLY_DATA, Admission.OuterSecurity.EARLY_DATA,
                             Admission.OuterSecurity.QUIC), evidence.get(5, TimeUnit.SECONDS));
-                    var st = client.openStream();
+                    var st = client.openBi(Preamble.EMPTY);
                     st.write(new byte[] {7});
                     st.finish();
-                    var in = accepted.acceptStream();
+                    var in = accepted.acceptBi();
                     var b = new byte[4];
                     assertEquals(1, in.read(b, 0, 4));
                     assertEquals(1, decisions.get(), "one decision per connection");
@@ -116,16 +127,16 @@ class QuicServeTest {
     @Test void streamAndConnectionCloseCancelAnUnreadTransform() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout().build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var transforms = new java.util.concurrent.LinkedBlockingQueue<CompletableFuture<io.zmux.carrier.PipeIo>>();
             var streams = new java.util.concurrent.LinkedBlockingQueue<QuicStreamChannel>();
-            var lc = ListenerConfig.builder().session(config).maxPendingPerSource(2).inboundTransform((io, context) -> {
+            var lc = ListenerConfig.builder().session(config).limits(ListenerLimits.builder().noHandshakeTimeout().maxPendingPerSource(2).build()).inboundTransform((io, context) -> {
                 var waiting = new CompletableFuture<io.zmux.carrier.PipeIo>();
                 transforms.add(waiting);
                 return waiting;
             }).build();
             var options = QuicOptions.defaults();
-            try (var listener = Zmux.listener(lc); var endpoint = new QuicClient(TestTls.client, options, null)) {
+            try (var listener = Zmux.listener(lc); var endpoint = new QuicClient(TestTls.client, options)) {
                 var codec = options.apply(new QuicServerCodecBuilder()).sslContext(TestTls.server.build())
                         .handler(new ChannelInboundHandlerAdapter() {
                             @Override public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
@@ -145,7 +156,7 @@ class QuicServeTest {
                 try {
                     var bound = (InetSocketAddress) udp.localAddress();
                     for (boolean closeConnection : new boolean[]{false, true}) {
-                        var dialing = endpoint.connectAsync(bound, bound.getHostName(), config);
+                        var dialing = endpoint.connectAsync(bound, bound.getHostName(), ConnectOptions.standalone(config));
                         var stream = streams.poll(5, TimeUnit.SECONDS);
                         assertNotNull(stream);
                         var handshake = transforms.poll(5, TimeUnit.SECONDS);
@@ -171,15 +182,15 @@ class QuicServeTest {
     @Test void stoppingAdmissionWithdrawsSetupBeforeTheConnectionLoopCanRunAgain() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).noHandshakeTimeout().build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var takeover = new CompletableFuture<Takeover>();
             var stage = new CompletableFuture<Void>();
-            var lc = ListenerConfig.builder().session(cfg)
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().noHandshakeTimeout().build())
                     .admission(Admission.builder(0, Admission.Decider.immediate((i, b) -> Admission.Decision.FALLBACK)).build())
                     .fallback(t -> { takeover.complete(t); return stage; }).build();
             var served = new CompletableFuture<QuicConnectionService>();
             var options = QuicOptions.defaults();
-            try (var listener = Zmux.listener(lc); var client = new QuicClient(TestTls.client, options, null)) {
+            try (var listener = Zmux.listener(lc); var client = new QuicClient(TestTls.client, options)) {
                 var codec = options.apply(new QuicServerCodecBuilder()).sslContext(TestTls.server.build())
                         .handler(new ChannelInboundHandlerAdapter() {
                             @Override public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
@@ -194,7 +205,7 @@ class QuicServeTest {
                 var resume = new CompletableFuture<Void>();
                 try {
                     var address = (InetSocketAddress) udp.localAddress();
-                    var dialing = client.connectAsync(address, address.getHostName(), cfg);
+                    var dialing = client.connectAsync(address, address.getHostName(), ConnectOptions.standalone(cfg));
                     var pending = takeover.get(5, TimeUnit.SECONDS);
                     var connection = QuicTakeover.connection(pending).orElseThrow();
                     var paused = new java.util.concurrent.CountDownLatch(1);
@@ -210,27 +221,30 @@ class QuicServeTest {
         } finally { group.shutdownGracefully(0, 0, TimeUnit.MILLISECONDS).sync(); }
     }
 
-    // Complete QUIC negotiation but never open stream zero. Stop and expiry each close the reservation.
+    // Complete QUIC negotiation but never open stream zero: however that ends, the connection counts once.
     @SuppressWarnings("try")
     @Test void waitingForTheFirstStreamIsBoundedByStopAndDeadline() throws Exception {
         // HS-57.
-        for (String ending : java.util.List.of("stop", "first record", "handshake")) {
-            boolean stop = ending.equals("stop");
+        var wait = Duration.ofSeconds(1);
+        for (String ending : java.util.List.of("stop", "withdraw", "peer", "first record", "peek", "undecided peer")) {
             var clock = new SetupClock();
-            var handshake = Duration.ofSeconds(ending.equals("handshake") ? 1 : 20);
-            var firstRecord = Duration.ofSeconds(ending.equals("first record") ? 1 : 20);
-            var lc = ListenerConfig.builder().maxPendingPerSource(2)
-                    .session(ZmuxConfig.builder().clockDomain(clock.domain).handshakeTimeout(handshake).build())
-                    .firstRecordTimeout(firstRecord).build();
+            boolean admits = ending.equals("peek") || ending.equals("undecided peer");
+            var handshake = Duration.ofSeconds(20);
+            var bounds = ListenerLimits.builder().maxPendingPerSource(2).handshakeTimeout(handshake);
+            var limits = ListenerConfig.builder().session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().clockDomain(clock.domain).build()).build());
+            if (admits) limits.admission(Admission.builder(0, Admission.Decider.immediate((info, prefix) -> Admission.Decision.accept(0)))
+                    .peekTimeout(wait).build());
+            else bounds.firstRecordTimeout(wait);
+            limits.limits(bounds.build());
             var options = QuicOptions.defaults();
-            try (var l = Zmux.listener(lc); var server = new QuicServer(QuicTest.any(), TestTls.server, options, l);
-                 var client = new QuicClient(TestTls.client, options, null)) {
+            try (var l = Zmux.listener(limits.build()); var server = new QuicServer(QuicTest.any(), TestTls.server, options, l);
+                 var client = new QuicClient(TestTls.client, options)) {
                 var first = client.connectCarrier(server.address(), server.address().getHostName(), null, ConnectionCarrier.POOLED)
                         .toCompletableFuture().get(5, TimeUnit.SECONDS);
-                // Before TLS completes only the handshake deadline may be armed.
+                // The handshake's deadline, then that of the first stream from the end of the handshake.
                 assertEquals(handshake.toNanos(), clock.armed.poll(5, TimeUnit.SECONDS));
-                if (firstRecord.compareTo(handshake) < 0)
-                    assertEquals(firstRecord.toNanos(), clock.armed.poll(5, TimeUnit.SECONDS));
+                long due;
+                do due = java.util.Objects.requireNonNull(clock.armed.poll(5, TimeUnit.SECONDS)); while (due != wait.toNanos());
                 var accepted = server.connections().getFirst();
                 accepted.eventLoop().submit(() -> {}).sync();
                 var peer = (InetSocketAddress) accepted.remoteSocketAddress();
@@ -238,13 +252,29 @@ class QuicServeTest {
                 assertNotNull(spare);
                 assertNull(l.adapter().reserve(peer, null));
                 spare.release();
-                if (stop) l.close();
-                else clock.advance(ending.equals("handshake") ? handshake : firstRecord);
-                assertTrue(accepted.closeFuture().await(4, TimeUnit.SECONDS));
-                assertTrue(first.channel().closeFuture().await(4, TimeUnit.SECONDS));
+                var drained = accepted.attr(ConnectionCarrier.KEY).get().whenDrained().toCompletableFuture();
+                switch (ending) {
+                    case "stop" -> l.close();
+                    case "withdraw" -> accepted.eventLoop().submit(() -> {
+                        accepted.attr(ConnectionCarrier.KEY).get().stop(accepted);
+                        clock.advance(wait);
+                    }).sync();
+                    case "peer", "undecided peer" -> first.channel().close();
+                    default -> clock.advance(wait);
+                }
+                assertTrue(accepted.closeFuture().await(4, TimeUnit.SECONDS), ending);
+                assertTrue(first.channel().closeFuture().await(4, TimeUnit.SECONDS), ending);
+                drained.get(4, TimeUnit.SECONDS);
                 assertTrue(clock.idle());
-                if (!stop) {
-                    assertEquals(1, l.stats().setupFailures());
+                var stats = l.stats();
+                assertEquals(switch (ending) {
+                    case "first record" -> java.util.List.of(0L, 1L, 0L, 0L);
+                    case "peek" -> java.util.List.of(0L, 0L, 0L, 1L);
+                    case "undecided peer" -> java.util.List.of(0L, 0L, 1L, 0L);
+                    default -> java.util.List.of(1L, 0L, 0L, 0L);
+                }, java.util.List.of(stats.setupFailures(), stats.timedOut(), stats.admission().handshakeFailed(),
+                        stats.admission().peekTimedOut()), ending);
+                if (!ending.equals("stop")) {
                     var returned = l.adapter().reserve(peer, null);
                     assertNotNull(returned);
                     returned.release();
@@ -256,7 +286,7 @@ class QuicServeTest {
     @Test void aClosedListenerClosesTheConnectionAndFailsTheCall() throws Exception {
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (EventLoops loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var served = new CompletableFuture<QuicConnectionService>();
             var listener = Zmux.listener(ListenerConfig.of(config));
             listener.close();
@@ -273,8 +303,8 @@ class QuicServeTest {
                     .streamHandler(QuicServer.streamHandler()).build();
             Channel udp = new Bootstrap().group(group).channel(NioDatagramChannel.class).handler(codec)
                     .bind(new InetSocketAddress("127.0.0.1", 0)).sync().channel();
-            try (var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var dialing = endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", config);
+            try (var endpoint = new QuicClient(TestTls.client, options)) {
+                var dialing = endpoint.connectAsync((InetSocketAddress) udp.localAddress(), "localhost", ConnectOptions.standalone(config));
                 var done = served.get(10, TimeUnit.SECONDS).whenDrained().toCompletableFuture();
                 var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> done.get(10, TimeUnit.SECONDS));
                 assertInstanceOf(ListenerClosedException.class, failure.getCause());

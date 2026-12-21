@@ -97,7 +97,7 @@ class FirstMessageHandshakeTest {
     }
 
     private static InboundTransform.Context context() {
-        return new InboundTransform.Context(JoinHint.inBand(TestAddr.peer("client")), Optional.empty(), new Admission.Deadline(ClockDomain.system(), ClockDomain.system().now() + TimeUnit.SECONDS.toNanos(15), () -> false), InboundTransform.Presenter.NONE);
+        return new InboundTransform.Context(JoinHint.inBand(TestAddr.peer("client")), null, new Admission.Deadline(ClockDomain.system(), ClockDomain.system().now() + TimeUnit.SECONDS.toNanos(15), () -> false));
     }
 
     private static void write(PipeIo pipe, byte[] bytes) {
@@ -108,12 +108,12 @@ class FirstMessageHandshakeTest {
     }
 
     private static ServerConfig.Builder server(Profile... profiles) {
-        return ServerConfig.builder(SealTest.gate(null), SealTest.NODE).acceptedProfiles(profiles)
+        return ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE).acceptedProfiles(profiles)
                 .allowRecordMode((carrier, mode, peer) -> true);
     }
 
     private static PipeIo secure(PipeIo pipe) {
-        return pipe.withCarrierSecure().withExporter((label, context, size) -> EXPORTER.clone());
+        return pipe.withCapabilities(caps -> caps.carrierSecure(true).exporter((label, context, size) -> EXPORTER.clone()));
     }
 
     @Test void anonymousScenariosRespectTheReplyBoundary() throws Exception {
@@ -209,9 +209,9 @@ class FirstMessageHandshakeTest {
         var bound = vector("handshake.json", "profile5-bound-empty");
         var bounded = server(Profile.XXHFS_AES).handshakeLimits(new HandshakeLimits(2, 1)).build();
         try (var exchange = new Exchange(Framing.BYTE_STREAM, bounded,
-                pipe -> pipe.withCarrierSecure().withExporter((label, context, size) -> {
+                pipe -> pipe.withCapabilities(caps -> caps.carrierSecure(true).exporter((label, context, size) -> {
                     throw new IllegalStateException("exporter unavailable");
-                }))) {
+                })))) {
             exchange.send(wire(bound, 0, Framing.BYTE_STREAM));
             exchange.refuses("binding_unavailable");
         }
@@ -222,7 +222,7 @@ class FirstMessageHandshakeTest {
             @Override public byte[] publicKey() { throw new AssertionError("unexpected publicKey call"); }
             @Override public byte[] signProof(byte[] message) { throw new AssertionError("an invalid signer ran"); }
         };
-        var server = ServerConfig.builder(vectorGate(example), SealTest.NODE).signer(brokenSigner).build();
+        var server = ServerConfig.builder(vectorGate(example)).staticKey(SealTest.NODE).signer(brokenSigner).build();
         try (var exchange = new Exchange(Framing.BYTE_STREAM, server)) {
             exchange.send(wire(example, 0, Framing.BYTE_STREAM));
             exchange.refuses("local_error");
@@ -249,7 +249,7 @@ class FirstMessageHandshakeTest {
                     hello = wire(example, 0, Framing.BYTE_STREAM);
                 }
 
-                var server = ServerConfig.builder(vectorGate(example), SealTest.NODE).build();
+                var server = ServerConfig.builder(vectorGate(example)).staticKey(SealTest.NODE).build();
                 var config = ListenerConfig.builder().session(SealTest.sessions(loops).build()).inboundTransform(Seal.server(server));
                 var pipe = MemoryPipe.pair(Framing.BYTE_STREAM);
                 if (scenario.get("prefix") instanceof String tokenName) {
@@ -258,8 +258,8 @@ class FirstMessageHandshakeTest {
                     var store = prefixStore(ticket);
                     byte[] binding = SpecFixtures.hex(ticket.get("binding"));
                     config.admission(verifier(ticket, store).admission().build());
-                    pipe[1] = pipe[1].withOuterSecurity(Admission.OuterSecurity.TLS_1_3)
-                            .withExporter((label, context, size) -> binding.clone());
+                    pipe[1] = pipe[1].withCapabilities(caps -> caps.outerSecurity(Admission.OuterSecurity.TLS_1_3))
+                            .withCapabilities(caps -> caps.exporter((label, context, size) -> binding.clone()));
                     hello = append(SpecFixtures.hex(ticket.get("token")), hello);
                 }
 
@@ -280,7 +280,7 @@ class FirstMessageHandshakeTest {
                         if (finish != null) write(pipe[0], finish);
                     }
                     if (finish == null) pipe[0].writer().close();
-                    handled.closed().get(5, TimeUnit.SECONDS);
+                    try { handled.closed().get(5, TimeUnit.SECONDS); } catch (Exception e) { throw new AssertionError(scenario + " " + listener.stats(), e); }
                     assertEquals(0, listener.stats().sessions(), scenario.toString());
                     assertTrue(flights.isEmpty(), scenario.toString());
                 } finally {
@@ -353,7 +353,7 @@ class FirstMessageHandshakeTest {
             @Override public void onError(Throwable cause) { ended.complete(null); }
         });
         try (var listener = Zmux.listener(config)) {
-            var secured = pipe[1].withOuterSecurity(Admission.OuterSecurity.TLS_1_3);
+            var secured = pipe[1].withCapabilities(caps -> caps.outerSecurity(Admission.OuterSecurity.TLS_1_3));
             var handled = listener.adapter().handle(secured, JoinHint.inBand(TestAddr.peer("client")));
             write(pipe[0], input);
             if (eof) pipe[0].writer().close();
@@ -402,7 +402,7 @@ class FirstMessageHandshakeTest {
                 return key.signProof(message);
             }
         };
-        var config = ServerConfig.builder(vectorGate(psk), SealTest.NODE)
+        var config = ServerConfig.builder(vectorGate(psk)).staticKey(SealTest.NODE)
                 .acceptedProfiles(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_CHACHA)
                 .handshakeLimits(new HandshakeLimits(2, 1)).signer(signer).build();
         try (var anonymous = new Exchange(Framing.BYTE_STREAM, config);

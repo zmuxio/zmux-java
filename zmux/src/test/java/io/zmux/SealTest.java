@@ -4,6 +4,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.carrier.Framing;
+import io.zmux.carrier.HandshakeShaper;
 import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.PipeChannel;
 import io.zmux.carrier.PipeIo;
@@ -57,8 +58,12 @@ class SealTest {
         };
     }
 
+    static MultipathConfig.Builder paths() { return MultipathConfig.builder().steadyAttachments(4); }
+
     static ZmuxConfig.Builder sessions(EventLoops loops) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).noProbation();
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).multipath(paths().build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     static ClientConfig.Builder client() {
@@ -79,13 +84,13 @@ class SealTest {
         new java.util.Random(1).nextBytes(data);
         Thread t = Thread.ofVirtual().start(() -> {
             try {
-                ZmuxStream st = s.acceptStream();
+                ZmuxStream st = s.acceptBi();
                 byte[] got = st.inputStream().readAllBytes();
                 st.write(got);
                 st.finish();
             } catch (Exception ignored) { /* The client's read fails. */ }
         });
-        ZmuxStream st = c.openStream();
+        ZmuxStream st = c.openBi(Preamble.EMPTY);
         st.write(data);
         st.finish();
         assertArrayEquals(data, st.inputStream().readAllBytes());
@@ -104,10 +109,10 @@ class SealTest {
     /** A secure carrier first and only an end-to-end check configured: further pipes join on the carrier's exporter. */
     @Test void multipathOnASecureCarrierWithEndToEndOnly() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = sessions(loops).pipeAuth(PipeAuth.none().withEndToEnd()).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build());
-                 var c = Zmux.open(establish(tcp(l.localAddress()), client().build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
-                ZmuxPipe joined = c.addPipe(l.localAddress(), PipeOptions.defaults());
+            ZmuxConfig cfg = sessions(loops).multipath(SealTest.paths().pipeAuth(PipeAuth.builder().endToEnd(true).build()).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any());
+                 var c = Zmux.start(establish(tcp(l.localAddress()), client().build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                ZmuxPipe joined = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 assertTrue(joined.id().value() > 0);
                 assertEquals(2, c.pipes().size());
                 echo(c, s);
@@ -117,19 +122,19 @@ class SealTest {
 
     @Test void establishExporterSupersedesConfiguredPipeAuth() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
-            var serverConfig = sessions(loops).pipeAuth(PipeAuth.exporter()).build();
+            var serverConfig = sessions(loops).multipath(SealTest.paths().pipeAuth(PipeAuth.builder().exporter(true).build()).build()).build();
             var lc = ListenerConfig.builder().session(serverConfig)
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), lc)) {
-                for (var auth : List.of(PipeAuth.psk(SECRET).withEndToEnd(), PipeAuth.deferred())) {
-                    var clientConfig = sessions(loops).pipeAuth(auth).build();
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build();
+            try (var listener = Zmux.listener(lc).serve(NetworkTest.any())) {
+                for (var auth : List.of(PipeAuth.builder().psk(SECRET).endToEnd(true).build(), PipeAuth.builder().deferredPsk(true).build())) {
+                    var clientConfig = sessions(loops).multipath(SealTest.paths().pipeAuth(auth).build()).build();
                     PipeIo pipe = establish(tcp(listener.localAddress()), client().build());
                     byte[] first = io.zmux.internal.loop.PipeIoAccess.get().records(pipe).firstBytes();
                     byte[] prefix = io.zmux.internal.wire.Records.transportParametersPrefix();
                     assertNotNull(first);
                     assertArrayEquals(prefix, Arrays.copyOf(first, prefix.length));
-                    try (var client = Zmux.open(pipe, Role.CLIENT, clientConfig); var server = listener.accept(WAIT)) {
-                        assertTrue(client.addPipe(listener.localAddress(), PipeOptions.defaults()).id().value() > 0);
+                    try (var client = Zmux.start(pipe, Role.CLIENT, clientConfig); var server = listener.accept(WAIT)) {
+                        assertTrue(client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()).id().value() > 0);
                         echo(client, server);
                     }
                 }
@@ -151,14 +156,14 @@ class SealTest {
                 };
                 var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
                         .rejection(RejectInfo.Action.CLOSE)
-                        .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+                        .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).build())).build();
                 try (var listener = Zmux.listener(lc)) {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
                     var pipe = establish(pair[0], client().build());
                     assertNotNull(io.zmux.internal.loop.PipeIoAccess.get().records(pipe).firstBytes());
                     SessionError why;
-                    try (var client = Zmux.open(pipe, Role.CLIENT, cfg)) {
+                    try (var client = Zmux.start(pipe, Role.CLIENT, cfg)) {
                         why = client.awaitClosed(WAIT);
                     } catch (SessionClosedException closed) {
                         if (!(failure instanceof io.zmux.seal.RefusalException)) {
@@ -182,9 +187,54 @@ class SealTest {
         }
     }
 
+    /** Every refusal of an authenticated client that has the parameters is told on the protected pipe. */
+    @Test void anAuthenticatedClientLearnsWhyItsSessionEnds() throws Exception {
+        record Case(String name, java.util.concurrent.Callable<Object> commit, boolean mode, boolean select, long code, boolean abandoned) {}
+        try (EventLoops loops = EventLoops.create(2)) {
+            var cfg = sessions(loops).build();
+            for (var row : List.of(
+                    new Case("commit failed unchecked", () -> { throw new IllegalStateException("bug"); }, true, true,
+                            io.zmux.internal.wire.TransportError.INTERNAL_ERROR, false),
+                    new Case("record mode", () -> "value", false, true, io.zmux.internal.wire.TransportError.CONNECTION_REFUSED, false),
+                    new Case("session refused", () -> "value", true, false, -1, true))) {
+                Gate gate = new Gate() {
+                    @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return io.zmux.seal.Resolution.of(HP.psk()); }
+                    @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
+                    @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) throws Exception { return row.commit().call(); }
+                };
+                var admitted = new CopyOnWriteArrayList<Object>();
+                var abandoned = new CopyOnWriteArrayList<CarrierIdentity>();
+                var lc = ListenerConfig.builder().session(cfg).sessionConfig(request -> {
+                    admitted.add(request.identity().admitted().orElseThrow());
+                    if (!row.select()) throw new io.zmux.seal.RefusalException(9, "over quota");
+                    return null;
+                }).onAbandon((id, cause) -> abandoned.add(id))
+                        .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE)
+                                .allowRecordMode((carrier, m, peer) -> row.mode()).build())).build();
+                try (var listener = Zmux.listener(lc)) {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                    var pipe = establish(pair[0], client().build());
+                    SessionError why;
+                    try (var client = Zmux.start(pipe, Role.CLIENT, cfg)) {
+                        why = client.awaitClosed(WAIT);
+                    } catch (SessionClosedException closed) {
+                        why = closed.error();
+                    }
+                    if (row.code() < 0) assertEquals(new SessionError.ApplicationClosed(9, "over quota", true), why, row.name());
+                    else assertEquals(row.code(), assertInstanceOf(SessionError.TransportClosed.class, why, row.name()).code(), row.name());
+                    assertEquals(1, listener.stats().rejected(), row.name());
+                    assertEquals(row.abandoned() ? 1 : 0, abandoned.size(), row.name());
+                    if (row.abandoned()) assertEquals("value", assertInstanceOf(io.zmux.seal.Peer.class, admitted.getFirst()).value());
+                    else assertTrue(admitted.isEmpty(), "no session was selected");
+                }
+            }
+        }
+    }
+
     /** A listener whose message 2 carries len bytes of application data; a refused handshake closes the carrier. */
     private static ListenerConfig withAppData(ZmuxConfig cfg, int len) {
-        var server = ServerConfig.builder(gate(null), NODE).noMaxAppData()
+        var server = ServerConfig.builder(gate(null)).staticKey(NODE).noMaxAppData()
                 .appData((m, peer) -> java.util.concurrent.CompletableFuture.completedFuture(java.util.Optional.of(new byte[len]))).build();
         return ListenerConfig.builder().session(cfg).rejection(RejectInfo.Action.CLOSE).inboundTransform(Seal.server(server)).build();
     }
@@ -219,7 +269,7 @@ class SealTest {
                     listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
                     var pipe = establish(pair[0], client().allowedProfiles(profile).noMaxAppData().build());
                     assertNull(io.zmux.internal.loop.PipeIoAccess.get().records(pipe).firstBytes());
-                    try (var client = Zmux.open(pipe, Role.CLIENT, cfg); var peer = listener.accept(WAIT)) {
+                    try (var client = Zmux.start(pipe, Role.CLIENT, cfg); var peer = listener.accept(WAIT)) {
                         assertNotNull(peer);
                         echo(client, peer);
                     }
@@ -228,32 +278,155 @@ class SealTest {
         }
     }
 
+    private static Gate committing(java.util.concurrent.Callable<Object> commit) {
+        return new Gate() {
+            @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return io.zmux.seal.Resolution.of(HP.psk()); }
+            @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
+            @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) throws Exception { return commit.call(); }
+        };
+    }
+
+    /** How the session that a client opens on an established pipe ends. */
+    private static SessionError ending(PipeIo pipe, ZmuxConfig cfg) throws Exception {
+        try (var c = Zmux.start(pipe, Role.CLIENT, cfg)) { return c.awaitClosed(WAIT); }
+        catch (SessionClosedException closed) { return closed.error(); }
+    }
+
+    private static void registered(CarrierIdentity id) {
+        assertNotNull(id, "the host releases what its commit registered");
+        assertEquals("registered", assertInstanceOf(io.zmux.seal.Peer.class, id.admitted().orElseThrow()).value());
+    }
+
+    /**
+     * A listener that closes while the gate commits interrupts it and ends the client at once; what the gate then
+     * returns is a new session that accept never returns, and what it throws is none.
+     */
+    @Test void aCommitThatOutlivesItsListenerIsAbandonedByItsResult() throws Exception {
+        for (boolean accepts : new boolean[] {true, false}) {
+            try (EventLoops loops = EventLoops.create(2)) {
+                var cfg = sessions(loops).build();
+                var entered = new CountDownLatch(1);
+                var interrupted = new CountDownLatch(1);
+                var result = new CountDownLatch(1);
+                var abandoned = new java.util.concurrent.LinkedBlockingQueue<CarrierIdentity>();
+                var done = new CompletableFuture<PipeIo>();
+                var seal = Seal.server(ServerConfig.builder(committing(() -> {
+                    entered.countDown();
+                    try { new CountDownLatch(1).await(); }
+                    catch (InterruptedException stopped) { interrupted.countDown(); }
+                    result.await();
+                    if (!accepts) throw new IllegalStateException("rolled back");
+                    return "registered";
+                })).staticKey(NODE).build());
+                var lc = ListenerConfig.builder().session(cfg).onAbandon((id, cause) -> abandoned.add(id))
+                        .inboundTransform((p, ctx) -> {
+                            var stage = seal.transform(p, ctx);
+                            return stage.whenComplete((r, e) -> {
+                                if (e == null) done.complete(r); else done.completeExceptionally(e);
+                            });
+                        }).build();
+                var listener = Zmux.listener(lc);
+                try {
+                    var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                    listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                    var pipe = establish(pair[0], client().build());
+                    assertTrue(entered.await(10, TimeUnit.SECONDS));
+                    listener.close();
+                    var why = assertInstanceOf(SessionError.TransportClosed.class, ending(pipe, cfg));
+                    assertEquals(io.zmux.internal.wire.TransportError.NO_ERROR, why.code());
+                    assertTrue(interrupted.await(10, TimeUnit.SECONDS), "the commit learns of the close");
+                    assertEquals(1, listener.stats().refused());
+                    assertTrue(abandoned.isEmpty(), "the commit has not decided");
+                    result.countDown();
+                    if (accepts) {
+                        registered(abandoned.poll(10, TimeUnit.SECONDS));
+                        done.get(10, TimeUnit.SECONDS);
+                    } else assertThrows(java.util.concurrent.ExecutionException.class, () -> done.get(10, TimeUnit.SECONDS));
+                    SessionTestSupport.awaitTurns(2, loops.next(), loops.next());
+                    assertTrue(abandoned.isEmpty());
+                    assertEquals(1, listener.stats().refused());
+                } finally {
+                    result.countDown();
+                    listener.close();
+                }
+            }
+        }
+    }
+
+    /** A session whose limits do not take what its handshake paid is refused before it has the carrier: the client is told. */
+    @Test void aSessionThatTakesNoHandshakePaymentRefusesTheClient() throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            var cfg = sessions(loops).build();
+            var strict = sessions(loops).shaping(ShapingConfig.builder().limits(io.zmux.shaping.ShapingLimits.defaults().withPadding(false)).build()).build();
+            var abandoned = new java.util.concurrent.LinkedBlockingQueue<Throwable>();
+            var server = ServerConfig.builder(committing(() -> "registered")).staticKey(NODE)
+                    .shaper(v -> new io.zmux.carrier.HandshakeShaper.UnitPlan(2000, 0, 0, null)).build();
+            var lc = ListenerConfig.builder().session(cfg).sessionConfig(r -> strict).onAbandon((id, cause) -> abandoned.add(cause))
+                    .inboundTransform(Seal.server(server)).build();
+            try (var listener = Zmux.listener(lc)) {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                var why = ending(establish(pair[0], client().build()), cfg);
+                assertTrue(assertInstanceOf(SessionError.TransportClosed.class, why).isConnectionRefused());
+                assertEquals("bootstrap handshake exceeds shaping profile", abandoned.poll(10, TimeUnit.SECONDS).getMessage());
+                assertTrue(abandoned.isEmpty());
+                assertEquals(1, listener.stats().rejected());
+            }
+        }
+    }
+
+    /** A layer over a committed carrier that breaks it: the client and the host both learn of the end. */
+    @Test void aCommittedCarrierThatALayerBreaksIsAbandoned() throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            var cfg = sessions(loops).build();
+            var abandoned = new java.util.concurrent.LinkedBlockingQueue<CarrierIdentity>();
+            var seal = Seal.server(ServerConfig.builder(committing(() -> "registered")).staticKey(NODE).build());
+            var lc = ListenerConfig.builder().session(cfg).onAbandon((id, cause) -> abandoned.add(id))
+                    .inboundTransform((p, ctx) -> seal.transform(p, ctx).thenApply(r -> PipeIo.of(r.reader(), PipeIo.NO_WRITER).withFraming(r.framing()))).build();
+            try (var listener = Zmux.listener(lc)) {
+                var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+                listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
+                var why = ending(establish(pair[0], client().build()), cfg);
+                assertTrue(assertInstanceOf(SessionError.TransportClosed.class, why).isConnectionRefused());
+                registered(abandoned.poll(10, TimeUnit.SECONDS));
+                assertEquals(1, listener.stats().setupFailures());
+                assertTrue(abandoned.isEmpty());
+            }
+        }
+    }
+
     /** Commit is the last fallible step: a commit that outlasts the handshake deadline still accepts the carrier. */
     @Test void aCommittedCarrierIsNeverRefusedAfterwards() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             Duration bound = Duration.ofMillis(300);
-            var cfg = sessions(loops).handshakeTimeout(bound).build();
+            var clock = new ManualClock();
+            var cfg = sessions(loops).build();
             var committed = new java.util.concurrent.atomic.AtomicInteger();
             Gate gate = new Gate() {
                 @Override public io.zmux.seal.Resolution resolve(byte[] h, SocketAddress src) { return io.zmux.seal.Resolution.of(HP.psk()); }
                 @Override public Credential credential(byte[] h, Profile p, byte[] keyId, SocketAddress src) { return null; }
-                @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) throws Exception {
-                    Thread.sleep(bound.toMillis() * 3); // the listener's handshake deadline passes meanwhile
+                @Override public Object commit(io.zmux.seal.CommitRequest request, SocketAddress src) {
+                    clock.advance(bound.multipliedBy(3)); // the listener's handshake deadline passes meanwhile
                     committed.incrementAndGet();
                     return "committed";
                 }
             };
             var rejected = new CompletableFuture<RejectInfo>();
-            var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+            var lc = ListenerConfig.builder().session(sessions(loops)
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build()).limits(ListenerLimits.builder().handshakeTimeout(bound).build()).onReject(rejected::complete)
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).build())).build();
             try (var listener = Zmux.listener(lc)) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
                 var pipe = establish(pair[0], client().build());
-                try (var client = Zmux.open(pipe, Role.CLIENT, cfg); var server = listener.accept(WAIT)) {
+                try (var client = Zmux.start(pipe, Role.CLIENT, cfg); var server = listener.accept(WAIT)) {
                     assertNotNull(server, "a committed carrier was refused: " + rejected.getNow(null));
                     assertEquals(1, committed.get());
-                    echo(client, server);
+                    var stream = client.openBi(Preamble.EMPTY);
+                    stream.write(new byte[] {42});
+                    stream.finish();
+                    assertArrayEquals(new byte[] {42}, server.acceptBi().inputStream().readAllBytes());
+                    assertEquals(0, listener.stats().timedOut());
                 }
             }
         }
@@ -266,7 +439,7 @@ class SealTest {
         Arrays.fill(seed, (byte) 9);
         StaticKey closed = StaticKey.fromScalar(seed);
         closed.close(); // its scalar is zeroed
-        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate(null), closed).build());
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate(null)).staticKey(closed).build());
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = sessions(loops).build();
             Gate gate = new Gate() {
@@ -276,7 +449,7 @@ class SealTest {
             };
             var rejected = new CompletableFuture<RejectInfo>();
             var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).build())).build();
             try (var listener = Zmux.listener(lc)) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
@@ -305,7 +478,7 @@ class SealTest {
             };
             var rejected = new CompletableFuture<RejectInfo>();
             var lc = ListenerConfig.builder().session(cfg).onReject(rejected::complete)
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).build())).build();
             try (var listener = Zmux.listener(lc)) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 listener.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("client")));
@@ -344,14 +517,14 @@ class SealTest {
         List<String> listener = new CopyOnWriteArrayList<>(), session = new CopyOnWriteArrayList<>();
         var logged = new CountDownLatch(1);
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = sessions(loops).logger(recorder(session::add)).build();
+            ZmuxConfig cfg = sessions(loops).hooks(Hooks.builder().logger(recorder(session::add)).build()).build();
             var lc = ListenerConfig.builder().session(cfg).logger(recorder(message -> {
                         listener.add(message);
                         logged.countDown();
                     }))
                     .onReject(i -> { throw new IllegalStateException("host failure"); })
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build();
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var f = Seal.establish(tcp(l.localAddress()), client().psk(new byte[16], new byte[32]).handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS));
                 assertTrue(logged.await(5, TimeUnit.SECONDS), "the listener must log the callback failure");
@@ -368,20 +541,20 @@ class SealTest {
     @Test void establishThenJoinOverTcpWithTheHostValue() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             ZmuxConfig cfg = sessions(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 PipeIo p = establish(tcp(l.localAddress()), client().build());
                 Peer serverPeer = Seal.peerOf(p).orElseThrow();
                 assertArrayEquals(NODE.publicKey(), serverPeer.staticKey());
                 assertEquals(Principal.NODE_KEY, serverPeer.verdict().principal().type());
                 // The Peer's principal is the verdict's: a pin names the node by the KeyId of its key.
                 assertArrayEquals(io.zmux.seal.KeyId.of(io.zmux.seal.KeyAlg.X25519, NODE.publicKey()), serverPeer.verdict().principal().bytes());
-                try (var c = Zmux.open(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
-                    assertEquals(RecordMode.SEALED, c.weakestRecordMode());
-                    assertEquals(RecordMode.SEALED, s.weakestRecordMode());
+                try (var c = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                    assertEquals(RecordMode.SEALED, c.info().weakestRecordMode());
+                    assertEquals(RecordMode.SEALED, s.info().weakestRecordMode());
                     Peer peer = (Peer) s.admitted().orElseThrow();
                     assertEquals("committed", peer.value());
                     echo(c, s);
-                    ZmuxPipe joined = c.addPipe(l.localAddress(), PipeOptions.defaults());
+                    ZmuxPipe joined = c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                     assertTrue(joined.id().value() > 0);
                     assertEquals(RecordMode.SEALED, joined.stats().orElseThrow().recordMode());
                     echo(c, s);
@@ -394,8 +567,8 @@ class SealTest {
         for (Profile profile : List.of(Profile.XXHFS_PSK0_CHACHA, Profile.XXHFS_PSK0_AES)) {
             try (EventLoops loops = EventLoops.create(1)) {
                 ZmuxConfig cfg = sessions(loops).build();
-                try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build());
-                     var c = Zmux.open(establish(tcp(l.localAddress()), client().allowedProfiles(profile).build()), Role.CLIENT, cfg);
+                try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any());
+                     var c = Zmux.start(establish(tcp(l.localAddress()), client().allowedProfiles(profile).build()), Role.CLIENT, cfg);
                      var s = l.accept(WAIT)) {
                     assertEquals(profile, ((Peer) s.admitted().orElseThrow()).profile());
                     echo(c, s);
@@ -408,18 +581,18 @@ class SealTest {
     @Test void clientsDefaultToHybridAndEveryProfileHolds() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = sessions(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build());
-                 var c = Zmux.open(establish(tcp(l.localAddress()), client().build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any());
+                 var c = Zmux.start(establish(tcp(l.localAddress()), client().build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                 Profile p = ((Peer) s.admitted().orElseThrow()).profile();
                 assertTrue(p == Profile.XXHFS_PSK0_CHACHA || p == Profile.XXHFS_PSK0_AES, p.toString());
                 echo(c, s);
             }
-            var server = ServerConfig.builder(gate(null), NODE).acceptedProfiles(Profile.values()).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
+            var server = ServerConfig.builder(gate(null)).staticKey(NODE).acceptedProfiles(Profile.values()).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build();
             for (Profile profile : Profile.values()) {
                 var b = client().allowedProfiles(profile);
                 if (!profile.isPskBased()) b.psk(null, null);
-                try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build());
-                     var c = Zmux.open(establish(tcp(l.localAddress()), b.build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build()).serve(NetworkTest.any());
+                     var c = Zmux.start(establish(tcp(l.localAddress()), b.build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     assertEquals(profile, ((Peer) s.admitted().orElseThrow()).profile());
                     echo(c, s);
                 }
@@ -431,10 +604,10 @@ class SealTest {
     @Test void serverProfilePolicy() throws Exception {
         record Case(String name, Profile client, ServerConfig server, String refused) {}
         var cases = List.of(
-                new Case("no-psk-hybrid-off-by-default", Profile.XXHFS_CHACHA, ServerConfig.builder(gate(null), NODE).build(), "profile_disabled"),
-                new Case("no-psk-hybrid-allowed", Profile.XXHFS_AES, ServerConfig.builder(gate(null), NODE).acceptedProfiles(Profile.XXHFS_AES).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build(), null),
-                new Case("psk-by-default", Profile.XXHFS_PSK0_AES, ServerConfig.builder(gate(null), NODE).build(), null),
-                new Case("allowed-list", Profile.XXHFS_PSK0_AES, ServerConfig.builder(gate(null), NODE).acceptedProfiles(Profile.XXHFS_PSK0_CHACHA).build(), "profile_disabled"));
+                new Case("no-psk-hybrid-off-by-default", Profile.XXHFS_CHACHA, ServerConfig.builder(gate(null)).staticKey(NODE).build(), "profile_disabled"),
+                new Case("no-psk-hybrid-allowed", Profile.XXHFS_AES, ServerConfig.builder(gate(null)).staticKey(NODE).acceptedProfiles(Profile.XXHFS_AES).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build(), null),
+                new Case("psk-by-default", Profile.XXHFS_PSK0_AES, ServerConfig.builder(gate(null)).staticKey(NODE).build(), null),
+                new Case("allowed-list", Profile.XXHFS_PSK0_AES, ServerConfig.builder(gate(null)).staticKey(NODE).acceptedProfiles(Profile.XXHFS_PSK0_CHACHA).build(), "profile_disabled"));
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = sessions(loops).build();
             for (Case k : cases) {
@@ -442,7 +615,7 @@ class SealTest {
                 var lc = ListenerConfig.builder().session(cfg).onReject(i -> rejected.complete(i)).inboundTransform(Seal.server(k.server())).build();
                 var b = client().allowedProfiles(k.client()).handshakeTimeout(Duration.ofSeconds(5));
                 if (!k.client().isPskBased()) b.psk(null, null);
-                try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+                try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                     var f = Seal.establish(tcp(l.localAddress()), b.build()).toCompletableFuture();
                     if (k.refused() != null) {
                         assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS), k.name());
@@ -450,7 +623,7 @@ class SealTest {
                         assertEquals(k.refused(), refusal.reason(), k.name());
                         assertEquals(k.client().value(), refusal.profile(), k.name());
                     } else {
-                        try (var c = Zmux.open(f.get(10, TimeUnit.SECONDS), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                        try (var c = Zmux.start(f.get(10, TimeUnit.SECONDS), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                             echo(c, s);
                         }
                     }
@@ -474,12 +647,12 @@ class SealTest {
                 @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { seen.set(a); return "value"; }
             };
             Object mine = new Object();
-            var sc = ServerConfig.builder(recording, NODE).anchor(in -> new io.zmux.seal.VerifyVerdict(new Principal(9, new byte[] {9}), null, mine)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build())) {
+            var sc = ServerConfig.builder(recording).staticKey(NODE).anchor(in -> new io.zmux.seal.VerifyVerdict(new Principal(9, new byte[] {9}), null, mine)).build();
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build()).serve(NetworkTest.any())) {
                 Credential cred = new Credential(5, new byte[] {1, 2});
                 PipeIo p = establish(tcp(l.localAddress()), client().credential(cred)
                         .appData((m, peer) -> java.util.concurrent.CompletableFuture.completedFuture(java.util.Optional.of(new byte[] {(byte) m}))).build());
-                try (var _ = Zmux.open(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var _ = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     var a = seen.get();
                     assertArrayEquals(HP.handle(), a.handle());
                     Peer peer = a.peer();
@@ -503,7 +676,7 @@ class SealTest {
     @Test void aPinOfAnotherKeyIdFailsBeforeAnythingOfTheClientIsWritten() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = sessions(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 var f = Seal.establish(tcp(l.localAddress()), client().anchor(new PinAnchor(new byte[io.zmux.seal.KeyId.LEN])).build()).toCompletableFuture();
                 var e = assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS));
                 var failed = assertInstanceOf(CredentialsFailedException.class, e.getCause());
@@ -516,7 +689,7 @@ class SealTest {
     @Test void aClientWhoseVerifierIsUnavailableFailsAsCredentialsFailed() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = sessions(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 Anchor down = in -> { throw new VerifyUnavailableException("store down", null); };
                 var f = Seal.establish(tcp(l.localAddress()), client().anchor(down).build()).toCompletableFuture();
                 var e = assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS));
@@ -534,14 +707,14 @@ class SealTest {
                 seen.add(in.credential());
                 return new VerifyVerdict(new Principal(Principal.NODE_KEY, in.peerStatic()));
             };
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 establish(tcp(l.localAddress()), client().anchor(recording).build());
                 assertEquals(1, seen.size());
                 assertNull(seen.getFirst());
             }
             // A sender does not send type 0: the handshake ends there, with nothing of it on the wire.
             var zero = new Credential(0, new byte[] {1});
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(zero), NODE).build())).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(zero)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 var f = Seal.establish(tcp(l.localAddress()), client().anchor(recording).handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS));
                 assertEquals(0, l.stats().sessions());
@@ -566,16 +739,16 @@ class SealTest {
                         default -> new VerifyVerdict(new Principal(Principal.NODE_KEY, in.peerStatic()));
                     };
                 };
-                var sc = ServerConfig.builder(gate(null), NODE).anchor(anchor).localContext("edge").build();
+                var sc = ServerConfig.builder(gate(null)).staticKey(NODE).anchor(anchor).localContext("edge").build();
                 var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc))
                         .onReject(reasons::add).rejection(RejectInfo.Action.STALL).build();
-                try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+                try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                     var pipe = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var handled = l.adapter().handle(pipe[1], JoinHint.inBand(TestAddr.peer("client")));
                     var f = Seal.establish(pipe[0], client().credential(mine).handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                     PipeIo p = f.get(10, TimeUnit.SECONDS); // the client is done after message 3
                     if (verdict.equals("pass")) {
-                        try (var _ = Zmux.open(p, Role.CLIENT, cfg); var srv = l.accept(WAIT)) {
+                        try (var _ = Zmux.start(p, Role.CLIENT, cfg); var srv = l.accept(WAIT)) {
                             assertEquals(Principal.NODE_KEY, ((Peer) srv.admitted().orElseThrow()).verdict().principal().type());
                         }
                     } else {
@@ -624,12 +797,12 @@ class SealTest {
                 @Override public Object commit(io.zmux.seal.CommitRequest a, SocketAddress src) { peerKeys.add(a.peer().staticKeyId()); return "ok"; }
             };
             // The default key is absent: only the Handle's Resolution supplies one.
-            var server = ServerConfig.builder(gate, null).build();
+            var server = ServerConfig.builder(gate).build();
             assertNull(server.staticKey());
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(server)).build()).serve(NetworkTest.any())) {
                 var pinned = ClientConfig.builder().anchor(new PinAnchor(io.zmux.seal.KeyId.of(io.zmux.seal.KeyAlg.X25519, other.publicKey())))
                         .psk(HP.handle(), HP.psk()).build();
-                try (var c = Zmux.open(establish(tcp(l.localAddress()), pinned), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var c = Zmux.start(establish(tcp(l.localAddress()), pinned), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     echo(c, s);
                 }
                 assertEquals(1, peerKeys.size());
@@ -645,7 +818,7 @@ class SealTest {
     /** A server without a default key cannot accept a Profile that has no Handle to choose a key by. */
     @Test void aKeylessServerNeedsAPskProfile() {
         var gate = gate(null);
-        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate, null).acceptedProfiles(Profile.XXHFS_CHACHA).build());
+        assertThrows(IllegalArgumentException.class, () -> ServerConfig.builder(gate).acceptedProfiles(Profile.XXHFS_CHACHA).build());
     }
 
     @Test void profilesWithoutAKeyAreAcceptedOnlyWhenListed() throws Exception {
@@ -665,8 +838,8 @@ class SealTest {
                         reasons.add(i.reason());
                         refused.countDown();
                     })
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), byDefault)) {
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).build())).build();
+            try (var l = Zmux.listener(byDefault).serve(NetworkTest.any())) {
                 var f = Seal.establish(tcp(l.localAddress()), anonymous).toCompletableFuture();
                 var e = assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS));
                 assertInstanceOf(NoReplyException.class, e.getCause());
@@ -677,8 +850,8 @@ class SealTest {
                 assertEquals(List.of("profile_disabled", "unknown_handle"), reasons);
             }
             var listed = ListenerConfig.builder().session(cfg)
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).acceptedProfiles(Profile.XXHFS_CHACHA).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), listed)) {
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).acceptedProfiles(Profile.XXHFS_CHACHA).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build())).build();
+            try (var l = Zmux.listener(listed).serve(NetworkTest.any())) {
                 assertEquals(Profile.XXHFS_CHACHA, Seal.peerOf(establish(tcp(l.localAddress()), anonymous)).orElseThrow().profile());
                 assertEquals(List.of(Profile.XXHFS_CHACHA), asked);
             }
@@ -700,8 +873,8 @@ class SealTest {
                         reasons.add(i);
                         refused.countDown();
                     })
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate, NODE).build())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate).staticKey(NODE).build())).build();
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var f = Seal.establish(tcp(l.localAddress()), client().handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 assertInstanceOf(NoReplyException.class, assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS)).getCause());
                 assertTrue(refused.await(5, TimeUnit.SECONDS), reasons::toString);
@@ -727,7 +900,7 @@ class SealTest {
                 closed.complete(null);
             }
         };
-        var io = new PipeIo(reader, pair[0].writer(), Framing.BYTE_STREAM, "memory", null);
+        var io = PipeIo.of(reader, pair[0].writer()).withLabel("memory");
         var handshake = Seal.establish(io, client().handshakeTimeout(Duration.ofSeconds(Long.MAX_VALUE)).build())
                 .toCompletableFuture();
         try {
@@ -754,8 +927,8 @@ class SealTest {
                         rejected.add(i);
                         refused.countDown();
                     })
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build();
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 // A wrong key: a Hello the Noise AEAD refuses.
                 byte[] other = new byte[32];
                 Arrays.fill(other, (byte) 9);
@@ -784,16 +957,17 @@ class SealTest {
 
     /** A stall lasts the handshake timeout, not the first-record timeout. */
     @Test void aStalledCarrierEndsAtTheHandshakeTimeout() throws Exception {
+        var clock = new ManualClock();
+        var bound = Duration.ofMillis(1500);
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = sessions(loops).handshakeTimeout(Duration.ofMillis(1500)).build();
-            var lc = ListenerConfig.builder().session(cfg).firstRecordTimeout(Duration.ofMillis(100)).rejection(RejectInfo.Action.STALL)
-                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc); SocketChannel ch = SocketChannel.open(l.localAddress())) {
-                long start = System.nanoTime();
-                ch.write(ByteBuffer.wrap(new byte[] {7, 0, 0}));
-                assertEquals(0, readToEnd(ch), "a stall sends nothing");
-                long ms = (System.nanoTime() - start) / 1_000_000;
-                assertTrue(ms >= 1300 && ms < 5000, "stalled for " + ms + " ms");
+            ZmuxConfig cfg = sessions(loops).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
+            var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(bound).firstRecordTimeout(Duration.ofMillis(100)).build()).rejection(RejectInfo.Action.STALL)
+                    .inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build();
+            try (var l = Zmux.listener(lc)) {
+                var carrier = GlobalBoundTest.handle(l, "client");
+                carrier.send((byte) 7, (byte) 0, (byte) 0);
+                SessionTestSupport.await(loops, () -> l.stats().rejected() == 1);
+                stalls(loops, clock, carrier, bound);
             }
         }
     }
@@ -801,22 +975,22 @@ class SealTest {
     @Test void boundOverTlsNeedsTheDeclarationOnBothEnds() throws Exception {
         TestTls.init();
         try (EventLoops loops = EventLoops.create(2)) {
-            ZmuxConfig cfg = sessions(loops).allowRecordMode((c, m, p) -> true).build();
-            var server = ServerConfig.builder(gate(null), NODE).allowRecordMode((c, m, p) -> c.isSecure() && c.isFirstPipe()).build();
+            ZmuxConfig cfg = sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
+            var server = ServerConfig.builder(gate(null)).staticKey(NODE).allowRecordMode((c, m, p) -> c.isSecure() && c.isFirstPipe()).build();
             var lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()).withSecure()).inboundTransform(Seal.server(server)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var tls = TlsOptions.client(TestTls.client(), "localhost");
                 // Without the client's declaration nothing is sent.
-                PipeIo plain = Zmux.dialTlsPipeAsync(l.localAddress(), tls, cfg).get(10, TimeUnit.SECONDS);
+                PipeIo plain = Zmux.dialTlsAsync(l.localAddress(), tls, DialOptions.from(cfg)).get(10, TimeUnit.SECONDS);
                 var bad = assertThrows(ExecutionException.class, () -> establish0(plain, client().mode(RecordMode.BOUND).build()));
                 assertEquals(SecureCarrierException.Kind.INVALID_CONFIG, ((SecureCarrierException) bad.getCause()).kind());
-                PipeIo p = Zmux.dialTlsPipeAsync(l.localAddress(), tls.withSecure(), cfg).get(10, TimeUnit.SECONDS);
+                PipeIo p = Zmux.dialTlsAsync(l.localAddress(), tls.withSecure(), DialOptions.from(cfg)).get(10, TimeUnit.SECONDS);
                 assertTrue(p.isCarrierSecure());
-                try (var c = Zmux.open(establish(p, client().mode(RecordMode.BOUND).build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
-                    assertEquals(RecordMode.BOUND, c.weakestRecordMode());
-                    assertEquals(RecordMode.BOUND, s.weakestRecordMode());
+                try (var c = Zmux.start(establish(p, client().mode(RecordMode.BOUND).build()), Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                    assertEquals(RecordMode.BOUND, c.info().weakestRecordMode());
+                    assertEquals(RecordMode.BOUND, s.info().weakestRecordMode());
                     echo(c, s);
-                    ZmuxPipe j = c.addTlsPipe(l.localAddress(), tls.withSecure(), PipeOptions.builder().recordMode(RecordMode.BOUND).build());
+                    ZmuxPipe j = c.addPipe(Zmux.dialTls(l.localAddress(), tls.withSecure(), DialOptions.DEFAULT), PipeOptions.builder().recordMode(RecordMode.BOUND).build());
                     assertEquals(RecordMode.BOUND, j.stats().orElseThrow().recordMode());
                     echo(c, s);
                 }
@@ -830,9 +1004,9 @@ class SealTest {
         try (var loops = EventLoops.create(1)) {
             var cfg = sessions(loops).build();
             var lc = ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server()).withSecure()).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var listener = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var tls = TlsOptions.client(context, "localhost").withSecure();
-                PipeIo pipe = Zmux.dialTlsPipeAsync(listener.localAddress(), tls, cfg).get(5, TimeUnit.SECONDS);
+                PipeIo pipe = Zmux.dialTlsAsync(listener.localAddress(), tls, DialOptions.from(cfg)).get(5, TimeUnit.SECONDS);
                 assertFalse(pipe.isCarrierSecure());
                 var failure = assertThrows(ExecutionException.class, () -> establish0(pipe, client().mode(RecordMode.BOUND).build()));
                 assertEquals(SecureCarrierException.Kind.INVALID_CONFIG,
@@ -848,18 +1022,18 @@ class SealTest {
     /** A Bound Hello on a carrier with another exporter value is auth: a third party terminates the carrier. */
     @Test void boundThroughAPartyWithAnotherExporterIsAuth() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = sessions(loops).allowRecordMode((c, m, p) -> true).build();
+            ZmuxConfig cfg = sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();
             List<RejectInfo> rejected = new CopyOnWriteArrayList<>();
-            var server = ServerConfig.builder(gate(null), NODE).allowRecordMode((c, m, p) -> true).build();
+            var server = ServerConfig.builder(gate(null)).staticKey(NODE).allowRecordMode((c, m, p) -> true).build();
             var refused = new CountDownLatch(1);
             var lc = ListenerConfig.builder().session(cfg).onReject(i -> {
                 rejected.add(i);
                 refused.countDown();
             }).inboundTransform(Seal.server(server)).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
-                l.adapter().handle(pair[1].withExporter((a, b, n) -> new byte[n]).withCarrierSecure(), JoinHint.inBand(new InetSocketAddress("127.0.0.1", 1)));
-                PipeIo near = pair[0].withExporter((a, b, n) -> { byte[] o = new byte[n]; Arrays.fill(o, (byte) 1); return o; }).withCarrierSecure();
+                l.adapter().handle(pair[1].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.exporter((a, b, n) -> new byte[n])).withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.carrierSecure(true)), JoinHint.inBand(new InetSocketAddress("127.0.0.1", 1)));
+                PipeIo near = pair[0].withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.exporter((a, b, n) -> { byte[] o = new byte[n]; Arrays.fill(o, (byte) 1); return o; })).withCapabilities(capabilitiesBuilder -> capabilitiesBuilder.carrierSecure(true));
                 var f = Seal.establish(near, client().mode(RecordMode.BOUND).handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                 assertThrows(ExecutionException.class, () -> f.get(10, TimeUnit.SECONDS));
                 assertTrue(refused.await(5, TimeUnit.SECONDS), rejected::toString);
@@ -885,36 +1059,72 @@ class SealTest {
         throw new AssertionError("no vector " + name);
     }
 
-    private static ListenerConfig profile4(ZmuxConfig cfg, Consumer<RejectInfo> onReject) {
-        return ListenerConfig.builder().session(cfg).onReject(onReject).rejection(RejectInfo.Action.STALL)
-                .inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).acceptedProfiles(Profile.XXHFS_CHACHA, Profile.XXHFS_AES).handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1)).build())).build();
+    private static ListenerConfig profile4(ZmuxConfig cfg, Duration handshake, HandshakeShaper shaper, Consumer<RejectInfo> onReject) {
+        var server = ServerConfig.builder(gate(null)).staticKey(NODE).acceptedProfiles(Profile.XXHFS_CHACHA, Profile.XXHFS_AES)
+                .handshakeLimits(new io.zmux.seal.HandshakeLimits(2, 1));
+        if (shaper != null) server.shaper(shaper);
+        return ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(handshake).build()).onReject(onReject).rejection(RejectInfo.Action.STALL)
+                .inboundTransform(Seal.server(server.build())).build();
+    }
+
+    /** The refused carrier stays open, with nothing written, until left has passed on clock. Its loop is the only one. */
+    private static void stalls(EventLoops loops, ManualClock clock, GlobalBoundTest.Fake carrier, Duration left) throws Exception {
+        loops.next().advanceTimersForTests(0).get(); // the turn that counted the refusal has ended
+        assertFalse(carrier.isClosed(), "stalled, not closed");
+        clock.advance(left.minusNanos(1));
+        loops.next().advanceTimersForTests(0).get();
+        assertFalse(carrier.isClosed(), "stalled until the deadline");
+        clock.advance(Duration.ofNanos(1));
+        carrier.awaitClosed();
+        assertEquals(0, carrier.written.get(), "nothing is written");
     }
 
     /** A Profile 4 or 5 Hello whose e is of low order or whose ek has a coefficient out of range is refused as kex: OnReject and a stall, no byte. */
     @Test void aBadKeyExchangeInTheHelloIsARefusal() throws Exception {
+        var clock = new ManualClock();
+        var bound = Duration.ofMillis(800);
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = sessions(loops).handshakeTimeout(Duration.ofMillis(800)).build();
-            List<RejectInfo> rejected = new CopyOnWriteArrayList<>();
-            List<String> names = List.of("low-order-initiator-ephemeral-no-psk", "encapsulation-key-coefficient-first-3329-no-psk",
-                    "encapsulation-key-coefficient-last-4095-no-psk", "aes-low-order-ephemeral", "aes-encapsulation-key-invalid-no-psk");
-            var refused = new CountDownLatch(names.size());
-            try (var l = Zmux.listen(NetworkTest.any(), profile4(cfg, i -> {
-                rejected.add(i);
-                refused.countDown();
-            }))) {
-                for (String n : names) {
-                    try (SocketChannel ch = SocketChannel.open(l.localAddress())) {
-                        long start = System.nanoTime();
-                        ch.write(ByteBuffer.wrap(io.zmux.testutil.SpecFixtures.hex(negativeSteps(n).getFirst().get("wire"))));
-                        assertEquals(0, readToEnd(ch), n + ": nothing is written");
-                        long ms = (System.nanoTime() - start) / 1_000_000;
-                        assertTrue(ms >= 600, n + ": stalled, not closed (" + ms + " ms)");
-                    }
+            ZmuxConfig cfg = sessions(loops).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
+            var rejected = new java.util.concurrent.LinkedBlockingQueue<RejectInfo>();
+            try (var l = Zmux.listener(profile4(cfg, bound, null, rejected::add))) {
+                long count = 0;
+                for (String n : List.of("low-order-initiator-ephemeral-no-psk", "encapsulation-key-coefficient-first-3329-no-psk",
+                        "encapsulation-key-coefficient-last-4095-no-psk", "aes-low-order-ephemeral", "aes-encapsulation-key-invalid-no-psk")) {
+                    var carrier = GlobalBoundTest.handle(l, n);
+                    carrier.send(io.zmux.testutil.SpecFixtures.hex(negativeSteps(n).getFirst().get("wire")));
+                    long refused = ++count;
+                    SessionTestSupport.await(loops, () -> l.stats().rejected() == refused);
+                    assertEquals("kex", java.util.Objects.requireNonNull(rejected.poll(10, TimeUnit.SECONDS), n).reason());
+                    stalls(loops, clock, carrier, bound);
                 }
-                assertTrue(refused.await(5, TimeUnit.SECONDS), rejected::toString);
-                for (RejectInfo i : rejected) assertEquals("kex", i.reason());
-                assertEquals(names.size(), rejected.size());
+                assertTrue(rejected.isEmpty());
+                assertEquals(0, l.stats().timedOut());
                 assertEquals(0, l.stats().sessions());
+            }
+        }
+    }
+
+    /** The same Hello is a timeout, not a refusal, when the deadline passes before it was judged, though its bytes came in time. */
+    @Test void aHelloJudgedAfterTheDeadlineIsATimeout() throws Exception {
+        var clock = new ManualClock();
+        var bound = Duration.ofMillis(800);
+        try (EventLoops loops = EventLoops.create(1)) {
+            ZmuxConfig cfg = sessions(loops).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
+            var rejected = new CopyOnWriteArrayList<RejectInfo>();
+            // The reply is planned before the key exchange is checked.
+            HandshakeShaper slow = view -> {
+                clock.advance(bound);
+                return new HandshakeShaper.UnitPlan(0, 0, 0, null);
+            };
+            try (var l = Zmux.listener(profile4(cfg, bound, slow, rejected::add))) {
+                var carrier = GlobalBoundTest.handle(l, "late");
+                carrier.send(io.zmux.testutil.SpecFixtures.hex(
+                        negativeSteps("encapsulation-key-coefficient-first-3329-no-psk").getFirst().get("wire")));
+                carrier.awaitClosed();
+                SessionTestSupport.await(loops, () -> l.stats().timedOut() == 1);
+                assertEquals(0, l.stats().rejected());
+                assertEquals(0, carrier.written.get());
+                assertTrue(rejected.isEmpty());
             }
         }
     }
@@ -922,16 +1132,17 @@ class SealTest {
     /** A message 3 that does not parse is a refusal (OnReject); a carrier that ends instead closes without one. */
     @Test void aBadFinishIsARefusalAndAnEndIsNot() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            ZmuxConfig cfg = sessions(loops).handshakeTimeout(Duration.ofSeconds(5)).build();
+            // The listener's time stands still: what ends a carrier is its input.
+            ZmuxConfig cfg = sessions(loops).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain()).build()).build();
             List<RejectInfo> rejected = new CopyOnWriteArrayList<>();
             var steps = negativeSteps("encapsulation-key-coefficient-3328-valid");
             byte[] hello = io.zmux.testutil.SpecFixtures.hex(steps.getFirst().get("wire"));
             byte[] finish = io.zmux.testutil.SpecFixtures.hex(steps.get(2).get("wire"));
             var refused = new CountDownLatch(1);
-            try (var l = Zmux.listen(NetworkTest.any(), profile4(cfg, i -> {
+            try (var l = Zmux.listener(profile4(cfg, Duration.ofSeconds(5), null, i -> {
                 rejected.add(i);
                 refused.countDown();
-            }))) {
+            })).serve(NetworkTest.any())) {
                 try (SocketChannel ch = SocketChannel.open(l.localAddress())) {
                     ch.write(ByteBuffer.wrap(hello));
                     assertTrue(ch.read(ByteBuffer.allocate(1 << 16)) > 0, "the Reply");
@@ -943,12 +1154,10 @@ class SealTest {
                 try (SocketChannel ch = SocketChannel.open(l.localAddress())) {
                     ch.write(ByteBuffer.wrap(hello));
                     assertTrue(ch.read(ByteBuffer.allocate(1 << 16)) > 0, "the Reply");
-                    long start = System.nanoTime();
                     ch.shutdownOutput();
                     readToEnd(ch);
-                    assertTrue(System.nanoTime() - start < 3_000_000_000L, "closed at the end, not stalled");
                 }
-                Thread.sleep(200);
+                SessionTestSupport.await(loops, () -> l.stats().setupFailures() == 1);
                 assertEquals(1, rejected.size(), "an end is no refusal");
             }
         }
@@ -960,20 +1169,20 @@ class SealTest {
      */
     @Test void aForgedRecordEndsTheSessionAtOnce() throws Exception {
         try (EventLoops loops = EventLoops.create(1);
-             var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(sessions(loops).build())
-                     .inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build());
+             var l = Zmux.listener(ListenerConfig.builder().session(sessions(loops).build())
+                     .inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any());
              var relay = java.nio.channels.ServerSocketChannel.open().bind(new InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0))) {
             var toServer = new java.util.concurrent.CompletableFuture<SocketChannel>();
-            Thread.ofVirtual().start(() -> {
+            Thread.ofPlatform().daemon().start(() -> {
                 try (SocketChannel in = relay.accept(); SocketChannel out = SocketChannel.open(l.localAddress())) {
                     toServer.complete(out);
-                    Thread back = Thread.ofVirtual().start(() -> copy(out, in));
+                    Thread back = Thread.ofPlatform().daemon().start(() -> copy(out, in));
                     copy(in, out);
                     back.join();
                 } catch (Exception ended) { /* The test is over. */ }
             });
             PipeIo p = establish(tcp((InetSocketAddress) relay.getLocalAddress()), client().build());
-            try (var c = Zmux.open(p, Role.CLIENT, sessions(loops).build()); var s = l.accept(WAIT)) {
+            try (var c = Zmux.start(p, Role.CLIENT, sessions(loops).build()); var s = l.accept(WAIT)) {
                 echo(c, s);
                 // A whole record of the stream framing whose tag cannot verify, between two of the client's.
                 ByteBuffer bad = ByteBuffer.allocate(2 + 32).putShort(0, (short) 32);
@@ -1005,14 +1214,14 @@ class SealTest {
     @Test @Timeout(120) void aCarrierWithoutHalfCloseKeepsTheCloseCode() throws Exception {
         try (EventLoops loops = EventLoops.create(2)) {
             ZmuxConfig cfg = sessions(loops).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null), NODE).build())).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 for (int round = 0; round < 200; round++) {
                     var whole = new WholeChannel(SocketChannel.open(l.localAddress()));
-                    try (var c = Zmux.open(establish(PipeChannel.pipe(whole, whole, Framing.BYTE_STREAM, 1 << 16), client().build()), Role.CLIENT, cfg);
+                    try (var c = Zmux.start(establish(PipeChannel.pipe(whole, whole, Framing.BYTE_STREAM, 1 << 16), client().build()), Role.CLIENT, cfg);
                          var s = l.accept(WAIT)) {
-                        ZmuxStream st = c.openStream();
+                        ZmuxStream st = c.openBi(Preamble.EMPTY);
                         st.write("ping".getBytes(UTF_8));
-                        ZmuxStream in = s.acceptStream();
+                        ZmuxStream in = s.acceptBi();
                         assertArrayEquals("ping".getBytes(UTF_8), in.inputStream().readNBytes(4));
                         s.close(7, "done");
                         try { st.inputStream().readAllBytes(); st.finish(); } catch (java.io.IOException expected) { /* The session ended. */ }

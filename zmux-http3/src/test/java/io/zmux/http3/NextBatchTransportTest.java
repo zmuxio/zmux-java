@@ -166,8 +166,8 @@ class NextBatchTransportTest {
 
     private static void sessionDatagram(HttpCarrierClient carrier, URI origin, io.zmux.ZmuxListener listener,
                                         io.zmux.ZmuxConfig config) throws Exception {
-        var pipe = carrier.pipe(origin.resolve("/carrier"), java.util.Map.of(), io.zmux.PipeOptions.Direction.BIDIRECTIONAL, null);
-        try (var client = Zmux.open(pipe, io.zmux.Role.CLIENT, config);
+        var pipe = carrier.dial(origin.resolve("/carrier"), io.zmux.http.HttpDialOptions.streaming(java.util.Map.of(), io.zmux.PipeOptions.Direction.BIDIRECTIONAL));
+        try (var client = Zmux.start(pipe, io.zmux.Role.CLIENT, config);
              var server = listener.accept(java.time.Duration.ofSeconds(20))) {
             assertNotNull(server);
             H3TestSupport.exchange(server, client, 2301);
@@ -175,8 +175,8 @@ class NextBatchTransportTest {
             for (var direction : java.util.List.of(java.util.List.of(client, server), java.util.List.of(server, client))) {
                 var from = direction.getFirst();
                 var to = direction.get(1);
-                from.datagrams().send(java.nio.ByteBuffer.wrap(payload));
-                assertArrayEquals(payload, to.datagrams().receive());
+                from.datagrams().trySendDatagram(java.nio.ByteBuffer.wrap(payload), io.zmux.DatagramSendOptions.INHERIT);
+                assertArrayEquals(payload, to.datagrams().receiveDatagram());
                 assertEquals(1, to.stats().datagramsReceived());
                 assertEquals(0, to.stats().datagramsReceivedChannel(), "ordinary POST must carry the packet in a record");
             }

@@ -311,7 +311,7 @@ class WebTransportProtocolTest {
         try (var h2 = HttpCarrierClient.builder().build();
              var listener = Zmux.listener(ListenerConfig.of(ZmuxConfig.builder().build()));
              var endpoint = HttpEndpoint.builder(listener).webTransport().build()) {
-            assertThrows(IllegalArgumentException.class, () -> Http3Client.openWebTransportAsync(h2, TARGET, Map.of(), null, Duration.ofSeconds(1)));
+            assertThrows(IllegalArgumentException.class, () -> Http3Client.dialWebTransportAsync(h2, TARGET, Map.of(), io.zmux.CarrierCredential.NONE, Duration.ofSeconds(1)));
             assertThrows(IllegalArgumentException.class, () -> Http3Server.requestInitializer(endpoint, null));
             assertEquals(WebTransportConnection.SESSION_GONE, NettyWebTransportProvider.sendCode(WebTransportConnection.SESSION_GONE));
             assertEquals(0x10c, NettyWebTransportProvider.sendCode(WebTransportStreamException.wireCode(42)));

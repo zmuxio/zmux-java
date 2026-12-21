@@ -11,11 +11,11 @@ class InfoVisibilityTest {
     @Test @Timeout(60)
     void establishedIsVisibleOnReturn() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), ListenerConfig.of(cfg));
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(new InetSocketAddress("127.0.0.1", 0));
                  var dialer = Zmux.listener(ListenerConfig.of(cfg))) {
                 for (int i = 0; i < 300; i++) {
-                    try (var c = dialer.connect(l.localAddress())) {
+                    try (var c = dialer.open(DialOptions.tcp(l.localAddress()), Role.CLIENT)) {
                         assertTrue(c.info().established(), "connect returned before info() showed established, round " + i);
                         try (var s = l.accept(Duration.ofSeconds(5))) {
                             assertNotNull(s);

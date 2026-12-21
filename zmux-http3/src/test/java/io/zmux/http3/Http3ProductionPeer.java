@@ -100,7 +100,7 @@ public final class Http3ProductionPeer {
                     var probe = acceptProbe(first, second);
                     var removed = probe.session().pipes().getFirst().closed();
                     try (var ready = probe.stream()) {
-                        if (!Arrays.equals(armed, ready.readAll(armed.length))) {
+                        if (!Arrays.equals(armed, ready.readToEnd(armed.length))) {
                             throw new IOException("cancellation probe did not send its marker");
                         }
                         ready.write(ByteBuffer.wrap(armed));
@@ -108,11 +108,11 @@ public final class Http3ProductionPeer {
                     }
                     removed.get(5, TimeUnit.SECONDS);
                     var session = probe.session() == first ? second : first;
-                    if (!Arrays.equals(marker, session.datagrams().receive(TIMEOUT))
+                    if (!Arrays.equals(marker, session.datagrams().receiveDatagram(TIMEOUT))
                             || session.stats().datagramsReceivedChannel() != 1) {
                         throw new IOException("first WebTransport datagram exchange failed");
                     }
-                    session.datagrams().send(ByteBuffer.wrap(marker));
+                    session.datagrams().trySendDatagram(ByteBuffer.wrap(marker), io.zmux.DatagramSendOptions.INHERIT);
                     var close = wt.closed().get(5, TimeUnit.SECONDS);
                     if (!close.equals(new WebTransportSession.Close(42, "done", true))) {
                         throw new IOException("unexpected peer close " + close);
@@ -127,21 +127,21 @@ public final class Http3ProductionPeer {
         } else if ("client".equals(role)) {
             URI target = URI.create("https://localhost:" + port + "/wt");
             try (var client = Http3Client.builder(QuicSslContextBuilder.forClient().trustManager(cert), QUIC).build();
-                 var wt = Http3Client.openWebTransportAsync(client, target, Map.of(), null, TIMEOUT).get(5, TimeUnit.SECONDS);
-                 var session = Zmux.open(wt.openPipeAsync().get(5, TimeUnit.SECONDS), Role.CLIENT, config)) {
-                var pipe = wt.openPipeAsync().get(5, TimeUnit.SECONDS);
-                try (var probe = Zmux.open(pipe, Role.CLIENT, config)) {
-                    try (var ready = probe.openStream()) {
+                 var wt = Http3Client.dialWebTransportAsync(client, target, Map.of(), io.zmux.CarrierCredential.NONE, TIMEOUT).get(5, TimeUnit.SECONDS);
+                 var session = Zmux.start(wt.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, TimeUnit.SECONDS), Role.CLIENT, config)) {
+                var pipe = wt.openPipeAsync(io.zmux.OpenRequest.bidi()).get(5, TimeUnit.SECONDS);
+                try (var probe = Zmux.start(pipe, Role.CLIENT, config)) {
+                    try (var ready = probe.openBi(io.zmux.Preamble.EMPTY)) {
                         ready.write(ByteBuffer.wrap(armed));
                         ready.finish();
-                        if (!Arrays.equals(armed, ready.readAll(armed.length))) {
+                        if (!Arrays.equals(armed, ready.readToEnd(armed.length))) {
                             throw new IOException("peer did not acknowledge the cancellation probe");
                         }
                     }
                     pipe.writer().abort(new IOException("interop cancellation"));
                     pipe.reader().close();
-                    session.datagrams().send(ByteBuffer.wrap(marker));
-                    if (!Arrays.equals(marker, session.datagrams().receive(TIMEOUT))
+                    session.datagrams().trySendDatagram(ByteBuffer.wrap(marker), io.zmux.DatagramSendOptions.INHERIT);
+                    if (!Arrays.equals(marker, session.datagrams().receiveDatagram(TIMEOUT))
                             || session.stats().datagramsReceivedChannel() != 1) throw new IOException("WT datagram mismatch");
                 }
                 wt.drainAsync().get(5, TimeUnit.SECONDS);
@@ -162,8 +162,8 @@ public final class Http3ProductionPeer {
     private static Probe acceptProbe(ZmuxSession first, ZmuxSession second) throws Exception {
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var completed = new ExecutorCompletionService<Probe>(workers);
-            var a = completed.submit(() -> new Probe(first, first.acceptStream()));
-            var b = completed.submit(() -> new Probe(second, second.acceptStream()));
+            var a = completed.submit(() -> new Probe(first, first.acceptBi()));
+            var b = completed.submit(() -> new Probe(second, second.acceptBi()));
             try {
                 var result = completed.poll(TIMEOUT.toNanos(), TimeUnit.NANOSECONDS);
                 if (result == null) throw new IOException("cancellation probe did not open a stream");
@@ -212,7 +212,7 @@ public final class Http3ProductionPeer {
         URI base = URI.create("https://localhost:" + port);
         try (var client = Http3Client.builder(QuicSslContextBuilder.forClient().trustManager(cert), QUIC)
                 .timeout(TIMEOUT).build()) {
-            var stream = client.pipe(base.resolve("/stream"), Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null);
+            var stream = client.dial(base.resolve("/stream"), io.zmux.http.HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
             var received = H3TestSupport.reading(stream.reader());
             H3TestSupport.write(stream.writer(), "one");
             same("one", H3TestSupport.take(received, 3));
@@ -222,7 +222,7 @@ public final class Http3ProductionPeer {
             same("end", received.poll(5, TimeUnit.SECONDS));
             stream.reader().close();
 
-            var split = client.splitPipe(base.resolve("/split"), Map.<String, List<String>>of(), null);
+            var split = client.dial(base.resolve("/split"), io.zmux.http.HttpDialOptions.split(Map.<String, List<String>>of()));
             var down = H3TestSupport.reading(split.reader());
             H3TestSupport.write(split.writer(), "split");
             split.writer().close();

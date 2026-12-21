@@ -106,10 +106,10 @@ class TakeoverTest {
     /** A listener whose admission hands every carrier to fallback with Decision.fallback("route"). */
     private static void withListener(Admission.Fallback fallback, ListenerTest body) throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((info, prefix) -> Admission.Decision.fallback("route"))).maxPeek(32)
                     .peekTimeout(Duration.ofSeconds(WATCHDOG_SECONDS)).build();
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0), ListenerConfig.builder().session(cfg).admission(adm).fallback(fallback).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).fallback(fallback).build()).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 body.run(l);
             }
         }
@@ -147,7 +147,7 @@ class TakeoverTest {
         PipeIo[] pair = MemoryPipe.pair(framing);
         var halves = new Counted();
         var receipt = listener.adapter().handle(halves.wrap(with.apply(pair[1])), JoinHint.inBand(TestAddr.peer("peer")));
-        return new Submission(pair[0], receipt, listener.config().eventLoops().next(), halves);
+        return new Submission(pair[0], receipt, listener.config().runtime().eventLoops().next(), halves);
     }
 
     @Test void aDetachedCarrierOutlivesTheFallbackAndIsTheHostsToClose() throws Exception {
@@ -274,14 +274,13 @@ class TakeoverTest {
     @Test void anEmptyFirstMessageClosesWithoutADecision() throws Exception {
         var decided = new AtomicInteger();
         try (EventLoops loops = EventLoops.create(1)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var adm = Admission.builder(1, Admission.Decider.immediate((info, prefix) -> {
                 decided.incrementAndGet();
                 return Admission.Decision.FALLBACK;
             })).peekTimeout(Duration.ofSeconds(WATCHDOG_SECONDS)).build();
             var served = new AtomicInteger();
-            try (var l = Zmux.listen(new InetSocketAddress("127.0.0.1", 0),
-                    ListenerConfig.builder().session(cfg).admission(adm).fallback(t -> { served.incrementAndGet(); return null; }).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).admission(adm).fallback(t -> { served.incrementAndGet(); return null; }).build()).serve(new InetSocketAddress("127.0.0.1", 0))) {
                 var submission = hand(l, Framing.MESSAGES, Function.identity());
                 var got = reading(submission.peer());
                 write(submission.peer().writer(), ""); // One message with zero bytes.
@@ -320,14 +319,15 @@ class TakeoverTest {
         assertEquals(new TreeSet<>(Set.of("unsent", "limitFirstMessage")), halves, "every half capability is classified");
 
         byte[] key = {1, 2, 3};
-        String protocol = ZmuxConfig.builder().build().alpn().getFirst();
+        String protocol = ZmuxConfig.builder().build().runtime().protocols().getFirst();
         var receiveSource = new io.zmux.carrier.CarrierHalfSource("in", CarrierKind.WEBSOCKET, "", "");
         var sendSource = new io.zmux.carrier.CarrierHalfSource("out", CarrierKind.WEBSOCKET, "", "");
+        var cost = io.zmux.internal.core.HandshakeReceipts.of(java.util.List.of(
+                new io.zmux.internal.core.HandshakeReceipts.Message(0, 32, 0, 0, 0, null)));
         Function<PipeIo, PipeIo> full = p -> p.withCapabilities(PipeIo.Capabilities.builder()
                         .exporter((label, context, length) -> Arrays.copyOf(key, length)).receiveMemory(1 << 20).applicationProtocol(protocol)
                         .serverName("example.test").fateGroup(5).writeOverhead(9).maxRecord(1 << 15).terminatedTls(true)
-                        .outerSecurity(Admission.OuterSecurity.TLS_1_3).carrierSecure(true).reportsFailure(true).handshakeCost(new io.zmux.carrier.HandshakeCost(java.util.List.of(
-                                new io.zmux.carrier.HandshakeCost.Unit(0, 32, 13, null, 0))))
+                        .outerSecurity(Admission.OuterSecurity.TLS_1_3).carrierSecure(true).reportsFailure(true).handshakeCost(cost)
                         .accountingSources(receiveSource, sendSource).laneOpener(() -> new CompletableFuture<>()).build())
                 .withLabel("label").withCarrier(CarrierKind.WEBSOCKET).withVariant("v");
         PipeIo source = full.apply(MemoryPipe.pair(Framing.BYTE_STREAM)[1]);

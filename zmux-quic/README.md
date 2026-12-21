@@ -9,12 +9,21 @@ stream carries the bootstrap or a joined pipe; extra unidirectional QUIC
 streams carry zmux lanes. Logical streams still use the zmux protocol and API.
 
 Requires Java 25 or newer. Add `io.github.zmuxio:zmux-quic` and a runtime
-`io.netty:netty-codec-native-quic:4.2.19.Final` dependency with the native
+`io.netty:netty-codec-native-quic:4.2.22.Final` dependency with the native
 classifier for the deployment platform (for example `osx-aarch_64` or
 `linux-x86_64`). Native support must be available; failures are reported rather
 than silently selecting a different transport. On the module path, enable
 native access with `--enable-native-access=io.netty.common`; on the class path
 use `--enable-native-access=ALL-UNNAMED`.
+
+## Example
+
+[QUIC echo](../examples/src/main/java/examples/Quic.java) verifies a local server identity and echoes one request over QUIC.
+Run from the repository root.
+
+```sh
+./mvnw -q -pl examples -am compile exec:exec@run-example -Dexec.mainClass=examples.Quic
+```
 
 ## Client
 
@@ -25,10 +34,10 @@ import io.zmux.quic.*;
 import java.net.InetSocketAddress;
 
 var tls = QuicSslContextBuilder.forClient().applicationProtocols(ZmuxConfig.nextProtos("").toArray(String[]::new));
-try (var endpoint = new QuicClient(tls, QuicOptions.defaults(), null);
+try (var endpoint = new QuicClient(tls, QuicOptions.defaults());
      var session = endpoint.connect(new InetSocketAddress("example.com", 9000),
-             "example.com", ZmuxConfig.defaults())) {
-    try (var stream = session.openStream()) {
+             "example.com", ConnectOptions.standalone(ZmuxConfig.defaults()))) {
+    try (var stream = session.openBi()) {
         stream.write(request);
         stream.finish();
         // Read the response with stream.read(...).
@@ -74,12 +83,6 @@ first needed. Both use the same native event loop; concurrent IPv6 dials share
 one binding, and client close also reclaims an endpoint whose bind finishes
 late. IPv4-mapped addresses use the IPv4 route. One client can dial both address families.
 
-Selecting the actual address family avoids a macOS dual-stack wildcard port
-allocation corner case: an IPv6 wildcard socket can receive the same ephemeral
-port as an existing IPv4 loopback listener. Handshake replies can then return
-to the listener itself. The fix changes socket selection rather than extending
-handshake or test deadlines.
-
 ## Bidirectional path creation
 
 Bind an application-owned zmux listener when the peer may initiate joined pipes.
@@ -88,16 +91,15 @@ bootstrap parameters are sent:
 
 ```java
 try (var listener = Zmux.listener(ListenerConfig.of(config));
-     var client = new QuicClient(tls, QuicOptions.defaults(), listener)) {
-    ZmuxSession session = client.connect(peerAddress, serverName);
+     var client = new QuicClient(tls, QuicOptions.defaults(), listener);
+     var session = client.connect(peerAddress, serverName, ConnectOptions.registered())) {
     // Incoming joined pipes and lanes on every connection use this listener.
 }
 ```
 
-Use the two-argument `connect(address, serverName)` for a listener-backed client;
-supplying a second session configuration is rejected. The original constructor
-and `connect(address, serverName, config)` remain available for standalone
-clients that initiate joined pipes and receive reverse lanes. The client does
+Use `ConnectOptions.registered()` for a listener-backed client and
+`ConnectOptions.standalone(config)` for standalone sessions.
+The client does
 not close the application listener. Keep that listener alive while accepting new
 incoming carriers. Existing attached pipes remain usable when the listener stops.
 
@@ -105,7 +107,7 @@ A server can open a new bidirectional carrier on a connection it already owns:
 
 ```java
 var connection = server.connections().getFirst(); // Choose the authenticated peer.
-var carrier = server.openPipe(connection);
+var carrier = server.openPipe(connection, OpenRequest.bidi());
 var pipe = session.addPipe(carrier, PipeOptions.defaults());
 ```
 
@@ -135,8 +137,8 @@ var tls = QuicSslContextBuilder.forServer(keys, keyPassword)
         .applicationProtocols(ZmuxConfig.nextProtos("").toArray(String[]::new));
 try (var listener = Zmux.listener(ListenerConfig.of(config));
      var endpoint = new QuicServer(new InetSocketAddress("0.0.0.0", 9000),
-             tls, QuicOptions.defaults(), listener)) {
-    ZmuxSession session = listener.accept();
+             tls, QuicOptions.defaults(), listener);
+     var session = listener.accept()) {
     // Accept and serve logical zmux streams.
 }
 ```
@@ -147,9 +149,8 @@ source quotas and shared budget govern QUIC streams too. Its `Admission`
 decides on a connection by the client's stream 0, whichever stream arrives
 first; the connection's other streams wait and then reach the listener
 without a new admission. A client presents a `CarrierCredential` on stream 0 of
-every connection it opens, in 1-RTT data: `connect` takes the session
-configuration's (`ZmuxConfig.carrierCredential()`, the bound listener's for a
-listener-backed client), `dial` and `QuicPool` take one per call. A token
+every connection it opens, in 1-RTT data: `connect` takes `ConnectOptions.withCredential` or the registered listener's
+outbound credential. `dial` uses its dial options and `QuicPool` inherits the opening request. A token
 bound to the connection's TLS exporter (`PrefixAuth.CarrierOptions` with `bound` enabled) works here:
 see [Joins and the exporter](#joins-and-the-exporter). A source is the
 remote IP address, not the QUIC connection ID. Native stream credit bounds
@@ -173,15 +174,24 @@ Netty offers no query for
 whether a connection used 0-RTT, so a host whose listener has an admission
 refuses early data in its TLS configuration.
 
-For native datagrams on an externally served connection, call
+The server name (SNI) a client asks for reaches the admission and the session
+configuration (`Admission.CarrierInfo.serverName()`) when the server's TLS
+context has an SNI mapping: Netty tells it to no other. With one certificate,
+`QuicOptions.builder().serverNames(true)` makes `QuicServer` and
+`Http3Server.bind` set such a mapping; the TLS builder then belongs to that
+server. With several, build it with `QuicSslContextBuilder.sni(mapping)`; every
+context it selects needs the ALPN protocols, `earlyData(false)` and
+`keylog(QuicExporter.KEYLOG)` itself. Without a mapping the name is empty.
+
+For native datagrams and the server name on an externally served connection, call
 `QuicServer.observeDatagramCapacity(connection)` from the codec's connection
-initializer to capture Netty's activation event. A detached host can receive
+initializer to capture Netty's handshake and activation events. A detached host can receive
 later streams via the supplier overload of `QuicServer.streamHandler()`.
 
 Both `FALLBACK` and `TAKEOVER` hand the connection and its first stream
 to the listener's `ListenerConfig.fallback` as a `Takeover`: its pipe
-replays the bytes read, and `QuicTakeover.connection(takeover)` gives the QUIC
-connection. Its other streams are closed, and the connection closes once the
+replays the bytes read, and `QuicTakeover.connection(takeover)` returns an
+`Optional<QuicChannel>` for access to the underlying connection. Its other streams are closed, and the connection closes once the
 fallback is done with the stream.
 
 ## Multiple connections and lanes
@@ -215,13 +225,14 @@ sessions through the existing listener:
 ```java
 try (var listener = Zmux.listener(ListenerConfig.of(config));
      var client = new QuicClient(tls, QuicOptions.defaults(), listener);
+     var session = client.connect(peerAddress, serverName, ConnectOptions.registered());
      var pool = QuicPool.builder(client, peerAddress, serverName)
              .limits(QuicPool.Limits.defaults()
                      .withMaxPipesPerConnection(8)
                      .withMaxPipesPerConnectionLifetime(2000)
                      .withMaxConnectionAge(Duration.ofMinutes(30)))
              .build()) {
-    var carrier = pool.openPipe();
+    var carrier = pool.openPipe(OpenRequest.bidi());
     session.addPipe(carrier, PipeOptions.defaults());
 }
 ```
@@ -229,7 +240,7 @@ try (var listener = Zmux.listener(ListenerConfig.of(config));
 The limits are concurrent pipes per connection (`maxPipesPerConnection`, default 8),
 pipes over a connection's lifetime (`maxPipesPerConnectionLifetime`, by default
 unlimited), and connection age (`maxConnectionAge`, by default unlimited).
-`openPipeAsync()` is the non-blocking form of `openPipe()`. There is no additional connection-count cap. The pool picks the
+`openPipeAsync(OpenRequest.bidi())` is the non-blocking form of `openPipe(OpenRequest.bidi())`. There is no additional connection-count cap. The pool picks the
 connection with the most remaining room, considering outstanding creation
 reservations too. When none fits, concurrent callers share one pending dial;
 additional connections are opened as that connection fills. Native stream
@@ -283,17 +294,16 @@ endpoint or application listener. To force all underlying connections to stop,
 close their owning client. Use explicit cancellation of an unfinished open and
 return the carrier's halves when it will not be joined.
 
-A session controller's `CarrierOpener` can call `pool.openPipeAsync()`.
+A session controller's `CarrierOpener` passes its request to `pool.openPipeAsync(request)`.
+The pool reuses connections only for the same credential object. `OpenRequest.bidi()`
+selects the standalone pool credential.
 Propagate the setup cancellation signal to the open request. Return opened
 carriers to the attempt executor, including those opened before a later
 failure in the layout.
 
-These are connection-lifecycle and wire-grouping guarantees. Creating more
-streams does not establish more independent physical bandwidth. Existing
-per-pipe rate estimation and scheduling are unchanged; shared-connection
-aggregate prediction and loaded multipath performance remain separate work.
+Pipes on the same connection share its network path and native flow control.
 
-## Current boundaries
+## Handshake and routing
 
 The adapter deliberately operates after the QUIC handshake. Constructors
 accept TLS builders and force `earlyData(false)` on both peers; transport
@@ -307,8 +317,6 @@ Standalone clients accept reverse unidirectional lanes. Listener-backed clients
 also route server-initiated joined pipes; servers can open them on their accepted
 connections. The connections of an externally owned endpoint are served with
 `QuicServer.serve` (see [Server](#server)).
-Cross-language interoperability and remote platform validation are separate
-release gates.
 
 ## Joins and the exporter
 

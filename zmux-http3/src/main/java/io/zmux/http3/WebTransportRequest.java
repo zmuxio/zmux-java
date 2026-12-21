@@ -8,6 +8,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.socket.ChannelInputShutdownEvent;
 import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http3.DefaultHttp3DataFrame;
 import io.netty.handler.codec.http3.DefaultHttp3HeadersFrame;
@@ -21,9 +22,11 @@ import io.zmux.Admission;
 import io.zmux.AdmissionVerdict;
 import io.zmux.JoinHint;
 import io.zmux.adapter.Handled;
+import io.zmux.adapter.Slot;
 import io.zmux.adapter.Upgrade;
 import io.zmux.carrier.PipeIo;
 import io.zmux.http.internal.HttpTransport;
+import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.internal.spi.CarrierBudget;
 import io.zmux.internal.spi.Loops;
 import java.io.IOException;
@@ -51,6 +54,9 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
     private Http3HeadersFrame head;
     private WebTransportSession session;
     private Handled handled;
+    private HttpRequest request;
+    /** The request's slot until it is handed over: the listener's clock bounds the wait for the peer's SETTINGS. */
+    private Slot slot;
     private ScheduledFuture<?> deadline;
     private CompletableFuture<Void> awaitingSettings;
     private boolean started, replayed, finished, inputEnded;
@@ -82,14 +88,29 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
             int refusal = Http3Streams.requestStream(stream).outerSecurity() != Admission.OuterSecurity.QUIC ? 425 : refusal(fields);
             if (refusal != 0) {
                 if (refusal < 0) reject(new IOException("malformed WebTransport CONNECT"), Http3ErrorCode.H3_MESSAGE_ERROR.code());
-                else refuse(refusal);
+                else {
+                    if (refusal == 425) route.earlyRefused();
+                    refuse(refusal);
+                }
                 return;
             }
             stream.config().setAutoRead(false);
-            // Netty owns the context executor; this request only owns the scheduled deadline.
-            //noinspection resource
-            deadline = context.executor().schedule(() -> reject(new TimeoutException("WebTransport setup timeout"),
-                    Http3ErrorCode.H3_REQUEST_CANCELLED.code()), route.setupTimeout().toNanos(), TimeUnit.NANOSECONDS);
+            try {
+                request = request(fields);
+            } catch (RuntimeException malformed) {
+                reject(malformed, Http3ErrorCode.H3_MESSAGE_ERROR.code());
+                return;
+            }
+            slot = route.reserve(request);
+            if (slot == null) {
+                reject(new IOException("no slot for the WebTransport request"), Http3ErrorCode.H3_REQUEST_CANCELLED.code());
+                return;
+            }
+            var reservation = AdapterPorts.reservation(slot);
+            reservation.onFinished(() -> dispatch(() -> {
+                if (slot != null) reject(new ClosedChannelException(), Http3ErrorCode.H3_REQUEST_CANCELLED.code());
+            }));
+            bound(reservation);
             awaitingSettings = connection.settingsReady.whenComplete((v, error) -> {
                 if (finished) return;
                 if (error != null) reject(error, Http3ErrorCode.H3_REQUEST_CANCELLED.code());
@@ -103,6 +124,28 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
             ReferenceCountUtil.release(message);
             reject(new IOException("unexpected frame on WebTransport CONNECT"), Http3ErrorCode.H3_MESSAGE_ERROR.code());
         }
+    }
+
+    private static HttpRequest request(Http3Headers fields) {
+        var request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT, String.valueOf(fields.path()));
+        request.headers().set("host", fields.authority());
+        for (var field : fields) {
+            if (field.getKey().charAt(0) != ':') request.headers().add(field.getKey(), field.getValue());
+        }
+        return request;
+    }
+
+    /** Rejects the request once the listener's clock passes the limit of the wait, whatever the loop's own timer says. */
+    private void bound(AdapterPorts.Reservation reservation) {
+        long left = reservation.remaining();
+        if (left == Long.MAX_VALUE) return;
+        // Netty owns the context executor; this request only owns the scheduled deadline.
+        //noinspection resource
+        deadline = ctx.executor().schedule(() -> {
+            if (slot == null) return;
+            if (reservation.remaining() > 0) bound(reservation);
+            else reject(new TimeoutException("WebTransport setup timeout"), Http3ErrorCode.H3_REQUEST_CANCELLED.code());
+        }, left, TimeUnit.NANOSECONDS);
     }
 
     static int refusal(Http3Headers fields) {
@@ -130,19 +173,15 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
 
     private void admit() {
         try {
-            var fields = head.headers();
-            var protocol = fields.protocol();
-            var path = fields.path();
-            assert protocol != null && path != null : "CONNECT pseudo-headers were validated before admission";
+            var protocol = head.headers().protocol();
+            assert protocol != null : "CONNECT pseudo-headers were validated before admission";
             session = connection.reserve(stream, WebTransportConnection.LEGACY_PROTOCOL.contentEquals(protocol), this::pipe);
             session.waitForFirst();
-            var request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.CONNECT, path.toString());
-            request.headers().set("host", fields.authority());
-            for (var field : fields) {
-                if (field.getKey().charAt(0) != ':') request.headers().add(field.getKey(), field.getValue());
-            }
-            var io = first.pipe(session.namespace()).withReceiveMemory(connection.receiveCapacity());
-            handled = route.admitUpgrade(request, io, this, this::fallback);
+            var io = first.pipe(session.namespace()).withCapabilities(caps -> caps.receiveMemory(connection.receiveCapacity()));
+            Loops.cancel(deadline);
+            var taken = slot;
+            slot = null;
+            handled = route.admitUpgrade(taken, request, io, this, this::fallback);
             handled.verdict().whenComplete((verdict, cause) -> dispatch(() -> {
                 if (finished && !session.ready()) return;
                 if (verdict == AdmissionVerdict.ACCEPT) {
@@ -163,9 +202,8 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
     }
 
     private void pipe(PipeIo io) {
-        if (first.first.complete(io)) {
-            Loops.cancel(deadline);
-        } else if (session.ready() && !first.first.isCompletedExceptionally()) {
+        if (first.first.complete(io)) return;
+        if (session.ready() && !first.first.isCompletedExceptionally()) {
             handled.sibling(io, JoinHint.inBand(Http3Streams.requestStream(stream).peer()));
         } else {
             io.reader().close();
@@ -291,6 +329,11 @@ final class WebTransportRequest extends ChannelInboundHandlerAdapter implements 
         finished = true;
         if (awaitingSettings != null) awaitingSettings.cancel(false);
         Loops.cancel(deadline);
+        if (slot != null) {
+            var unused = slot;
+            slot = null;
+            unused.handshakeFailed();
+        }
         if (!started) writeReleased.complete(null);
         first.first.completeExceptionally(cause);
         if (!replayed) {

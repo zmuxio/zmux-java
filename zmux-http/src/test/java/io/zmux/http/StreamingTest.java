@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Timeout;
 class StreamingTest {
     @Test void bidirectionalOverHttp1() throws Exception {
         try (var f = Fixture.plain(b -> b.streaming()); var c = f.client(b -> b.http1())) {
-            try (var s = Zmux.open(c.pipe(f.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, f.config)) {
                 f.echo(s);
             }
         }
@@ -20,7 +20,7 @@ class StreamingTest {
 
     @Test void bidirectionalOverH2cPriorKnowledge() throws Exception {
         try (var f = Fixture.plain(b -> b.streaming()); var c = f.client(b -> b.http2())) {
-            try (var s = Zmux.open(c.pipe(f.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, f.config)) {
                 f.echo(s);
             }
         }
@@ -30,7 +30,7 @@ class StreamingTest {
         try (var f = new Fixture(b -> b, b -> b, b -> b.streaming(), true, null)) {
             for (boolean h1 : new boolean[] {false, true}) {
                 try (var c = f.client(b -> h1 ? b.http1() : b)) {
-                    try (var s = Zmux.open(c.pipe(f.base, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null), Role.CLIENT, f.config)) {
+                    try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL)), Role.CLIENT, f.config)) {
                         f.echo(s);
                     }
                 }
@@ -42,7 +42,7 @@ class StreamingTest {
         try (var f = Fixture.plain(b -> b.streaming())) {
             for (boolean h1 : new boolean[] {true, false}) {
                 try (var c = f.client(b -> h1 ? b.http1() : b.http2())) {
-                    try (var s = Zmux.open(c.splitPipe(f.base, Map.of(), null), Role.CLIENT, f.config)) {
+                    try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.split(Map.of())), Role.CLIENT, f.config)) {
                         f.echo(s);
                     }
                 }
@@ -55,7 +55,7 @@ class StreamingTest {
         try (var f = Fixture.plain(b -> b.streaming().pairField("X-Pair-Id").exchange(exchange))) {
             for (boolean h1 : new boolean[] {true, false}) {
                 try (var c = f.client(b -> (h1 ? b.http1() : b.http2()).pairField("X-Pair-Id"))) {
-                    try (var s = Zmux.open(c.splitPipe(f.base, Map.of(), null), Role.CLIENT, f.config)) {
+                    try (var s = Zmux.start(c.dial(f.base, HttpDialOptions.split(Map.of())), Role.CLIENT, f.config)) {
                         f.echo(s);
                     }
                 }

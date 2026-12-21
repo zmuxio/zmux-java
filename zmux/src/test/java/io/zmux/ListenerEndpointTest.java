@@ -11,9 +11,9 @@ import org.junit.jupiter.api.Timeout;
 class ListenerEndpointTest {
     static ZmuxConfig config(EventLoops loops) { return SessionTestSupport.config(loops,6); }
     static void exchange(ZmuxSession client, ZmuxSession server) throws Exception {
-        try (var s = client.openStream()) {
+        try (var s = client.openBi(Preamble.EMPTY)) {
             s.write(new byte[] {8,5,2}); s.finish();
-            try (var t = server.acceptStream(Duration.ofSeconds(3))) {
+            try (var t = server.acceptBi(Duration.ofSeconds(3))) {
                 assertArrayEquals(new byte[] {8,5,2},SessionTest.readAll(t)); t.write(new byte[] {4}); t.finish();
             }
             assertArrayEquals(new byte[] {4},SessionTest.readAll(s));
@@ -32,21 +32,25 @@ class ListenerEndpointTest {
         var route = hub.getClass().getDeclaredField(name); route.setAccessible(true);
         synchronized (hub) {
             var value = route.get(hub);
+            if (name.equals("registry")) {
+                var tickets = value.getClass().getDeclaredField("tickets"); tickets.setAccessible(true);
+                value = tickets.get(value);
+            }
             return value instanceof java.util.Map<?,?> map ? map.size() : ((java.util.Collection<?>)value).size();
         }
     }
     static void empty(ZmuxListener listener) throws Exception {
-        SessionTestSupport.await(listener.config().eventLoops(), () -> registered(listener,"registrations") == 0 && registered(listener,"sessions") == 0
+        SessionTestSupport.await(listener.config().runtime().eventLoops(), () -> registered(listener,"registrations") == 0 && registered(listener,"registry") == 0
                 && registered(listener,"resources") == 0);
     }
     @Test void bothEndpointsJoinTheSameTcpSessionThroughTheirOwnListener() throws Exception {
         try (EventLoops loops = EventLoops.create(4)) {
             var cfg = config(loops);
-            try (var a = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var b = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var client = a.connect(b.localAddress()); var server = b.accept(Duration.ofSeconds(3))) {
+            try (var a = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var b = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var client = a.open(DialOptions.tcp(b.localAddress()), Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
                 assertEquals(16,((byte[])client.run(op -> client.core.locator().clone())).length);
-                var fromResponder = server.addPipe(a.localAddress(),PipeOptions.defaults());
-                var fromInitiator = client.addPipe(b.localAddress(),PipeOptions.defaults());
+                var fromResponder = server.addPipe(Zmux.dial(a.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
+                var fromInitiator = client.addPipe(Zmux.dial(b.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 assertEquals(PipeState.Outbound.ACTIVE, fromResponder.state().orElseThrow().outbound()); assertEquals(PipeState.Outbound.ACTIVE, fromInitiator.state().orElseThrow().outbound());
                 assertThrows(java.net.SocketTimeoutException.class, () -> a.accept(Duration.ofMillis(20)),"a join must not create a second application session");
                 exchange(client,server); exchange(server,client); closed(client,server);
@@ -59,7 +63,7 @@ class ListenerEndpointTest {
             var cfg = config(loops);
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM); b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("bootstrap"))).closed();
-                try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
+                try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
                     for (Framing framing : Framing.values()) {
                         var pair = MemoryPipe.pair(framing);
                         var lifetime = a.adapter().handle(pair[1],JoinHint.inBand(TestAddr.peer("joined"))).closed();
@@ -77,17 +81,17 @@ class ListenerEndpointTest {
     @Test void duplicateResolutionRejoinsTheLosersRouteAndSurvivesBootstrapLoss() throws Exception {
         try (EventLoops loops = EventLoops.create(4)) {
             var cfg = config(loops);
-            try (var a = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg)); var b = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var a1 = a.connect(b.localAddress()); var b1 = b.accept(Duration.ofSeconds(3));
-                 var b2 = b.connect(a.localAddress()); var a2 = a.accept(Duration.ofSeconds(3))) {
-                try (var old = b2.openStream()) {
+            try (var a = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var b = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var a1 = a.open(DialOptions.tcp(b.localAddress()), Role.CLIENT); var b1 = b.accept(Duration.ofSeconds(3));
+                 var b2 = b.open(DialOptions.tcp(a.localAddress()), Role.CLIENT); var a2 = a.accept(Duration.ofSeconds(3))) {
+                try (var old = b2.openBi(Preamble.EMPTY)) {
                     old.write(new byte[] {7});
-                    try (var accepted = a2.acceptStream(Duration.ofSeconds(3))) {
+                    try (var accepted = a2.acceptBi(Duration.ofSeconds(3))) {
                         var ar = Zmux.resolveDuplicate(a1,a2,DuplicateTest.ids(1,2)); assertSame(a1,ar.survivor());
                         var cancel = new Cancellation();
                         var br = Zmux.resolveDuplicate(b1,b2,DuplicateTest.ids(2,1)
                                 .withRejoin(new MemberSpec("", java.util.List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()))),
-                                        (setup, request) -> {
+                                        request -> {
                                             var socket = java.nio.channels.SocketChannel.open(a.localAddress());
                                             var pipe = io.zmux.carrier.PipeChannel.pipe(socket, socket, io.zmux.carrier.Framing.BYTE_STREAM, 65536);
                                             return new CarrierOpener.Opened(java.util.List.of(pipe));
@@ -110,10 +114,10 @@ class ListenerEndpointTest {
     @Test void tlsEndpointRegistersBeforeParametersAndSupportsReverseJoin() throws Exception {
         try (EventLoops loops = EventLoops.create(4)) {
             var cfg = config(loops);
-            try (var a = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build());
-                 var b = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build());
-                 var client = a.connectTls(b.localAddress(), TlsOptions.client(TestTls.client(), "localhost")); var server = b.accept(Duration.ofSeconds(3))) {
-                var joined = server.addTlsPipe(a.localAddress(), TlsOptions.client(TestTls.client(), "localhost"), PipeOptions.defaults());
+            try (var a = Zmux.listener(ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build()).serve(NetworkTest.any());
+                 var b = Zmux.listener(ListenerConfig.builder().session(cfg).tls(TlsOptions.server(TestTls.server())).build()).serve(NetworkTest.any());
+                 var client = a.open(DialOptions.tls(b.localAddress(), TlsOptions.client(TestTls.client(), "localhost")), Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
+                var joined = server.addPipe(Zmux.dialTls(a.localAddress(), TlsOptions.client(TestTls.client(), "localhost"), DialOptions.DEFAULT), PipeOptions.defaults());
                 assertEquals(PipeState.Outbound.ACTIVE, joined.state().orElseThrow().outbound()); exchange(client,server); closed(client,server);
             }
             Leaks.none(loops);
@@ -125,16 +129,16 @@ class ListenerEndpointTest {
             var cfg = config(loops);
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM); b.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("bootstrap"))).closed();
-                try (var client = a.open(pair[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
+                try (var client = a.start(pair[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
                     assertTrue((Integer)client.run(op -> io.zmux.internal.core.ObserverFixture.closedWaiters(client.core)) > 0);
                     a.close(); exchange(client,server); empty(a);
                     assertEquals(0,(Integer)client.run(op -> io.zmux.internal.core.ObserverFixture.closedWaiters(client.core)));
                     var refused = MemoryPipe.pair(Framing.BYTE_STREAM);
                     a.adapter().handle(refused[1],JoinHint.inBand(TestAddr.peer("late"))).closed().toCompletableFuture().get(3,TimeUnit.SECONDS);
                     refused[0].reader().close(); refused[0].writer().close();
-                    assertThrows(ListenerClosedException.class,() -> a.connect(NetworkTest.any()));
+                    assertThrows(ListenerClosedException.class,() -> a.open(DialOptions.tcp(NetworkTest.any()), Role.CLIENT));
                     var unused = MemoryPipe.pair(Framing.BYTE_STREAM);
-                    assertThrows(ListenerClosedException.class,() -> a.open(unused[0], Role.CLIENT));
+                    assertThrows(ListenerClosedException.class,() -> a.start(unused[0], Role.CLIENT));
                     unused[1].reader().close(); unused[1].writer().close();
                     closed(client,server);
                 }
@@ -175,7 +179,7 @@ class ListenerEndpointTest {
                 @Override public CompletionStage<Void> released() { return physical; }
             }
             try {
-                assertThrows(java.io.IOException.class, () -> endpoint.open(PipeIo.of(new Reader(), new Writer()), Role.CLIENT));
+                assertThrows(java.io.IOException.class, () -> endpoint.start(PipeIo.of(new Reader(), new Writer()), Role.CLIENT));
                 closed.await();
                 long held = endpoint.adapter().memoryUsed();
                 assertTrue(held > 0, "the carrier still owns its input reservation after close was called");
@@ -187,7 +191,7 @@ class ListenerEndpointTest {
                 physical.complete(null);
                 drained.get(30, TimeUnit.SECONDS);
                 assertEquals(0, registered(endpoint, "registrations"));
-                assertEquals(0, registered(endpoint, "sessions"));
+                assertEquals(0, registered(endpoint, "registry"));
                 assertEquals(0, registered(endpoint, "resources"));
                 // onDrained tracks registrations. CarrierCapacity refunds the reservation separately,
                 // after the encoder and history have both drained.
@@ -206,8 +210,8 @@ class ListenerEndpointTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 for (int i=0;i<20;i++) {
                     var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM); b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("repeat"))).closed();
-                    try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
-                        assertEquals(1,registered(a,"sessions")); assertEquals(1,registered(b,"sessions"));
+                    try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
+                        assertEquals(1,registered(a,"registry")); assertEquals(1,registered(b,"registry"));
                         closed(client,server);
                     }
                     empty(a); empty(b);
@@ -223,10 +227,10 @@ class ListenerEndpointTest {
             try (var endpoint = Zmux.listener(ListenerConfig.of(cfg))) {
                 target.bind(NetworkTest.any()); target.setSoTimeout(100);
                 var address = (java.net.InetSocketAddress)target.getLocalSocketAddress(); loops.close();
-                assertThrows(IllegalStateException.class,() -> endpoint.connect(address));
-                assertThrows(IllegalStateException.class,() -> endpoint.connectTls(address, TlsOptions.client(TestTls.client(), "localhost")));
-                assertThrows(IllegalStateException.class,() -> Zmux.connect(address,cfg));
-                assertThrows(IllegalStateException.class,() -> Zmux.connectTls(address, TlsOptions.client(TestTls.client(), "localhost"), cfg));
+                assertThrows(IllegalStateException.class,() -> endpoint.open(DialOptions.tcp(address), Role.CLIENT));
+                assertThrows(IllegalStateException.class,() -> endpoint.open(DialOptions.tls(address, TlsOptions.client(TestTls.client(), "localhost")), Role.CLIENT));
+                assertThrows(IllegalStateException.class,() -> Zmux.start(Zmux.dial(address, DialOptions.from(cfg)), Role.CLIENT, cfg));
+                assertThrows(IllegalStateException.class,() -> Zmux.start(Zmux.dialTls(address, TlsOptions.client(TestTls.client(), "localhost"), DialOptions.from(cfg)), Role.CLIENT, cfg));
                 assertThrows(java.net.SocketTimeoutException.class,target::accept,"no socket should have been dialled");
                 for (int mode=0;mode<3;mode++) {
                     var closes = new java.util.concurrent.atomic.AtomicInteger();
@@ -237,7 +241,7 @@ class ListenerEndpointTest {
                     };
                     PipeIo carrier = PipeIo.of(reader,writer); int kind = mode;
                     assertThrows(IllegalStateException.class,() -> {
-                        if (kind==0) endpoint.open(carrier, Role.CLIENT); else if (kind==1) endpoint.open(carrier, Role.AUTO); else Zmux.open(carrier, Role.CLIENT, cfg);
+                        if (kind==0) endpoint.start(carrier, Role.CLIENT); else if (kind==1) endpoint.start(carrier, Role.AUTO); else Zmux.start(carrier, Role.CLIENT, cfg);
                     });
                     assertEquals(2,closes.get());
                 }
@@ -251,10 +255,10 @@ class ListenerEndpointTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var remote = CompletableFuture.supplyAsync(() -> {
-                    try { return b.open(bootstrap[1], Role.AUTO); } catch(java.io.IOException e) { throw new CompletionException(e); }
+                    try { return b.start(bootstrap[1], Role.AUTO); } catch(java.io.IOException e) { throw new CompletionException(e); }
                 }, r -> Thread.ofVirtual().start(r));
-                try (var first = a.open(bootstrap[0], Role.AUTO); var second = remote.get(3,TimeUnit.SECONDS)) {
-                    first.designateDialer(true); second.designateDialer(false);
+                try (var first = a.start(bootstrap[0], Role.AUTO); var second = remote.get(3,TimeUnit.SECONDS)) {
+                    first.membership().designateDialer(true); second.membership().designateDialer(false);
                     assertThrows(java.net.SocketTimeoutException.class, () -> a.accept(Duration.ofMillis(10))); assertThrows(java.net.SocketTimeoutException.class, () -> b.accept(Duration.ofMillis(10)));
                     var extra = MemoryPipe.pair(Framing.BYTE_STREAM); a.adapter().handle(extra[1], JoinHint.inBand(TestAddr.peer("joined"))).closed();
                     var joined = second.addPipe(extra[0],PipeOptions.defaults());

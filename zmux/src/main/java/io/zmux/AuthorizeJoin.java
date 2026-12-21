@@ -6,7 +6,7 @@ import java.util.Optional;
 
 /**
  * Authorizes an authenticated inbound Join off the session loop. The local record-mode check
- * ({@link ZmuxConfig.Builder#allowRecordMode}) runs first; a Join it rejects never reaches the authorizer.
+ * ({@link SecurityConfig.Builder#allowRecordMode}) runs first; a Join it rejects never reaches the authorizer.
  */
 @FunctionalInterface
 public interface AuthorizeJoin {

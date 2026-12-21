@@ -45,16 +45,17 @@ class CloseHandOffTest {
     }
 
     static ZmuxConfig.Builder resuming(ZmuxConfig.Builder b) {
-        return b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                .resumeTimeout(Duration.ofSeconds(20)).noHandshakeTimeout().noProbation();
+        return b
+                .multipath(b.multipath().toBuilder().steadyAttachments(2)
+                        .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).resumeTimeout(Duration.ofSeconds(20)).build())
+                .scheduling(Scheduling.builder().noProbation().build());
     }
 
     /** The child process: connects, opens a stream, closes and halts as soon as close returned. */
     public static final class Child {
         static void main(String[] args) throws Exception {
-            var client = Zmux.connect(new java.net.InetSocketAddress("127.0.0.1", Integer.parseInt(args[0])),
-                    resuming(ZmuxConfig.builder()).build());
-            var s = client.openStream(); s.write(new byte[] {1});
+            var client = Zmux.start(Zmux.dial(new java.net.InetSocketAddress("127.0.0.1", Integer.parseInt(args[0])), DialOptions.DEFAULT), Role.CLIENT, resuming(ZmuxConfig.builder()).build());
+            var s = client.openBi(Preamble.EMPTY); s.write(new byte[] {1});
             if (System.in.read() == -1) throw new java.io.EOFException("parent did not acknowledge the stream");
             client.close();
             Runtime.getRuntime().halt(0);
@@ -66,16 +67,16 @@ class CloseHandOffTest {
         String launcher = java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String cp = String.join(java.io.File.pathSeparator, System.getProperty("java.class.path"), System.getProperty("jdk.module.path", ""));
         try (EventLoops loops = EventLoops.create(1);
-             var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.builder()
-                     .session(resuming(ZmuxConfig.builder().eventLoops(loops)).build())
-                     .firstRecordTimeout(Duration.ofMinutes(2)).build())) {
+             var listener = Zmux.listener(ListenerConfig.builder()
+                     .session(resuming(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build())).build())
+                     .limits(ListenerLimits.builder().firstRecordTimeout(Duration.ofMinutes(2)).build()).build()).serve(NetworkTest.any())) {
             Process child = new ProcessBuilder(launcher, "-cp", cp, Child.class.getName(), String.valueOf(listener.localAddress().getPort()))
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             var accepted = listener.acceptAsync();
             child.onExit().thenAccept(exited -> accepted.completeExceptionally(new java.io.IOException(
                     "child exited before session establishment, exit=" + exited.exitValue() + ", " + listener.stats())));
             try (var server = accepted.get()) {
-                server.acceptStream().close();
+                server.acceptBi().close();
                 child.getOutputStream().write('\n'); child.getOutputStream().flush();
                 assertEquals(0, child.waitFor());
                 var why = server.closed().get();
@@ -92,7 +93,7 @@ class CloseHandOffTest {
     @Test void aCarrierThatTakesNothingEndsTheCloseAtTheBound() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(2)) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
             var writers = new Stalling[2];
             var sessions = stalledPair(cfg, writers);
             var client = sessions[0];
@@ -124,10 +125,10 @@ class CloseHandOffTest {
         writers[0] = new Stalling(io[0].writer());
         writers[1] = new Stalling(io[1].writer());
         var server = CompletableFuture.supplyAsync(() -> {
-            try { return Zmux.open(PipeIo.of(io[1].reader(), writers[1]), Role.SERVER, cfg); }
+            try { return Zmux.start(PipeIo.of(io[1].reader(), writers[1]), Role.SERVER, cfg); }
             catch (Exception e) { throw new CompletionException(e); }
         }, r -> Thread.ofVirtual().start(r));
-        var client = Zmux.open(PipeIo.of(io[0].reader(), writers[0]), Role.CLIENT, cfg);
+        var client = Zmux.start(PipeIo.of(io[0].reader(), writers[0]), Role.CLIENT, cfg);
         // Setup guards only (the class timeout is the bound); no assertion depends on their length.
         client.awaitEstablished(System.nanoTime() + TimeUnit.SECONDS.toNanos(20));
         return new ZmuxSession[] {client, server.get(20, TimeUnit.SECONDS)};
@@ -137,7 +138,7 @@ class CloseHandOffTest {
     @Test void anAbortOnAStuckCarrierEndsTheSession() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             var w = new Stalling[2];
-            var s = stalledPair(ZmuxConfig.builder().eventLoops(loops).build(), w);
+            var s = stalledPair(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(), w);
             w[0].held.set(true);
             s[0].abort(3, "stuck");
             assertInstanceOf(SessionError.ApplicationClosed.class, s[0].closed().get(5, TimeUnit.SECONDS));
@@ -180,11 +181,11 @@ class CloseHandOffTest {
     @Test void closeOnTheLoopStillFlushes() throws Exception {
         int n = 4 << 20;
         try (EventLoops loops = EventLoops.create(2); var f = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 2))) {
-            var st = f.client.openStream();
+            var st = f.client.openBi(Preamble.EMPTY);
             st.setSendBuffer(2L * n);
             st.write(new byte[n], 0, n); // mostly unsent: the peer's window holds it back until it reads
             st.finish();
-            var in = f.server.acceptStream(Duration.ofSeconds(3));
+            var in = f.server.acceptBi(Duration.ofSeconds(3));
             CountDownLatch called = new CountDownLatch(1);
             assertTrue(f.client.driver.executeCarrier(() -> {
                 f.client.close();
@@ -250,7 +251,7 @@ class CloseHandOffTest {
             early.confirm.get(20, TimeUnit.SECONDS);
             assertFalse(PeerAttachedTest.held(f.server, replyOnly));
             early.close();
-            replyOnly.attached().get(20, TimeUnit.SECONDS);
+            replyOnly.waitAttached().get(20, TimeUnit.SECONDS);
             assertTrue(PeerAttachedTest.held(f.server, replyOnly));
         }
     }
@@ -259,12 +260,13 @@ class CloseHandOffTest {
         try (var loops = EventLoops.create(2)) {
             var timeout = Duration.ofMillis(250);
             var clock = new ManualClock();
-            var cfg = SessionTestSupport.configBuilder(loops, 3).clockDomain(clock.domain())
-                    .noMaxIdleTimeout().joinTimeout(timeout).build();
+            var cfg = SessionTestSupport.configBuilder(loops, 3)
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .timeouts(Timeouts.builder().noMaxIdleTimeout().joinTimeout(timeout).build()).build();
             try (var f = new SessionTestSupport.Fixture(cfg); var held = new HeldJoin(f)) {
                 var pipe = f.client.addPipe(held.io, NO_WAIT);
                 held.confirm.get(20, TimeUnit.SECONDS);
-                var attached = pipe.attached();
+                var attached = pipe.waitAttached();
                 assertFalse(attached.isDone());
                 f.client.driver.loop().advanceTimersForTests(timeout.toNanos()).get(20, TimeUnit.SECONDS);
                 assertFalse(attached.isDone(), "returnOnReply must leave confirmation on session time");
@@ -280,7 +282,8 @@ class CloseHandOffTest {
     @Test void aPipeRemovedBeforeItsAttachmentFailsTheAddWithPipeGone() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(2);
-             var f = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).clockDomain(clock.domain()).build());
+             var f = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3)
+                     .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build());
              var workers = Executors.newVirtualThreadPerTaskExecutor(); var held = new HeldJoin(f)) {
             var add = held.addUntilWaitingForPeer(f.client, workers);
             var removed = activeJoin(f.client);
@@ -305,9 +308,9 @@ class CloseHandOffTest {
     }
 
     private static ZmuxPipe activeJoin(ZmuxSession session) throws Exception {
-        SessionTestSupport.await(session, () -> session.pipeStats().stream().anyMatch(pipe ->
+        SessionTestSupport.await(session, () -> session.observation().pipeStats().stream().anyMatch(pipe ->
                 pipe.pipe().value() != 0 && pipe.outbound() == PipeState.Outbound.ACTIVE));
-        var active = session.pipeStats().stream().filter(pipe -> pipe.pipe().value() != 0
+        var active = session.observation().pipeStats().stream().filter(pipe -> pipe.pipe().value() != 0
                 && pipe.outbound() == PipeState.Outbound.ACTIVE).findFirst().orElseThrow().pipe();
         return session.pipes().stream().filter(pipe -> pipe.id().equals(active)).findFirst().orElseThrow();
     }
@@ -319,13 +322,13 @@ class CloseHandOffTest {
     @SuppressWarnings("try") // Close is the action under test.
     @Test void aCloseUnderThePeersBulkWritesDrainsBeforeItReturns() throws Exception {
         try (var loops = EventLoops.create(2)) {
-            var cfg = NonBlockingCallsTest.smallBuilder(loops).sendBuffer(NonBlockingCallsTest.WINDOW).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(cfg));
-                 var closer = Zmux.connect(l.localAddress(), cfg); var peer = l.accept();
-                 var outgoing = peer.openStream()) {
+            var cfg = NonBlockingCallsTest.smallBuilder(loops, NonBlockingCallsTest.WINDOW).build();
+            try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
+                 var closer = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var peer = l.accept();
+                 var outgoing = peer.openBi(Preamble.EMPTY)) {
                 var bulk = outgoing.writeAsync(java.nio.ByteBuffer.allocate(4 * NonBlockingCallsTest.WINDOW));
-                try (var incoming = closer.acceptStream()) {
-                    assertEquals(outgoing.id(), incoming.id());
+                try (var incoming = closer.acceptBi()) {
+                    assertEquals(outgoing.pinId(), incoming.pinId());
                     assertFalse(bulk.isDone(), "the peer is waiting for a write to drain");
                     closer.close();
                     var app = assertInstanceOf(SessionError.ApplicationClosed.class, peer.closed().get(20, TimeUnit.SECONDS));
@@ -343,7 +346,7 @@ class CloseHandOffTest {
         long saved = io.zmux.internal.core.Session.closeLimit;
         io.zmux.internal.core.Session.closeLimit = TimeUnit.MILLISECONDS.toNanos(200);
         try (EventLoops loops = EventLoops.create(1); var f = new SessionTestSupport.Fixture(SessionTestSupport.config(loops, 2))) {
-            var stream = f.client.openStream();
+            var stream = f.client.openBi(Preamble.EMPTY);
             var entered = new CountDownLatch(1);
             var proceed = new CountDownLatch(1);
             assertTrue(f.client.driver.executeCarrier(() -> {
@@ -353,7 +356,7 @@ class CloseHandOffTest {
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 assertFalse(f.client.cancelJoinedPipe(99), "the stuck loop did not run the abort");
-                assertFalse(Splice.boundedCleanup(stream).join(), "the stuck loop did not run the cleanup");
+                assertFalse(io.zmux.helper.RelayTestAccess.cleanup(stream).join(), "the stuck loop did not run the cleanup");
             } finally {
                 proceed.countDown();
             }
@@ -367,7 +370,7 @@ class CloseHandOffTest {
     @Test void closeReturnsAfterTheWriteSideIsShut() throws Exception {
         var clock = new ManualClock();
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build();
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build();
             var io = MemoryPipe.pair(Framing.BYTE_STREAM);
             var requested = new CompletableFuture<Void>();
             var allow = new CompletableFuture<Void>();

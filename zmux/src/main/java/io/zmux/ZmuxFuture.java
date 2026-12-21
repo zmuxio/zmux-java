@@ -1,7 +1,7 @@
 package io.zmux;
 
 import io.zmux.internal.core.Session.DatagramMode;
-import io.zmux.internal.platform.ZmuxThreads;
+import io.zmux.internal.spi.Dial;
 import io.zmux.internal.spi.Spi;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletionStage;
@@ -28,25 +28,83 @@ import java.util.function.BooleanSupplier;
  * {@code *Async} stage variants with your own executor for work that blocks. Blocking zmux calls are allowed
  * there, except that a call that would wait for its stream direction's turn behind an asynchronous operation of that
  * direction still in progress throws {@link CompletionThreadBlockedException} (an {@link IllegalStateException}), as that operation needs this thread to go
- * on: a blocking read, {@code readChunk}, write or {@code finish}, {@code tryRead} while data is readable, and a transfer of the
- * stream ({@code asPipe}, {@link Zmux#splice}), which waits for both directions. {@code awaitReadable} never waits for the
+ * on: a blocking read, {@code readChunk}, write or {@code finish}, and a transfer of the
+ * stream ({@link Zmux#streamPipe}, {@link io.zmux.helper.Splice#splice}), which waits for both directions. {@code awaitReadable} never waits for the
  * direction's turn.
  * A future that could complete at once is returned completed, and its dependents run on the calling thread.
  *
  * <p>Dependent stages are plain {@link CompletableFuture}s.
+ *
+ * <p>Cancel the original returned future to withdraw an operation. Cancelling a dependent
+ * stage leaves its source running. A timed {@code get} bounds the caller's wait.
+ * Use {@code orTimeout} on the operation future to withdraw the operation when the bound
+ * expires.
  */
 public final class ZmuxFuture<T> extends CompletableFuture<T> {
     private final BooleanSupplier operation;
 
     static {
+        io.zmux.internal.control.Sessions.install(new SessionAccessImpl());
         Spi.install(new Spi.Access() {
+            @Override public Endpoint endpoint(ZmuxStream s) {
+                return new Endpoint(s.session, s.session.driver, s.st, s.in, s.out);
+            }
+
+            @Override public void claimIo(ZmuxStream s) {
+                s.claimIo();
+            }
+
+            @Override public void unclaimIo(ZmuxStream s) {
+                s.unclaimIo();
+            }
+
+            @Override public CompletableFuture<Void> release(ZmuxStream s) {
+                return s.releaseCompletion();
+            }
+
+            @Override public java.io.IOException outcome(Object result, long bytes) {
+                return Errors.outcome(result, bytes);
+            }
+
+            @Override public java.io.IOException io(io.zmux.internal.core.CoreException failure) {
+                return Errors.io(failure);
+            }
+
+            @Override public SessionError session(io.zmux.internal.core.SessionError error) {
+                return Errors.session(error);
+            }
+
+            @Override public DatagramDroppedException.Reason drop(io.zmux.internal.core.CoreException.DatagramDrop reason) {
+                return DatagramDroppedException.Reason.from(reason);
+            }
+
+            @Override public ZmuxFuture<io.zmux.internal.core.Session.DatagramAdmission> sendDatagramAsync(ZmuxStream s, long context, byte[] payload,
+                                                   DatagramSendOptions options, io.zmux.internal.buffer.CarrierCharge charge) {
+                return s.session.sendDatagramAsync(s.st, context, payload, options, charge);
+            }
+
+            @Override public ZmuxFuture<io.zmux.internal.core.Session.DatagramAdmission> sendDatagramGroupAsync(ZmuxStream s, long context,
+                                                        io.zmux.internal.core.StreamRecv.Chunk[] payloads, int largest,
+                                                        long bytes, io.zmux.internal.core.Session.DatagramOptions options, long at, io.zmux.internal.core.Session.DatagramMode mode,
+                                                        io.zmux.internal.buffer.CarrierCharge[] charges, java.util.function.BooleanSupplier active) {
+                return s.session.sendDatagramGroupAsync(s.st, context, payloads, largest, bytes, options, at, mode, charges, active);
+            }
+
+            @Override public void discard(Object value) { ZmuxFuture.discard(value); }
+
             @Override public <V> ZmuxFuture<V> future(CompletionStage<V> stage, Runnable cancel) {
                 return of(stage, cancel);
             }
 
+            @Override public io.zmux.internal.core.PacketSend.Entry trySendPacket(ZmuxStream stream,
+                    io.zmux.internal.loop.PacketQueue pending, int maxPacket, long context, ByteBuffer payload,
+                    DatagramSendOptions options, DatagramMode mode) throws java.io.IOException {
+                return stream.session.trySendPacket(stream.st, pending, maxPacket, context, payload, options, mode);
+            }
+
             @Override public ZmuxFuture<Object> sendPacket(ZmuxStream stream, int maxPacket, long context,
-                    ByteBuffer payload, DatagramSendOptions options, DatagramMode mode, boolean evictable, boolean awaitCommit) {
-                return stream.session.sendPacket(stream.st, maxPacket, context, payload, options, mode, evictable, awaitCommit);
+                    ByteBuffer payload, DatagramSendOptions options, DatagramMode mode) {
+                return stream.session.sendPacket(stream.st, maxPacket, context, payload, options, mode);
             }
 
             @Override public ZmuxFuture<Object> finishPackets(ZmuxStream stream) {
@@ -83,7 +141,10 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
                 return;
             }
             if (e == null) f.publishOrDiscard(v);
-            else f.publishFailure(io.zmux.internal.spi.Spi.completionCause(e));
+            else {
+                var cause = io.zmux.internal.spi.Spi.completionCause(e);
+                f.publishFailure(cause instanceof java.io.IOException io ? Errors.network(io) : cause);
+            }
         });
         return f;
     }
@@ -116,28 +177,13 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
      * cancelled or completed from outside is discarded.
      */
     static <T> ZmuxFuture<T> onThread(String name, Blocking<T> body) {
-        class WorkerStop implements BooleanSupplier {
-            final AtomicBoolean stopped = new AtomicBoolean();
-            Thread runner;
-
-            @Override public boolean getAsBoolean() {
-                if (!stopped.compareAndSet(false, true)) return false;
-                runner.interrupt();
-                return true;
-            }
-        }
-        var stop = new WorkerStop();
-        ZmuxFuture<T> f = new ZmuxFuture<>(stop);
-        stop.runner = ZmuxThreads.unstarted(name, () -> {
-            try {
-                T value = body.call();
-                if (!stop.stopped.get()) f.publishOrDiscard(value); else discard(value);
-            } catch (Throwable error) {
-                if (!stop.stopped.get()) f.publishFailure(error);
-            }
+        CompletableFuture<T> result = new CompletableFuture<>();
+        var future = of(result, () -> result.cancel(false));
+        Dial.start(name, result, () -> {
+            T value = body.call();
+            if (!result.complete(value)) discard(value);
         });
-        stop.runner.start();
-        return f;
+        return future;
     }
 
     /**

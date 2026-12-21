@@ -115,12 +115,13 @@ final class StreamCarrier extends ChannelInboundHandlerAdapter {
             // A stream a session took is one of the connection's pipes until it closes.
             taken.stage().thenAccept(t -> { if (t) markAttached(); });
         }
-        var pipe = PipeIo.of(reader, writer).withCarrierConn(connection.channel())
-                .withReceiveMemory(connection.options().connectionWindow())
-                .withProtocol(connection.applicationProtocol())
-                .withTerminatedTls(outerSecurity == OuterSecurity.QUIC).withOuterSecurity(outerSecurity).withExporter(connection::export)
-                .withLaneOpener(send && receive ? connection::openLane : null).withCarrier(CarrierKind.QUIC);
-        return outerSecurity == OuterSecurity.QUIC ? pipe.withCarrierSecure() : pipe;
+        var caps = PipeIo.Capabilities.builder().receiveMemory(connection.options().connectionWindow())
+                .applicationProtocol(connection.applicationProtocol()).serverName(connection.serverName())
+                .terminatedTls(outerSecurity == OuterSecurity.QUIC).outerSecurity(outerSecurity)
+                .exporter(connection::export).carrierSecure(outerSecurity == OuterSecurity.QUIC);
+        if (send && receive) caps.laneOpener(connection::openLane);
+        return PipeIo.of(receive ? reader : PipeIo.NO_READER, send ? writer : PipeIo.NO_WRITER)
+                .withCarrierConn(connection.channel()).withCapabilities(caps.build()).withCarrier(CarrierKind.QUIC);
     }
 
     boolean attached() { return attached.get(); }
@@ -215,23 +216,22 @@ final class StreamCarrier extends ChannelInboundHandlerAdapter {
      * transport took it over and moved (its unread input is in {@link #early}).
      */
     PipeIo adapter(TransportInfo info, PipeIo.LaneOpener lanes) {
-        PipeIo io = halves().withTerminatedTls(outerSecurity == OuterSecurity.QUIC).withOuterSecurity(outerSecurity).withCarrierConn(info.connection()).withReceiveMemory(info.receiveMemory())
-                .withProtocol(info.applicationProtocol()).withFateGroup(info.fateGroup())
-                .withCarrier(CarrierKind.QUIC);
-        io = io.withExporter(this::export);
-        if (outerSecurity == OuterSecurity.QUIC) io = io.withCarrierSecure();
-        return lanes == null ? io : io.withLaneOpener(lanes);
+        return halves().withCarrierConn(info.connection()).withCarrier(CarrierKind.QUIC)
+                .withCapabilities(caps -> caps.terminatedTls(outerSecurity == OuterSecurity.QUIC)
+                        .outerSecurity(outerSecurity).receiveMemory(info.receiveMemory())
+                        .applicationProtocol(info.applicationProtocol()).fateGroup(info.fateGroup())
+                        .exporter(this::export).carrierSecure(outerSecurity == OuterSecurity.QUIC).laneOpener(lanes));
     }
 
     /** The stream through the external carrier contract, including after a host parsed a preface. */
     PipeIo halves() {
-        PipeReader r = !receive ? null : new ReaderHalf() {
+        PipeReader r = !receive ? PipeIo.NO_READER : new ReaderHalf() {
             @Override public QuicChannel connection() { return connectionChannel(); }
             @Override public java.util.concurrent.CompletionStage<Void> released() { return inputReleased.minimalCompletionStage(); }
             @Override public void start(PipeReader.Sink target) { startHalves(target); }
             @Override public void close() { closeHalvesInput(); }
         };
-        PipeWriter w = !send ? null : new WriterHalf() {
+        PipeWriter w = !send ? PipeIo.NO_WRITER : new WriterHalf() {
             @Override public QuicChannel connection() { return connectionChannel(); }
             @Override public java.util.concurrent.CompletionStage<Void> released() { return outputReleased.minimalCompletionStage(); }
             @Override public void write(OutboundBatch batch, Completion done) { writeHalves(batch, done); }

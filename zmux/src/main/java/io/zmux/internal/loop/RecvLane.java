@@ -113,8 +113,6 @@ public final class RecvLane extends Turn implements Mailbox.Command {
     /** Whether {@link #consumedTo} started at the first pushed offset; loop only. */
     private boolean based;
     private boolean endReported;
-    /** The application is done with this part: it saw the end, or stopped it; on the loop. */
-    boolean appDone;
     private Runnable hostReader;
     /** Told a failed end (reset, local stop, session end) once it is pushed; loop only. */
     private java.util.function.Consumer<CoreException> endWatcher;
@@ -213,6 +211,42 @@ public final class RecvLane extends Turn implements Mailbox.Command {
         return n;
     }
 
+    // A direct relay retains the read turn until its destination settles.
+    // The lane itself keeps an unlendable view alive for a copying write.
+    private volatile AsyncRead pinned;
+
+    private Object pin(AsyncRead request) {
+        if (closed || stopped) return closedOutcome();
+        for (;;) {
+            Piece p = peek();
+            if (p == null) return null;
+            if (p.end != null) return reachEnd(p);
+            int n = (int) Math.min(Math.min(request.max, p.data.remaining()), cut - p.off);
+            if (n <= 0) continue;
+            ByteBuffer view = Bufs.slice(p.data, p.data.position(), n);
+            ReadBuf loan = core.receiving().loans().acquire(p.buf, false);
+            pinned = request;
+            return new StreamRecv.Chunk(view, loan, false);
+        }
+    }
+
+    public void settleRelay(Operation<?> request, int accepted, boolean last) {
+        if (request == null || pinned != request) return;
+        if (last) pinned = null;
+        try {
+            if (accepted == 0) return;
+            Piece p = nextPiece();
+            if (p == null || p.off != consumedTo || accepted < 0 || accepted > p.data.remaining())
+                throw new IllegalStateException("stale relay range");
+            p.data.position(p.data.position() + accepted);
+            p.off += accepted;
+            if (!p.data.hasRemaining()) release(p);
+            consumed(accepted);
+        } finally {
+            if (last) leave();
+        }
+    }
+
     /** Takes up to max bytes without copying: a chunk (data, owned reference), FIN, an outcome, or null. */
     private Object takeChunk(int max) { return takeChunk(max, null); }
 
@@ -296,22 +330,10 @@ public final class RecvLane extends Turn implements Mailbox.Command {
 
     /**
      * Reads what is available into dst without waiting for data: the count, 0 when nothing is readable now, -1 at FIN;
-     * throws the part's failure. A read that waits for data holds the direction while nothing is readable, so
-     * "nothing readable now" is the answer without waiting for it; while data is readable, whoever holds the direction
-     * takes it or leaves in a bounded step, and this call follows.
-     *
-     * @throws io.zmux.CompletionThreadBlockedException on the completion thread, when what holds the direction is an
-     *     asynchronous read, which needs that thread to take the data
+     * throws the part's failure. A busy direction also returns zero, even on the completion thread.
      */
     public int tryRead(ByteBuffer dst) throws CoreException {
-        while (!tryEnter()) {
-            if (readableNow() == 0) return 0;
-            if (driver.onCompletionContext() && asyncPending()) {
-                throw new io.zmux.CompletionThreadBlockedException("tryRead on the session's completion thread with data readable"
-                        + " behind this stream's pending asynchronous " + asyncOperations() + ", which needs that thread to take it");
-            }
-            java.util.concurrent.locks.LockSupport.parkNanos(20_000); // the holder takes the data or leaves in a bounded step
-        }
+        if (!tryEnter()) return 0;
         try {
             Object r = take(dst);
             return r == null ? 0 : result(r);
@@ -430,11 +452,13 @@ public final class RecvLane extends Turn implements Mailbox.Command {
         private final ByteBuffer dst;
         /** The chunk limit of a chunk read (no dst). */
         private final int max;
+        private final boolean relay;
 
         private final java.util.function.Predicate<ReadBuf> fits;
 
-        AsyncRead(ByteBuffer dst, int max, long deadline, java.util.function.Predicate<ReadBuf> fits) {
+        AsyncRead(ByteBuffer dst, int max, long deadline, java.util.function.Predicate<ReadBuf> fits, boolean relay) {
             super(RecvLane.this.driver, self -> ((AsyncRead) self).withdraw(), deadline);
+            this.relay = relay;
             this.fits = fits;
             this.dst = dst;
             this.max = max;
@@ -458,10 +482,10 @@ public final class RecvLane extends Turn implements Mailbox.Command {
         void step() {
             if (!begin()) { leave(); return; }
             while (true) {
-                Object r = dst != null ? RecvLane.this.take(dst) : takeChunk(max, fits);
+                Object r = relay ? pin(this) : dst != null ? RecvLane.this.take(dst) : takeChunk(max, fits);
                 if (r != null) {
                     finish(dst != null ? asRead(r) : r); // a chunk read reports FIN itself
-                    leave();
+                    if (!relay || !(r instanceof StreamRecv.Chunk)) leave();
                     return;
                 }
                 if (awaitData(this)) return;
@@ -476,12 +500,9 @@ public final class RecvLane extends Turn implements Mailbox.Command {
      * Starts an asynchronous read into dst (or, when dst is null, a chunk read of up to max).
      * The outcome is the count (-1 at FIN), a StreamRecv.Chunk, StreamRecv.FIN, or a core outcome.
      */
-    public Operation<Object> readAsync(ByteBuffer dst, int max, long deadline) {
-        return readAsync(dst, max, deadline, null);
-    }
-
-    public Operation<Object> readAsync(ByteBuffer dst, int max, long deadline, java.util.function.Predicate<ReadBuf> fits) {
-        AsyncRead op = new AsyncRead(dst, max, deadline, fits);
+    public Operation<Object> readAsync(ByteBuffer dst, int max, long deadline,
+                                       java.util.function.Predicate<ReadBuf> fits, boolean relay) {
+        AsyncRead op = new AsyncRead(dst, max, deadline, fits, relay);
         op.armDeadline();
         if (tryEnterAsync()) {
             if (op.grant()) op.step();
@@ -605,8 +626,6 @@ public final class RecvLane extends Turn implements Mailbox.Command {
         if (endSeen && !endReported) {
             endReported = true;
             core.receiving().laneEnded(st);
-            appDone = true;
-            driver.post(() -> driver.lanes.partEnded(st)); // after this step, not inside it
         }
     }
 
@@ -625,21 +644,21 @@ public final class RecvLane extends Turn implements Mailbox.Command {
             releaseTurn();
         }
         // An end the reader already took is no failure for the watcher, however the stream is released after it.
-        if (endWatcher != null && !appDone) endWatcher.accept(closedOutcome());
+        if (endWatcher != null && !endReported) endWatcher.accept(closedOutcome());
     }
 
     /** Calls the watcher with a failed end once pushed, or with null when the source final offset changes. */
     void watchEnd(java.util.function.Consumer<CoreException> watcher) {
         endWatcher = watcher;
         if (watcher == null) return;
-        if (closed) { if (!appDone) watcher.accept(closedOutcome()); }
+        if (closed) { if (!endReported) watcher.accept(closedOutcome()); }
         else if (ended && tail.end instanceof CoreException failure) watcher.accept(failure);
         else if (finKnown || cut != Long.MAX_VALUE) watcher.accept(null);
     }
 
     /** The session ended: like the core, which drops every buffer, the lane releases what it holds; reads report outcome. */
     void sessionEnded(CoreException outcome) {
-        if (closed) return;
+        if (closed || endSeen) return;
         closedWith = outcome;
         close();
         if (hostReader != null) hostReader.run();

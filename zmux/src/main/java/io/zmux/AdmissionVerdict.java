@@ -18,8 +18,8 @@ public enum AdmissionVerdict {
     /**
      * Reads and discards what arrives, sends nothing, and closes the carrier gracefully when
      * the peer ends it or after a duration that depends on its source alone. A stalled carrier
-     * keeps its slots of {@link ListenerConfig#maxPendingPerSource()} and {@link
-     * ListenerConfig#maxPending()} until closed, and is the first closed when the listener's
+     * keeps its slots of {@link ListenerLimits#maxPendingPerSource()} and {@link
+     * ListenerLimits#maxPending()} until closed, and is the first closed when the listener's
      * slots are all taken; a source has at most one fewer stalled carriers than its bound, the
      * listener at most half of its own, and a further stall is closed at once.
      */

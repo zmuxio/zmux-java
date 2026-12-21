@@ -465,7 +465,7 @@ final class PathHealth {
             if (a.handshaking()) {
                 // No stall clock runs until the attachment is ACTIVE. The join deadline runs
                 // from JOINING, a join the cap or the backoff holds included.
-                if (a.joining() && at(Time.add(a.joining.attachedAt(), cfg.joinDeadline())) && apply) {
+                if (a.joining() && a.verified() == null && at(Time.add(a.joining.attachedAt(), cfg.joinDeadline())) && apply) {
                     a.health.aborted = true;
                     failPipe(p, TransportError.PIPE_FAILED, new io.zmux.JoinTimeoutException());
                 }
@@ -992,7 +992,7 @@ final class PathHealth {
     static final class Slot {
         private int out;
         private int in;
-        private boolean retired;
+        private volatile boolean retired;
         private boolean countedInbound;
         private TimerHeap.Entry rttKey;
         private SilenceDeadline silence;

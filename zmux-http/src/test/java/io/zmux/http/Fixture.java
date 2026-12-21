@@ -39,7 +39,7 @@ final class Fixture implements AutoCloseable {
 
     Fixture(Function<ZmuxConfig.Builder, ZmuxConfig.Builder> cfg, Function<ListenerConfig.Builder, ListenerConfig.Builder> lcfg,
             Function<HttpEndpoint.Builder, HttpEndpoint.Builder> ep, boolean tls, Supplier<ChannelHandler> host) throws Exception {
-        config = cfg.apply(ZmuxConfig.builder().eventLoops(loops)).build();
+        config = cfg.apply(ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build())).build();
         listener = io.zmux.Zmux.listener(lcfg.apply(ListenerConfig.builder().session(config)).build());
         endpoint = ep.apply(HttpEndpoint.builder(listener)).build();
         SslContext ssl = tls ? HttpEndpoint.serverSsl(SslContextBuilder.forServer(kmf()).sslProvider(SslProvider.JDK)) : null;
@@ -97,11 +97,11 @@ final class Fixture implements AutoCloseable {
             }
         });
         try (var ex = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
-            var st = from.openStream();
+            var st = from.openBi(io.zmux.Preamble.EMPTY);
             var w = ex.submit(() -> { st.write(data); st.finish(); return null; });
-            try (var in = to.acceptStream(Duration.ofSeconds(10))) {
+            try (var in = to.acceptBi(Duration.ofSeconds(10))) {
                 assertNotNull(in);
-                assertArrayEquals(data, in.readAll(1 << 24));
+                assertArrayEquals(data, in.readToEnd(1 << 24));
             }
             w.get(10, TimeUnit.SECONDS);
             st.close();

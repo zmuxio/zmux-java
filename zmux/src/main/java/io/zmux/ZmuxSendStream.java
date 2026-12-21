@@ -17,8 +17,6 @@ public sealed interface ZmuxSendStream extends AutoCloseable permits ZmuxStream 
     /** Writes owned bytes without copying. Takes ownership even on failure or interruption. */
     void writeChunk(Chunk chunk) throws IOException;
 
-    /** Transfers ownership of src's remaining bytes without copying. */
-    default void writeChunk(ByteBuffer src) throws IOException { writeChunk(Chunk.of(src)); }
 
     void write(byte[] b, int off, int len) throws IOException;
 
@@ -33,24 +31,16 @@ public sealed interface ZmuxSendStream extends AutoCloseable permits ZmuxStream 
     int tryWrite(ByteBuffer src) throws IOException;
 
     /**
-     * Waits until the send buffer has room for a write and returns the bytes
-     * {@link #tryWrite} takes now (above 0); throws the error that ended the part. Room, not
-     * credit, admits a write: it may be there while {@link #sendCapacity()} is 0, and the
-     * other way round. It consumes nothing, and the write timeout bounds the wait.
-     * <p>
-     * The wait holds the stream's write turn, as a {@link #write write} that waits for room
-     * does: a write in progress finishes first, and every other write, {@link #tryWrite} and
-     * {@link #finish()} of this stream queues behind the wait until it returns or fails
-     * (a {@code tryWrite} meanwhile returns 0). Do not wait here for room another thread of
-     * the same stream is to make by writing. The turn is released when the call returns,
-     * so the room is a promise of readiness, not a reservation: {@code tryWrite} usually
-     * takes the returned bytes, but returns 0 when another write of the stream took the
-     * turn meanwhile or the session took the room back for a stream that needed it more;
-     * wait again then.
+     * Reports the positive byte count an ordinary copying write can accept now.
+     * This observes write order without joining the queue or reserving memory.
+     * Another writer can take the turn or the quoted room before {@link #tryWrite}.
+     * If that call returns zero, wait again. Peer credit is independent of this room.
+     * The stream's write timeout bounds the wait.
      */
     long awaitWritable() throws IOException;
 
-    /** Like {@link #awaitWritable()}, waiting at most timeout; {@link java.net.SocketTimeoutException} after it. */
+    /** Like {@link #awaitWritable()} with a non-null timeout. Expiry raises
+     * {@link java.net.SocketTimeoutException}. */
     long awaitWritable(Duration timeout) throws IOException;
 
     /**
@@ -62,24 +52,25 @@ public sealed interface ZmuxSendStream extends AutoCloseable permits ZmuxStream 
 
     /**
      * Aborts the sending part with an application error code: RESET_STREAM (RESET_STREAM_AT
-     * after {@link #markReliableBoundary()}). Unlike {@link #finish()} this is not a clean
+     * after {@link #setReliableBoundary()}). Unlike {@link #finish()} this is not a clean
      * end: unsent data is discarded and the peer sees the reset, never end of stream.
      */
     void reset(long code);
 
     /** The data written so far is delivered even if the stream is reset later (RESET_STREAM_AT). */
-    void markReliableBoundary();
+    void setReliableBoundary();
 
     /** Bytes the part could transmit now within the peer's credit, minus what it holds unsent. */
     long sendCapacity() throws IOException;
 
     /**
-     * Waits until the capacity is at least min, or above 0 while nothing is held unsent;
-     * returns it. It waits for credit, not for what a write takes: see {@link #awaitWritable()}.
+     * Reports peer credit once capacity reaches min or becomes positive with no
+     * unsent data. Waits indefinitely. For local write room see {@link #awaitWritable()}.
      */
     long awaitSendCapacity(long min) throws IOException;
 
-    /** Like {@link #awaitSendCapacity(long)}, waiting at most timeout; {@link java.net.SocketTimeoutException} after it. */
+    /** Like {@link #awaitSendCapacity(long)} with a non-null timeout. Expiry raises
+     * {@link java.net.SocketTimeoutException}. */
     long awaitSendCapacity(long min, Duration timeout) throws IOException;
 
     /**
@@ -150,7 +141,10 @@ public sealed interface ZmuxSendStream extends AutoCloseable permits ZmuxStream 
      * The stream identifier. Reading it before the first frame pins it and sends the opening
      * frame at once, so set the preamble when opening.
      */
-    long id() throws IOException;
+    long pinId() throws IOException;
+
+    /** Observes the identifier without opening the stream. */
+    java.util.OptionalLong id();
 
     /**
      * Sends what was written now: the opening frame at once when the stream has none yet, with
@@ -160,12 +154,12 @@ public sealed interface ZmuxSendStream extends AutoCloseable permits ZmuxStream 
      * preamble settings fail afterwards. Before establishment the opening frame goes as soon as
      * the stream may open (in early data when in use); while the first flight is held the call
      * returns at once and the frames leave with the flight. The explicit way to open a stream whose
-     * peer speaks first; {@link #id()} pins the same way but does not wait.
+     * peer speaks first; {@link #pinId()} pins the same way but does not wait.
      */
     void flush() throws IOException;
 
-    /** Pins the identifier asynchronously, with the same effect as {@link #id()}. */
-    ZmuxFuture<Long> idAsync();
+    /** Pins the identifier asynchronously, with the same effect as {@link #pinId()}. */
+    ZmuxFuture<Long> pinIdAsync();
     /**
      * Like {@link #write(ByteBuffer)} without blocking: src is borrowed until the future
      * completes or a {@link ZmuxFuture#cancel cancel} returns true.

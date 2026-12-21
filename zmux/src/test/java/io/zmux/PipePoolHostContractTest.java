@@ -1,8 +1,15 @@
 package io.zmux;
 
+import io.zmux.control.Candidate;
+import io.zmux.control.ControlTestAccess;
+import io.zmux.control.ManageOptions;
+import io.zmux.control.SessionControl;
+import io.zmux.control.SessionController;
+import io.zmux.control.SessionTarget;
+
 import io.zmux.testutil.Watchdog;
-import static io.zmux.CacheHostSupport.GUARD;
-import static io.zmux.CacheHostSupport.awaitPumped;
+import static io.zmux.control.CacheHostSupport.GUARD;
+import static io.zmux.control.CacheHostSupport.awaitPumped;
 import static io.zmux.SessionTestSupport.*;
 import static io.zmux.hosttest.HostContract.compare;
 import static io.zmux.hosttest.HostContract.integer;
@@ -37,7 +44,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
-
 /** Pipe pool host contract: split-member replacement, stale decisions, direction schedulers and the directional quality view. */
 public final class PipePoolHostContractTest {
     private static final List<AttachmentSpec> SPLIT = List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
@@ -63,18 +69,21 @@ public final class PipePoolHostContractTest {
         try (var loops = EventLoops.create(2)) {
             var setup = object(test.get("setup"));
             var clock = new ManualClock();
-            var builder = ZmuxConfig.builder().eventLoops(loops).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                    .noProbation().resumeTimeout(Duration.ofMinutes(1));
+            var builder = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder()
+                            .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).resumeTimeout(Duration.ofMinutes(1)).build())
+                    .scheduling(Scheduling.builder().noProbation().build());
             switch (id) {
                 case "split-member-replacement-waits-for-both-directions" -> {
                     long free = integer(setup.get("free_attachment_slots"));
                     int members = list(setup.get("members")).stream().mapToInt(m -> list(object(m).get("pipes")).size()).sum();
                     var limits = CapacityLimits.defaults().withSteadyAttachments(Math.toIntExact(1 + members + free));
-                    builder.clockDomain(clock.domain()).sessionPolicy(SessionPolicy.defaults().withLimits(limits)
-                            .withStabilityHold(ManualClock.micros(setup.get("settle_us"))));
+                    builder.runtime(builder.runtime().toBuilder().clockDomain(clock.domain()).build()).multipath(builder.multipath().toBuilder().steadyAttachments(limits.steadyAttachments()).joinHeadroom(limits.joinHeadroom()).localCarriers(limits.localCarriers()).pendingPeerJoins(limits.pendingPeerJoins())
+                            .stabilityHold(ManualClock.micros(setup.get("settle_us"))).build());
                 }
-                default -> builder.sessionPolicy(SessionPolicy.defaults()
-                        .withLimits(CapacityLimits.defaults().withSteadyAttachments(6)).withStabilityHold(Duration.ZERO));
+                default -> builder.multipath(builder.multipath().toBuilder()
+                        .steadyAttachments(6).stabilityHold(Duration.ZERO).build());
             }
             try (var fixture = new Fixture(builder.build())) {
                 switch (id) {
@@ -110,7 +119,7 @@ public final class PipePoolHostContractTest {
         var setup = object(test.get("setup"));
         var oldName = string(object(list(setup.get("members")).getFirst()).get("id"));
         var old = add(f, new MemberSpec(oldName, SPLIT));
-        long initial = f.client.capacity().localAttachments();
+        long initial = f.client.membership().capacity().localAttachments();
         var gate = new CompletableFuture<Void>();
         var replacementName = string(list(setup.get("candidates")).getFirst());
         boolean drained = false;
@@ -178,10 +187,9 @@ public final class PipePoolHostContractTest {
         bootstrap.abort();
         awaitCapacity(f.client, view -> view.covered() == Directions.SEND);
         long initial = integer(setup.get("generation"));
-        var candidate = new SessionController.Candidate(oldName, oldName, CarrierKind.STREAMING, "", 0, false, false,
-                List.of(SPLIT.getFirst()), (scope, request) -> { throw new AssertionError("old member supplies the target"); });
-        var options = SessionController.Options.of(UUID.randomUUID().toString(), List.of(candidate));
-        try (var controller = new SessionController(options); var control = controller.manage(f.client, target(initial, 1, oldName))) {
+        var candidate = Candidate.builder(oldName, CarrierKind.STREAMING, request -> { throw new AssertionError("old member supplies the target"); }).canStart(false).layout(List.of(SPLIT.getFirst())).build();
+        var options = SessionController.Options.builder(UUID.randomUUID().toString(), List.of(candidate)).build();
+        try (var controller = new SessionController(options); var control = controller.manage(f.client, target(initial, 1, oldName), ManageOptions.DEFAULT)) {
             long revision = initial;
             for (Object value : list(test.get("steps"))) {
                 var step = object(value);
@@ -207,7 +215,7 @@ public final class PipePoolHostContractTest {
                     case "barrier" -> require("quiesce".equals(step.get("action")), "unknown target barrier");
                     case "expect" -> {
                         var view = control.snapshot();
-                        while (view.targetRevision() != revision) view = control.awaitSnapshotChange(view).get();
+                        while (view.targetRevision() != revision) view = ControlTestAccess.changed(control, view).get();
                         boolean kept = view.capacity().members().stream().anyMatch(m -> m.id().equals(old.member()) && !m.draining());
                         compare(object(step.get("values")), Map.of("generation", view.targetRevision(),
                                 "old_drains", kept ? 0L : 1L, "draining_members", kept ? List.of() : List.of(oldName),
@@ -220,9 +228,9 @@ public final class PipePoolHostContractTest {
     }
 
     private static SessionTarget target(long revision, int count, String candidate) {
-        return new SessionTarget(revision, List.of(new SessionTarget.Group("routes",
+        return SessionTarget.builder(revision).groups(List.of(new SessionTarget.Group("routes",
                 List.of(SessionTarget.Quota.builder("send").count(count).directions(Directions.SEND).candidates(List.of(candidate)).build()),
-                SessionTarget.Rotation.NONE)), List.of());
+                SessionTarget.Rotation.NONE, 1))).build();
     }
 
     private static void scheduler(Map<String, Object> test, Fixture f) throws Exception {
@@ -247,18 +255,18 @@ public final class PipePoolHostContractTest {
                     if ("set_scheduler".equals(step.get("action"))) {
                         var policy = Scheduler.Builtin.valueOf(string(args.get("policy")).toUpperCase(Locale.ROOT));
                         switch (string(args.get("direction"))) {
-                            case "send" -> f.client.setScheduler(policy);
-                            case "receive" -> f.server.setScheduler(policy);
+                            case "send" -> f.client.tuning().setScheduler(Direction.OUTBOUND, policy);
+                            case "receive" -> f.server.tuning().setScheduler(Direction.OUTBOUND, policy);
                             default -> throw new IllegalArgumentException("unknown scheduler direction");
                         }
                     } else {
                         require("write".equals(step.get("action")), "unknown scheduler write");
                         byte[] bytes = HexFormat.of().parseHex(string(args.get("hex")));
                         before = p.stats().orElseThrow().bytesSent();
-                        var out = f.client.openStream();
+                        var out = f.client.openBi(Preamble.EMPTY);
                         try (out) {
                             out.write(bytes, 0, bytes.length);
-                            try (var in = f.server.acceptStream(Duration.ofSeconds(5))) {
+                            try (var in = f.server.acceptBi(Duration.ofSeconds(5))) {
                                 require(in != null, "peer did not accept the stream");
                                 actual = in.inputStream().readNBytes(bytes.length);
                             }
@@ -269,8 +277,8 @@ public final class PipePoolHostContractTest {
                 case "expect" -> {
                     var values = object(step.get("values"));
                     if ("session".equals(step.get("target"))) {
-                        compare(values, Map.of("send_scheduler", name(f.client.scheduler()),
-                                "requested_receive_scheduler", name(f.server.scheduler())));
+                        compare(values, Map.of("send_scheduler", name(f.client.tuning().scheduler(Direction.OUTBOUND)),
+                                "requested_receive_scheduler", name(f.server.tuning().scheduler(Direction.OUTBOUND))));
                     } else {
                         require(actual != null, "no stream payload");
                         boolean onPrimary = "p".equals(step.get("target"));
@@ -291,13 +299,13 @@ public final class PipePoolHostContractTest {
         });
         long deadline = Watchdog.deadline();
         while (true) {
-            var before = session.capacity();
+            var before = session.membership().capacity();
             boolean proven = (Boolean) session.run(op -> ids.stream().allMatch(id -> {
                 var health = session.core.pipeHealth(id.value());
                 return health != null && proved(health.send()) && proved(health.receive());
             }));
             if (proven) return;
-            session.awaitCapacityChange(before.observed())
+            session.membership().capacityChanged(before.observed())
                     .get(Watchdog.remaining(deadline, "the stability proof of " + ids, () -> before), TimeUnit.NANOSECONDS);
         }
     }
@@ -306,19 +314,13 @@ public final class PipePoolHostContractTest {
         return health.state() == DirectionHealth.State.ABSENT || health.state() == DirectionHealth.State.USABLE;
     }
 
-    /**
-     * The bytes the acknowledged flight carries beyond the credit-limited payload on the lane. The contract counts the
-     * flight's delivered bytes and the peer credit in the same unit; the credit grants this much less payload so that
-     * the acknowledged lane bytes are the written ones.
-     */
-    private static final long RECORD_OVERHEAD = 16;
     private static final long FALLBACK_VALIDITY_US = 60_000_000;
 
     private static void creditLimited(Map<String, Object> test) throws Exception {
         var setup = object(test.get("setup"));
         require(setup.get("local_rate_limit") == null && Boolean.FALSE.equals(setup.get("scheduler_share_limited")),
                 "the fixture grants the sender no limiter other than the peer's credit");
-        var path = new PoolEvidenceProbe.CreditLimited(integer(setup.get("peer_credit_bytes")) - RECORD_OVERHEAD);
+        var path = new PoolEvidenceProbe.CreditLimited(integer(setup.get("peer_credit_bytes")));
         path.write(integer(setup.get("pending_bytes")));
         for (Object value : list(test.get("steps"))) {
             var step = object(value);
@@ -328,14 +330,15 @@ public final class PipePoolHostContractTest {
                     require("ack_interval".equals(step.get("action")), "unknown member action");
                     var args = object(step.get("args"));
                     require(path.scriptTime() == HostContract.nanos(args.get("end_us")),
-                            "the acknowledgement is released at the end of its interval");
-                    path.release();
+                            "the window is scripted at the end of its interval");
+                    path.script(HostContract.nanos(args.get("start_us")), HostContract.nanos(args.get("end_us")),
+                            integer(args.get("delivered_bytes")));
                     var delivered = path.delivery()
-                            .orElseThrow(() -> new AssertionError("the acknowledged flight published no delivery"));
+                            .orElseThrow(() -> new AssertionError("the scripted window published no delivery"));
                     require(delivered.start() == HostContract.nanos(args.get("start_us"))
                             && delivered.end() == HostContract.nanos(args.get("end_us"))
                             && delivered.bytes() == integer(args.get("delivered_bytes")),
-                            "the acknowledged flight is not the scripted interval: " + delivered);
+                            "the published window is not the scripted interval: " + delivered);
                 }
                 case "barrier" -> require("quiesce".equals(step.get("action")), "unknown barrier");
                 case "expect" -> {
@@ -363,12 +366,13 @@ public final class PipePoolHostContractTest {
     }
 
     private static ZmuxConfig.Builder qualityConfig(EventLoops loops, ManualClock clock, int attachments, Duration settle) {
-        return ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain())
-                .sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(attachments))
-                        .withStabilityHold(settle))
-                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).noProbation().noMaxIdleTimeout()
-                .liveness(Liveness.builder().noKeepAlivePeriod().noProbeInterval().noDeadTimeout().noStandbyProbe()
-                        .suspectFloor(Duration.ofHours(1)).build());
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(attachments)
+                        .stabilityHold(settle).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                                .scheduling(Scheduling.builder().noProbation()
+                                        .liveness(Liveness.builder().noKeepAlivePeriod().noProbeInterval().noDeadTimeout().noStandbyProbe()
+                        .suspectFloor(Duration.ofHours(1)).build()).build()).timeouts(Timeouts.builder().noMaxIdleTimeout().build());
     }
 
     private static boolean awaitingAck(ZmuxSession session) throws Exception {
@@ -440,8 +444,7 @@ public final class PipePoolHostContractTest {
     }
 
     private static ZmuxConfig.Builder withValidity(ZmuxConfig.Builder builder, Map<String, Object> test) {
-        return builder.rttEvidenceValidity(validity(test, "sample_protocol_rtt"))
-                .minRttEvidenceValidity(validity(test, "publish_baseline_rtt"));
+        return builder.scheduling(builder.scheduling().toBuilder().rttEvidenceValidity(validity(test, "sample_protocol_rtt")).minRttEvidenceValidity(validity(test, "publish_baseline_rtt")).build());
     }
 
     private static void publishRtt(ManualClock clock, ZmuxSession session, Map<String, Object> step) throws Exception {
@@ -461,7 +464,7 @@ public final class PipePoolHostContractTest {
         try (var loops = EventLoops.create(2);
              var fixture = new Fixture(withValidity(qualityConfig(loops, clock, 2, Duration.ZERO), test).build())) {
             var session = fixture.client;
-            var id = session.capacity().members().getFirst().id();
+            var id = session.membership().capacity().members().getFirst().id();
             long base = settle(clock, fixture);
             for (Object value : list(test.get("steps"))) {
                 var step = object(value);
@@ -476,7 +479,7 @@ public final class PipePoolHostContractTest {
                         clock.apply(session);
                     }
                     case "expect" -> {
-                        var quality = member(session.capacity(), id).paths().getFirst().outbound().orElseThrow();
+                        var quality = member(session.membership().capacity(), id).paths().getFirst().outbound().orElseThrow();
                                                 var observed = new HashMap<String, Object>();
                         observed.put("rtt_us", quality.currentRtt().map(rtt -> rtt.rtt().toNanos() / 1000).orElse(null));
                         observed.put("baseline_rtt_us", quality.baselineRtt().map(rtt -> rtt.rtt().toNanos() / 1000).orElse(null));
@@ -504,27 +507,27 @@ public final class PipePoolHostContractTest {
         try (var loops = EventLoops.create(2);
              var fixture = new Fixture(withValidity(qualityConfig(loops, clock, attachments, ManualClock.micros(setup.get("settle_us"))), test).build(), pair)) {
             var session = fixture.client;
-            var old = session.capacity().members().getFirst().id();
+            var old = session.membership().capacity().members().getFirst().id();
             long base = settle(clock, fixture);
-            CarrierOpener unused = (scope, request) -> { throw new AssertionError("the bootstrap member is attributed, not opened"); };
+            CarrierOpener unused = request -> { throw new AssertionError("the bootstrap member is attributed, not opened"); };
             var joiner = memoryOpener(fixture.listener, (attachment, carrier) -> carrier);
-            CarrierOpener gated = (scope, request) -> {
+            CarrierOpener gated = request -> {
                 starts.incrementAndGet();
                 entered.complete(null);
                 gate.join();
-                return joiner.open(scope, request);
+                return joiner.open(request);
             };
             var candidates = List.of(
-                    new SessionController.Candidate(oldName, oldName, CarrierKind.STREAMING, "", 0, false, false, duplex, unused),
-                    new SessionController.Candidate(newName, newName, CarrierKind.STREAMING, "", 0, false, false, duplex, gated));
+                    Candidate.builder(oldName, CarrierKind.STREAMING, unused).canStart(false).layout(duplex).build(),
+                    Candidate.builder(newName, CarrierKind.STREAMING, gated).canStart(false).layout(duplex).build());
             var limits = SessionController.Limits.DEFAULT;
             if (holdDrain) limits = new SessionController.Limits(0, 0, duplex.size(), limits.attemptTimeout());
-            var options = SessionController.Options.of(UUID.randomUUID().toString(), candidates).withLimits(limits).withClockDomain(clock.domain());
+            var options = SessionController.Options.builder(UUID.randomUUID().toString(), candidates).limits(limits).clockDomain(clock.domain()).build();
             try (var controller = new SessionController(options)) {
-                var primary = SessionTarget.Quota.builder("primary").count(1).directions(Directions.SEND).candidates(oldName, newName).build();
-                var target = new SessionTarget(1, List.of(new SessionTarget.Group("paths", List.of(primary), SessionTarget.Rotation.NONE)), List.of());
-                try (var control = controller.manage(session, target, oldName)) {
-                    var blocker = controller.new Owner();
+                var primary = SessionTarget.Quota.builder("primary").count(1).directions(Directions.SEND).candidates(List.of(oldName, newName)).build();
+                var target = SessionTarget.builder(1).groups(List.of(new SessionTarget.Group("paths", List.of(primary), SessionTarget.Rotation.NONE, 1))).build();
+                try (var control = controller.manage(session, target, ManageOptions.builder().bootstrapCandidate( oldName).build())) {
+                    var blocker = new ControlTestAccess.Blocker(controller);
                     var references = new LinkedHashMap<String, CapacitySnapshot.QualitySample>();
                     long watermark = 0;
                     boolean intent = false, released = false;
@@ -537,14 +540,14 @@ public final class PipePoolHostContractTest {
                             case "call" -> {
                                 require("request_decision".equals(step.get("action")), "unknown policy call");
                                 // The policy keeps the observations it read; its view's watermark orders later samples.
-                                watermark = session.capacity().observed();
+                                watermark = session.membership().capacity().observed();
                             }
                             case "carrier" -> {
                                 switch (string(step.get("action"))) {
                                     case "sample_protocol_rtt" -> {
                                         require(oldName.equals(step.get("target")), "unknown member");
                                         publishRtt(clock, session, step);
-                                        var view = session.capacity();
+                                        var view = session.membership().capacity();
                                         var sample = current(member(view, old));
                                         // Fresh evidence is a new identity within the generation, visible at once on reread.
                                         if (!references.isEmpty()) {
@@ -556,7 +559,7 @@ public final class PipePoolHostContractTest {
                                     }
                                     case "return_replace_intent" -> {
                                         require(oldName.equals(args.get("member")) && newName.equals(args.get("candidate")), "unknown intent members");
-                                        var view = session.capacity();
+                                        var view = session.membership().capacity();
                                         var path = member(view, old).paths().getFirst();
                                         var evidence = new ArrayList<SessionTarget.QualityInput>();
                                         for (Object name : list(args.get("observations"))) {
@@ -566,20 +569,16 @@ public final class PipePoolHostContractTest {
                                                     sample.field(), sample.identity(), sample.sampledAt(), sample.validUntil(),
                                                     sample.connection(), sample.counterGeneration()));
                                         }
-                                        var moved = SessionTarget.Quota.builder("primary").count(1).directions(Directions.SEND).candidates(newName).build();
-                                        control.setTarget(new SessionTarget(target.revision() + 1,
-                                                List.of(new SessionTarget.Group("paths", List.of(moved), SessionTarget.Rotation.NONE)),
-                                                List.of(new SessionTarget.Replacement("quality", Set.of(old), 0, evidence))));
+                                        var moved = SessionTarget.Quota.builder("primary").count(1).directions(Directions.SEND).candidates(List.of(newName)).build();
+                                        control.setTarget(SessionTarget.builder(target.revision() + 1).groups(List.of(new SessionTarget.Group("paths", List.of(moved), SessionTarget.Rotation.NONE, 1))).replace(List.of(new SessionTarget.Replacement("quality", Set.of(old), 0, evidence))).build());
                                         intent = true;
                                     }
                                     case "confirm_and_prove" -> {
                                         require(newName.equals(step.get("target")), "unknown candidate");
                                         if (holdDrain) {
-                                            var admission = blocker.acquire(null, false, duplex.size(), true, () -> 0L, io.zmux.internal.core.Time.NEVER);
-                                            try (var lease = admission.lease()) {
-                                                require(lease == null && admission.blocked() == SessionControl.Blocking.BLOCKED_CLEANUP,
-                                                        "the controller's cleanup budget is held for the drain: " + admission.blocked());
-                                            }
+                                            var blocked = blocker.blocked(duplex.size());
+                                            require(blocked == SessionControl.Blocking.BLOCKED_CLEANUP,
+                                                    "the controller's cleanup budget is held for the drain: " + blocked);
                                         }
                                         gate.complete(null);
                                     }
@@ -691,7 +690,7 @@ public final class PipePoolHostContractTest {
             }
             // The join may have moved the clock to an acknowledgement deadline: the script's time starts after it.
             long base = clock.now();
-            var members = Map.of("m", session.capacity().members().getFirst().id(), "n", second);
+            var members = Map.of("m", session.membership().capacity().members().getFirst().id(), "n", second);
             var views = new HashMap<String, CarrierLoss>();
             var totals = new LinkedHashMap<Interval, CarrierLoss>();
             for (Object value : list(test.get("steps"))) {
@@ -716,7 +715,7 @@ public final class PipePoolHostContractTest {
                     case "call" -> {
                         require("read_view".equals(step.get("action")), "unknown member call");
                         clock.apply(session);
-                        var path = member(session.capacity(), members.get(string(step.get("target")))).paths().getFirst();
+                        var path = member(session.membership().capacity(), members.get(string(step.get("target")))).paths().getFirst();
                         var loss = path.outboundLoss().orElseThrow(() -> new AssertionError("missing physical loss interval")).interval();
                         views.put(string(step.get("target")), loss);
                         var key = new Interval(loss.carrierId(), loss.generation(), loss.start(), loss.end());

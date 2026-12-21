@@ -35,11 +35,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class WriteReadyTest {
-    private static final class Host extends SessionHost {
+    static final class Host extends SessionHost {
         private long wake = Time.NEVER;
         private int wakeChanges;
         private boolean rejectPosts;
-        private final ManualClock clock = new ManualClock();
+        final ManualClock clock = new ManualClock();
 
         Host() { super(0); }
         @Override public boolean inLoop() { return !rejectPosts; }
@@ -69,7 +69,7 @@ class WriteReadyTest {
         }
     }
 
-    private static final class Out extends CarrierActionsTest.Carrier {
+    static class Out extends CarrierActionsTest.Carrier {
         private final NativeChannel channel;
         private int writableChecks;
         private int samples;
@@ -83,7 +83,7 @@ class WriteReadyTest {
 
         Out(Host host) { this(host, null); }
 
-        Out(Host host, NativeChannel channel) {
+        private Out(Host host, NativeChannel channel) {
             super(host, Action.DIR_BIDI, null, 0);
             this.channel = channel;
         }
@@ -143,7 +143,7 @@ class WriteReadyTest {
     }
 
     private static void establishNative(Host host, SessionRuntime driver, Out out) {
-        driver.attachBootstrap(out);
+        CarrierActionsTest.attach(driver, out);
         host.endRound();
         var peer = datagrams(CoreConfig.Role.RESPONDER);
         var info = out.info().carrier();
@@ -268,7 +268,7 @@ class WriteReadyTest {
             var core = datagrams(CoreConfig.Role.INITIATOR);
             var driver = new SessionRuntime(host, core, host.hooks());
             try {
-                driver.attachBootstrap(out);
+                CarrierActionsTest.attach(driver, out);
                 var attached = driver.carriers().get(0);
                 driver.carriers().remove(attached, null);
                 assertEquals(2, unregistered[0]);
@@ -336,8 +336,7 @@ class WriteReadyTest {
         var driver = new SessionRuntime(host, core, host.hooks());
         try {
             establishNative(host, driver, out);
-            var options = new io.zmux.DatagramSendOptions(new io.zmux.DatagramSendOptions.Deadline.At(Time.SECOND),
-                    io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE, null, null, null);
+            var options = io.zmux.DatagramSendOptions.builder().deadline(new io.zmux.DatagramSendOptions.Deadline.At(Time.SECOND)).carriage(io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE).build();
             core.sendDatagram(null, 0, new byte[] {42}, options, driver.now());
             host.endRound();
             assertEquals(1, channel.submitted);
@@ -355,10 +354,10 @@ class WriteReadyTest {
         Host host = new Host();
         var channel = new NativeChannel();
         var out = new CarrierSetup().own(() -> new Out(host, channel));
-        var local = datagrams(CoreConfig.Role.INITIATOR);
+        var local = datagrams(CoreConfig.Role.INITIATOR, ClockDomain.system().now());
         var driver = new SessionRuntime(host, local, DriverHooks.NONE);
         try {
-            driver.attachBootstrap(out);
+            CarrierActionsTest.attach(driver, out);
             host.endRound();
             var peer = datagrams(CoreConfig.Role.RESPONDER);
             var info = out.info().carrier();
@@ -370,7 +369,7 @@ class WriteReadyTest {
             host.endRound();
             assertTrue(local.features().carrierDatagrams());
             int before = host.timerCount();
-            var nativeOnly = new io.zmux.DatagramSendOptions(null, io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE, null, null, null);
+            var nativeOnly = io.zmux.DatagramSendOptions.builder().carriage(io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE).build();
             local.sendDatagram(null, 0, new byte[] {42}, nativeOnly, local.now());
             host.endRound();
             assertEquals(before + 1, host.timerCount());
@@ -392,11 +391,14 @@ class WriteReadyTest {
         }
     }
 
-    private static Session datagrams(CoreConfig.Role role) {
+    private static Session datagrams(CoreConfig.Role role) { return datagrams(role, 0); }
+
+    /** A session that starts at now on its driver's clock. */
+    private static Session datagrams(CoreConfig.Role role, long now) {
         var config = CoreConfig.builder().role(role).transportRole(role).keepAlive(CoreConfig.OFF).datagrams(true);
         config.local().present |= TransportParams.DATAGRAM;
         config.local().maxDatagramFrameSize = 1200;
-        return new Session(config.build(), 0);
+        return new Session(config.build(), now);
     }
 
     @Test void completionRestoresWritabilityAfterTheLastPartialWrite() {
@@ -406,7 +408,7 @@ class WriteReadyTest {
         var out = new CarrierSetup().own(() -> new Out(host));
         try {
             out.hold = true;
-            driver.attachBootstrap(out);
+            CarrierActionsTest.attach(driver, out);
             host.endRound();
             assertTrue(out.writing());
             out.writableChanged(false);
@@ -485,14 +487,18 @@ class WriteReadyTest {
     }
 
     private static void acknowledgeBackup(Host host, Session core, Out backup) {
-        long position = core.pipeStats(2, host.timerNow(), host.timerNow()).bytesSent();
+        deliver(backup, acknowledgement(host, core, 2));
+    }
+
+    static ByteBuffer acknowledgement(Host host, Session core, long pipe) {
+        long position = core.pipeStats(pipe, host.timerNow(), host.timerNow()).bytesSent();
         var frames = ByteBuffer.allocate(64);
         FrameEncoder.pipeAckHeader(frames, 1);
-        FrameEncoder.ackEntry(frames, 2, 0, position, 0);
+        FrameEncoder.ackEntry(frames, pipe, 0, position, 0);
         var record = ByteBuffer.allocate(64);
         VarInt.put(record, frames.position());
         record.put(frames.flip());
-        deliver(backup, record.flip());
+        return record.flip();
     }
 
     private static boolean streamFrame(List<ByteBuffer> wire, long streamId, long offset, int bytes, boolean fin)
@@ -530,7 +536,7 @@ class WriteReadyTest {
         var driver = new SessionRuntime(host, core, host.hooks());
         var carrier = new CarrierSetup().own(() -> new Out(host));
         try {
-            driver.attachBootstrap(carrier);
+            CarrierActionsTest.attach(driver, carrier);
             host.endRound();
 
             var remote = new Session(peer.build(), 0);
@@ -601,7 +607,7 @@ class WriteReadyTest {
         var out = setup.own(() -> new Out(host));
         var core = new Session(CoreConfig.builder().role(CoreConfig.Role.INITIATOR).keepAlive(CoreConfig.OFF).build(), 0);
         var driver = new SessionRuntime(host, core, host.hooks());
-        driver.attachBootstrap(out);
+        CarrierActionsTest.attach(driver, out);
         host.endRound();
 
         var peer = new Session(CoreConfig.builder().role(CoreConfig.Role.RESPONDER).keepAlive(CoreConfig.OFF).build(), 0);
@@ -656,7 +662,7 @@ class WriteReadyTest {
         var core = new Session(config.build(), 0);
         var driver = new SessionRuntime(host, core, host.hooks());
         try {
-            driver.attachBootstrap(out);
+            CarrierActionsTest.attach(driver, out);
             host.endRound();
             var peer = new Session(CoreConfig.builder().role(CoreConfig.Role.RESPONDER).keepAlive(CoreConfig.OFF).build(), 0);
             peer.attachBootstrap(out.info().carrier(), out.info().carrier());
@@ -705,7 +711,7 @@ class WriteReadyTest {
         var old = new CarrierSetup().own(() -> new Out(host));
         var replacement = new CarrierSetup().own(() -> new Out(host));
         try {
-            driver.attachBootstrap(old);
+            CarrierActionsTest.attach(driver, old);
             driver.carriers().attach(replacement, 0, 0, null);
             host.endRound();
             assertEquals(0, old.writes);
@@ -724,7 +730,7 @@ class WriteReadyTest {
         var driver = new SessionRuntime(host, core, host.hooks());
         var out = new CarrierSetup().own(() -> new Out(host));
         try {
-            driver.attachBootstrap(out);
+            CarrierActionsTest.attach(driver, out);
             host.endRound();
             peer.attachBootstrap(out.info().carrier(), out.info().carrier());
             Batch params = new Batch();
@@ -761,7 +767,7 @@ class WriteReadyTest {
         return new Session(config.build(), 0);
     }
 
-    private static void deliver(Out out, ByteBuffer data) {
+    static void deliver(Out out, ByteBuffer data) {
         ReadBuf input = new ReadBuf(data, null);
         try {
             assertEquals(data.limit(), out.inbound().bytes(out, input, data, 0, data.limit()));

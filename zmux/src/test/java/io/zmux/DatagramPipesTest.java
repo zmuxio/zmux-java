@@ -19,13 +19,13 @@ class DatagramPipesTest {
             var client = pair.client();
             var records = DatagramPathFeedback.Channel.RECORD;
             var pipe = client.pipe(PipeId.BOOTSTRAP.value());
-            assertTrue(pipe.setDatagramSourceGeneration(records, 2));
-            assertFalse(pipe.setDatagramSourceGeneration(records, 2));
-            assertFalse(pipe.setDatagramSourceGeneration(records, 1));
-            assertFalse(pipe.setDatagramSourceGeneration(records, 0));
-            assertFalse(pipe.setDatagramSourceGeneration(DatagramPathFeedback.Channel.NATIVE, 1),
+            assertTrue(pipe.adapter().setDatagramSourceGeneration(records, 2));
+            assertFalse(pipe.adapter().setDatagramSourceGeneration(records, 2));
+            assertFalse(pipe.adapter().setDatagramSourceGeneration(records, 1));
+            assertFalse(pipe.adapter().setDatagramSourceGeneration(records, 0));
+            assertFalse(pipe.adapter().setDatagramSourceGeneration(DatagramPathFeedback.Channel.NATIVE, 1),
                     "the carrier has no datagram channel");
-            assertTrue(pipe.setDatagramSourceGeneration(records, 3));
+            assertTrue(pipe.adapter().setDatagramSourceGeneration(records, 3));
         }
     }
 
@@ -35,20 +35,20 @@ class DatagramPipesTest {
             try (var a = Zmux.listener(ListenerConfig.of(cfg)); var b = Zmux.listener(ListenerConfig.of(cfg))) {
                 var bootstrap = MemoryPipe.pair(Framing.MESSAGES);
                 b.adapter().handle(bootstrap[1], JoinHint.inBand(TestAddr.peer("bootstrap")));
-                try (var client = a.open(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
-                    int big = client.datagrams().maxPayload();
+                try (var client = a.start(bootstrap[0], Role.CLIENT); var server = b.accept(Duration.ofSeconds(5))) {
+                    int big = client.datagrams().maxDatagramPayload();
                     assertTrue(big > CAP, "the bootstrap pipe takes large records: " + big);
                     var pair = MemoryPipe.pair(Framing.MESSAGES);
                     b.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("joined")));
-                    client.addPipe(pair[0].withMaxRecord(CAP + SEAL), PipeOptions.defaults());
-                    assertEquals(big, client.datagrams().pathPayload());
-                    client.datagrams().send(ByteBuffer.allocate(big));
-                    assertEquals(big, server.datagrams().receive(Duration.ofSeconds(30)).length);
+                    client.addPipe(pair[0].withCapabilities(caps -> caps.maxRecord(CAP + SEAL)), PipeOptions.defaults());
+                    assertEquals(big, client.datagrams().datagramPath().pathPayload());
+                    client.datagrams().trySendDatagram(ByteBuffer.allocate(big), DatagramSendOptions.INHERIT);
+                    assertEquals(big, server.datagrams().receiveDatagram(Duration.ofSeconds(30)).length);
                     client.pipes().stream().filter(p -> p.rawId() == 0).findFirst().orElseThrow().abort();
-                    int small = client.datagrams().pathPayload();
+                    int small = client.datagrams().datagramPath().pathPayload();
                     assertTrue(small > 0 && small <= CAP - 3, "only the capped pipe remains");
-                    client.datagrams().send(ByteBuffer.allocate(small));
-                    assertEquals(small, server.datagrams().receive(Duration.ofSeconds(30)).length);
+                    client.datagrams().trySendDatagram(ByteBuffer.allocate(small), DatagramSendOptions.INHERIT);
+                    assertEquals(small, server.datagrams().receiveDatagram(Duration.ofSeconds(30)).length);
                     assertTrue(client.stats().datagramsDroppedSend() == 0, "nothing was dropped");
                 }
             }

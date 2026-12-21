@@ -47,11 +47,14 @@ public final class DatagramHostSessions {
         var liveness = Liveness.builder().noKeepAlivePeriod().noStandbyProbe().noDeadTimeout()
                 .probeInterval(Duration.ofSeconds(1)).probeJitter(0).build();
         try (var loops = EventLoops.create(1)) {
-            var cfg = SessionTestSupport.configBuilder(loops, 2).enableDatagrams(true).noDatagramQueueDelay()
-                    .clockDomain(clock.domain()).noMaxIdleTimeout().liveness(liveness).build();
+            var cfg = SessionTestSupport.configBuilder(loops, 2).enableDatagrams(true)
+                    .datagram(DatagramConfig.builder().noQueueDelay().build())
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                    .timeouts(Timeouts.builder().noMaxIdleTimeout().build())
+                    .scheduling(Scheduling.builder().liveness(liveness).build()).build();
             var peer = cfg.toCore(CoreConfig.Role.RESPONDER, CoreConfig.Role.RESPONDER).local().toBytes();
             var carrier = new ScriptedCarrier(peer);
-            try (var session = Zmux.open(PipeIo.of(carrier, carrier), Role.CLIENT, cfg)) {
+            try (var session = Zmux.start(PipeIo.of(carrier, carrier), Role.CLIENT, cfg)) {
                 require(session.info().multipath() && session.info().peerIsZmux(),
                         "fixture did not establish with one multipath carrier");
                 var pipe = session.pipes().getFirst();
@@ -92,7 +95,7 @@ public final class DatagramHostSessions {
                     var args = object(step.get("args"));
                     var ttl = new DatagramSendOptions.Deadline.After(ManualClock.micros(args.get("ttl_us")));
                     var data = ByteBuffer.wrap(HexFormat.of().parseHex(string(args.get("hex"))));
-                    session.datagrams().send(data, new DatagramSendOptions(ttl, null, null, null, null));
+                    session.datagrams().trySendDatagram(data, DatagramSendOptions.builder().deadline(ttl).build());
                 }
                 case "advance" -> clock.advance(Math.addExact(start, ManualClock.nanosFromMicros(step.get("at_us"))));
                 case "barrier" -> {
@@ -138,8 +141,8 @@ public final class DatagramHostSessions {
         var path = object(paths.getFirst());
         require(Boolean.TRUE.equals(path.get("records")) && Boolean.FALSE.equals(path.get("native")),
                 "fixture requires a record-only path");
-        try (var pair = Pair.memory(ZmuxConfig.builder().enableDatagrams(true).noDatagramQueueDelay().build());
-             var packets = PacketStream.of(pair.client().openStream())) {
+        try (var pair = Pair.memory(ZmuxConfig.builder().enableDatagrams(true).datagram(DatagramConfig.builder().noQueueDelay().build()).build());
+             var packets = PacketStream.wrap(pair.client().openBi(Preamble.EMPTY))) {
             DatagramDroppedException.Reason dropped = null;
             for (Object item : list(vector.get("steps"))) {
                 var step = object(item);
@@ -148,9 +151,9 @@ public final class DatagramHostSessions {
                         var args = object(step.get("args"));
                         require("packet_stream".equals(step.get("target")) && "write_packet_with".equals(step.get("action"))
                                 && "require_native".equals(args.get("mode")), "unsupported strict-native call");
-                        var options = new DatagramSendOptions(null, DatagramSendOptions.Carriage.REQUIRE_NATIVE, null, null, null);
+                        var options = DatagramSendOptions.builder().carriage(DatagramSendOptions.Carriage.REQUIRE_NATIVE).build();
                         try {
-                            packets.send(0, ByteBuffer.wrap(HexFormat.of().parseHex(string(args.get("hex")))), options);
+                            packets.sendPacket(0, ByteBuffer.wrap(HexFormat.of().parseHex(string(args.get("hex")))), options);
                         } catch (DatagramDroppedException drop) {
                             dropped = drop.reason();
                         }

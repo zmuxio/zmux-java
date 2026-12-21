@@ -32,6 +32,7 @@ import io.zmux.http.internal.HttpTransport.Route;
 import io.zmux.internal.spi.Loops;
 import io.zmux.internal.spi.Spi;
 import io.zmux.quic.QuicExporter;
+import io.zmux.quic.internal.QuicHandshake;
 import io.zmux.quic.QuicOptions;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -47,6 +48,14 @@ import java.util.function.Supplier;
  * Serves an {@link HttpEndpoint} on HTTP/3. Requests are routed independently on their streams,
  * with a host handler for non-carriers and for HTTP fallback. The endpoint and listener belong
  * to the application.
+ *
+ * <p>Use {@link #bind} to let this server own the UDP socket and QUIC connections.
+ * An application-owned QUIC endpoint can instead install {@link #initializer} or
+ * attach {@link #requestInitializer} to its HTTP/3 connection handler. Supply the
+ * host's QUIC receive options. For a host-managed connection whose datagram capacity
+ * you will inspect, install the observer in its QUIC initializer before activation.
+ * Use ALPN {@code h3} and disable early data. Enable the QUIC exporter key log
+ * when the application requires channel-bound credentials.
  */
 public final class Http3Server implements AutoCloseable {
     private final EventLoopGroup group;
@@ -63,8 +72,13 @@ public final class Http3Server implements AutoCloseable {
      * its socket, connections and event loop. A null host selects a 404 handler.
      */
     public static Http3Server bind(InetSocketAddress address, QuicSslContextBuilder tls, QuicOptions options,
+                                   HttpEndpoint endpoint) throws IOException {
+        return bind(address, tls, options, endpoint, null, provider(endpoint, options));
+    }
+
+    public static Http3Server bind(InetSocketAddress address, QuicSslContextBuilder tls, QuicOptions options,
                                    HttpEndpoint endpoint, Supplier<ChannelHandler> host) throws IOException {
-        return bind(address, tls, options, endpoint, host, provider(endpoint, options));
+        return bind(address, tls, options, endpoint, Objects.requireNonNull(host), provider(endpoint, options));
     }
 
     private static WebTransportProvider provider(HttpEndpoint endpoint, QuicOptions options) {
@@ -77,9 +91,7 @@ public final class Http3Server implements AutoCloseable {
         Objects.requireNonNull(address, "address");
         Objects.requireNonNull(options, "options");
         var connections = initializer(endpoint, host, true, provider);
-        var context = Objects.requireNonNull(tls, "tls").applicationProtocols("h3").earlyData(false)
-                .keylog(QuicExporter.KEYLOG).build();
-        if (context.isClient()) throw new IllegalArgumentException("server TLS builder required");
+        var context = QuicHandshake.serverContext(Objects.requireNonNull(tls, "tls").applicationProtocols("h3"), options);
         var codec = Http3Streams.configure(options, new QuicServerCodecBuilder())
                 .sslContext(context).handler(connections).build();
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
@@ -250,6 +262,7 @@ public final class Http3Server implements AutoCloseable {
         }
 
         void install(QuicChannel connection, WebTransportProvider provider) {
+            QuicHandshake.watch(connection);
             var pipeline = connection.pipeline();
             if (pipeline.get(Http3ConnectionHandler.class) != null) {
                 throw new IllegalStateException("connection already has an HTTP/3 handler");

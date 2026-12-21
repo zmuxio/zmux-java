@@ -182,22 +182,26 @@ class HooksTest {
     @Test void datagramLimitersRunOffLoopAndChargeAcceptedPayloads() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             Budget send = new Budget(), receive = new Budget();
-            ZmuxConfig cc = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).datagramLimiter(new io.zmux.helper.DatagramLimiter(send, null)).build();
-            ZmuxConfig sc = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).datagramLimiter(new io.zmux.helper.DatagramLimiter(null, receive)).build();
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(sc))) {
+            ZmuxConfig cc = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(send, null)).build()).build();
+            ZmuxConfig sc = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(null, receive)).build()).build();
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(sc)).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cc); var s = accepted.get();
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cc); var s = accepted.get();
                 assertEquals(DatagramDroppedException.Reason.LIMITER, assertThrows(DatagramDroppedException.class,
-                        () -> c.datagrams().send(ByteBuffer.wrap(new byte[5])), "a limiter drop is reported").reason());
-                c.datagrams().send(ByteBuffer.wrap(new byte[] {1,2,3}));
-                assertArrayEquals(new byte[] {1,2,3}, s.datagrams().receive());
+                        () -> c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[5]), DatagramSendOptions.INHERIT), "a limiter drop is reported").reason());
+                c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {1,2,3}), DatagramSendOptions.INHERIT);
+                assertArrayEquals(new byte[] {1,2,3}, s.datagrams().receiveDatagram());
                 assertEquals(3, receive.charged.get());
                 assertEquals(3, send.charged.get());
                 assertEquals(1, c.stats().datagramsDroppedSend());
-                var stream = c.openStream();
+                var stream = c.openBi(Preamble.EMPTY);
                 stream.write(new byte[] {1});
-                var remote = s.acceptStream();
-                stream.sendDatagram(1 << 20, ByteBuffer.wrap(new byte[] {9,8}));
+                var remote = s.acceptBi();
+                stream.trySendDatagram(1 << 20, ByteBuffer.wrap(new byte[] {9,8}), DatagramSendOptions.INHERIT);
                 StreamDatagram datagram = remote.receiveDatagram();
                 assertEquals(1 << 20, datagram.context());
                 assertArrayEquals(new byte[] {9,8}, datagram.payload());
@@ -226,20 +230,24 @@ class HooksTest {
                 @Override public long tryAcquire(long min, long max) { if (calls.incrementAndGet() == 1) throw new IllegalStateException("limiter broke"); return max; }
                 @Override public void refund(long n) { }
             };
-            ZmuxConfig cc = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).datagramLimiter(new io.zmux.helper.DatagramLimiter(failing, null)).build();
-            ZmuxConfig sc = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).datagramLimiter(new io.zmux.helper.DatagramLimiter(null, failingReceive)).build();
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(sc))) {
+            ZmuxConfig cc = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(failing, null)).build()).build();
+            ZmuxConfig sc = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(null, failingReceive)).build()).build();
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(sc)).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cc); var s = accepted.get();
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cc); var s = accepted.get();
                 assertEquals(DatagramDroppedException.Reason.LIMITER, assertThrows(DatagramDroppedException.class,
-                        () -> c.datagrams().send(ByteBuffer.wrap(new byte[] {1})), "a throwing limiter drops the datagram").reason());
+                        () -> c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {1}), DatagramSendOptions.INHERIT), "a throwing limiter drops the datagram").reason());
                 assertEquals(DatagramDroppedException.Reason.LIMITER, assertThrows(DatagramDroppedException.class,
-                        () -> c.datagrams().send(ByteBuffer.wrap(new byte[] {2})), "an invalid grant drops the datagram").reason());
+                        () -> c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {2}), DatagramSendOptions.INHERIT), "an invalid grant drops the datagram").reason());
                 assertEquals(2, c.stats().datagramsDroppedSend());
                 // The receiving limiter throws on the first datagram that arrives: it is dropped, the next is delivered.
-                c.datagrams().send(ByteBuffer.wrap(new byte[] {3}));
-                c.datagrams().send(ByteBuffer.wrap(new byte[] {4}));
-                assertArrayEquals(new byte[] {4}, s.datagrams().receive());
+                c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {3}), DatagramSendOptions.INHERIT);
+                c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {4}), DatagramSendOptions.INHERIT);
+                assertArrayEquals(new byte[] {4}, s.datagrams().receiveDatagram());
                 assertEquals(1, s.stats().datagramsDroppedLimit());
                 c.close(); s.close(); c.awaitClosed(); s.awaitClosed();
             }
@@ -261,12 +269,14 @@ class HooksTest {
                 }
                 @Override public void refund(long n) { refunded.complete(n); }
             };
-            ZmuxConfig cc = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build();
-            ZmuxConfig sc = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).datagramLimiter(new io.zmux.helper.DatagramLimiter(null, receive)).build();
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(sc))) {
+            ZmuxConfig cc = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build();
+            ZmuxConfig sc = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true)
+                    .datagram(DatagramConfig.builder().limiter(new io.zmux.helper.DatagramLimiter(null, receive)).build()).build();
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(sc)).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cc); var s = accepted.get();
-                c.datagrams().send(ByteBuffer.wrap(new byte[] {1, 2, 3}));
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cc); var s = accepted.get();
+                c.datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {1, 2, 3}), DatagramSendOptions.INHERIT);
                 assertTrue(entered.await(5, TimeUnit.SECONDS), "the limiter was asked for the received datagram");
                 s.close(); s.awaitClosed(); c.close(); c.awaitClosed();
                 go.countDown(); // granted after the session is gone
@@ -280,26 +290,31 @@ class HooksTest {
             CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1), closed = new CountDownLatch(1);
             AtomicLong dropped = new AtomicLong(); AtomicBoolean blocked = new AtomicBoolean();
             AtomicReference<ZmuxSession> ref = new AtomicReference<>(); AtomicReference<SessionId> seen = new AtomicReference<>();
-            var cfg = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).tracer(new Tracer() {
+            var cfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .hooks(Hooks.builder().tracer(new Tracer() {
                         @Override public void established(SessionId session) {
                             seen.set(session);
                             entered.countDown();
                             try { assertTrue(release.await(5, TimeUnit.SECONDS)); } catch (InterruptedException e) { throw new AssertionError(e); }
-                            assertThrows(IllegalStateException.class, () -> ref.get().ping()); blocked.set(true);
+                            assertThrows(IllegalStateException.class, () -> ref.get().observation().ping()); blocked.set(true);
                         }
                         @Override public void dropped(SessionId session, long n) { if (!session.equals(seen.get())) return; dropped.addAndGet(n); throw new IllegalArgumentException("failed loss notification"); }
                         @Override public void closed(SessionId session, SessionError error) { if (session.equals(seen.get())) closed.countDown(); }
-                    }).build();
+                    }).build()).build();
             // Trace only the client, so both contexts cannot wait on the same gate.
-            var serverConfig = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(2))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).build();
-            try (ZmuxListener listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(serverConfig))) {
+            var serverConfig = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()).build();
+            try (ZmuxListener listener = Zmux.listener(ListenerConfig.of(serverConfig)).serve(NetworkTest.any())) {
                 var accepted = ex.submit((Callable<ZmuxSession>)listener::accept);
-                var c = Zmux.connect(listener.localAddress(), cfg); ref.set(c); var s = accepted.get();
+                var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); ref.set(c); var s = accepted.get();
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 var pipe = c.pipes().getFirst();
                 // More changes than the tracer's backlog holds (256), while its first call is blocked.
                 for (int i=0; i<300; i++) pipe.update(PipeUpdate.builder().sendPriority(i + 1).build());
-                assertTrue(c.ping().toNanos() > 0);
+                assertTrue(c.observation().ping().toNanos() > 0);
                 release.countDown();
                 c.close(); s.close(); c.awaitClosed(); s.awaitClosed();
                 assertTrue(closed.await(5, TimeUnit.SECONDS));

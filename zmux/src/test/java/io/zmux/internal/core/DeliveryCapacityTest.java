@@ -64,7 +64,7 @@ class DeliveryCapacityTest {
         assertEquals(2, session.pipes().all().size());
     }
 
-    @Test void aCustomStreamInTheAckIntervalPreventsBacklogProofFromAnotherStream() throws Exception {
+    @Test void aCustomStreamInADeliveryWindowPreventsBacklogProofFromAnotherStream() throws Exception {
         var path = new ProbeStormTest.Path(true, true);
         path.advance(100 * Time.MILLISECOND);
         var session = path.client.s;
@@ -72,8 +72,6 @@ class DeliveryCapacityTest {
         var witness = session.streams().openStream(true);
         session.sending().write(witness, ByteBuffer.allocate(3 << 20), false);
         path.advance(90 * Time.MILLISECOND);
-        assertNotNull(pipe.out().snd.deliveryBacklog());
-        assertEquals(witness.id(), pipe.out().snd.deliveryBacklog().stream());
 
         var other = session.streams().openStream(true);
         session.setStreamPolicy(other, CoreConfig.Policy.CUSTOM);

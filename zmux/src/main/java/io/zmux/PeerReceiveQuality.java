@@ -1,10 +1,15 @@
 package io.zmux;
 
+import io.zmux.control.QualityReference;
+
 import java.time.Duration;
 import java.util.Optional;
 import java.util.OptionalDouble;
 
-/** Quality observations for the receive direction of an attachment, on the session clock. */
+/**
+ * Quality observations for the receive direction of an attachment, on the session clock. Delivery and physical loss are
+ * measured over intervals of their own and expire independently.
+ */
 public record PeerReceiveQuality(long generation, Optional<Timing> rtt, Optional<Timing> queueDelay,
                                  Optional<Delivery> delivery, Optional<LoadObservation> load,
                                  Optional<PhysicalLoss> physicalLoss) {
@@ -40,8 +45,22 @@ public record PeerReceiveQuality(long generation, Optional<Timing> rtt, Optional
     /** The peer’s load classification and the observation that supplied it. */
     public record LoadObservation(Load evidence, QualityReference reference) {}
 
-    /** One observation shared by the receive directions bound to the same physical carrier. */
+    /**
+     * What the peer's carrier sent and lost, shared by the receive directions bound to the same physical carrier. It
+     * counts everything sent on that carrier, other pipes and protocol overhead included, and stays until it expires or
+     * a newer one replaces it. It needs no delivery observation: traffic too sparse for one still has its loss
+     * reported. Only a peer whose carrier has native counters reports it.
+     *
+     * @param carrierScope the pipe the report named for its carrier
+     * @param sequence the sequence number of that report
+     * @param start the start of the counted interval, independent of the delivery interval
+     * @param end the end of the counted interval
+     * @param sent what the carrier sent within the interval, in its own unit
+     * @param lost how much of it the carrier declared lost
+     * @param reference the identity and validity of the observation
+     */
     public record PhysicalLoss(PipeId carrierScope, long sequence, long start, long end, long sent, long lost, QualityReference reference) {
+        /** Lost over sent, empty when nothing was sent. */
         public OptionalDouble rate() {
             return sent == 0 ? OptionalDouble.empty() : OptionalDouble.of((double) lost / sent);
         }

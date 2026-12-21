@@ -10,6 +10,11 @@ import java.util.Objects;
  * HTTP or other adapter, or by a host: its pairing header, its addresses, and the
  * HTTP request it arrived with.
  *
+ * <p>For an HTTP split carrier, send the same fresh, random 16-byte token as
+ * unpadded base64url in the agreed pairing field of both requests. Keep the
+ * bearer token in the header over end-to-end protected halves. Pairing reserves
+ * it until the attachment releases the carrier, its lanes and its workers.
+ *
  * @param pairing the value of the carrier's pairing field ({@link #PAIR_HEADER} unless configured; "": none). A half
  *     waits for its partner in one of 64 pairing slots of the listener, at most 8 per source;
  *     without an {@link Admission} in front of it, a few sources can hold them all, so a split

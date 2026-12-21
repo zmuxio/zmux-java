@@ -2,7 +2,6 @@ package io.zmux.internal.loop;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import io.zmux.carrier.Framing;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeReader;
@@ -37,7 +36,7 @@ class ExternalTransportCloseTest {
             @Override public void close() { }
         };
         EventLoop loop = EventLoopGroup.nextShared();
-        Transport t = Transport.of(loop, new PipeIo(r, w, Framing.BYTE_STREAM, "memory", null));
+        Transport t = Transport.of(loop, PipeIo.of(r, w).withLabel("memory"));
         assertNotNull(t);
         var closed = t.whenClosed().toCompletableFuture();
         var ran = new CountDownLatch(1);
@@ -67,7 +66,7 @@ class ExternalTransportCloseTest {
             var loop = new EventLoop("abort-gate", true, BufferPool.DEFAULT_IDLE_BYTES);
             io.zmux.internal.diag.Diagnostics.lingerForTests(java.time.Duration.ofMillis(50));
             try {
-                var physical = new ExternalTransport(loop, PipeIo.of(null, new PipeWriter() {
+                var physical = new ExternalTransport(loop, PipeIo.of(PipeIo.NO_READER, new PipeWriter() {
                     @Override public void write(OutboundBatch b, Completion done) { done.completed(); }
                     @Override public void close() { close.complete(null); abort.join(); }
                     @Override public void abort(Throwable e) {

@@ -321,6 +321,12 @@ public final class KeepAlive {
 
     /** The earliest deadline; live: established and not suspended (idle and keep-alive run). */
     long deadline(boolean live) {
+        long t = inputDeadline(live);
+        if (pendingRequest() && !requestRoom(port.now())) t = Math.min(t, Time.add(plainMarks[nextMark], Time.SECOND));
+        return t;
+    }
+
+    long inputDeadline(boolean live) {
         long t = Time.NEVER;
         if (live) {
             if (idle > 0) t = Time.add(lastActivity, idle);
@@ -329,7 +335,6 @@ public final class KeepAlive {
             }
         }
         if (outstanding != 0) t = Math.min(t, expires);
-        else if (pendingRequest() && !requestRoom(port.now())) t = Math.min(t, Time.add(plainMarks[nextMark], Time.SECOND));
         return t;
     }
 

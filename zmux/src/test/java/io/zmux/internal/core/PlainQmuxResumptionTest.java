@@ -35,8 +35,8 @@ class PlainQmuxResumptionTest {
     @Test void acceptedEarlyStreamStaysOnTheFirstFlight() throws Exception {
         try (var loops = EventLoops.create(1)) {
             var wire = new Carrier();
-            try (var session = Zmux.openEarly(wire.pipe(), ZmuxConfig.builder().eventLoops(loops).build());
-                 var stream = session.openStream()) {
+            try (var session = Zmux.startEarly(wire.pipe(), ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build());
+                 var stream = session.openBi(io.zmux.Preamble.EMPTY)) {
                 stream.write(PAYLOAD);
                 stream.finish();
                 wire.readStream();
@@ -45,7 +45,7 @@ class PlainQmuxResumptionTest {
                 wire.verdict.complete(true);
                 wire.feed(LIMITS);
                 session.awaitEstablished(Duration.ofSeconds(4));
-                assertArrayEquals(LIMITS.toBytes(), session.rememberedPlainParameters().orElseThrow());
+                assertArrayEquals(LIMITS.toBytes(), session.security().rememberedParameters().orElseThrow());
                 assertFalse(wire.restarting.isDone());
                 assertEquals(PAYLOAD.length, stream.stats().bytesSent());
             }
@@ -56,14 +56,14 @@ class PlainQmuxResumptionTest {
         try (var loops = EventLoops.create(1)) {
             var wire = new Carrier();
             wire.holdEarlyFin = true;
-            try (var session = Zmux.openEarly(wire.pipe(), ZmuxConfig.builder().eventLoops(loops).build());
-                 var stream = session.openStream()) {
+            try (var session = Zmux.startEarly(wire.pipe(), ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build());
+                 var stream = session.openBi(io.zmux.Preamble.EMPTY)) {
                 stream.write(PAYLOAD);
                 stream.finish();
                 wire.readStream();
 
                 wire.verdict.complete(false);
-                assertTrue(session.rememberedPlainParameters().isEmpty());
+                assertTrue(session.security().rememberedParameters().isEmpty());
                 assertFalse(wire.restarting.isDone());
                 wire.releaseEarlyFin.complete(null);
                 wire.restarting.get(4, TimeUnit.SECONDS);
@@ -71,7 +71,7 @@ class PlainQmuxResumptionTest {
                 wire.restarted.complete(null);
 
                 assertEquals(FrameKind.TRANSPORT_PARAMETERS, wire.next().kind);
-                assertNull(session.rememberedPlainParameters().orElse(null));
+                assertNull(session.security().rememberedParameters().orElse(null));
                 wire.feed(LIMITS);
                 wire.readStream();
                 assertEquals(PAYLOAD.length, stream.stats().bytesSent());
@@ -82,8 +82,8 @@ class PlainQmuxResumptionTest {
     @Test void acceptedEarlyStreamCannotEstablishWithZmuxParameters() throws Exception {
         try (var loops = EventLoops.create(1)) {
             var wire = new Carrier();
-            try (var session = Zmux.openEarly(wire.pipe(), ZmuxConfig.builder().eventLoops(loops).build());
-                 var stream = session.openStream()) {
+            try (var session = Zmux.startEarly(wire.pipe(), ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build());
+                 var stream = session.openBi(io.zmux.Preamble.EMPTY)) {
                 stream.write(PAYLOAD);
                 stream.finish();
                 wire.readStream();

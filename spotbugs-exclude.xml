@@ -87,6 +87,13 @@
     <Bug pattern="COMMAND_INJECTION, HARD_CODE_PASSWORD"/>
   </Match>
 
+  <!-- The TLS examples use the current JDK's keytool with fixed arguments and a private temporary directory. -->
+  <Match>
+    <Class name="~examples\.(Tls|Quic)"/>
+    <Method name="identity"/>
+    <Bug pattern="COMMAND_INJECTION"/>
+  </Match>
+
   <!-- The H3 connection loop serializes allocation, credit events, and request close callbacks. -->
   <Match>
     <Class name="io.zmux.http3.Http3ClientTransport$State"/>
@@ -117,6 +124,20 @@
     <Class name="~io\.zmux\.internal\..*"/>
   </Match>
 
+  <!-- The five final views have no mutable state of their own. Their identity is stable and the
+       enclosing session owns every operation. Returning a copy would violate that contract. -->
+  <Match>
+    <Class name="io.zmux.ZmuxSession"/>
+    <Method name="~(membership|observation|security|shaping|tuning)"/>
+    <Bug pattern="EI_EXPOSE_REP"/>
+  </Match>
+  <!-- Cache identity is shared by controllers. The builder must retain that same live handle. -->
+  <Match>
+    <Class name="io.zmux.control.SessionController$Options$Builder"/>
+    <Method name="cache"/>
+    <Bug pattern="EI_EXPOSE_REP2"/>
+  </Match>
+
   <!-- Public-API values that hold their argument by design: handles (sessions, pipes, carriers, a shared carrier cache, a listener whose limits change at run time), throwables and
        immutable collections are shared, not copied; the byte arrays of StreamDatagram are documented as not copied
        (the datagram path moves payloads without a copy). The seal Reply and Finish records belong to
@@ -126,8 +147,8 @@
     <Or>
       <Class name="io.zmux.Attempt$Result"/>
       <Class name="io.zmux.CarrierOpener$Opened"/>
-      <Class name="io.zmux.SessionController$Opened"/>
-      <Class name="io.zmux.SessionController$Options"/>
+      <Class name="io.zmux.control.SessionController$Opened"/>
+      <Class name="io.zmux.control.SessionController$Options"/>
       <Class name="~io\.zmux\.CandidateResult"/>
       <Class name="~io\.zmux\.DuplicateResult"/>
       <Class name="~io\.zmux\.PipeStats\$Failure"/>
@@ -177,7 +198,7 @@
     <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE, AT_NONATOMIC_64BIT_PRIMITIVE, AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/>
     <Or>
       <Class name="~io\.zmux\.internal\.core\.(Batch|ConnFlow|Session|SendBlock)(\$.*)?"/>
-      <Class name="io.zmux.SessionControl$RecoveryBatch"/>
+      <Class name="io.zmux.control.SessionControl$RecoveryBatch"/>
       <Class name="~io\.zmux\.internal\.loop\.(ExternalTransport|Forwarded|Operation|RecvLane|SessionHost)(\$.*)?"/>
       <!-- Nested classes named one by one: the gates and the hello planner are timers and inbounds driven by the session's loop only. -->
       <Class name="~io\.zmux\.internal\.loop\.(SendLane|SessionRuntime)"/>
@@ -192,12 +213,39 @@
     </Or>
   </Match>
 
+  <!-- Admission reads volatile publications. These underlying counters still have one writer,
+       the session owner. PipeTable.published is replaced as a whole by that same writer.
+       Scope the detector exception to the named fields so new shared state is still checked. -->
+  <Match>
+    <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE, AT_NONATOMIC_64BIT_PRIMITIVE, AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/>
+    <Or>
+      <And>
+        <Class name="io.zmux.internal.core.Datagrams"/>
+        <Field name="~(nativeInFlightBytes|packetDepth|memoryNeed|sendCount|receivedEntries|copyBytes|peerKnown|evictableBytes|nextSequence|sequenced|receivedBytes|capsuleCount|sendDeadline|copyCount|peerMax|nativeInFlight|capsuleBytes|queuedBytes|peerMaxRecord)"/>
+      </And>
+      <And>
+        <Class name="io.zmux.internal.core.Lifecycle"/>
+        <Field name="~(closePending|linger|recheck|sent|handOff|phase|handshake|code|waitLanes|recvCode|laneWait|readsCheck)"/>
+      </And>
+      <And><Class name="io.zmux.internal.core.PathHealth$Slot"/><Field name="abandonQueued"/></And>
+      <And>
+        <Class name="io.zmux.internal.core.Pipe"/>
+        <Field name="~(holdLocal|recordSplits|holdPeer|lastTraffic|recordSplitRejectedOverheadLimit)"/>
+      </And>
+      <And><Class name="io.zmux.internal.core.PipeTable"/><Field name="~(version|inputEpoch)"/></And>
+      <And><Class name="io.zmux.internal.core.StreamTable"/><Field name="~(openLocalBidiRecv|uniTarget|drainUnread)"/></And>
+      <!-- SessionRuntime holds the datagram queue monitor for both producers and the consumer. -->
+      <And><Class name="io.zmux.internal.core.Datagrams"/><Field name="~(pendingBytes|stagedDrops)"/></And>
+      <And><Class name="io.zmux.internal.core.Stream"/><Field name="~(pendingPackets|pendingPacketBytes)"/></And>
+    </Or>
+  </Match>
+
   <!-- Splice.Direction: its plain state belongs to the splice's serial context. Callbacks from loops, completions
        and limiters only set atomics and wake that context, whose wake counter and task queue order every hand-off;
        the detector sees the lambdas and assumes sharing. SpliceStructureTest lists those fields: a new one fails it. -->
   <Match>
     <Bug pattern="AT_STALE_THREAD_WRITE_OF_PRIMITIVE, AT_NONATOMIC_64BIT_PRIMITIVE, AT_NONATOMIC_OPERATIONS_ON_SHARED_VARIABLE"/>
-    <Class name="io.zmux.Splice$Direction"/>
+    <Class name="io.zmux.helper.Splice$Direction"/>
   </Match>
 
   <!-- A nested helper of a class that uses the outer instance as its monitor on purpose: the inner objects are
@@ -205,7 +253,7 @@
   <Match>
     <Bug pattern="USO_UNSAFE_OBJECT_SYNCHRONIZATION"/>
     <Or>
-      <Class name="io.zmux.CarrierCache$Attempt"/>
+      <Class name="io.zmux.control.CarrierCache$Attempt"/>
       <Class name="~io\.zmux\.internal\.loop\.ListenerHub\$.*"/>
       <Class name="~io\.zmux\.quic\.QuicPool\$Lease"/>
       <Class name="~io\.zmux\.http\.StreamingRequest\$(Reader|Writer)(\$1)?"/>
@@ -215,19 +263,19 @@
   <!-- These keyed collections are read via views, iteration, or nested owner methods. -->
   <Match>
     <Bug pattern="DMC_DUBIOUS_MAP_COLLECTION"/>
-    <Class name="io.zmux.CarrierCache$Entry"/>
+    <Class name="io.zmux.control.CarrierCache$Entry"/>
     <Field name="healthy"/>
   </Match>
   <Match>
     <Bug pattern="WOC_WRITE_ONLY_COLLECTION_FIELD"/>
     <Or>
-      <And><Class name="io.zmux.SessionController"/><Field name="pending"/></And>
+      <And><Class name="io.zmux.control.SessionController"/><Field name="pending"/></And>
       <And><Class name="io.zmux.internal.core.Session"/><Field name="suspensionObservers"/></And>
     </Or>
   </Match>
   <!-- Recovery plans pass their lists to the result record; each wait observes the current set of futures. -->
   <Match>
-    <Class name="io.zmux.SessionControl"/>
+    <Class name="io.zmux.control.SessionControl"/>
     <Or>
       <And><Method name="recoveryPlan"/><Bug pattern="WOC_WRITE_ONLY_COLLECTION_LOCAL"/></And>
       <And><Method name="recover"/><Bug pattern="PCAIL_POSSIBLE_CONSTANT_ALLOCATION_IN_LOOP"/></And>
@@ -260,13 +308,13 @@
   </Match>
   <!-- Settlements are live views that continue to receive updates after the direction finishes. -->
   <Match>
-    <Class name="io.zmux.SpliceDirection"/>
+    <Class name="io.zmux.helper.SpliceDirection"/>
     <Field name="settlement"/>
     <Bug pattern="EI_EXPOSE_REP, EI_EXPOSE_REP2"/>
   </Match>
   <!-- Publishing must not wait for the mirror consumer. Each missed publication updates the counter. -->
   <Match>
-    <Class name="io.zmux.SpliceMirror"/>
+    <Class name="io.zmux.helper.SpliceMirror"/>
     <Or>
       <And><Method name="publish"/><Bug pattern="MDM_THREAD_FAIRNESS"/></And>
       <And><Method name="miss"/><Bug pattern="MRC_METHOD_RETURNS_CONSTANT"/></And>
@@ -286,7 +334,7 @@
   </Match>
   <!-- Inline one-off collaborators keep their implementation next to the test that uses it. -->
   <Match>
-    <Class role="CLASS_ANONYMOUS" name="~io\.zmux\.(CarrierCacheSnapshotTest\$1|ControllerLifecycleTest\$[123]|ControllerSettlementTest\$3|SessionControllerTest\$1)"/>
+    <Class role="CLASS_ANONYMOUS" name="~io\.zmux\.control\.(CarrierCacheSnapshotTest\$1|ControllerLifecycleTest\$[123]|ControllerSettlementTest\$3|SessionControllerTest\$1)"/>
     <Bug pattern="SIC_INNER_SHOULD_BE_STATIC_ANON"/>
   </Match>
 
@@ -370,7 +418,7 @@
   <Match>
     <Bug pattern="DLS_DEAD_LOCAL_STORE"/>
     <Or>
-      <Class name="io.zmux.CarrierCache$Snapshot"/>
+      <Class name="io.zmux.control.CarrierCache$Snapshot"/>
       <And>
         <Class name="io.zmux.internal.loop.CarrierSampler"/>
         <Method name="reset"/>
@@ -391,7 +439,7 @@
        and Error Prone's RefactorSwitch asks for exactly this form. -->
   <Match>
     <Bug pattern="USBR_UNNECESSARY_STORE_BEFORE_RETURN"/>
-    <Class name="io.zmux.Splice$Direction"/>
+    <Class name="io.zmux.helper.Splice$Direction"/>
     <Or><Method name="pumpStream"/><Method name="pumpDatagramsOnce"/></Or>
   </Match>
   <Match>
@@ -415,7 +463,7 @@
       <Class name="io.zmux.http.ExchangeClient"/>
       <Class name="io.zmux.quic.QuicPool"/>
       <Class name="~io\.zmux\.Chunk(\$.*)?"/>
-      <Class name="io.zmux.CarrierCache"/>
+      <Class name="io.zmux.control.CarrierCache"/>
     </Or>
   </Match>
 

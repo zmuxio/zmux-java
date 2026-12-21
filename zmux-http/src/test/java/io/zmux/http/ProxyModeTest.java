@@ -1,7 +1,7 @@
 package io.zmux.http;
 
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.Candidate;
+import io.zmux.control.Candidate;
 import io.zmux.CandidateOutcome;
 import io.zmux.CarrierKind;
 import io.zmux.CarrierChoiceException;

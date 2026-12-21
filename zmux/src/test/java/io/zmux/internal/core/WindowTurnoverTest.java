@@ -225,7 +225,7 @@ class WindowTurnoverTest {
             // retirement and the release of a consumed held byte.
             budget.limit(319);
             Object key = new Object();
-            other.await(key, 2, () -> fail("turnover is still in use"));
+            other.register(key, 2, 2, 0, false, () -> fail("turnover is still in use"));
             flow.retire(1, 1);
             assertEquals(110, flow.maxDataValue());
             assertEquals(318, budget.used());

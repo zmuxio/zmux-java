@@ -1,8 +1,5 @@
 package io.zmux.http3;
 
-import io.zmux.CapacityLimits;
-import io.zmux.SessionPolicy;
-
 import static io.zmux.http3.H3TestSupport.reading;
 import static io.zmux.http3.H3TestSupport.take;
 import static io.zmux.http3.H3TestSupport.write;
@@ -53,7 +50,7 @@ import io.zmux.http.ExchangeConfig;
 import io.zmux.http.HttpCarrierClient;
 import io.zmux.http.HttpEndpoint;
 import io.zmux.http.internal.HttpTransport;
-import io.zmux.internal.spi.AdapterTestSupport;
+import io.zmux.internal.loop.AdapterTestSupport;
 import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.internal.spi.CarrierProvider;
 import io.zmux.quic.QuicOptions;
@@ -85,11 +82,11 @@ class Http3CarrierTest {
     private static final Duration PEEK_TIMEOUT = Duration.ofMinutes(1);
 
     private static CarrierSample carrierSample(ZmuxSession session, CompletableFuture<Void> published) throws Exception {
-        var sample = session.pipeStats().getFirst().carrierSample();
+        var sample = session.observation().pipeStats().getFirst().carrierSample();
         // The first read starts native collection when no sample has been published yet.
         if (sample.isPresent()) return sample.orElseThrow();
         published.get(30, TimeUnit.SECONDS);
-        return session.pipeStats().getFirst().carrierSample().orElseThrow();
+        return session.observation().pipeStats().getFirst().carrierSample().orElseThrow();
     }
 
     private static PipeIo observeSample(PipeIo pipe, CompletableFuture<Void> published) {
@@ -144,8 +141,8 @@ class Http3CarrierTest {
         try (var fixture = new QuicFixture(b -> b.inboundTransform((pipe, context) -> CompletableFuture.completedFuture(
                 pipe.carrier() == CarrierKind.HTTP3 ? observeSample(pipe, serverSample) : pipe)),
                 b -> b.streaming().exchange(exchange), null)) {
-            assertEquals(CarrierKind.HTTP3, fixture.client.streamingCandidate(fixture.uri, Map.of()).kind());
-            try (var client = Zmux.open(observeSample(fixture.stream(), clientSample), Role.CLIENT, fixture.config);
+            assertEquals(CarrierKind.HTTP3, fixture.client.streamingCandidate("streaming", fixture.uri, Map.of()).kind());
+            try (var client = Zmux.start(observeSample(fixture.stream(), clientSample), Role.CLIENT, fixture.config);
                  var accepted = fixture.listener.accept(WAIT)) {
                 assertNotNull(accepted);
                 H3TestSupport.exchange(client, accepted, 100_000);
@@ -156,7 +153,7 @@ class Http3CarrierTest {
                     assertTrue(counters.packetsSent() > 0);
                 }
             }
-            try (var client = Zmux.open(fixture.client.exchangePipe(fixture.uri.toString(), exchange), Role.CLIENT, fixture.config);
+            try (var client = Zmux.start(fixture.client.dial(fixture.uri.toString(), exchange), Role.CLIENT, fixture.config);
                  var accepted = fixture.listener.accept(WAIT)) {
                 assertNotNull(accepted);
                 H3TestSupport.exchange(client, accepted, 32_001);
@@ -166,12 +163,13 @@ class Http3CarrierTest {
     }
 
     @Test void exporterAuthenticatesABoundJoinOverTheSharedConnection() throws Exception {
-        try (var fixture = new QuicFixture(b -> b.pipeAuth(PipeAuth.exporter().withEndToEnd())
-                .allowRecordMode((carrier, mode, peer) -> true).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))), b -> b, HttpEndpoint.Builder::streaming, null)) {
+        try (var fixture = new QuicFixture(b -> b
+                .multipath(io.zmux.MultipathConfig.builder().pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).steadyAttachments(4).build())
+                .security(io.zmux.SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build()), b -> b, HttpEndpoint.Builder::streaming, null)) {
             var io = fixture.stream();
             assertTrue(io.isCarrierSecure());
             assertNotNull(io.capabilities().exporter());
-            try (var client = Zmux.open(io, Role.CLIENT, fixture.config);
+            try (var client = Zmux.start(io, Role.CLIENT, fixture.config);
                  var accepted = fixture.listener.accept(WAIT)) {
                 assertNotNull(accepted);
                 var joined = fixture.stream();
@@ -193,25 +191,25 @@ class Http3CarrierTest {
                 PipeIo up;
                 PipeIo down;
                 if (uploadFirst) {
-                    up = fixture.client.pipe(fixture.uri, headers, PipeOptions.Direction.SEND_ONLY, null);
+                    up = fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(headers, PipeOptions.Direction.SEND_ONLY));
                     var upload = next(arrivals);
                     assertEquals(HttpMethod.POST, upload.method());
-                    down = secondConnection.pipe(fixture.uri, headers, PipeOptions.Direction.RECEIVE_ONLY, null);
+                    down = secondConnection.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(headers, PipeOptions.Direction.RECEIVE_ONLY));
                     var download = next(arrivals);
                     assertEquals(HttpMethod.GET, download.method());
                     assertFalse(upload.channel().parent().equals(download.channel().parent()));
                 } else {
-                    down = fixture.client.pipe(fixture.uri, headers, PipeOptions.Direction.RECEIVE_ONLY, null);
+                    down = fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(headers, PipeOptions.Direction.RECEIVE_ONLY));
                     var download = next(arrivals);
                     assertEquals(HttpMethod.GET, download.method());
-                    up = fixture.client.pipe(fixture.uri, headers, PipeOptions.Direction.SEND_ONLY, null);
+                    up = fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(headers, PipeOptions.Direction.SEND_ONLY));
                     var upload = next(arrivals);
                     assertEquals(HttpMethod.POST, upload.method());
                     assertEquals(download.channel().parent(), upload.channel().parent());
                 }
                 var published = new CompletableFuture<Void>();
                 var pipe = observeSample(PipeIo.split(up, down), published);
-                try (var client = Zmux.open(pipe, Role.CLIENT, fixture.config);
+                try (var client = Zmux.start(pipe, Role.CLIENT, fixture.config);
                      var accepted = fixture.listener.accept(WAIT)) {
                     assertNotNull(accepted);
                     H3TestSupport.exchange(client, accepted, 8193);
@@ -219,7 +217,7 @@ class Http3CarrierTest {
                     assertEquals(CarrierSource.NETTY_QUIC, sample.source());
                     if (uploadId == null) uploadId = sample.carrierId();
                     else assertEquals(uploadId, sample.carrierId(), "receiving connection does not change the sender identity");
-                    var replay = fixture.client.pipe(fixture.uri, headers, PipeOptions.Direction.RECEIVE_ONLY, null);
+                    var replay = fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(headers, PipeOptions.Direction.RECEIVE_ONLY));
                     assertEquals(HttpMethod.GET, next(arrivals).method());
                     var rejected = reading(replay.reader()).poll(5, TimeUnit.SECONDS);
                     assertNotNull(rejected);
@@ -228,13 +226,12 @@ class Http3CarrierTest {
                     H3TestSupport.exchange(accepted, client, 8194);
                 }
             }
-            var orphan = fixture.client.pipe(fixture.uri, Map.of(JoinHint.PAIR_HEADER, List.of("AAAAAAAAAAAAAAAAAAAAAg")),
-                    PipeOptions.Direction.SEND_ONLY, null);
+            var orphan = fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(Map.of(JoinHint.PAIR_HEADER, List.of("AAAAAAAAAAAAAAAAAAAAAg")), PipeOptions.Direction.SEND_ONLY));
             var unmatched = next(arrivals);
             assertEquals(HttpMethod.POST, unmatched.method());
             unmatched.channel().close().get(5, TimeUnit.SECONDS);
             orphan.writer().close();
-            try (var client = Zmux.open(fixture.client.splitPipe(fixture.uri, Map.of(), null), Role.CLIENT, fixture.config);
+            try (var client = Zmux.start(fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.split(Map.of())), Role.CLIENT, fixture.config);
                  var accepted = fixture.listener.accept(WAIT)) {
                 assertNotNull(accepted);
                 H3TestSupport.exchange(client, accepted, 8195);
@@ -243,12 +240,13 @@ class Http3CarrierTest {
     }
 
     @Test void splitJoinAttachesBothDirectionsAsOneMember() throws Exception {
-        try (var fixture = new QuicFixture(b -> b.sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()),
+        try (var fixture = new QuicFixture(b -> b
+                .multipath(io.zmux.MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build()),
                 b -> b, HttpEndpoint.Builder::streaming, null);
-             var client = Zmux.open(fixture.stream(), Role.CLIENT, fixture.config);
+             var client = Zmux.start(fixture.stream(), Role.CLIENT, fixture.config);
              var accepted = fixture.listener.accept(WAIT)) {
             assertNotNull(accepted);
-            var joined = client.addPipe(fixture.client.splitPipe(fixture.uri, Map.of(), null), PipeOptions.defaults());
+            var joined = client.addPipe(fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.split(Map.of())), PipeOptions.defaults());
             var stats = joined.stats().orElseThrow();
             assertNotNull(stats.inbound());
             assertNotNull(stats.outbound());
@@ -260,7 +258,7 @@ class Http3CarrierTest {
         var taken = new LinkedBlockingQueue<Takeover>();
         var exchange = ExchangeConfig.builder(new byte[32]).holdTime(Duration.ofMillis(100)).build();
         try (var fixture = new QuicFixture(admitTakeover(taken, () -> {}), b -> b.exchange(exchange), null)) {
-            var client = fixture.client.exchangePipe(fixture.uri.toString(), exchange);
+            var client = fixture.client.dial(fixture.uri.toString(), exchange);
             var response = reading(client.reader());
             write(client.writer(), "exchange up");
             var takeover = taken.poll(5, TimeUnit.SECONDS);
@@ -341,13 +339,13 @@ class Http3CarrierTest {
         var taken = new LinkedBlockingQueue<Takeover>();
         var netty = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         try (var loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
-            var limits = ListenerConfig.builder().session(config).maxPending(1);
+            var config = ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var limits = ListenerConfig.builder().session(config).limits(io.zmux.ListenerLimits.builder().maxPending(1).build());
             try (var listener = Zmux.listener(admitTakeover(taken, () -> {}).apply(limits).build());
                  var endpoint = HttpEndpoint.builder(listener).streaming().build();
                  var server = Http3HostedTest.bind(netty, endpoint, holdHead(held));
                  var client = QuicFixture.newClient()) {
-                var pipe = client.pipe(server.uri().resolve("/carrier"), Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null);
+                var pipe = client.dial(server.uri().resolve("/carrier"), io.zmux.http.HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
                 checkUnopenedTakeover(listener, pipe, held, taken, (activeListener, head) -> {
                     assertTrue(server.observed().get(5, TimeUnit.SECONDS).cancel(false));
                     awaitSetupResult(head);
@@ -373,8 +371,8 @@ class Http3CarrierTest {
     private static void unopenedTakeover(Ending ending) throws Exception {
         var held = new CompletableFuture<Head>();
         var taken = new LinkedBlockingQueue<Takeover>();
-        try (var fixture = new QuicFixture(b -> b.handshakeTimeout(PEEK_TIMEOUT.multipliedBy(2)),
-                b -> admitTakeover(taken, () -> {}).apply(b).maxPending(1),
+        try (var fixture = new QuicFixture(b -> b,
+                b -> admitTakeover(taken, () -> {}).apply(b).limits(io.zmux.ListenerLimits.builder().handshakeTimeout(PEEK_TIMEOUT.multipliedBy(2)).maxPending(1).build()),
                 HttpEndpoint.Builder::streaming, holdHead(held))) {
             checkUnopenedTakeover(fixture.listener, fixture.stream(), held, taken, ending);
         }
@@ -501,8 +499,8 @@ class Http3CarrierTest {
         var verifier = new io.zmux.PrefixAuth.Verifier(options, store);
         var presenter = new io.zmux.PrefixAuth(options, slot, id, key, generations);
         try (var fixture = new QuicFixture(l -> l.admission(verifier.admission().build()), HttpEndpoint.Builder::streaming, null)) {
-            var pipe = fixture.client.splitPipe(fixture.uri, Map.of(), presenter);
-            try (var _ = Zmux.open(pipe, Role.CLIENT, fixture.config);
+            var pipe = fixture.client.dial(fixture.uri, io.zmux.http.HttpDialOptions.split(Map.of()).withCredential(presenter));
+            try (var _ = Zmux.start(pipe, Role.CLIENT, fixture.config);
                  var accepted = fixture.listener.accept(WAIT)) {
                 assertEquals(id, io.zmux.PrefixAuth.boundPrincipal(accepted).orElseThrow());
             }
@@ -525,11 +523,12 @@ class Http3CarrierTest {
 
         QuicFixture(UnaryOperator<ZmuxConfig.Builder> sessionConfig, UnaryOperator<ListenerConfig.Builder> listenerConfig,
                     UnaryOperator<HttpEndpoint.Builder> endpointConfig, Supplier<ChannelHandler> host) throws Exception {
-            config = sessionConfig.apply(ZmuxConfig.builder().eventLoops(loops)).build();
+            config = sessionConfig.apply(ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build())).build();
             listener = Zmux.listener(listenerConfig.apply(ListenerConfig.builder().session(config)).build());
             endpoint = endpointConfig.apply(HttpEndpoint.builder(listener)).build();
-            server = Http3Server.bind(LOOPBACK, QuicSslContextBuilder.forServer(H3TestSupport.kmf(), "changeit"),
-                    QUIC, endpoint, host);
+            var tls = QuicSslContextBuilder.forServer(H3TestSupport.kmf(), "changeit");
+            server = host == null ? Http3Server.bind(LOOPBACK, tls, QUIC, endpoint)
+                    : Http3Server.bind(LOOPBACK, tls, QUIC, endpoint, host);
             client = newClient();
             uri = URI.create("https://localhost:" + server.address().getPort() + "/carrier");
         }
@@ -540,7 +539,7 @@ class Http3CarrierTest {
         }
 
         PipeIo stream() throws IOException {
-            return client.pipe(uri, Map.of(), PipeOptions.Direction.BIDIRECTIONAL, null);
+            return client.dial(uri, io.zmux.http.HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
         }
 
         @Override public void close() {

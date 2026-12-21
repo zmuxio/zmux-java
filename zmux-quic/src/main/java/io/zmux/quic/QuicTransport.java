@@ -69,7 +69,7 @@ final class QuicTransport extends AbstractTransport.Native {
         if (lanes == null) return null;
         var opening = lanes.open();
         return opening == null ? null : opening.thenApply(w -> w == null ? null
-                : PipeIo.of(null, w).withCarrierConn(info().connection()).withCarrier(io.zmux.CarrierKind.QUIC));
+                : PipeIo.of(PipeIo.NO_READER, w).withCarrierConn(info().connection()).withCarrier(io.zmux.CarrierKind.QUIC));
     }
 
     @Override

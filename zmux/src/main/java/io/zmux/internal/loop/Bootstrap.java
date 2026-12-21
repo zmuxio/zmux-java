@@ -17,7 +17,15 @@ public final class Bootstrap {
     private Bootstrap() {}
 
     /** A started session: its driver and the negotiated application protocol ("" when none). */
-    public record Started(SessionRuntime driver, String applicationProtocol) {}
+    public record Started(SessionRuntime driver, String applicationProtocol) {
+        public void discard() {
+            driver.post(() -> driver.core().close(0, null));
+        }
+
+        void publish(CompletableFuture<Started> result) {
+            if (!result.complete(this)) discard();
+        }
+    }
 
     /**
      * A client's credential presentation: the bytes its carrier starts with, before any
@@ -45,11 +53,6 @@ public final class Bootstrap {
             if (cause != null) failed.accept(cause);
             else then.run();
         }
-    }
-
-    private static CompletableFuture<Started> start(SessionHost loop, CoreConfig cfg, Transport c, String alpn,
-                                                    DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration) {
-        return start(loop, cfg, c, alpn, hooks, registration, null, null);
     }
 
     /**
@@ -90,8 +93,7 @@ public final class Bootstrap {
     /** Starts a session on c, after writing prefix's bytes (prefix null: none). */
     private static CompletableFuture<Started> start(SessionHost loop, CoreConfig cfg, Transport c, String alpn,
                                                     DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration,
-                                                    Prefix prefix, PlainQmuxResumption early) {
-        CompletableFuture<Started> f = new CompletableFuture<>();
+                                                    Prefix prefix, PlainQmuxResumption early, CompletableFuture<Started> f) {
         java.util.function.Consumer<Throwable> fail = e -> {
             c.reject(e);
             Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(e));
@@ -116,15 +118,33 @@ public final class Bootstrap {
                 if (registration != null) unregister = registration.apply(d);
                 var attachment = d.attachBootstrap(c);
                 if (early != null) d.startEarlyHandshake((ExternalTransport) c, attachment, early);
-                Callbacks.EXECUTOR.execute(() -> f.complete(new Started(d, alpn)));
-            } catch (io.zmux.internal.wire.WireException | RuntimeException e) {
+                Callbacks.EXECUTOR.execute(() -> new Started(d, alpn).publish(f));
+            } catch (io.zmux.internal.wire.WireException | java.io.IOException | RuntimeException e) {
                 unregister.run();
                 if (driver != null) driver.failInternalNow(e);
                 c.reject(e);
                 Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(e));
             }
         };
-        Runnable r = prefix == null ? session : () -> present(c, prefix, session, fail);
+        Runnable r = prefix == null ? session : () -> {
+            // Only the loop may transfer the carrier from the pending prefix write to the session.
+            class Presentation {
+                boolean pending = true;
+
+                void finish(Throwable error) {
+                    if (!pending) return;
+                    pending = false;
+                    if (error != null) fail.accept(error);
+                    else if (f.isCancelled()) c.reject(null);
+                    else session.run();
+                }
+            }
+            var presentation = new Presentation();
+            f.whenComplete((value, error) -> {
+                if (f.isCancelled()) loop.tryExecute(() -> presentation.finish(error));
+            });
+            present(c, prefix, () -> presentation.finish(null), presentation::finish);
+        };
         if (loop.inLoop()) r.run();
         else if (!loop.tryExecute(r)) {
             c.reject(null); f.completeExceptionally(new IllegalStateException("event loop closed"));
@@ -183,15 +203,15 @@ public final class Bootstrap {
         }).build();
     }
 
-    /** Why {@link #withExporter} refuses cfg on c, or null when it does not; touches neither. */
+    /** Why {@link PipeIo.Capabilities.Builder#exporter} refuses cfg on c, or null when it does not; touches neither. */
     static String exporterError(CoreConfig cfg, Transport c) {
         TransportParams l = cfg.local();
         if (firstPipe(c) != null) return null;
         if (l.has(TransportParams.MULTIPATH) && l.secretFlags == 0) {
             return "multipath or resume without a secret source: set PipeAuth with a pre-shared key"
-                    + " (static or deferred) or the exporter, or use the secure carrier for the first pipe; withEndToEnd() alone is no source";
+                    + " (static or deferred) or the exporter, or use the secure carrier for the first pipe; endToEnd() alone is no source";
         }
-        if ((l.secretFlags & TransportParams.SECRET_EXPORTER) != 0 && !c.exporterPresent()) return "PipeAuth.exporter() on a carrier without an exporter";
+        if ((l.secretFlags & TransportParams.SECRET_EXPORTER) != 0 && !c.exporterPresent()) return "PipeAuth.Builder.exporter() on a carrier without an exporter";
         return null;
     }
 
@@ -200,28 +220,61 @@ public final class Bootstrap {
         return r == null || r == io.zmux.RecordMode.UNMANAGED ? null : io.zmux.internal.join.Mode.of(r);
     }
 
-    /** Runs the TLS handshake of engine over ch; f gets the connection as a pipe input. */
-    public static void tlsPipe(EventLoop loop, CoreConfig cfg, io.zmux.ClockDomain clock, SocketChannel ch, SSLEngine engine, boolean secure,
-                               CompletableFuture<PipeIo> f) {
-        TlsTransport.handshake(loop, ch, engine, clock, cfg.handshakeTimeout(), secure, cfg.budget(), (c, err) -> {
+    interface SocketInput {
+        Transport claim(PipeIo pipe, SessionHost host);
+    }
+
+    /** Keeps the raw TCP transport available when the input has not been transformed. */
+    public static PipeIo socketPipe(SocketChannel channel) {
+        var raw = io.zmux.carrier.PipeChannel.pipe(channel, channel, io.zmux.carrier.Framing.BYTE_STREAM,
+                io.zmux.Zmux.DEFAULT_MAX_RECORD_SIZE);
+        class Reader implements io.zmux.carrier.PipeReader, SocketInput, AdapterPorts.ReleasingHalf {
+            private final java.util.concurrent.atomic.AtomicBoolean taken = new java.util.concurrent.atomic.AtomicBoolean();
+            private final PipeIo input = raw.withHalves(this, raw.writer()).withCarrier(io.zmux.CarrierKind.RAW);
+
+            @Override public Transport claim(PipeIo pipe, SessionHost host) {
+                return pipe == input && host instanceof EventLoop loop && taken.compareAndSet(false, true)
+                        ? new SocketTransport(loop, channel) : null;
+            }
+
+            @Override public void start(Sink sink) {
+                if (!taken.compareAndSet(false, true)) throw new IllegalStateException("reader already taken");
+                raw.reader().start(sink);
+            }
+
+            @Override public void close() { raw.reader().close(); }
+            @Override public java.util.concurrent.CompletionStage<Void> released() {
+                return ((AdapterPorts.ReleasingHalf) raw.reader()).released();
+            }
+        }
+        return new Reader().input;
+    }
+
+    public static void tlsPipe(EventLoop loop, io.zmux.internal.memory.SharedMemory budget, io.zmux.ClockDomain clock,
+                               long timeout, SocketChannel ch, SSLEngine engine, boolean secure,
+                               Presenter presenter, CompletableFuture<PipeIo> f) {
+        Runnable cancel = TlsTransport.handshake(loop, ch, engine, clock, timeout, secure, budget, (c, err) -> {
             if (err != null) Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(err));
+            else if (f.isCancelled()) c.reject(null);
             else {
-                PipeIo io = c.asPipe();
-                // A dial cancelled meanwhile has nobody to take the connection: close it.
-                Callbacks.EXECUTOR.execute(() -> { if (!f.complete(io)) c.reject(null); });
+                Runnable deliver = () -> {
+                    PipeIo io = c.asPipe();
+                    Callbacks.EXECUTOR.execute(() -> { if (!f.complete(io)) c.reject(null); });
+                };
+                if (presenter == null) deliver.run();
+                else {
+                    // Handshake cancellation no longer owns the socket while the prefix is in flight.
+                    f.whenComplete((pipe, failure) -> {
+                        if (f.isCancelled()) loop.tryExecute(() -> c.reject(null));
+                    });
+                    present(c, presenter, deliver, failure -> {
+                        c.reject(failure);
+                        Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(failure));
+                    });
+                }
             }
         });
-    }
-
-    /** A session over a connected TCP or Unix-domain socket. */
-    public static CompletableFuture<Started> socket(EventLoop loop, CoreConfig cfg, SocketChannel ch, DriverHooks hooks) {
-        return socket(loop, cfg, ch, hooks, null);
-    }
-
-    public static CompletableFuture<Started> socket(EventLoop loop, CoreConfig cfg, SocketChannel ch, DriverHooks hooks,
-                                                   java.util.function.Function<SessionRuntime, Runnable> registration) {
-        SocketTransport c = new SocketTransport(loop, ch);
-        return start(loop, withExporter(cfg, c), c, "", hooks, registration);
+        f.whenComplete((pipe, failure) -> { if (f.isCancelled()) cancel.run(); });
     }
 
     /** A session over a pipe input. */
@@ -245,7 +298,11 @@ public final class Bootstrap {
             return Futures.failed(invalid);
         }
         Transport carrier = early == null ? Transport.claim(io) : null;
-        if (carrier == null) carrier = new ExternalTransport(loop.get(), io);
+        if (carrier == null) {
+            var host = loop.get();
+            if (early == null && io.reader() instanceof SocketInput socket) carrier = socket.claim(io, host);
+            if (carrier == null) carrier = new ExternalTransport(host, io);
+        }
         try {
             if (records != null) carrier = new SealedTransport(carrier, records, io.capabilities().exporter());
         } catch (IllegalArgumentException belowFloor) {
@@ -258,61 +315,6 @@ public final class Bootstrap {
             // The carrier owns io now and was closed: the caller must not close io again.
             return Futures.failed(invalid);
         }
-        return start(carrier.loop(), cfg, carrier, io.capabilities().applicationProtocol(), hooks, registration, null, early);
-    }
-
-    /**
-     * Runs the TLS handshake of engine over ch, then a session over it. A client without a
-     * negotiated application protocol closes before sending any record.
-     */
-    public static CompletableFuture<Started> tls(EventLoop loop, CoreConfig cfg, SocketChannel ch, SSLEngine engine,
-                                                 DriverHooks hooks) {
-        return tls(loop, cfg, ch, engine, hooks, null);
-    }
-
-    public static CompletableFuture<Started> tls(EventLoop loop, CoreConfig cfg, SocketChannel ch, SSLEngine engine,
-                                                DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration) {
-        return tls(loop, cfg, ch, engine, hooks, registration, null);
-    }
-
-    /** A TLS session whose carrier starts, after the handshake, with presenter's prefix (null: none). */
-    public static CompletableFuture<Started> tls(EventLoop loop, CoreConfig cfg, SocketChannel ch, SSLEngine engine,
-                                                DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration,
-                                                Presenter presenter) {
-        return tls(loop, cfg, ch, engine, false, hooks, registration, presenter);
-    }
-
-    /** As above; secure: the host declares the Bound contract for this connection. */
-    public static CompletableFuture<Started> tls(EventLoop loop, CoreConfig cfg, SocketChannel ch, SSLEngine engine, boolean secure,
-                                                DriverHooks hooks, java.util.function.Function<SessionRuntime, Runnable> registration,
-                                                Presenter presenter) {
-        CompletableFuture<Started> f = new CompletableFuture<>();
-        TlsTransport.handshake(loop, ch, engine, hooks.clockDomain(), cfg.handshakeTimeout(), secure, cfg.budget(), (c, err) -> {
-            if (err != null) {
-                Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(err));
-                return;
-            }
-            String alpn = c.info().applicationProtocol();
-            if (engine.getUseClientMode() && alpn.isEmpty()) {
-                c.shutdownOutput();
-                c.reject(null);
-                Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(
-                        new javax.net.ssl.SSLHandshakeException("no application protocol negotiated")));
-                return;
-            }
-            CoreConfig sc;
-            try {
-                sc = withExporter(cfg, c);
-            } catch (IllegalArgumentException invalid) {
-                Callbacks.EXECUTOR.execute(() -> f.completeExceptionally(invalid));
-                return;
-            }
-            start(loop, sc, c, alpn, hooks, registration,
-                    presenter == null ? null : () -> presenter.prefix(alpn, c.serverName(), c::export, c.handshakeProtocol()), null).whenComplete((s, e) -> {
-                if (e != null) f.completeExceptionally(e);
-                else f.complete(s);
-            });
-        });
-        return f;
+        return start(carrier.loop(), cfg, carrier, io.capabilities().applicationProtocol(), hooks, registration, null, early, new CompletableFuture<>());
     }
 }

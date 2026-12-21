@@ -9,6 +9,7 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.zmux.http.internal.HttpTransport;
+import io.zmux.internal.spi.Dial;
 import io.netty.channel.group.ChannelGroup;
 import io.netty.channel.group.ChannelGroupFuture;
 import io.netty.channel.group.DefaultChannelGroup;
@@ -31,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The client's HTTP connections: a channel for one request at a time, with an HTTP object codec
@@ -51,6 +53,8 @@ final class Connections {
     final HttpTransport.Client h3;
     /** Shared HTTP/2 or HTTP/3 connections by origin, according to the client version. */
     private final Map<String, CompletableFuture<Channel>> shared = new HashMap<>();
+    /** Dedicated requests still resolving or connecting, before the channel is handed out. */
+    private final java.util.Set<RequestOpening> dedicated = new java.util.HashSet<>();
     /** Idle HTTP/1.1 connections by origin. */
     private final Map<String, ArrayDeque<Channel>> idle = new HashMap<>();
     /** Every connection opened and not yet closed, those still connecting too: {@link #close} closes them all. */
@@ -209,7 +213,24 @@ final class Connections {
 
     /** A new connection; http1: HTTP/1.1 only. Complete once its protocol is known. */
     private CompletableFuture<Channel> connect(URI u, boolean http1) {
-        CompletableFuture<Channel> f = new CompletableFuture<>();
+        var target = address(u);
+        var f = new RequestOpening();
+        if (http1) {
+            synchronized (this) {
+                if (closed) return CompletableFuture.failedFuture(HttpCarrierClient.closedFailure());
+                dedicated.add(f);
+            }
+            f.whenComplete((channel, failure) -> {
+                synchronized (this) { dedicated.remove(f); }
+            });
+        }
+        f.orTimeout(connectTimeout.toNanos(), TimeUnit.NANOSECONDS);
+        Dial.resolve(target, f, (peer, failed) -> connect(u, http1, peer, f, failed));
+        return f;
+    }
+
+    private void connect(URI u, boolean http1, InetSocketAddress peer, CompletableFuture<Channel> f,
+                         java.util.function.Consumer<Throwable> failed) {
         boolean tls = secure(u);
         boolean priorKnowledge = !tls && !http1 && version == Version.HTTP_2;
         Bootstrap b = new Bootstrap().group(group).channel(NioSocketChannel.class)
@@ -229,12 +250,10 @@ final class Connections {
 
                                 @Override protected void handshakeFailure(ChannelHandlerContext ctx, Throwable cause) {
                                     f.completeExceptionally(cause);
-                                    ctx.close();
                                 }
 
                                 @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
                                     f.completeExceptionally(cause);
-                                    ctx.close();
                                 }
                             });
                         } else if (priorKnowledge) {
@@ -244,13 +263,18 @@ final class Connections {
                         }
                     }
                 });
-        ChannelFuture cf = b.connect(new InetSocketAddress(u.getHost(), port(u)));
-        track(cf.channel());
+        ChannelFuture cf;
+        // Close must see every initiated connection, including one just leaving DNS.
+        synchronized (this) {
+            if (closed || f.isDone()) return;
+            cf = b.connect(peer);
+            channels.add(cf.channel());
+        }
+        f.whenComplete((channel, failure) -> { if (failure != null) cf.channel().close(); });
         cf.addListener(r -> {
-            if (!r.isSuccess()) f.completeExceptionally(r.cause());
+            if (!r.isSuccess()) failed.accept(r.cause());
             else if (!tls) f.complete(cf.channel());
         });
-        return f;
     }
 
     private void track(Channel channel) {
@@ -269,14 +293,16 @@ final class Connections {
      * connecting. Complete once they are closed.
      */
     ChannelGroupFuture close() {
-        List<CompletableFuture<Channel>> quic;
+        List<CompletableFuture<Channel>> pending;
         synchronized (this) {
             closed = true;
             idle.clear();
-            quic = http3() ? List.copyOf(shared.values()) : List.of();
+            pending = new java.util.ArrayList<>(shared.values());
+            pending.addAll(dedicated);
+            dedicated.clear();
             shared.clear();
         }
-        for (var opening : quic) opening.completeExceptionally(HttpCarrierClient.closedFailure());
+        for (var opening : pending) opening.completeExceptionally(HttpCarrierClient.closedFailure());
         return channels.close();
     }
 

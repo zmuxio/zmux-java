@@ -199,14 +199,17 @@ final class Limiter {
         return Math.min(tokens + Math.max(rate, 1) * gainTime(refilled, now, rate, srtt, p), BUCKET_QUANTA * q);
     }
 
-    void settle(long now, long bytes, double rate, long srtt, Params p) {
-        tokens = bucket(now, rate, srtt, p) - bytes;
+    void settle(long now, long bytes, long paced, double rate, long srtt, Params p) {
+        // Only paced frames may borrow. Control spends surplus above the admission byte.
+        double available = bucket(now, rate, srtt, p);
+        double floor = Math.min(1, available - paced);
+        tokens = Math.max(available - bytes, floor); // the surplus after control may exceed one token
         hasTokens = true;
         refilled = now;
     }
 
     void advance(long now, long inFlightNow, double rate, long srtt, Params p) {
-        settle(now, 0, rate, srtt, p);
+        settle(now, 0, 0, rate, srtt, p);
         if (mode == CRUISE) {
             walk(now, unit(srtt), downDone(rate, srtt, p));
             phase = (int) walkPhase;

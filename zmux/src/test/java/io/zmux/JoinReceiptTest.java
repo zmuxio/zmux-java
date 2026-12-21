@@ -24,24 +24,29 @@ class JoinReceiptTest {
     }
 
     private static ZmuxConfig.Builder configBuilder(EventLoops loops, int cap) {
-        return ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(cap).withJoinHeadroom(0)))
-                .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd());
+        return ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                .multipath(MultipathConfig.builder().steadyAttachments(cap)
+                        .joinHeadroom(0)
+                        .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build());
     }
 
     @Test void proofDeliveredAfterTimeoutCannotChangeAnyHandleOrRepeatTheOutcome() throws Exception {
         // HS-22.
         var release = new CompletableFuture<Runnable>();
         try (var loops = EventLoops.create(2)) {
-            var client = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                    .joinTimeout(Duration.ofMillis(750)).build();
-            try (var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(loops, 4)));
-                 var c = Zmux.connect(listener.localAddress(), client); var s = listener.accept()) {
+            var client = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .timeouts(Timeouts.builder().joinTimeout(Duration.ofMillis(750)).build()).build();
+            try (var listener = Zmux.listener(ListenerConfig.of(config(loops, 4))).serve(NetworkTest.any());
+                 var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, client); var s = listener.accept()) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 listener.adapter().handle(pair[1], JoinHint.inBand(null));
                 var pipe = c.addPipe(PipeIo.of(pair[0].reader(), new SessionTestSupport.LateConfirm(pair[0].writer(), release::complete)),
                         PeerAttachedTest.NO_WAIT);
                 var other = c.pipes().stream().filter(p -> p.id().equals(pipe.id())).findFirst().orElseThrow();
-                var waiting = other.attached();
+                var waiting = other.waitAttached();
                 var confirm = release.get(5, TimeUnit.SECONDS);
                 try {
                     var reason = assertThrows(ExecutionException.class, () -> waiting.get(5, TimeUnit.SECONDS)).getCause();
@@ -126,13 +131,15 @@ class JoinReceiptTest {
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
                  var listener = Zmux.listener(ListenerConfig.of(config(loops, 4)))) {
                 var clock = new ManualClock();
-                var cfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain()).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).joinTimeout(Duration.ofMinutes(1))
-                        .pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
+                var cfg = ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
+                        .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                        .timeouts(Timeouts.builder().joinTimeout(Duration.ofMinutes(1)).build())
                         .build();
                 var bootstrap = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var ack = new AckGate(bootstrap[1].writer());
                 listener.adapter().handle(PipeIo.of(bootstrap[1].reader(), ack), JoinHint.inBand(null));
-                try (var c = Zmux.open(bootstrap[0], Role.CLIENT, cfg); var s = listener.accept()) {
+                try (var c = Zmux.start(bootstrap[0], Role.CLIENT, cfg); var s = listener.accept()) {
                     ack.armed = true;
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var incoming = listener.adapter().handle(pair[1], JoinHint.inBand(null));
@@ -147,7 +154,7 @@ class JoinReceiptTest {
                     ZmuxPipe returned = early ? adding.get(1, TimeUnit.SECONDS) : observed;
                     Throwable reason;
                     try {
-                        var attached = observed.attached();
+                        var attached = observed.waitAttached();
                         assertFalse(attached.isDone(), "the peer's positive PIPE_ACK is still in flight");
                         SessionTestSupport.await(c, () -> clock.pending().contains(deadline));
                         clock.jump(Duration.ofNanos(deadline));
@@ -157,7 +164,7 @@ class JoinReceiptTest {
                         assertInstanceOf(JoinTimeoutException.class, reason);
                         SessionTestSupport.inactive(observed);
                         assertFalse(PeerAttachedTest.held(c, observed));
-                        assertTrue(c.pipeStats().stream().noneMatch(st -> st.pipe().equals(observed.id())));
+                        assertTrue(c.observation().pipeStats().stream().noneMatch(st -> st.pipe().equals(observed.id())));
                         assertSame(reason, assertThrows(ExecutionException.class, () -> attached.get(5, TimeUnit.SECONDS)).getCause());
                     } finally {
                         deliver.run();
@@ -177,8 +184,9 @@ class JoinReceiptTest {
         for (boolean early : new boolean[]{false, true}) for (int offset : new int[]{-1, 0, 1}) {
             var clock = new ManualClock();
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
-                 var l = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(loops, 4)));
-                 var c = Zmux.connect(l.localAddress(), configBuilder(loops, 4).clockDomain(clock.domain()).build());
+                 var l = Zmux.listener(ListenerConfig.of(config(loops, 4))).serve(NetworkTest.any());
+                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, configBuilder(loops, 4)
+                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build()).build());
                  var server = l.accept()) {
                 var send = new CompletableFuture<Runnable>();
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -191,7 +199,7 @@ class JoinReceiptTest {
                 SessionTestSupport.await(c, () -> clock.pending().contains(deadline));
                 var handle = early ? joining.get(5, TimeUnit.SECONDS)
                         : c.pipes().stream().filter(p -> !p.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow();
-                var waiting = handle.attached();
+                var waiting = handle.waitAttached();
                 clock.jump(Duration.ofNanos(deadline + offset));
                 send.get(5, TimeUnit.SECONDS).run();
                 if (offset < 0) {
@@ -211,8 +219,10 @@ class JoinReceiptTest {
         // HS-24.
         for (boolean timeout : new boolean[]{false, true}) {
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-                var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                        .noMaxIdleTimeout().joinTimeout(Duration.ofSeconds(10)).build();
+                var config = ZmuxConfig.builder()
+                        .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                        .multipath(MultipathConfig.builder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                        .timeouts(Timeouts.builder().noMaxIdleTimeout().joinTimeout(Duration.ofSeconds(10)).build()).build();
                 try (var f = new SessionTestSupport.Fixture(config)) {
                     var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                     var sawHello = TakeoverTest.reading(p[1]);
@@ -229,7 +239,7 @@ class JoinReceiptTest {
                                 var core = driver.core();
                                 core.handleTimeout(core.now() + core.joinDeadline());
                                 // Read the failed core attachment before the driver drains the abort.
-                                var failed = f.client.pipeStats().stream().filter(stats -> stats.failure() != null)
+                                var failed = f.client.observation().pipeStats().stream().filter(stats -> stats.failure() != null)
                                         .findFirst().orElseThrow();
                                 driver.roundEnd();
                                 advanced.complete(failed.failure());
@@ -280,11 +290,10 @@ class JoinReceiptTest {
     @Test void capacityChangeReportsTheCarrierItJoins() throws Exception {
         try (var loops = EventLoops.create(2); var f = new SessionTestSupport.Fixture(config(loops, 4))) {
             f.listener.drain("joins remain open");
-            var snapshot = f.client.capacity();
+            var snapshot = f.client.membership().capacity();
             var member = new MemberSpec("", List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults())));
-            try (var change = f.client.beginChange(new ChangeRequest(snapshot.policyRevision(), snapshot.observed(),
-                    Duration.ofSeconds(45), List.of(member), java.util.Set.of(), 0))) {
-                var attempt = change.startMember(0, (setup, request) -> {
+            try (var change = f.client.membership().beginChange(ChangeRequest.builder(snapshot.policyRevision(), snapshot.observed(), Duration.ofSeconds(45)).add(List.of(member)).build())) {
+                var attempt = change.startMember(0, request -> {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     f.listener.adapter().handle(pair[1], JoinHint.inBand(null));
                     return new CarrierOpener.Opened(List.of(pair[0]));
@@ -301,8 +310,11 @@ class JoinReceiptTest {
         // HS-20: the local record-mode check precedes the host authorizer, so the refusal names no assigned id.
         var authorized = new CompletableFuture<PipeId>();
         try (var loops = EventLoops.create(2)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd())
-                    .sessionPolicy(SessionPolicy.defaults().withAuthorizeJoin(request -> authorized.complete(request.pipe())).withLimits(CapacityLimits.defaults().withSteadyAttachments(4))).allowRecordMode((carrier, mode, peer) -> false)
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder()
+                            .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).authorizeJoin(request -> authorized.complete(request.pipe())).steadyAttachments(4).build())
+                    .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> false).build())
                     .build();
             try (var f = new SessionTestSupport.Fixture(config)) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
@@ -317,10 +329,10 @@ class JoinReceiptTest {
 
     @Test void peerLimitRefusesTheAdditionalAttachment() throws Exception {
         try (var loops = EventLoops.create(2);
-             var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(loops, 2)));
-             var client = Zmux.connect(listener.localAddress(), config(loops, 6)); var server = listener.accept()) {
-            client.addPipe(listener.localAddress(), PipeOptions.defaults());
-            assertThrows(JoinRefusedException.class, () -> client.addPipe(listener.localAddress(), PipeOptions.defaults()));
+             var listener = Zmux.listener(ListenerConfig.of(config(loops, 2))).serve(NetworkTest.any());
+             var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config(loops, 6)); var server = listener.accept()) {
+            client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
+            assertThrows(JoinRefusedException.class, () -> client.addPipe(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults()));
             assertEquals(2, server.pipes().size());
         }
     }
@@ -330,8 +342,8 @@ class JoinReceiptTest {
         // HS-04, HS-24.
         for (boolean stop : new boolean[]{false, true}) {
             try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor();
-                 var listener = Zmux.listen(NetworkTest.any(), ListenerConfig.of(config(loops, 4)));
-                 var client = Zmux.connect(listener.localAddress(), config(loops, 4)); var server = listener.accept()) {
+                 var listener = Zmux.listener(ListenerConfig.of(config(loops, 4))).serve(NetworkTest.any());
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config(loops, 4)); var server = listener.accept()) {
                 var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var reply = new CompletableFuture<PipeWriter.Completion>();
                 var writer = new PipeWriter() {

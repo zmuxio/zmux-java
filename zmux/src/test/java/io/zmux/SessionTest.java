@@ -30,7 +30,7 @@ class SessionTest {
     @BeforeAll
     static void setUp() {
         loops = EventLoops.create(2);
-        cfg = ZmuxConfig.builder().eventLoops(loops).enableDatagrams(true).build();
+        cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build();
     }
 
     @AfterAll
@@ -49,10 +49,10 @@ class SessionTest {
     @Test
     void echoWithPreamble() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream a = p.client().openStream(Preamble.builder().openInfo("dst:1".getBytes(UTF_8)).build());
+            ZmuxStream a = p.client().openBi(Preamble.builder().openInfo("dst:1".getBytes(UTF_8)).build());
             a.write("hello".getBytes(UTF_8));
             a.finish();
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             assertArrayEquals("dst:1".getBytes(UTF_8), b.preamble().openInfo());
             assertArrayEquals("hello".getBytes(UTF_8), readAll(b));
             b.write("world".getBytes(UTF_8));
@@ -65,16 +65,16 @@ class SessionTest {
     @Test
     void preamblePriorityReportsTheOpenersPriority() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream plain = p.client().openStream();
+            ZmuxStream plain = p.client().openBi(Preamble.EMPTY);
             assertTrue(plain.preamblePriority().isEmpty(), "a local stream has none");
             plain.write("a".getBytes(UTF_8));
-            ZmuxStream ranked = p.client().openStream();
+            ZmuxStream ranked = p.client().openBi(Preamble.EMPTY);
             ranked.setPeerPriority(new Priority(1, true));
             ranked.write("b".getBytes(UTF_8));
             ranked.finish();
             plain.finish();
-            ZmuxStream first = p.server().acceptStream();
-            ZmuxStream second = p.server().acceptStream();
+            ZmuxStream first = p.server().acceptBi();
+            ZmuxStream second = p.server().acceptBi();
             assertTrue(first.preamblePriority().isEmpty(), "the opener sent none");
             assertEquals(java.util.Optional.of(new Priority(1, true)), second.preamblePriority());
             // The priority a sending part holds is the last set, by the application or the peer, whichever came last.
@@ -100,7 +100,7 @@ class SessionTest {
                 fs.add(ex.submit(() -> {
                     byte[] data = new byte[size];
                     new Random(seed).nextBytes(data);
-                    ZmuxStream s = p.client().openStream(Preamble.builder().openInfo(new byte[] {(byte) seed}).build());
+                    ZmuxStream s = p.client().openBi(Preamble.builder().openInfo(new byte[] {(byte) seed}).build());
                     s.write(data);
                     s.finish();
                     assertArrayEquals(data, readAll(s));
@@ -109,7 +109,7 @@ class SessionTest {
                 }));
             }
             for (int i = 0; i < streams; i++) {
-                ZmuxStream s = p.server().acceptStream();
+                ZmuxStream s = p.server().acceptBi();
                 fs.add(ex.submit(() -> {
                     byte[] got = readAll(s);
                     byte[] want = new byte[size];
@@ -128,16 +128,16 @@ class SessionTest {
     @Test
     void resetAndStopReachThePeer() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             a.write("x".getBytes(UTF_8));
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             a.reset(7);
             StreamResetException e = assertThrows(StreamResetException.class, () -> readAll(b));
             assertEquals(7, e.code());
             b.stop(9);
-            ZmuxStream c = p.client().openStream();
+            ZmuxStream c = p.client().openBi(Preamble.EMPTY);
             c.write("y".getBytes(UTF_8));
-            ZmuxStream d = p.server().acceptStream();
+            ZmuxStream d = p.server().acceptBi();
             d.stop(5);
             StreamStoppedException s = assertThrows(StreamStoppedException.class, () -> {
                 // Until the STOP_SENDING arrives: a fixed amount can fit in the buffers under load.
@@ -155,11 +155,11 @@ class SessionTest {
     @Test
     void streamDatagramsOutliveTheReleaseOfAnEndedStream() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             a.write(new byte[] {9});
-            for (int i = 1; i <= 3; i++) a.sendDatagram(i, ByteBuffer.wrap(new byte[] {(byte) i}));
+            for (int i = 1; i <= 3; i++) a.trySendDatagram(i, ByteBuffer.wrap(new byte[] {(byte) i}), DatagramSendOptions.INHERIT);
             a.finish();
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             // The datagrams precede the FIN on the wire: reading to the end means they are queued.
             assertArrayEquals(new byte[] {9}, b.inputStream().readAllBytes());
             b.finish();
@@ -179,34 +179,34 @@ class SessionTest {
     @Test
     void concurrentStreamDatagramWaitersAreEachServedAndTimeoutsWithdraw() throws Exception {
         try (Pair p = Pair.memory(cfg); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             a.write(new byte[] {1});
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             assertThrows(java.net.SocketTimeoutException.class, () -> b.receiveDatagram(Duration.ofMillis(20)));
             Future<StreamDatagram> first = ex.submit(() -> b.receiveDatagram());
             Future<StreamDatagram> second = ex.submit(() -> b.receiveDatagram());
             Thread.sleep(50);
-            a.sendDatagram(1, ByteBuffer.wrap(new byte[] {1}));
-            a.sendDatagram(2, ByteBuffer.wrap(new byte[] {2}));
+            a.trySendDatagram(1, ByteBuffer.wrap(new byte[] {1}), DatagramSendOptions.INHERIT);
+            a.trySendDatagram(2, ByteBuffer.wrap(new byte[] {2}), DatagramSendOptions.INHERIT);
             long contexts = first.get(5, java.util.concurrent.TimeUnit.SECONDS).context()
                     + second.get(5, java.util.concurrent.TimeUnit.SECONDS).context();
             assertEquals(3, contexts);
             // Establishment reports the path datagram payload once; nothing else is queued.
-            assertEquals(new SessionEvent.DatagramPathChanged(p.server().info().pathDatagramPayload(), p.server().info().nativeDatagramPayload(),
-                    p.server().info().nativeDatagramAvailable()), p.server().nextEvent(Duration.ofSeconds(5)));
+            assertEquals(new SessionEvent.DatagramPathChanged(p.server().info().datagramPath().pathPayload(), p.server().info().datagramPath().nativePayload(),
+                    p.server().info().datagramPath().nativeAvailable()), p.server().nextEvent(Duration.ofSeconds(5)));
             assertThrows(java.net.SocketTimeoutException.class, () -> p.server().nextEvent(Duration.ofMillis(20)));
-            assertThrows(java.net.SocketTimeoutException.class, () -> p.server().datagrams().receive(Duration.ofMillis(20)));
-            p.client().datagrams().send(ByteBuffer.wrap(new byte[] {7}));
-            assertArrayEquals(new byte[] {7}, p.server().datagrams().receive(Duration.ofSeconds(5)));
+            assertThrows(java.net.SocketTimeoutException.class, () -> p.server().datagrams().receiveDatagram(Duration.ofMillis(20)));
+            p.client().datagrams().trySendDatagram(ByteBuffer.wrap(new byte[] {7}), DatagramSendOptions.INHERIT);
+            assertArrayEquals(new byte[] {7}, p.server().datagrams().receiveDatagram(Duration.ofSeconds(5)));
         }
     }
 
     @Test
     void readTimeoutCountsTheWaitBehindAnotherReader() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             a.write(new byte[] {1});
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             assertEquals(1, b.read(new byte[1], 0, 1));
             var pending = b.readAsync(ByteBuffer.allocate(1));
             b.setReadTimeout(Duration.ofMillis(30));
@@ -219,9 +219,9 @@ class SessionTest {
     @Test
     void closingTheInputViewKeepsTheSendingPart() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             a.write(new byte[] {1});
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             assertEquals(1, b.read(new byte[1], 0, 1));
             b.inputStream().close();
             try (var out = b.outputStream()) { out.write(new byte[] {4, 5}); }
@@ -232,13 +232,13 @@ class SessionTest {
     @Test
     void datagramsAndPing() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            p.client().datagrams().send(ByteBuffer.wrap("dg".getBytes(UTF_8)));
-            assertArrayEquals("dg".getBytes(UTF_8), p.server().datagrams().receive());
-            Duration rtt = p.client().ping();
+            p.client().datagrams().trySendDatagram(ByteBuffer.wrap("dg".getBytes(UTF_8)), DatagramSendOptions.INHERIT);
+            assertArrayEquals("dg".getBytes(UTF_8), p.server().datagrams().receiveDatagram());
+            Duration rtt = p.client().observation().ping();
             assertTrue(rtt.compareTo(Duration.ofSeconds(5)) < 0);
-            ZmuxStream a = p.client().openStream();
-            a.sendDatagram(3, ByteBuffer.wrap("sd".getBytes(UTF_8)));
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
+            a.trySendDatagram(3, ByteBuffer.wrap("sd".getBytes(UTF_8)), DatagramSendOptions.INHERIT);
+            ZmuxStream b = p.server().acceptBi();
             StreamDatagram d = b.receiveDatagram();
             assertEquals(3, d.context());
             assertArrayEquals("sd".getBytes(UTF_8), d.payload());
@@ -248,9 +248,9 @@ class SessionTest {
     @Test
     void closeReportsTheCodeToThePeer() throws Exception {
         Pair p = Pair.memory(cfg);
-        ZmuxStream b0 = p.client().openStream();
+        ZmuxStream b0 = p.client().openBi(Preamble.EMPTY);
         b0.write(new byte[1]);
-        ZmuxStream pending = p.server().acceptStream();
+        ZmuxStream pending = p.server().acceptBi();
         p.client().abort(42, "bye");
         SessionError e = p.server().awaitClosed();
         SessionError.ApplicationClosed ac = assertInstanceOf(SessionError.ApplicationClosed.class, e);
@@ -266,9 +266,9 @@ class SessionTest {
     @Test
     void readTimeoutAndShutdown() throws Exception {
         Pair p = Pair.memory(cfg);
-        ZmuxStream a = p.client().openStream();
+        ZmuxStream a = p.client().openBi(Preamble.EMPTY);
         a.write("q".getBytes(UTF_8));
-        ZmuxStream b = p.server().acceptStream();
+        ZmuxStream b = p.server().acceptBi();
         assertEquals(1, b.read(new byte[8], 0, 8));
         b.setReadTimeout(Duration.ofMillis(50));
         assertThrows(java.net.SocketTimeoutException.class, () -> b.read(new byte[8], 0, 8));
@@ -284,10 +284,10 @@ class SessionTest {
     @Test
     void shutdownDoesNotWaitForTheHandlesOfEndedStreams() throws Exception {
         Pair p = Pair.memory(cfg);
-        ZmuxStream a = p.client().openStream();
+        ZmuxStream a = p.client().openBi(Preamble.EMPTY);
         a.write("q".getBytes(UTF_8));
         a.finish();
-        ZmuxStream b = p.server().acceptStream();
+        ZmuxStream b = p.server().acceptBi();
         assertEquals("q", new String(b.inputStream().readAllBytes(), StandardCharsets.UTF_8));
         b.write("r".getBytes(UTF_8));
         b.finish();
@@ -304,11 +304,11 @@ class SessionTest {
     @Test
     void streamViewsAndUtf8() throws Exception {
         try (Pair p = Pair.memory(cfg)) {
-            ZmuxStream a = p.client().openStream();
+            ZmuxStream a = p.client().openBi(Preamble.EMPTY);
             try (var out = a.outputStream()) {
                 out.write("ünïcode".getBytes(StandardCharsets.UTF_8));
             }
-            ZmuxStream b = p.server().acceptStream();
+            ZmuxStream b = p.server().acceptBi();
             assertEquals("ünïcode", new String(b.inputStream().readAllBytes(), StandardCharsets.UTF_8));
         }
     }

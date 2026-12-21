@@ -44,14 +44,14 @@ class ProofTest {
     @Test void mutualProofsGivePqAuthentication() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             ZmuxConfig cfg = SealTest.sessions(loops).build();
-            var sc = ServerConfig.builder(SealTest.gate(null), SealTest.NODE)
+            var sc = ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE)
                     .anchor(in -> new VerifyVerdict(new Principal(7, new byte[] {7}), CLIENT_PROOF.keyId(), null)).requirePqAuth(true)
                     .signer(NODE_PROOF).build();
-            try (var l = Zmux.listen(NetworkTest.any(), ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build())) {
+            try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build()).serve(NetworkTest.any())) {
                 ClientConfig cc = SealTest.client().anchor(pinWithProof()).requirePqAuth(true).signer(CLIENT_PROOF).build();
                 PipeIo p = SealTest.establish(SealTest.tcp(l.localAddress()), cc);
                 assertTrue(Seal.peerOf(p).orElseThrow().pqAuthenticated());
-                try (var _ = Zmux.open(p, Role.CLIENT, cfg); var s = l.accept(SealTest.WAIT)) {
+                try (var _ = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(SealTest.WAIT)) {
                     Peer client = (Peer) s.admitted().orElseThrow();
                     assertTrue(client.pqAuthenticated());
                     // The Peer carries the principal the verdict gave.
@@ -68,14 +68,14 @@ class ProofTest {
             ZmuxConfig cfg = SealTest.sessions(loops).build();
             List<String> reasons = new CopyOnWriteArrayList<>();
             var refused = new CountDownLatch(1);
-            var sc = ServerConfig.builder(SealTest.gate(null), SealTest.NODE)
+            var sc = ServerConfig.builder(SealTest.gate(null)).staticKey(SealTest.NODE)
                     .anchor(in -> new VerifyVerdict(new Principal(Principal.NODE_KEY, in.peerStatic()), CLIENT_PROOF.keyId(), null)).build();
             var lc = ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc))
                     .onReject(i -> {
                         reasons.add(i.reason());
                         if ("credentials_failed".equals(i.reason())) refused.countDown();
                     }).build();
-            try (var l = Zmux.listen(NetworkTest.any(), lc)) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any())) {
                 var e = fails(Seal.establish(SealTest.tcp(l.localAddress()), SealTest.client().anchor(pinWithProof()).build()).toCompletableFuture());
                 assertInstanceOf(CredentialsFailedException.class, e);
                 var pq = fails(Seal.establish(SealTest.tcp(l.localAddress()), SealTest.client().requirePqAuth(true).build()).toCompletableFuture());

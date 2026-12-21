@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import org.junit.jupiter.api.Test;
 
-/** A session made during a secure handshake is timed from the commit point (Gate.Commit). */
+/** A session made during a secure handshake is bounded by the setup of its carrier. */
 class HandshakeStartTest {
     @Test void theHandshakeTimeoutStartsAtTheCommitPoint() {
         long timeout = 10 * Time.SECOND;
@@ -12,7 +12,7 @@ class HandshakeStartTest {
                 .handshakeTimeout(timeout);
         Session s = new Session(cfg.build(), 0);
         long commit = 8 * Time.SECOND; // the secure handshake and Commit took this long
-        s.handshakeStartsAt(commit);
+        s.handshakeEndsAt(commit + timeout);
         s.handleTimeout(timeout);
         assertNull(s.error(), "charged for the time before the commit point");
         s.handleTimeout(commit + timeout);

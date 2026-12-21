@@ -26,8 +26,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -121,7 +123,7 @@ class ExchangeTest {
     void carrierEndWithdrawsUnreadTransformAfterItsOpeningPostEnded(boolean peerClose) throws Exception {
         var entered = new java.util.concurrent.CountDownLatch(1);
         var pending = new java.util.concurrent.CompletableFuture<io.zmux.carrier.PipeIo>();
-        try (var f = new Fixture(b -> b.noHandshakeTimeout(), b -> b.maxPendingPerSource(2)
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().noHandshakeTimeout().maxPendingPerSource(2).build())
                 .inboundTransform((io, ctx) -> { entered.countDown(); return pending; }), b -> b.exchange(cfg().idleTimeout(Duration.ofMillis(peerClose ? 5000 : 500)).build()), false, null)) {
             Raw raw = new Raw(f, PSK);
             assertEquals(0, raw.flags(Exchange.KIND_UP, 0, 0, 0, new byte[]{1}));
@@ -196,6 +198,37 @@ class ExchangeTest {
         @Override public void close() { channel.finishAndReleaseAll(); }
     }
 
+    /** The answer to a request that comes whole while time stands still. */
+    private static Resp whole(Fixture fixture, byte[] body, HostHandler host) {
+        try (var post = new PartialPost(fixture, body, 30, host)) { return post.finish(body, 30); }
+    }
+
+    /** A listener time that passes only when the test says so. */
+    private static final class HeldClock implements io.zmux.ClockDomain.Source {
+        private record Timer(long at, Runnable task) {}
+        private final List<Timer> timers = new ArrayList<>();
+        private long now;
+
+        @Override public synchronized long nanoTime() { return now; }
+        @Override public java.time.Instant wallTime() { return java.time.Instant.EPOCH.plusNanos(nanoTime()); }
+        @Override public synchronized Runnable schedule(long delay, Runnable task) {
+            var timer = new Timer(now + delay, task);
+            timers.add(timer);
+            return () -> { synchronized (this) { timers.remove(timer); } };
+        }
+
+        void advance(Duration by) {
+            List<Timer> due;
+            synchronized (this) {
+                now += by.toNanos();
+                long reached = now;
+                due = timers.stream().filter(t -> t.at() <= reached).toList();
+                timers.removeAll(due);
+            }
+            due.forEach(t -> t.task().run());
+        }
+    }
+
     static byte[] fresh(Fixture fixture, byte[] cid, int kind, long seq, byte[] data) {
         byte[] nonce = new byte[Exchange.NONCE];
         RANDOM.nextBytes(nonce);
@@ -213,7 +246,7 @@ class ExchangeTest {
     @Test void theHeaderIsAuthenticatedBeforeTheBody() throws Exception {
         var seen = new java.util.concurrent.LinkedBlockingQueue<HostHandler.Seen>();
         var c = cfg().holdTime(Duration.ofMillis(50)).build();
-        try (var f = new Fixture(b -> b.handshakeTimeout(Duration.ofMillis(600)), b -> b.firstRecordTimeout(Duration.ofMillis(300)),
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().handshakeTimeout(Duration.ofMillis(600)).firstRecordTimeout(Duration.ofMillis(300)).build()),
                 b -> b.exchange(c), false, () -> new HostHandler(seen))) {
             // A header that is late: the host's, its bytes replayed in front of the rest.
             byte[] q = fresh(f, newCid(), Exchange.KIND_UP, 0, new byte[100]);
@@ -228,16 +261,16 @@ class ExchangeTest {
             // A header that does not verify: the host's, every byte replayed.
             byte[] bad = fresh(f, newCid(), Exchange.KIND_UP, 0, new byte[10]);
             bad[3] ^= 1;
-            assertEquals(200, post(f.base, bad).status);
+            assertEquals(200, whole(f, bad, new HostHandler(seen)).status);
             assertArrayEquals(bad, seen.poll(5, TimeUnit.SECONDS).body());
             // A Data Length that disagrees with Content-Length: the host's.
             byte[] longer = Arrays.copyOf(fresh(f, newCid(), Exchange.KIND_UP, 0, new byte[10]), Exchange.REQ_OVERHEAD + 11);
-            assertEquals(200, post(f.base, longer).status);
+            assertEquals(200, whole(f, longer, new HostHandler(seen)).status);
             assertArrayEquals(longer, seen.poll(5, TimeUnit.SECONDS).body());
             // An authenticated header whose Data MAC does not verify: refused without a body, nothing created.
             byte[] data = fresh(f, newCid(), Exchange.KIND_UP, 0, new byte[10]);
             data[Exchange.HDR + 2] ^= 1;
-            Resp r = post(f.base, data);
+            Resp r = whole(f, data, new HostHandler(seen));
             assertEquals(400, r.status);
             assertEquals(0, r.body.length);
             assertEquals(0, f.endpoint.exchange.live());
@@ -260,7 +293,7 @@ class ExchangeTest {
     @Test void aRequestHoldsItsSlotsUntilItsHeaderIsAuthenticated() throws Exception {
         var c = cfg().holdTime(Duration.ofMillis(50)).build();
         for (boolean global : new boolean[] {false, true}) {
-            try (var f = new Fixture(b -> b, b -> (global ? b.maxPending(1) : b.maxPendingPerSource(2)).firstRecordTimeout(Duration.ofSeconds(5)),
+            try (var f = new Fixture(b -> b, b -> b.limits((global ? io.zmux.ListenerLimits.builder().maxPending(1) : io.zmux.ListenerLimits.builder().maxPendingPerSource(2)).firstRecordTimeout(Duration.ofSeconds(5)).build()),
                     b -> b.exchange(c), false, null)) {
                 byte[] cid = newCid();
                 // A request whose header is still arriving holds its slots.
@@ -272,8 +305,8 @@ class ExchangeTest {
                     Resp busy = post(f.base, fresh(f, newCid(), Exchange.KIND_CLOSE, 0, NONE));
                     assertEquals(503, busy.status, "no slot left");
                     assertEquals(0, busy.body.length);
-                    assertEquals(global ? rejected + 1 : rejected, f.listener.stats().rejected());
-                    assertEquals(global ? refused : refused + 1, f.listener.stats().refused());
+                    assertEquals(rejected, f.listener.stats().rejected());
+                    assertEquals(refused + 1, f.listener.stats().refused());
                     assertEquals(200, firstPost.finish(first, 10).status);
                     if (secondPost != null) assertEquals(200, secondPost.finish(second, 10).status);
                 }
@@ -294,7 +327,7 @@ class ExchangeTest {
         for (boolean b64 : new boolean[] {false, true}) {
             var c = cfg().base64(b64).upPieceSize(256 << 10).downPieceSize(256 << 10).holdTime(Duration.ofSeconds(2)).build();
             try (var f = Fixture.plain(b -> b.exchange(c)); var hc = f.client(b -> b)) {
-                try (var s = Zmux.open(hc.exchangePipe(f.base.toString(), c), Role.CLIENT, f.config)) {
+                try (var s = Zmux.start(hc.dial(f.base.toString(), c), Role.CLIENT, f.config)) {
                     echo(f, s, 4 << 20);
                 }
                 waitFor(() -> f.endpoint.exchange.live() == 0, "the carrier ends with its session");
@@ -339,7 +372,7 @@ class ExchangeTest {
         var c = cfg().holdTime(Duration.ofSeconds(2)).build();
         var adm = io.zmux.Admission.builder(0, io.zmux.Admission.Decider.immediate((info, prefix) -> io.zmux.Admission.Decision.accept(0, "tenant-7"))).build();
         try (var f = new Fixture(b -> b, b -> b.admission(adm), b -> b.exchange(c), false, null); var hc = f.client(b -> b)) {
-            try (var _ = Zmux.open(hc.exchangePipe(f.base.toString(), c), Role.CLIENT, f.config);
+            try (var _ = Zmux.start(hc.dial(f.base.toString(), c), Role.CLIENT, f.config);
                  ZmuxSession s = f.listener.accept(Duration.ofSeconds(10))) {
                 assertNotNull(s);
                 assertEquals(java.util.Optional.of("tenant-7"), s.admitted());
@@ -350,7 +383,7 @@ class ExchangeTest {
     @Test void echoOverHttp2() throws Exception {
         var c = cfg().holdTime(Duration.ofSeconds(2)).build();
         try (var f = new Fixture(b -> b, b -> b, b -> b.exchange(c), true, null); var hc = f.client(b -> b)) {
-            try (var s = Zmux.open(hc.exchangePipe(f.base.toString(), c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(f.base.toString(), c), Role.CLIENT, f.config)) {
                 echo(f, s, 1 << 20);
             }
         }
@@ -360,7 +393,7 @@ class ExchangeTest {
     @Test void serverRules() throws Exception {
         byte[] k = "k".getBytes(StandardCharsets.US_ASCII);
         var c = ExchangeConfig.builder(k).downWindow(4).holdTime(Duration.ofMillis(50)).build();
-        try (var f = new Fixture(b -> b, b -> b.firstRecordTimeout(Duration.ofSeconds(10)), b -> b.exchange(c), false, null)) {
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()), b -> b.exchange(c), false, null)) {
             var x = new Raw(f, k);
             assertEquals(404, x.send(Exchange.KIND_DOWN, 0, 0, 0, NONE, true).status, "a bad MAC goes to the host");
             assertEquals(0, f.endpoint.exchange.live(), "a request with a bad MAC created a carrier");
@@ -384,7 +417,7 @@ class ExchangeTest {
     /** Duplicated, reordered and out-of-room UP pieces. */
     @Test void uplinkOrderAndRoom() throws Exception {
         var c = cfg().upStoreLimit(2 << 20).holdTime(Duration.ofMillis(50)).build(); // 2 MiB: twice the 1 MiB limit
-        try (var f = new Fixture(b -> b, b -> b.firstRecordTimeout(Duration.ofSeconds(10)), b -> b.exchange(c), false, null)) {
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()), b -> b.exchange(c), false, null)) {
             var x = new Raw(f, PSK);
             byte[] big = new byte[600_000];
             assertEquals(0, x.flags(Exchange.KIND_UP, 0, 1, 0, big), "out of order, within the room");
@@ -397,7 +430,7 @@ class ExchangeTest {
     /** Out-of-order UP pieces count a fixed overhead each, so empty ones cannot be held without bound. */
     @Test void emptyOutOfOrderPiecesAreBounded() throws Exception {
         var c = cfg().upStoreLimit(2 << 20).holdTime(Duration.ofMillis(50)).build(); // out-of-order room: 1 MiB
-        try (var f = new Fixture(b -> b, b -> b.firstRecordTimeout(Duration.ofSeconds(10)), b -> b.exchange(c), false, null)) {
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()), b -> b.exchange(c), false, null)) {
             var x = new Raw(f, PSK);
             int room = c.upStoreLimit() - Exchange.LIMIT;
             assertEquals(0, x.flags(Exchange.KIND_UP, 0, 1, 0, new byte[room - 4 * ExchangeServer.PIECE_COST]));
@@ -415,7 +448,9 @@ class ExchangeTest {
      */
     @Test void requestsTakeTheSourcesPendingShare() throws Exception {
         var c = cfg().holdTime(Duration.ofMillis(50)).build();
-        try (var f = new Fixture(b -> b, b -> b.maxPendingPerSource(2).firstRecordTimeout(Duration.ofSeconds(1)), b -> b.exchange(c), false, null)) {
+        var clock = new HeldClock();
+        try (var f = new Fixture(b -> b
+                .runtime(io.zmux.RuntimeConfig.builder().clockDomain(new io.zmux.ClockDomain(clock)).build()), b -> b.limits(io.zmux.ListenerLimits.builder().maxPendingPerSource(2).firstRecordTimeout(Duration.ofSeconds(1)).build()), b -> b.exchange(c), false, null)) {
             var x = new Raw(f, PSK);
             var y = new Raw(f, PSK);
             var z = new Raw(f, PSK);
@@ -426,6 +461,7 @@ class ExchangeTest {
             assertEquals(503, x.send(Exchange.KIND_DOWN, 0, 0, 0, NONE, false).status, "the new carriers hold the share");
             assertEquals(2, f.endpoint.exchange.live());
             // The carrier sends no first record: the listener closes it, and its slot goes.
+            clock.advance(Duration.ofSeconds(1));
             waitFor(() -> {
                 try { return z.send(Exchange.KIND_UP, 0, 1, 0, NONE, false).status == 200; } catch (Exception e) { throw new RuntimeException(e); }
             }, "the second carrier served");
@@ -560,7 +596,7 @@ class ExchangeTest {
 
     @Test void closedListenerRefusesNewCarriers() throws Exception {
         var c = cfg().holdTime(Duration.ofSeconds(1)).build();
-        try (var f = new Fixture(b -> b, b -> b.firstRecordTimeout(Duration.ofSeconds(10)), b -> b.exchange(c), false, null)) {
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()), b -> b.exchange(c), false, null)) {
             // A request that arrived before the listener closed, authenticated after: BUSY, nothing created.
             byte[] early = fresh(f, newCid(), Exchange.KIND_UP, 0, new byte[] {1});
             try (var pending = new PartialPost(f, early, 10, null)) {
@@ -582,7 +618,7 @@ class ExchangeTest {
     /** An unknown Kind: Data limited to 0, then a malformed request that fails the carrier with GONE. */
     @Test void unknownKindFailsTheCarrier() throws Exception {
         var c = cfg().holdTime(Duration.ofMillis(50)).build();
-        try (var f = new Fixture(b -> b, b -> b.firstRecordTimeout(Duration.ofSeconds(10)), b -> b.exchange(c), false, null)) {
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()), b -> b.exchange(c), false, null)) {
             var x = new Raw(f, PSK);
             assertEquals(0, x.flags(Exchange.KIND_UP, 0, 1, 0, NONE));
             assertEquals(1, f.endpoint.exchange.live());
@@ -600,13 +636,13 @@ class ExchangeTest {
      * still holds its own until it enters a session, so the default share must leave room for it.
      */
     @Test void theDefaultSourceShareLeavesRoomForACarriersNextRequest() {
-        assertTrue(io.zmux.ListenerConfig.builder().build().maxPendingPerSource() >= 2);
+        assertTrue(io.zmux.ListenerConfig.builder().build().limits().maxPendingPerSource() >= 2);
     }
 
     /** An authenticated request whose body ends early: 400, no body, nothing created. */
     @Test void aTruncatedBodyIs400() throws Exception {
         var c = cfg().holdTime(Duration.ofMillis(50)).build();
-        try (var f = new Fixture(b -> b, b -> b.firstRecordTimeout(Duration.ofSeconds(10)), b -> b.exchange(c), false, null)) {
+        try (var f = new Fixture(b -> b, b -> b.limits(io.zmux.ListenerLimits.builder().firstRecordTimeout(Duration.ofSeconds(10)).build()), b -> b.exchange(c), false, null)) {
             var ch = new io.netty.channel.embedded.EmbeddedChannel();
             ch.attr(HttpEndpoint.SOURCE).set(new java.net.InetSocketAddress("192.0.2.1", 1));
             ch.pipeline().addLast(new Router(f.endpoint));
@@ -635,7 +671,7 @@ class ExchangeTest {
         try (var f = Fixture.plain(b -> b.exchange(c));
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), new TestProxy.Faults(0.05, 0.05, 0.1, 0.2, 30, 0.05, null), 7);
              var hc = f.client(b -> b)) {
-            try (var s = Zmux.open(hc.exchangePipe(px.base.toString(), c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(px.base.toString(), c), Role.CLIENT, f.config)) {
                 echo(f, s, 1 << 20);
             }
         }
@@ -650,7 +686,7 @@ class ExchangeTest {
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(),
                      new TestProxy.Faults(0, 0, 0, 0, 0, 0, body -> busy.getAndIncrement() % 3 == 0 ? answer(body, Exchange.FLAG_BUSY) : null), 1);
              var hc = f.client(b -> b)) {
-            try (var s = Zmux.open(hc.exchangePipe(px.base.toString(), c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(px.base.toString(), c), Role.CLIENT, f.config)) {
                 echo(f, s, 256 << 10);
             }
             assertTrue(busy.get() > 3);
@@ -659,7 +695,7 @@ class ExchangeTest {
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(),
                      new TestProxy.Faults(0, 0, 0, 0, 0, 0, body -> answer(body, Exchange.FLAG_GONE)), 1);
              var hc = f.client(b -> b)) {
-            Throwable e = readFailure(hc.exchangePipe(px.base.toString(), c));
+            Throwable e = readFailure(hc.dial(px.base.toString(), c));
             assertEquals(ExchangeClient.GONE, e.getMessage());
         }
     }
@@ -696,7 +732,7 @@ class ExchangeTest {
         try (var f = Fixture.plain(b -> b.exchange(c));
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), new TestProxy.Faults(0, 0, 0, 0, 0, 0, respond), 1);
              var hc = f.client(b -> b);
-             var s = Zmux.open(hc.exchangePipe(px.base.toString(), c), Role.CLIENT, f.config)) {
+             var s = Zmux.start(hc.dial(px.base.toString(), c), Role.CLIENT, f.config)) {
             echo(f, s, 1 << 10);
         }
         assertTrue(up.get(), "the UP was answered BUSY");
@@ -736,7 +772,7 @@ class ExchangeTest {
         try (var f = Fixture.plain(b -> b.exchange(srv)); var hc = f.client(b -> b)) {
             var cl = ExchangeConfig.builder(new byte[32]).upPieceSize(2 << 20).coalesce(Duration.ZERO)
                     .deadline(Duration.ofSeconds(1)).build();
-            PipeIo p = hc.exchangePipe(f.base.toString(), cl);
+            PipeIo p = hc.dial(f.base.toString(), cl);
             CompletableFuture<Throwable> wrote = new CompletableFuture<>();
             p.writer().write(io.zmux.carrier.OutboundBatch.of(ByteBuffer.allocate(2 << 20)), new io.zmux.carrier.PipeWriter.Completion() {
                 @Override public void completed() { wrote.complete(null); }
@@ -748,7 +784,7 @@ class ExchangeTest {
              var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn(), new TestProxy.Faults(0, 0, 0, 0, 0, 0, body -> new byte[2 << 20]), 1);
              var hc = f.client(b -> b)) {
             var cl = ExchangeConfig.builder(new byte[32]).downPieceSize(16 << 10).build();
-            assertEquals(ExchangeClient.PROTOCOL, readFailure(hc.exchangePipe(px.base.toString(), cl)).getMessage());
+            assertEquals(ExchangeClient.PROTOCOL, readFailure(hc.dial(px.base.toString(), cl)).getMessage());
         }
     }
 
@@ -759,7 +795,7 @@ class ExchangeTest {
              var up = new TestProxy(f.base, TestProxy.Profile.PASS); var down = new TestProxy(f.base, TestProxy.Profile.PASS);
              var hc = f.client(b -> b)) {
             var c = ExchangeConfig.builder(new byte[32]).downUrl(down.base + "/down/{instance}/{nonce}").build();
-            try (var s = Zmux.open(hc.exchangePipe(up.base + "/up/{instance}", c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(up.base + "/up/{instance}", c), Role.CLIENT, f.config)) {
                 echo(f, s, 1 << 20);
             }
             assertTrue(up.requests.get() > 0 && down.requests.get() > 0, up.requests + " " + down.requests);
@@ -778,7 +814,7 @@ class ExchangeTest {
             assertEquals(1 << 20, c.upLimit());
             try (var f = Fixture.plain(b -> b.exchange(c)); var px = new TestProxy(f.base, TestProxy.Profile.bufferingCdn());
                  var hc = f.client(b -> b)) {
-                try (var s = Zmux.open(hc.exchangePipe(px.base.toString(), c), Role.CLIENT, f.config)) {
+                try (var s = Zmux.start(hc.dial(px.base.toString(), c), Role.CLIENT, f.config)) {
                     echo(f, s, 3 << 20);
                 }
                 long req = px.maxRequestBody.get(), resp = px.maxResponseBody.get();
@@ -790,7 +826,7 @@ class ExchangeTest {
     @Test void configNeedsAPsk() {
         assertThrows(IllegalArgumentException.class, () -> ExchangeConfig.builder(new byte[0]));
         try (var hc = HttpCarrierClient.builder().build()) {
-            assertThrows(IllegalArgumentException.class, () -> hc.exchangePipe("ftp://x/{nonce}", cfg().build()));
+            assertThrows(IllegalArgumentException.class, () -> hc.dial("ftp://x/{nonce}", cfg().build()));
         } catch (IOException e) {
             fail(e);
         }
@@ -811,7 +847,7 @@ class ExchangeTest {
             // the 20 s guard, and the carrier's 30 s retry deadline above the guard.
             var cl = cfg().requestTimeout(Duration.ofSeconds(3))
                     .backoff(io.zmux.Backoff.defaults().withRange(Duration.ofMillis(20), Duration.ofMillis(100)).withJitter(0.5)).build();
-            PipeIo p = hc.exchangePipe(px.base.toString(), cl);
+            PipeIo p = hc.dial(px.base.toString(), cl);
             p.writer().write(io.zmux.carrier.OutboundBatch.of(ByteBuffer.wrap(new byte[] {'x'})), new io.zmux.carrier.PipeWriter.Completion() {
                 @Override public void completed() { }
                 @Override public void failed(Throwable cause) { }

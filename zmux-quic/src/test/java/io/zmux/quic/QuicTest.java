@@ -1,7 +1,25 @@
 package io.zmux.quic;
 
 import static org.junit.jupiter.api.Assertions.*;
-import io.zmux.*;
+import io.zmux.CarrierKind;
+import io.zmux.EventLoops;
+import io.zmux.JoinHint;
+import io.zmux.ListenerConfig;
+import io.zmux.MultipathConfig;
+import io.zmux.PipeAuth;
+import io.zmux.PipeOptions;
+import io.zmux.Preamble;
+import io.zmux.RuntimeConfig;
+import io.zmux.Scheduler;
+import io.zmux.Scheduling;
+import io.zmux.SessionError;
+import io.zmux.ShapingConfig;
+import io.zmux.Zmux;
+import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxPipe;
+import io.zmux.ZmuxReceiveStream;
+import io.zmux.ZmuxSession;
+import io.zmux.ZmuxStream;
 import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -29,7 +47,7 @@ class QuicTest {
             var accepted = new ArrayList<ZmuxStream>();
             try {
                 for (int i=0; i<count; i++) {
-                    ZmuxStream stream = server.acceptStream(); accepted.add(stream);
+                    ZmuxStream stream = server.acceptBi(); accepted.add(stream);
                     jobs.add(workers.submit(() -> {
                         try (stream) {
                             byte[] bytes = read(stream);
@@ -52,7 +70,7 @@ class QuicTest {
                 int seed = i;
                 jobs.add(workers.submit(() -> {
                     byte[] bytes = new byte[size]; new Random(seed).nextBytes(bytes);
-                    try (ZmuxStream stream = client.openStream()) {
+                    try (ZmuxStream stream = client.openBi(Preamble.EMPTY)) {
                         stream.write(bytes); stream.finish();
                         assertArrayEquals(MessageDigest.getInstance("SHA-256").digest(bytes), read(stream));
                     }
@@ -68,18 +86,18 @@ class QuicTest {
     }
     @Test void sessionsAndLanesUseRealQuicStreams() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10)); assertNotNull(accepted);
                 assertEquals("qmux-02", client.info().applicationProtocol());
                 assertTrue(listener.adapter().memoryUsed() >= options.connectionWindow());
                 transfer(workers, client, accepted, 16, 256 << 10);
-                assertTrue(client.pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
-                var laneStats = client.pipeStats().getFirst();
+                assertTrue(client.observation().pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
+                var laneStats = client.observation().pipeStats().getFirst();
                 assertEquals(laneStats.lanesOut(), laneStats.lanes().size());
                 assertEquals(laneStats.bytesSent(), laneStats.lanes().stream().mapToLong(l -> l.positionSent().orElseThrow()).sum(),
                         "the pipe's position is the sum over its lanes");
@@ -110,21 +128,21 @@ class QuicTest {
             @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
         };
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var ccfg = ZmuxConfig.builder().eventLoops(loops).shaper(delayAll).build();
+            var ccfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).shaping(ShapingConfig.builder().shaper(delayAll).build()).build();
             // The client delays even its transport parameters. Keep the listener's first-record
             // deadline independent of when the client gets CPU to deliver that first write.
             var clock = new SetupClock();
-            var scfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain).build();
+            var scfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain).build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(scfg));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ccfg).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(ccfg)).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10)); assertNotNull(accepted);
                 clock.resume();
                 transfer(workers, client, accepted, 16, 256 << 10);
-                assertTrue(client.pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
-                var laneStats = client.pipeStats().getFirst();
+                assertTrue(client.observation().pipeStats().getFirst().lanesOut() > 1, "outbound lanes were not opened");
+                var laneStats = client.observation().pipeStats().getFirst();
                 assertEquals(laneStats.lanesOut(), laneStats.lanes().size());
                 assertEquals(laneStats.bytesSent(), laneStats.lanes().stream().mapToLong(l -> l.positionSent().orElseThrow()).sum(),
                         "the pipe's position is the sum over its lanes");
@@ -142,15 +160,18 @@ class QuicTest {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
             var seenClient = new CopyOnWriteArrayList<io.zmux.shaping.ShapedPipe>();
             var seenServer = new CopyOnWriteArrayList<io.zmux.shaping.ShapedPipe>();
-            var ccfg = ZmuxConfig.builder().eventLoops(loops).shaper(p -> { seenClient.add(p); return null; }).build();
+            var ccfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .shaping(ShapingConfig.builder().shaper(p -> { seenClient.add(p); return null; }).build()).build();
             var clock = new SetupClock();
-            var scfg = ZmuxConfig.builder().eventLoops(loops).clockDomain(clock.domain)
-                    .shaper(p -> { seenServer.add(p); return null; }).build();
+            var scfg = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain).build())
+                    .shaping(ShapingConfig.builder().shaper(p -> { seenServer.add(p); return null; }).build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(scfg));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ccfg).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                ZmuxSession client = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(ccfg)).get(10, TimeUnit.SECONDS);
                 ZmuxSession accepted = listener.accept(Duration.ofSeconds(10)); assertNotNull(accepted);
                 clock.resume();
                 transfer(workers, client, accepted, 1, 1024);
@@ -166,12 +187,15 @@ class QuicTest {
 
     @Test void joinsOnAnotherConnectionAndSurvivesItsPeerConnectionLoss() throws Exception {
         try (EventLoops loops = EventLoops.create(3); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
-            var config = ZmuxConfig.builder().eventLoops(loops).sessionPolicy(SessionPolicy.defaults().withLimits(CapacityLimits.defaults().withSteadyAttachments(3))).pipeAuth(PipeAuth.psk(new byte[32]).withEndToEnd()).scheduler(Scheduler.SPREAD_ETA).noProbation().build();
+            var config = ZmuxConfig.builder()
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .multipath(MultipathConfig.builder().steadyAttachments(3).pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
+                    .scheduling(Scheduling.builder().scheduler(Scheduler.SPREAD_ETA).noProbation().build()).build();
             var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var client = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                var client = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 var accepted = listener.accept(Duration.ofSeconds(10)); assertNotNull(accepted);
                 var original = endpoint.connections().getFirst();
                 var pipe = endpoint.dialAsync(server.address(), "localhost", client).thenApply(value -> {
@@ -190,24 +214,24 @@ class QuicTest {
     }
     @Test void invalidHostnameIsRejected() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build(); var options = QuicOptions.defaults();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(); var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                assertThrows(ExecutionException.class, () -> endpoint.connectAsync(server.address(), "wrong.invalid", config)
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                assertThrows(ExecutionException.class, () -> endpoint.connectAsync(server.address(), "wrong.invalid", ConnectOptions.standalone(config))
                         .toCompletableFuture().get(10, TimeUnit.SECONDS));
             }
         }
     }
     @Test void endpointCloseCompletesPendingConnectAndRejectsNewOperations() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var blackhole = new java.net.DatagramSocket(any())) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
-            var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults(), null);
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            var endpoint = new QuicClient(TestTls.client, QuicOptions.defaults());
             try {
-                var pending = endpoint.connectAsync((InetSocketAddress) blackhole.getLocalSocketAddress(), "localhost", config);
+                var pending = endpoint.connectAsync((InetSocketAddress) blackhole.getLocalSocketAddress(), "localhost", ConnectOptions.standalone(config));
                 endpoint.close();
                 assertThrows(ExecutionException.class, () -> pending.get(5, TimeUnit.SECONDS));
-                assertThrows(ExecutionException.class, () -> endpoint.connectAsync((InetSocketAddress) blackhole.getLocalSocketAddress(), "localhost", config)
+                assertThrows(ExecutionException.class, () -> endpoint.connectAsync((InetSocketAddress) blackhole.getLocalSocketAddress(), "localhost", ConnectOptions.standalone(config))
                         .toCompletableFuture().get(5, TimeUnit.SECONDS));
                 assertTrue(endpoint.connections().isEmpty());
             } finally { endpoint.close(); }
@@ -216,17 +240,17 @@ class QuicTest {
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void cancellingAConnectAndClosingFromACompletionDoNotBlock() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var blackhole = new java.net.DatagramSocket(any())) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
-            try (var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var pending = endpoint.connectAsync((InetSocketAddress) blackhole.getLocalSocketAddress(), "localhost", config);
+            try (var endpoint = new QuicClient(TestTls.client, options)) {
+                var pending = endpoint.connectAsync((InetSocketAddress) blackhole.getLocalSocketAddress(), "localhost", ConnectOptions.standalone(config));
                 assertTrue(pending.cancel(false)); assertTrue(pending.isCancelled());
             }
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
+                 var endpoint = new QuicClient(TestTls.client, options)) {
                 CompletableFuture<Void> callback = new CompletableFuture<>();
-                endpoint.connectAsync(server.address(), "localhost", config).whenComplete((session, error) -> {
+                endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).whenComplete((session, error) -> {
                     try { if (error != null) throw new CompletionException(error); endpoint.close(); callback.complete(null); }
                     catch (Throwable failure) { callback.completeExceptionally(failure); }
                 });
@@ -239,7 +263,7 @@ class QuicTest {
 
     @Test void splitKeepsTokenWhileNativeStreamCloseIsQueued() throws Exception {
         try (var loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             var options = QuicOptions.defaults();
             var stages = new java.util.concurrent.LinkedBlockingQueue<CompletableFuture<io.zmux.carrier.PipeIo>>();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
@@ -249,8 +273,8 @@ class QuicTest {
                      return stage;
                  }).build());
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null);
-                 var client = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options);
+                 var client = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                  var accepted = listener.accept(Duration.ofSeconds(5))) {
                 assertNotNull(accepted);
                 var connection = endpoint.connections().getFirst();
@@ -263,7 +287,7 @@ class QuicTest {
                                     channel.pipeline().addLast(new StreamCarrier(channel, owner.host(), false, true));
                                 }
                             }).sync().getNow();
-                    var down = stream.pipeline().get(StreamCarrier.class).io(owner).withProtocol("");
+                    var down = stream.pipeline().get(StreamCarrier.class).io(owner).withCapabilities(caps -> caps.applicationProtocol(""));
                     var memory = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM);
                     var writer = splits.adapter().handle(down, JoinHint.pair(key, false, null));
                     var reader = splits.adapter().handle(memory[0].withHalves(memory[0].reader(), null), JoinHint.pair(key, true, null));
@@ -293,11 +317,11 @@ class QuicTest {
 
     @Test void readerStartingAfterNativeStreamFailureStillReceivesTheFailure() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
-            var config = ZmuxConfig.builder().eventLoops(loops).build(); var options = QuicOptions.defaults();
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build(); var options = QuicOptions.defaults();
             try (var listener = Zmux.listener(ListenerConfig.of(config));
                  var server = new QuicServer(any(), TestTls.server, options, listener);
-                 var endpoint = new QuicClient(TestTls.client, options, null)) {
-                var session = endpoint.connectAsync(server.address(), "localhost", config).get(10, TimeUnit.SECONDS);
+                 var endpoint = new QuicClient(TestTls.client, options)) {
+                var session = endpoint.connectAsync(server.address(), "localhost", ConnectOptions.standalone(config)).get(10, TimeUnit.SECONDS);
                 var accepted = listener.accept(Duration.ofSeconds(5)); assertNotNull(accepted);
                 var connection = endpoint.connections().getFirst();
                 var stream = connection.createStream(io.netty.handler.codec.quic.QuicStreamType.BIDIRECTIONAL,

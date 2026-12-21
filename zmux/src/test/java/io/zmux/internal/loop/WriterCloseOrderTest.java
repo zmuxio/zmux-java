@@ -27,7 +27,7 @@ class WriterCloseOrderTest {
         var ran = new CompletableFuture<Void>();
         try {
             ExternalTransportTest.run(loop, () -> {
-                var carrier = new ExternalTransport(loop, PipeIo.of(null, writer));
+                var carrier = new ExternalTransport(loop, PipeIo.of(PipeIo.NO_READER, writer));
                 // Hold the closing thread before it reaches the writer.
                 carrier.closerThread = task -> Thread.ofVirtual().unstarted(() -> {
                     gate.join();

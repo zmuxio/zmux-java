@@ -364,7 +364,7 @@ class ChannelDatagramTest {
         var p = new Pair(channel, new FakeChannel(0, 5));
         p.pump();
         var st = p.a.streams().openStream(true);
-        var nativeOnly = new io.zmux.DatagramSendOptions(null, io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE, null, null, null);
+        var nativeOnly = io.zmux.DatagramSendOptions.builder().carriage(io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE).build();
         var options = p.a.resolveDatagram(st, nativeOnly, 0);
         assertEquals(0, p.a.datagrams().nativePayload(2), "an empty Flow payload fits exactly");
         channel.limit = channel.max;
@@ -387,16 +387,15 @@ class ChannelDatagramTest {
         p.pump();
         var st = p.a.streams().openStream(true);
         p.a.setNow(10);
-        var zero = new io.zmux.DatagramSendOptions(new io.zmux.DatagramSendOptions.Deadline.At(10), null, null, null, null);
+        var zero = io.zmux.DatagramSendOptions.builder().deadline(new io.zmux.DatagramSendOptions.Deadline.At(10)).build();
         var deadline = assertThrows(CoreException.class, () -> p.a.admitDatagram(st, 0, new byte[0], 0,
                 p.a.resolveDatagram(st, zero, 10), Session.DatagramMode.DATAGRAM_OR_CAPSULE, false, false, null));
         assertEquals(CoreException.DatagramDrop.DEADLINE, deadline.datagramDrop());
         assertFalse(st.idSet());
 
-        var tooLong = new io.zmux.DatagramSendOptions(new io.zmux.DatagramSendOptions.Deadline.After(
-                java.time.Duration.ofNanos(Long.MAX_VALUE - 10)), null, null, null, null);
-        assertEquals(CoreException.Reason.INVALID_DATAGRAM_OPTIONS,
-                assertThrows(CoreException.class, () -> p.a.sendDatagram(st, 0, new byte[0], tooLong, 10)).reason());
+        var tooLong = io.zmux.DatagramSendOptions.builder().deadline(new io.zmux.DatagramSendOptions.Deadline.After(
+                java.time.Duration.ofNanos(Long.MAX_VALUE - 10))).build();
+        assertEquals(Time.NEVER, p.a.resolveDatagram(st, tooLong, 10).deadline());
         assertFalse(st.idSet());
 
         var inherited = p.a.resolveDatagram(st, io.zmux.DatagramSendOptions.INHERIT, 10);

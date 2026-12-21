@@ -1,16 +1,13 @@
 package io.zmux.internal.core;
 
-import io.zmux.carrier.HandshakeCost;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntToLongFunction;
 
 /** Proved attachment output and the possible output of its machine windows. */
 public final class OutputObservation {
-    private IdentityHashMap<HandshakeCost.Unit, Boolean> transferred;
     private final Window initialWindow = new Window(0);
     private Window defaultWindow = initialWindow;
     private Map<Integer, Window> windows = Map.of();
@@ -99,15 +96,9 @@ public final class OutputObservation {
         }
     }
 
-    /** Whether the unit's bytes were transferred here already. */
-    boolean transferred(HandshakeCost.Unit unit) { return transferred != null && transferred.containsKey(unit); }
-
-    boolean transfer(HandshakeCost.Unit unit) {
-        if (transferred == null) transferred = new IdentityHashMap<>(1);
-        if (transferred.put(unit, Boolean.TRUE) != null) return false;
-        long bytes = BalanceMeter.addSat(unit.baselineBytes(), unit.extraBytes());
+    /** Bytes the attachment's carrier took before the attachment existed. */
+    void handshake(long bytes) {
         proved = BalanceMeter.addSat(proved, bytes);
         initialWindow.proved = BalanceMeter.addSat(initialWindow.proved, bytes);
-        return true;
     }
 }

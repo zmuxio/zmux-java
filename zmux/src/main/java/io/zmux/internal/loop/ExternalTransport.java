@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class ExternalTransport extends AbstractTransport {
     private final PipeIo pio;
+    @Override public javax.net.ssl.SSLSession tlsSession() { return Forwarded.tlsSession(pio); }
     private final boolean messages;
     private final TransportInfo info;
     private final CarrierChannel channel;
@@ -60,7 +61,7 @@ final class ExternalTransport extends AbstractTransport {
 
     /** Applies what the adapter already handed over and the loop has not drained yet. */
     @Override
-    public void readPending(boolean late) {
+    public void readPending() {
         if (inbox.owner == this && ready && !closed && !inbox.queue.isEmpty()) inbox.drain(true);
     }
 
@@ -84,6 +85,13 @@ final class ExternalTransport extends AbstractTransport {
 
     @Override public CarrierChannel channel() { return channel; }
 
+    /** What arrives on the channel before a session receives it; moves with the carrier. Null when nothing is kept. */
+    private HeldDatagrams held;
+
+    @Override public void holdDatagrams(io.zmux.internal.memory.SharedMemory memory, int entries, long bytes) {
+        if (channel != null && held == null) held = new HeldDatagrams(pio.capabilities().datagramChannel(), memory, entries, bytes);
+    }
+
     private final class ChannelBridge implements CarrierChannel {
         private final CarrierChannel lower;
         private final java.util.concurrent.atomic.AtomicLong queued = new java.util.concurrent.atomic.AtomicLong();
@@ -103,25 +111,30 @@ final class ExternalTransport extends AbstractTransport {
         }
 
         @Override public Runnable receive(Sink sink) {
-            return lower.receive((bytes, from, to) -> {
-                if (loop.inLoop()) {
-                    sink.datagram(bytes, from, to);
-                    return;
-                }
-                int length = to - from;
-                int charge = Math.max(length, 1);
-                long held = queued.addAndGet(charge);
-                if (held > admittedLimit()) {
-                    queued.addAndGet(-charge);
-                    return;
-                }
-                byte[] copy = new byte[length];
-                Bufs.get(bytes, from, copy);
-                if (!loop.tryExecute(() -> {
-                    queued.addAndGet(-charge);
-                    sink.datagram(ByteBuffer.wrap(copy), 0, copy.length);
-                })) queued.addAndGet(-charge);
-            });
+            var kept = held;
+            if (kept == null) return lower.receive((bytes, from, to) -> forward(sink, bytes, from, to));
+            // After this turn, which processes the record that identified the session: datagrams need its parameters.
+            loop.tryExecute(() -> kept.open((bytes, from, to) -> forward(sink, bytes, from, to)));
+            return kept::close;
+        }
+
+        private void forward(Sink sink, ByteBuffer bytes, int from, int to) {
+            if (loop.inLoop()) {
+                sink.datagram(bytes, from, to);
+                return;
+            }
+            int length = to - from;
+            int charge = Math.max(length, 1);
+            if (queued.addAndGet(charge) > admittedLimit()) {
+                queued.addAndGet(-charge);
+                return;
+            }
+            byte[] copy = new byte[length];
+            Bufs.get(bytes, from, copy);
+            if (!loop.tryExecute(() -> {
+                queued.addAndGet(-charge);
+                sink.datagram(ByteBuffer.wrap(copy), 0, copy.length);
+            })) queued.addAndGet(-charge);
         }
 
         @Override public Runnable watch(Runnable changed) {
@@ -157,7 +170,7 @@ final class ExternalTransport extends AbstractTransport {
         if (opener == null) return null;
         var opening = opener.open();
         return opening == null ? null : opening.thenApply(w -> w == null ? null
-                : new PipeIo(null, w, pio.framing(), pio.label(), pio.carrierConn()).withCarrier(pio.carrier()).withVariant(pio.variant()));
+                : PipeIo.of(PipeIo.NO_READER, w, pio.framing(), pio.label(), pio.carrierConn(), PipeIo.Capabilities.NONE).withCarrier(pio.carrier()).withVariant(pio.variant()));
     }
     @Override public byte[] export(String label, byte[] context, int length) {
         var exporter = pio.capabilities().exporter();
@@ -303,7 +316,11 @@ final class ExternalTransport extends AbstractTransport {
         void drain() { drain(false); }
 
         void drain(boolean pending) {
-            while (true) {
+            // Completion callbacks may enqueue another batch synchronously.
+            // Stop at the original tail even on an ordinary owner turn.
+            Input last = queue.peekLast();
+            Input input = null;
+            while (input != last) {
                 ExternalTransport c = owner;
                 if (!c.loop.inLoop()) {
                     if (!c.loop.tryExecute(this::drain)) { scheduled.set(false); discard(); }
@@ -311,12 +328,8 @@ final class ExternalTransport extends AbstractTransport {
                 }
                 if (!c.ready) { scheduled.set(false); return; }
                 if (!pending && SessionHost.holdArrivedForTests == c.loop) { scheduled.set(false); return; }
-                Input input = queue.poll();
-                if (input == null) {
-                    scheduled.set(false);
-                    if (!queue.isEmpty()) schedule();
-                    return;
-                }
+                input = queue.poll();
+                if (input == null) break;
                 boolean transferred = false;
                 try {
                     if (!c.closed) {
@@ -334,6 +347,8 @@ final class ExternalTransport extends AbstractTransport {
                     if (!transferred) release(input);
                 }
             }
+            scheduled.set(false);
+            if (!queue.isEmpty()) schedule();
         }
     }
 
@@ -461,6 +476,7 @@ final class ExternalTransport extends AbstractTransport {
         java.util.Objects.requireNonNull(permit);
         if (closed || writing() || attached()) { CarrierSetup.connectionLost(this, null); return null; }
         ExternalTransport next = new ExternalTransport(to, pio, inbox);
+        next.held = held;
         next.inherited = moveInputTo(next);
         closed = true;
         return next;
@@ -664,6 +680,7 @@ final class ExternalTransport extends AbstractTransport {
             if (closed) return;
             closed = true;
         }
+        if (held != null) held.close();
         setup().transportClosed(this);
         if (!writing()) inbox.writesReleased.complete(null);
         inbox.taken.decide(false); // Not taken before: the listener refused it.
