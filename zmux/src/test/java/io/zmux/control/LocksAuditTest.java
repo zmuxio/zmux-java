@@ -506,15 +506,17 @@ class LocksAuditTest {
                 abortAll(fixture.client);
                 // No clock advance: the recovery dial follows the outage directly.
                 assertEquals(outage, dials.poll(30, TimeUnit.SECONDS));
-                converged(control, clock, SessionControl.Blocking.NONE, growth ? 2 : 1, growth ? 3 : 1);
                 if (growth) {
                     assertEquals(List.of("BatchReserved #2", "AttemptStarted #2 RECOVERY", "AttemptEnded #2 CONFIRMED",
                             "BatchReserved #3", "AttemptStarted #3 GROWTH", "AttemptEnded #3 CONFIRMED"), events.take(6));
+                    // Converge after the trace: the outage can briefly show two complete members before the drop is seen.
+                    converged(control, clock, SessionControl.Blocking.NONE, 2, 3);
                     assertEquals(List.of("c", "base"), control.snapshot().capacity().members().stream()
                             .map(CapacitySnapshot.Member::candidate).toList());
                 } else {
                     assertEquals(List.of("BatchRolledBack #1", "BatchReserved #2", "AttemptStarted #2 RECOVERY",
                             "AttemptEnded #2 CONFIRMED"), events.take(4));
+                    converged(control, clock, SessionControl.Blocking.NONE, 1, 1);
                     assertEquals(List.of("c"), control.snapshot().capacity().members().stream()
                             .map(CapacitySnapshot.Member::candidate).toList());
                 }
