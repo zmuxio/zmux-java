@@ -8,9 +8,20 @@ final class Retained {
     private boolean reinjected;
     boolean reinjected() { return reinjected; }
 
-    /** Marks the entry reinjected; false when it already was (each entry is sent again once). */
+    private boolean deferred;
+    void deferControl() { deferred = true; }
+    boolean resumeControl() {
+        if (!deferred) return false;
+        deferred = false;
+        return true;
+    }
+
+    void restore() { reinjected = deferred = false; }
+
+    /** Process a loss once until the carrier recovers. */
     boolean reinject() {
-        if (reinjected) return false;
+        if (reinjected && !deferred) return false;
+        deferred = false;
         reinjected = true;
         return true;
     }

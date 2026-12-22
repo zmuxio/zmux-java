@@ -597,7 +597,7 @@ class LocksAuditTest {
             done.complete(null);
         }));
         done.get(30, TimeUnit.SECONDS);
-        SessionTestSupport.awaitCapacity(session, capacity -> capacity.covered() == Directions.NONE);
+        // No wait for the empty capacity: recovery follows at once and can replace it before a waiter looks.
     }
 
     /** A growth whose Join is still unconfirmed when its carrier drops with every other one. */

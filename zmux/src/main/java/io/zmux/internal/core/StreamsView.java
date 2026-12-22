@@ -8,6 +8,9 @@ interface StreamsView {
     /** The live streams. */
     Iterable<Stream> live();
 
+    long localLimit(int t);
+    long remoteLimit(int t);
+
     /** Whether STREAMS_BLOCKED of type t still reports the current limit. */
     boolean streamsBlockedAtLimit(int t);
 

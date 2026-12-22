@@ -30,8 +30,9 @@ if [ -f "$ZMUX_RS_ROOT/interop/datagram-peer/Cargo.toml" ]; then
 else
   echo "notice: zmux-rs has no interop/datagram-peer; the Rust QuicChannelInteropTest cases are skipped" >&2
 fi
-(cd "$repo_root/interop/qmux-go-peer" && timeout --kill-after=5s 180s go build -o "$repo_root/target/interop/qmux-go-peer" .)
-# Use the standalone peer lock to exercise the published Go Establish implementation.
+# Standalone peer modules: ignore any enclosing Go workspace.
+(cd "$repo_root/interop/qmux-go-peer" && GOWORK=off timeout --kill-after=5s 180s go build -o "$repo_root/target/interop/qmux-go-peer" .)
+# The seal peer keeps its own lock to exercise the published Go Establish implementation.
 (cd "$repo_root/interop/seal-go-peer" && GOWORK=off timeout --kill-after=5s 180s go build -mod=readonly -o "$repo_root/target/interop/seal-go-peer" .)
 export ZMUX_INTEROP_PEER="$CARGO_TARGET_DIR/release/zmux-interop-peer"
 export ZMUX_QMUX_RS_PEER="$CARGO_TARGET_DIR/release/qmux-peer"

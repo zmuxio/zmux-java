@@ -5,6 +5,7 @@ import io.zmux.PipeId;
 import io.zmux.control.QualityReference;
 import io.zmux.control.SessionTarget;
 import io.zmux.internal.memory.SharedMemory;
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.FrameType;
@@ -184,7 +185,7 @@ final class PeerQuality {
                 table.add(entry);
                 entryBytes += bytes;
                 if (size() <= room) continue;
-                table.remove(table.size() - 1);
+                Seq.removeLast(table);
                 entryBytes -= bytes;
                 incomplete = true;
             }

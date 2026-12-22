@@ -437,11 +437,13 @@ public final class Session {
         if (!sessionPolicy.allows(candidate, Action.DIR_OUT)) excluded |= Action.DIR_OUT;
         var attachment = pipe.mp();
         if (excluded == attachment.topologyExcluded()) return;
-        boolean lostSend = (excluded & ~attachment.topologyExcluded() & Action.DIR_OUT) != 0;
+        boolean changedSend = ((excluded ^ attachment.topologyExcluded()) & Action.DIR_OUT) != 0;
         attachment.topologyExcluded(excluded);
-        if (lostSend) {
+        if (changedSend && (excluded & Action.DIR_OUT) != 0) {
             dg.cancelPathCopies(pipe);
             path.retention.reinjectPipe(pipe);
+        } else if (changedSend) {
+            path.retention.restoreRetained(pipe);
         }
         path.syncHealth(pipe);
         path.scheduler.pickChanged();
@@ -3958,6 +3960,8 @@ public final class Session {
             try { streams.pinId(st); return true; } catch (CoreException e) { return false; }
         }
         @Override public Iterable<Stream> live() { return streams.live(); }
+        @Override public long localLimit(int t) { return streams.localLimit(t); }
+        @Override public long remoteLimit(int t) { return streams.remoteLimit(t); }
         @Override public boolean streamsBlockedAtLimit(int t) { return streams.streamsBlockedAtLimit(t); }
         @Override public void releaseAcked(Stream st, long upTo) { send.release(st, upTo); }
         @Override public void sendTerminal(Stream st, int sendState) { send.sendTerminal(st, sendState); }

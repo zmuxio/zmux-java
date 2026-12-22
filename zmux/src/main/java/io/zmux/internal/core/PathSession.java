@@ -207,6 +207,7 @@ final class PathSession implements PathLayer {
         boolean probeAnswered = health.recoveryProbeAcknowledged(p);
         if (probeAnswered) p.mp().projection.recoveredByProbe();
         health.activated(p);
+        retention.restoreRetained(p);
         p.mp().link.liveAt = port.now();
         probation.startProbation(p, probeAnswered);
         emitPipeState(p);
@@ -411,7 +412,7 @@ final class PathSession implements PathLayer {
 
     private static int controlRank(Attach a) {
         return switch (a.health.out()) {
-            case Attach.OUT_ACTIVE -> 0;
+            case Attach.OUT_ACTIVE -> (a.topologyExcluded() & Action.DIR_OUT) == 0 ? 0 : 1;
             case Attach.OUT_JOINING -> 1;
             case Attach.OUT_SUSPECT -> 2;
             case Attach.OUT_DRAINING -> a.health.drainSuspect() ? 4 : 3;
@@ -497,6 +498,7 @@ final class PathSession implements PathLayer {
         Attach a = p.mp();
         if (a.handshaking()) return;
         if (ol.lane == 0) {
+            if (retention.controlsReady(p)) retention.resumeControls();
             joins.epochProgress();
             pipeFrames(w, p);
             if (FrameClass.CONTROL.maySend(p)) {
@@ -628,7 +630,7 @@ final class PathSession implements PathLayer {
         if (!writableControl(p)) return false;
         Attach a = p.mp();
         if (ol.lane == 0) {
-            if (wantsPipeControl(p, ol)) return true;
+            if (retention.controlsReady(p) || wantsPipeControl(p, ol)) return true;
             if (!FrameClass.CONTROL.maySend(p)) return false;
             if (tx.datagramsPending(p, ol)) return true;
             Pipe primary = primary();
@@ -679,6 +681,7 @@ final class PathSession implements PathLayer {
 
     boolean abandonGoesOn(Pipe q, Pipe p, Pipe prim) {
         if (!FrameClass.maySend(p, FrameKind.PIPE_ABANDON, q.id)) return false;
+        if (q.mp().health.abandonSent()) return Retention.active(p) && !p.held();
         if (q.mp().selfGraceful(q.out() != null)) return q == p;
         return q != p || prim == p || prim == null;
     }

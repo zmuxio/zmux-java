@@ -299,7 +299,7 @@ final class Lifecycle {
         long b0 = sentWater[0], b1 = sentWater[1], c = code;
         int n = 4 + VarInt.length(b0) + VarInt.length(b1) + VarInt.length(c);
         if (!w.trackedFrame(n, goAwayWritten == phase, bb -> FrameEncoder.goAway(bb, b0, b1, c),
-                FrameDesc.of(FrameDesc.Kind.GOAWAY))) return false;
+                new FrameDesc(FrameDesc.Kind.GOAWAY, false, false, 0, b0, b1, 0))) return false;
         goAwayWritten = phase;
         return true;
     }

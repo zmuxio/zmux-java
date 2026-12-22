@@ -83,6 +83,7 @@ final class FrameHistory implements Iterable<Retained> {
     }
 
     private PagedQueue<Retained> entries;
+    private int chargeAt;
     private WriteWorkspace backing;
 
     void attach(WriteWorkspace workspace) {
@@ -104,11 +105,34 @@ final class FrameHistory implements Iterable<Retained> {
 
     Retained first() { return entries == null || entries.isEmpty() ? null : Seq.first(entries); }
 
-    void removeFirst() { Seq.first(entries).forgetPrefix(); entries.discard(1); }
+    void removeFirst() {
+        Seq.first(entries).forgetPrefix();
+        entries.discard(1);
+        if (chargeAt > 0) chargeAt--;
+    }
+
+    // Keep a partial record under the cursor. Wrap on a miss when streams
+    // are replayed in a different order from the original handoffs.
+    long resendEnd(long id, long start, long end, boolean scan) {
+        int count = size();
+        int at = chargeAt;
+        for (int left = scan ? count : Math.min(1, count); left > 0; left--) {
+            if (at == count) at = 0;
+            var entry = entries.get(at++);
+            var d = entry.d;
+            if (!entry.reinjected() || d.kind() != FrameDesc.Kind.STREAM || d.id() != id
+                    || d.off() > start || d.off() + d.n() <= start) continue;
+            long limit = d.off() + d.n();
+            chargeAt = end < limit ? at - 1 : at;
+            return Math.min(end, limit);
+        }
+        return start;
+    }
 
     void retire() {
         if (entries != null) for (Retained entry : entries) entry.forgetPrefix();
         entries = null;
+        chargeAt = 0;
         if (capacity != SLOTS) shrink(SLOTS);
         if (active) workspace(-FLOOR);
         active = false;

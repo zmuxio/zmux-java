@@ -74,6 +74,7 @@ final class Retention {
 
     static final long IDLE_COPY_MIN = Time.SECOND;
 
+    private boolean deferredControls;
     private final Port port;
     private final CoreConfig cfg;
     private final SessionStats stats;
@@ -197,31 +198,171 @@ final class Retention {
         boolean full = ol.log.room() == 0;
         for (Retained first; (first = ol.log.first()) != null && first.end <= pos; ) {
             ol.log.removeFirst();
+            if (first.reinjected() && first.d.kind() != FrameDesc.Kind.STREAM) cancelRepair(first.d);
             acked(first.d);
         }
         if (full && ol.log.room() != 0) ol.requestWrite();
     }
 
-    /** Marks the unacknowledged information of a pipe for sending again, once per entry (7.4). */
+    /** Marks the unacknowledged information of a pipe for sending again, once until recovery. */
     void reinjectPipe(Pipe p) {
         if (p.out() == null) return;
         for (Pipe.OutLane ol : p.out().lanes) {
             for (Retained e : ol.log) e.forgetPrefix();
         }
-        long bytes = 0;
         boolean any = false;
         for (Pipe.OutLane ol : p.out().lanes) {
             for (Retained e : ol.log) {
                 if (!e.reinject()) continue;
                 any = true;
-                bytes += lost(e.d);
+                lost(e.d);
             }
         }
         if (any) {
-            p.mp().ret.reinjectedBytes += bytes;
-            stats.reinjected(bytes);
+            subtractLive(p);
+            stats.reinjection();
         }
         pipes.wakeWriters();
+    }
+
+    static boolean active(Pipe p) {
+        return p.out() != null && p.mp() != null && p.mp().out() == Attach.OUT_ACTIVE
+                && (p.mp().topologyExcluded() & Action.DIR_OUT) == 0;
+    }
+
+    /** Re-arm the log without treating an already dispatched prefix as a queued copy. */
+    void restoreRetained(Pipe p) {
+        if (!active(p)) return;
+        for (var lane : p.out().lanes) {
+            for (var entry : lane.log) {
+                if (!entry.reinjected()) continue;
+                entry.restore();
+                cancelRepair(entry.d);
+            }
+        }
+    }
+
+    /** Subtract surviving copies by byte range. FIN has independent coverage. */
+    private void subtractLive(Pipe lost) {
+        boolean alternative = false;
+        for (Pipe p : pipes.all()) {
+            if (p == lost || p.out() == null || p.mp() == null) continue;
+            alternative |= active(p) && !p.held();
+            for (var lane : p.out().lanes) {
+                for (var entry : lane.log) if (!entry.reinjected()) cancelRepair(entry.d);
+            }
+        }
+        // A suspect carrier can still write control. Keep its repeats in
+        // the log until a different carrier is available.
+        if (lost != null && !alternative && (lost.mp().out() == Attach.OUT_SUSPECT
+                || (lost.mp().out() == Attach.OUT_ACTIVE && !active(lost)))) {
+            for (var lane : lost.out().lanes) {
+                for (var entry : lane.log) {
+                    if (!entry.reinjected() || entry.d.kind() == FrameDesc.Kind.STREAM) continue;
+                    cancelRepair(entry.d);
+                    entry.deferControl();
+                    deferredControls = true;
+                }
+            }
+        }
+    }
+
+    boolean controlsReady(Pipe p) {
+        return deferredControls && active(p) && !p.held();
+    }
+
+    void resumeControls() {
+        deferredControls = false;
+        for (Pipe p : pipes.all()) {
+            if (p.out() == null || active(p)) continue;
+            for (var lane : p.out().lanes) {
+                for (var entry : lane.log) {
+                    if (entry.resumeControl()) lost(entry.d);
+                }
+            }
+        }
+        subtractLive(null);
+    }
+
+    private void cancelRepair(FrameDesc d) {
+        Stream st = streams.get(d.id());
+        switch (d.kind()) {
+            case STREAM -> {
+                if (st == null || !st.hasSend || st.snd.mps() == null) return;
+                var slot = st.snd.mps().ret;
+                if (slot.history.resendBytes() == 0 && !slot.finResend) return;
+                slot.resent(d.off(), d.n(), d.fin());
+                if (!st.sendable()) sched.remove(st);
+            }
+            case RESET -> {
+                if (st != null && st.snd.resetSent()) ControlQueue.done(st, ControlQueue.RESET);
+            }
+            case STOP -> {
+                if (st != null && st.rcv.stopSent()) ControlQueue.done(st, ControlQueue.STOP);
+            }
+            case PRIORITY -> {
+                if (st != null && StreamSend.currentPriority(st, d.val())) ControlQueue.done(st, ControlQueue.PRIORITY);
+            }
+            case MAX_DATA -> {
+                if (conn.advertised() == d.val()) ctl.forceMaxDataDone();
+            }
+            case MAX_STREAM_DATA -> {
+                if (st != null && st.rcv.adv() == d.val()) StreamRecv.cancelMaxStreamDataRepeat(st);
+            }
+            case MAX_STREAMS -> {
+                int t = Stream.typeIndex(d.bidi());
+                if (streams.remoteLimit(t) == d.val()) ctl.maxStreamsDone(t);
+            }
+            case DATA_BLOCKED -> {
+                if (conn.sendMax() == d.val()) ctl.dataBlockedDone();
+            }
+            case STREAM_DATA_BLOCKED -> {
+                if (st != null && st.snd.maxData() == d.val()) ControlQueue.done(st, ControlQueue.BLOCKED);
+            }
+            case STREAMS_BLOCKED -> {
+                int t = Stream.typeIndex(d.bidi());
+                if (streams.localLimit(t) == d.val()) ctl.streamsBlockedDone(t);
+            }
+            case GOAWAY -> {
+                if (life.sentWater(0) == d.off() && life.sentWater(1) == d.n()) ctl.goAwayDone();
+            }
+            case STATUS -> {
+                Pipe p = pipes.get(d.id());
+                if (p != null && p.mp() != null) p.mp().tier.statusQ().removeIf(r -> r[0] == d.val());
+            }
+            case ABANDON -> {
+                Pipe p = pipes.get(d.id());
+                if (p != null && p.mp() != null) health.cancelAbandonRepeat(p);
+            }
+        }
+        if (st != null) ctl.settle(st);
+    }
+
+    /** Count actual repair handoffs once, even with overlapping lost copies. */
+    void resent(Stream st, long start, long bytes) {
+        stats.reinjected(bytes);
+        long end = start + bytes;
+        while (start < end) {
+            // Probe all cursors before scanning an unrelated pipe's history.
+            long next = chargeResend(st.id, start, end, false);
+            if (next == start) next = chargeResend(st.id, start, end, true);
+            if (next == start) return;
+            start = next;
+        }
+    }
+
+    private long chargeResend(long id, long start, long end, boolean scan) {
+        for (Pipe p : pipes.all()) {
+            if (p.out() == null || active(p)) continue;
+            for (var lane : p.out().lanes) {
+                long next = lane.log.resendEnd(id, start, end, scan);
+                if (next > start) {
+                    p.mp().ret.reinjectedBytes += next - start;
+                    return next;
+                }
+            }
+        }
+        return start;
     }
 
     /** The acknowledgement of one frame. */
@@ -229,7 +370,8 @@ final class Retention {
         switch (d.kind()) {
             case STREAM -> {
                 Stream st = streams.get(d.id());
-                if (st == null || !st.hasSend) return;
+                if (st == null || !st.hasSend || st.snd.state() == Stream.SEND_DATA_RECVD
+                        || st.snd.state() == Stream.SEND_RESET_RECVD) return;
                 PathStreamState m = st.snd.mp();
                 if (d.n() > 0) {
                     long before = m.ret.history.acknowledged();
@@ -243,7 +385,10 @@ final class Retention {
                     }
                     unretain(acked);
                 }
-                if (d.fin()) m.ret.finAcked = true;
+                if (d.fin()) {
+                    m.ret.finAcked = true;
+                    m.ret.finResend = false;
+                }
                 if (d.off() == 0 && m.openingPipe() != null) {
                     m.openingAcked();
                     pipes.wakeWriters(); // its datagrams go by the usual rule now
@@ -252,9 +397,10 @@ final class Retention {
             }
             case RESET -> {
                 Stream st = streams.get(d.id());
-                if (st != null && st.hasSend && st.snd.resetSent()) {
+                if (st != null && st.hasSend && st.snd.resetSent() && st.snd.state() != Stream.SEND_RESET_RECVD) {
                     destroyCopies(st.snd.mp().ret.copies);
-                    streams.sendTerminal(st, Stream.SEND_RESET_RECVD);
+                    st.snd.mp().ret.resetAcked = true;
+                    streamAckProgress(st);
                 }
             }
             case PRIORITY -> {
@@ -285,30 +431,28 @@ final class Retention {
         reclaimCopies(m.ret.copies);
         m.ret.advanceOriginals(pre);
         long end = sp.reset() ? sp.resetRel() : sp.queueEnd();
+        if (sp.reset() && m.ret.resetAcked && pre >= end) streams.sendTerminal(st, Stream.SEND_RESET_RECVD);
         if (!sp.reset() && sp.finSent() && m.ret.finAcked && pre >= end) streams.sendTerminal(st, Stream.SEND_DATA_RECVD);
     }
 
     /** Turns one frame's information into pending sending. */
-    long lost(FrameDesc d) {
-        long bytes = 0;
+    void lost(FrameDesc d) {
         switch (d.kind()) {
             case STREAM -> {
                 Stream st = streams.get(d.id());
-                if (st == null || !st.hasSend) return 0;
+                if (st == null || !st.hasSend) return;
                 StreamSend.SendPart sp = st.snd;
-                if (sp.state() == Stream.SEND_DATA_RECVD || sp.state() == Stream.SEND_RESET_RECVD) return 0;
+                if (sp.state() == Stream.SEND_DATA_RECVD || sp.state() == Stream.SEND_RESET_RECVD) return;
                 PathStreamState m = sp.mp();
                 long lo = d.off(), hi = d.off() + d.n();
                 if (sp.reset()) hi = Math.min(hi, sp.resetRel());
-                long before = m.ret.history.resendBytes();
                 m.ret.lose(lo, Math.min(hi, sp.sent()));
-                bytes = m.ret.history.resendBytes() - before;
                 if (d.fin() && !m.ret.finAcked && !sp.reset()) m.ret.finResend = true;
                 sched.ensure(st);
             }
             case RESET -> {
                 Stream st = streams.get(d.id());
-                if (st != null && st.hasSend && st.snd.reset() && st.snd.state() != Stream.SEND_RESET_RECVD) ctl.stream(st, ControlQueue.RESET);
+                if (st != null && st.hasSend && st.snd.reset() && !st.snd.mp().ret.resetAcked && st.snd.state() != Stream.SEND_RESET_RECVD) ctl.stream(st, ControlQueue.RESET);
             }
             case STOP -> {
                 Stream st = streams.get(d.id());
@@ -354,7 +498,6 @@ final class Retention {
             }
         }
         pipes.wakeWriters();
-        return bytes;
     }
 
     /**
@@ -547,7 +690,9 @@ final class Retention {
             }
             if (!w.stream(st, start, fragment, fin, false)) return;
             copyBudget.copy(port.now(), n);
-            w.logFrame(FrameDesc.copy(st.id, start, n, fin));
+            var copy = FrameDesc.copy(st.id, start, n, fin);
+            w.logFrame(copy);
+            cancelRepair(copy);
             st.payloadSent(start, n);
             w.spendData(n);
 
@@ -883,6 +1028,7 @@ final class Retention {
         private final OwnerQueue<Retained> originals = new OwnerQueue<>();
         private final OwnerQueue<Retained> repairs = new OwnerQueue<>();
         private boolean finAcked;
+        private boolean resetAcked;
         private boolean finResend;
 
         StreamSlot(SendHistory history, Stream stream) {

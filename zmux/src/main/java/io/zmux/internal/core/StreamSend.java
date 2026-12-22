@@ -781,7 +781,7 @@ public final class StreamSend {
         long id = st.id, v = sp.maxData;
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(v),
                 sp.blockedWritten == v + 1, bb -> io.zmux.internal.wire.FrameEncoder.streamDataBlocked(bb, id, v),
-                FrameDesc.id(FrameDesc.Kind.STREAM_DATA_BLOCKED, id))) return false;
+                FrameDesc.value(FrameDesc.Kind.STREAM_DATA_BLOCKED, id, v))) return false;
         sp.blockedWritten = v + 1;
         return true;
     }
@@ -1127,6 +1127,10 @@ public final class StreamSend {
     static void priorityAcked(Stream st, long seq) {
         Ext x = st.snd.ext;
         if (x != null && x.reqSent == seq) x.reqAcked = seq;
+    }
+
+    static boolean currentPriority(Stream st, long seq) {
+        return st.snd.ext != null && st.snd.ext.reqSeq == seq;
     }
 
     /** Whether the latest requested priority is not acknowledged yet. */

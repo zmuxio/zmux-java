@@ -75,7 +75,7 @@ class FrameHistoryTest {
         Session session = PipeTargetTest.session(CoreConfig.builder());
         Pipe pipe = session.pipes.get(0);
         var lane = pipe.out().lane(0);
-        var desc = FrameDesc.of(FrameDesc.Kind.MAX_DATA);
+        var desc = FrameDesc.id(FrameDesc.Kind.MAX_DATA, 0);
         for (int i = 1; i <= FrameHistory.SLOTS; i++) lane.log.add(new Retained(i, desc, 0, null));
         var signals = new java.util.concurrent.atomic.AtomicInteger();
         session.pipes.sharedWriter(signals::incrementAndGet);

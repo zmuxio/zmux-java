@@ -591,7 +591,7 @@ public final class StreamRecv {
         long id = st.id;
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(v), v <= r.adv,
                 bb -> io.zmux.internal.wire.FrameEncoder.maxStreamData(bb, id, v),
-                FrameDesc.id(FrameDesc.Kind.MAX_STREAM_DATA, id))) return false;
+                FrameDesc.value(FrameDesc.Kind.MAX_STREAM_DATA, id, v))) return false;
         path.maxStreamDataSent(st, r.highest >= r.adv || r.blockSeen == r.adv);
         if (r.tune != null && v > r.adv) {
             long old = r.adv;
@@ -654,6 +654,10 @@ public final class StreamRecv {
 
     static void neverOpened(Stream st) {
         st.rcv.state = Stream.RECV_DATA_READ;
+    }
+
+    static void cancelMaxStreamDataRepeat(Stream st) {
+        st.rcv.forceMaxStreamData = false;
     }
 
     /** A lost MAX_STREAM_DATA must be resent even without a window change. */

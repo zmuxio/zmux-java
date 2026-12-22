@@ -179,8 +179,12 @@ class JoinReplyCompletionTest {
                     gate.awaitDelivery();
                     joined.get(5, TimeUnit.SECONDS);
 
-                    var dispatched = TestBudgets.account(fixture.server.shaping().stats(), "handshake");
-                    long baseline = TestBudgets.account(fixture.server.shaping().stats(), "ongoing").baselineBytes().orElseThrow();
+                    // Delivery can precede the end of the server round that publishes the reservation.
+                    SessionTestSupport.await(fixture.server,
+                            () -> TestBudgets.account(fixture.server.shaping().stats(), "handshake").reservedBytes() > 0);
+                    var stats = fixture.server.shaping().stats();
+                    var dispatched = TestBudgets.account(stats, "handshake");
+                    long baseline = TestBudgets.account(stats, "ongoing").baselineBytes().orElseThrow();
                     long padding = dispatched.reservedBytes();
                     assertTrue(padding > 0);
                     var confirm = releaseConfirm.get(5, TimeUnit.SECONDS);

@@ -172,8 +172,9 @@ public final class SessionStats {
     /** An open had to wait for stream-count credit. */
     public void streamCreditWait() { version++; streamCreditWaits++; }
 
-    /** A reinjection episode of n stream bytes (a pipe failed or became suspect). */
-    void reinjected(long n) { version++; reinjections++; bytesReinjected += n; }
+    /** A reinjection episode (a pipe failed or became suspect). */
+    void reinjection() { version++; reinjections++; }
+    void reinjected(long n) { version++; bytesReinjected += n; }
 
     void penalty() { version++; penalties++; }
 

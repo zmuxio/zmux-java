@@ -162,8 +162,8 @@ final class SendHistory {
         return from <= firstResend ? firstResend : scanResend(from);
     }
 
-    long resendEnd(long from) {
-        return nextClear(from, paidUntil, true);
+    long resendEnd(long from, long limit) {
+        return nextClear(from, Math.min(limit, paidUntil), true);
     }
 
     void resent(long from, long to) {
@@ -273,7 +273,7 @@ final class SendHistory {
             OffsetPageBits bits = p == null ? null : resend ? p.resend : p.acked;
             int lo = (int) Math.max(0, from - at);
             int end = bits == null ? lo : bits.next(lo, false);
-            if (end < SIZE) return at + end;
+            if (end < SIZE) return Math.min(to, at + end);
         }
         return to;
     }

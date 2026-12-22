@@ -1,5 +1,6 @@
 package io.zmux;
 
+import io.zmux.internal.util.Seq;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
@@ -62,7 +63,7 @@ public final class OpenRequest {
 
     /** Checks a request at an adapter opening a single duplex carrier. */
     public void requireDuplex() {
-        if (layout.size() != 1 || layout.get(0).directions() != Directions.BOTH) {
+        if (layout.size() != 1 || Seq.first(layout).directions() != Directions.BOTH) {
             throw new IllegalArgumentException("one duplex attachment required");
         }
     }

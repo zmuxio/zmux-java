@@ -975,6 +975,10 @@ final class PathHealth {
         maybeRetire(p);
     }
 
+    void cancelAbandonRepeat(Pipe p) {
+        if (p.mp().health.abandonSent) p.mp().health.abandonQueued = false;
+    }
+
     /** The PIPE_ABANDON about p was lost: it is queued again unless already acknowledged. */
     void abandonLost(Pipe p) {
         Slot h = p.mp().health;

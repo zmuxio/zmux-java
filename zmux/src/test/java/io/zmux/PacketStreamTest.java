@@ -129,11 +129,12 @@ class PacketStreamTest {
                 assertEquals(0, client.stats().packetResourceRefusals());
                 assertThrows(MemoryBudgetException.class,
                         () -> packets.sendPacket(0, payload, DatagramSendOptions.INHERIT, Duration.ofSeconds(3)));
+                // The sender can wake before the owner publishes its counters for this round.
+                SessionTestSupport.await(client, () -> client.stats().packetResourceRefusals() > 0);
                 assertEquals(1, client.stats().packetResourceRefusals());
 
                 assertThrows(MemoryBudgetException.class, () -> packets.trySendPacket(0, payload));
-                // The try path posts its refusal to the owner. A round trip lets it publish the counter.
-                client.observation().ping(Duration.ofSeconds(3));
+                SessionTestSupport.await(client, () -> client.stats().packetResourceRefusals() > 1);
                 assertEquals(2, client.stats().packetResourceRefusals());
                 assertEquals(0, payload.position());
             }

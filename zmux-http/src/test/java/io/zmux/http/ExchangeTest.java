@@ -460,9 +460,10 @@ class ExchangeTest {
             assertEquals(503, z.send(Exchange.KIND_UP, 0, 1, 0, NONE, false).status, "beyond the source's share");
             assertEquals(503, x.send(Exchange.KIND_DOWN, 0, 0, 0, NONE, false).status, "the new carriers hold the share");
             assertEquals(2, f.endpoint.exchange.live());
-            // The carrier sends no first record: the listener closes it, and its slot goes.
-            clock.advance(Duration.ofSeconds(1));
+            // The carrier sends no first record: the listener closes it, and its slot goes. A reply can
+            // precede the arming of that deadline, so time passes until it has been armed and reached.
             waitFor(() -> {
+                clock.advance(Duration.ofSeconds(1));
                 try { return z.send(Exchange.KIND_UP, 0, 1, 0, NONE, false).status == 200; } catch (Exception e) { throw new RuntimeException(e); }
             }, "the second carrier served");
         }

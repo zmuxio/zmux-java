@@ -15,12 +15,12 @@ record FrameDesc(Kind kind, boolean bidi, boolean fin, long id, long off, long n
         STREAMS_BLOCKED, GOAWAY, PRIORITY, STATUS, ABANDON
     }
 
-    static FrameDesc of(Kind k) {
-        return new FrameDesc(k, false, false, 0, 0, 0, 0);
-    }
-
     static FrameDesc id(Kind k, long id) {
         return new FrameDesc(k, false, false, id, 0, 0, 0);
+    }
+
+    static FrameDesc value(Kind kind, long id, long value) {
+        return new FrameDesc(kind, false, false, id, 0, 0, value);
     }
 
     static FrameDesc prefixRepair(long id, long off, long n, Pipe penalizedSource) {

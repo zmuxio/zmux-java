@@ -133,6 +133,23 @@ class SendHistoryTest {
         assertEquals(0, budget.used());
     }
 
+    @Test void resendCursorSurvivesPartialFramesAndPrefixAck() {
+        var log = new FrameHistory();
+        for (int off = 0; off < 30; off += 10) {
+            var entry = new Retained(off + 10, FrameDesc.stream(0, off, 10, false), 0, null);
+            entry.reinject();
+            log.add(entry);
+        }
+        assertEquals(10, log.resendEnd(0, 0, 12, false));
+        assertEquals(12, log.resendEnd(0, 10, 12, false));
+        log.removeFirst();
+        assertEquals(20, log.resendEnd(0, 12, 30, false));
+        assertEquals(30, log.resendEnd(0, 20, 30, false));
+        assertEquals(30, log.resendEnd(0, 20, 30, true));
+        assertEquals(20, log.resendEnd(0, 10, 20, true));
+        assertEquals(0, log.resendEnd(0, 0, 10, true));
+    }
+
     @Test void selectiveAckAndLossAreExactForOneByteFragments() {
         var h = new SendHistory(null);
         long preamble = SIZE - 2;
@@ -147,7 +164,8 @@ class SendHistoryTest {
         assertEquals(512, h.applicationAcked());
         assertEquals(end - 512, h.resendBytes());
         assertEquals(2, h.pageCount());
-        assertEquals(preamble + 1, h.resendEnd(0));
+        assertEquals(preamble, h.resendEnd(0, preamble));
+        assertEquals(preamble + 1, h.resendEnd(0, end));
         h.resent(0, preamble + 1);
         assertEquals(preamble + 2, h.nextResend(0));
         h.acknowledge(0, SIZE - 1, preamble);
@@ -212,7 +230,7 @@ class SendHistoryTest {
             assertEquals(refAck.get(17, end).cardinality(), h.applicationAcked());
             assertEquals(refLoss.cardinality(), h.resendBytes());
             assertEquals(next, h.nextResend(0));
-            if (next != Long.MAX_VALUE) assertEquals(refLoss.nextClearBit((int) next), h.resendEnd(next));
+            if (next != Long.MAX_VALUE) assertEquals(refLoss.nextClearBit((int) next), h.resendEnd(next, end));
         }
     }
 

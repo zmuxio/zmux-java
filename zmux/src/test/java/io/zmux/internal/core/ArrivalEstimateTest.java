@@ -196,7 +196,7 @@ class ArrivalEstimateTest {
         var a = pipe.out().lane(0);
         var b = new Pipe.OutLane(1, INFO, true);
         pipe.out().add(b);
-        a.log.add(new Retained(10, FrameDesc.of(FrameDesc.Kind.MAX_DATA), 0, null));
+        a.log.add(new Retained(10, FrameDesc.id(FrameDesc.Kind.MAX_DATA, 0), 0, null));
         assertEquals(0, metrics.outstandingAge(pipe, 500 * MS));
         b.log.add(new Retained(20, FrameDesc.stream(1, 0, 2, false), 10 * MS, null));
         a.log.add(new Retained(30, FrameDesc.stream(1, 2, 3, false), 30 * MS, null));

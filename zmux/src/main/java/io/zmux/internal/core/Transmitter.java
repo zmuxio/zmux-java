@@ -743,7 +743,7 @@ public final class Transmitter {
             long v = conn.maxDataValue();
             if (conn.maxDataWanted(v, ctl.maxDataForced())) {
                 if (!w.trackedFrame(1 + VarInt.length(v), v <= conn.advertised(),
-                        bb -> FrameEncoder.maxData(bb, v), FrameDesc.of(FrameDesc.Kind.MAX_DATA))) return;
+                        bb -> FrameEncoder.maxData(bb, v), FrameDesc.value(FrameDesc.Kind.MAX_DATA, 0, v))) return;
                 ctl.forceMaxDataDone();
                 path.maxDataSent(conn.peerBlocked() || conn.received() >= conn.advertised());
                 conn.maxDataSent(v, w);
@@ -756,7 +756,7 @@ public final class Transmitter {
                 boolean bidi = t == 0;
                 if (!w.trackedFrame(1 + VarInt.length(v), v == (bidi ? maxBidiSent : maxUniSent),
                         bb -> FrameEncoder.maxStreams(bb, bidi, v),
-                        new FrameDesc(FrameDesc.Kind.MAX_STREAMS, bidi, false, 0, 0, 0, 0))) return;
+                        new FrameDesc(FrameDesc.Kind.MAX_STREAMS, bidi, false, 0, 0, 0, v))) return;
                 if (bidi) maxBidiSent = v; else maxUniSent = v;
                 ctl.maxStreamsDone(t);
             }
@@ -769,7 +769,7 @@ public final class Transmitter {
         if (ctl.dataBlocked() && conn.blockedAtLimit()) {
             long v = conn.sendMax();
             if (!w.trackedFrame(1 + VarInt.length(v), v == dataBlockedSent,
-                    bb -> FrameEncoder.dataBlocked(bb, v), FrameDesc.of(FrameDesc.Kind.DATA_BLOCKED))) return;
+                    bb -> FrameEncoder.dataBlocked(bb, v), FrameDesc.value(FrameDesc.Kind.DATA_BLOCKED, 0, v))) return;
             dataBlockedSent = v;
         }
         ctl.dataBlockedDone();
@@ -779,7 +779,7 @@ public final class Transmitter {
                 boolean bidi = t == 0;
                 if (!w.trackedFrame(1 + VarInt.length(v), v == (bidi ? bidiBlockedSent : uniBlockedSent),
                         bb -> FrameEncoder.streamsBlocked(bb, bidi, v),
-                        new FrameDesc(FrameDesc.Kind.STREAMS_BLOCKED, bidi, false, 0, 0, 0, 0))) return;
+                        new FrameDesc(FrameDesc.Kind.STREAMS_BLOCKED, bidi, false, 0, 0, 0, v))) return;
                 if (bidi) bidiBlockedSent = v; else uniBlockedSent = v;
             }
             ctl.streamsBlockedDone(t);
@@ -877,9 +877,9 @@ public final class Transmitter {
         long lo = m.ret.history.nextResend(sp.queueBase());
         long end = sp.reset() ? Math.min(sp.queueEnd(), sp.resetRel()) : sp.queueEnd();
         if (lo < end) {
-            long hi = Math.min(end, m.ret.history.resendEnd(lo));
+            // Only inspect the part of a continuous loss that fits in this frame.
             p.off = lo;
-            p.n = Math.min(hi - lo, MAX_STREAM_FRAME);
+            p.n = m.ret.history.resendEnd(lo, Math.min(end, lo + MAX_STREAM_FRAME)) - lo;
             if (lo == 0 && sp.preLen() > p.n) p.n = Math.min(sp.preLen(), sp.queueEnd());
             p.fin = m.ret.finResend() && p.off + p.n == sp.queueEnd() && sp.finSent() && !sp.reset();
             return true;
@@ -1039,6 +1039,7 @@ public final class Transmitter {
             if (d != null) mp().resume.resent(d.p(), n);
             PathStreamState m = sp.mps();
             if (off == 0 && d != null) m.openedOn(d.p()); // a reinjected copy of the opening frame
+            mp().retention.resent(st, off, n);
             m.ret.resent(off, n, fin);
             if (!st.sendable()) sched.remove(st);
             return CHUNK_SENT;
