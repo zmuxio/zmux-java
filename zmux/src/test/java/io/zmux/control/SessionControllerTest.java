@@ -22,6 +22,7 @@ import io.zmux.MultipathConfig;
 import io.zmux.NoEligibleCandidateException;
 import io.zmux.OpenRequest;
 import io.zmux.PipeAuth;
+import io.zmux.PipeId;
 import io.zmux.PipeOptions;
 import io.zmux.RuntimeConfig;
 import io.zmux.Scheduling;
@@ -206,18 +207,18 @@ class SessionControllerTest {
                      var second = new SessionController(SessionController.Options.builder(UUID.randomUUID().toString(), List.of(primary, other)).limits(SessionController.Limits.DEFAULT.withMaximumOpeners(1)).build())) {
                     var target = SessionTarget.builder(0).build();
                     try (var control = first.manage(session, target, ManageOptions.DEFAULT)) {
-                        assertThrows(IllegalStateException.class, () -> second.manage(session, target, ManageOptions.builder().bootstrapCandidate( primary.id()).build()));
+                        assertThrows(IllegalStateException.class, () -> second.manage(session, target, ManageOptions.builder().claim(new MemberClaim(primary.id(), List.of(PipeId.BOOTSTRAP))).build()));
                         assertEquals("", session.membership().capacity().members().getFirst().candidate());
                         control.release();
                         control.done().get(30, TimeUnit.SECONDS);
                     }
-                    try (var control = first.manage(session, target, ManageOptions.builder().bootstrapCandidate( primary.id()).build())) {
+                    try (var control = first.manage(session, target, ManageOptions.builder().claim(new MemberClaim(primary.id(), List.of(PipeId.BOOTSTRAP))).build())) {
                         assertEquals(primary.id(), control.snapshot().capacity().members().getFirst().candidate());
                         control.release();
                         control.done().get(30, TimeUnit.SECONDS);
                     }
-                    assertThrows(IllegalArgumentException.class, () -> second.manage(session, target, ManageOptions.builder().bootstrapCandidate( other.id()).build()));
-                    try (var control = second.manage(session, target, ManageOptions.builder().bootstrapCandidate( primary.id()).build())) {
+                    assertThrows(IllegalArgumentException.class, () -> second.manage(session, target, ManageOptions.builder().claim(new MemberClaim(other.id(), List.of(PipeId.BOOTSTRAP))).build()));
+                    try (var control = second.manage(session, target, ManageOptions.builder().claim(new MemberClaim(primary.id(), List.of(PipeId.BOOTSTRAP))).build())) {
                         var member = control.snapshot().capacity().members().getFirst();
                         assertEquals(primary.id(), member.candidate());
                         assertEquals(initial.id(), member.id());

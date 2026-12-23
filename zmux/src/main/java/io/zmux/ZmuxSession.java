@@ -71,7 +71,7 @@ public final class ZmuxSession implements AutoCloseable {
         if (l.keepAlive() < 0) b.noKeepAlivePeriod(); else b.keepAlivePeriod(Duration.ofNanos(l.keepAlive()));
         if (l.deadTimeout() < 0) b.noDeadTimeout(); else if (l.deadTimeout() > 0) b.deadTimeout(Duration.ofNanos(l.deadTimeout()));
         if (l.standbyProbe() <= 0) b.noStandbyProbe(); else b.standbyProbe(Duration.ofNanos(l.standbyProbe()));
-        if (l.probeInterval() <= 0) b.noProbeInterval(); else b.probeInterval(Duration.ofNanos(l.probeInterval()));
+        if (l.probeInterval() == 0) b.noProbeInterval(); else if (l.probeInterval() > 0) b.probeInterval(Duration.ofNanos(l.probeInterval()));
         return b.build();
     }
 
@@ -1324,7 +1324,10 @@ public final class ZmuxSession implements AutoCloseable {
         return driver.closedFuture().isDone() || error().isPresent();
     }
 
-    /** The session's error once it ended. */
+    /**
+     * Why the session ends, present once it is closing: before any operation fails for it, and before
+     * its whole end ({@link #closed()}).
+     */
     public Optional<SessionError> error() {
         io.zmux.internal.core.SessionError e = driver.error();
         return e == null ? Optional.empty() : Optional.of(Errors.session(e));
@@ -1341,6 +1344,7 @@ public final class ZmuxSession implements AutoCloseable {
         var i = driver.info();
         long[] g = i.goAway();
         return new ConnectionInfo(i.established(), i.initiator(), ConnectionInfo.QMUX_VERSION, applicationProtocol,
+                i.idleTimeout() == 0 ? Optional.empty() : Optional.of(Duration.ofNanos(i.idleTimeout())),
                 Optional.ofNullable(driver.bootstrapTls()), i.peerIsZmux(), i.localDatagrams(), i.peerDatagrams(),
                 i.localResetStreamAt(), i.peerResetStreamAt(), i.multipath(), i.pipeAck(), i.resume(),
                 i.joinSecurityUnavailable(), i.joinPending(), i.suspended(),
@@ -1785,7 +1789,7 @@ public final class ZmuxSession implements AutoCloseable {
                     ZmuxConfig.nanos(l.suspectFloor()),
                     l.deadTimeoutNanos(),
                     l.standbyProbe().map(ZmuxConfig::nanos).orElse(0L),
-                    l.probeInterval().map(ZmuxConfig::nanos).orElse(0L),
+                    l.probeIntervalNanos(),
                     l.probeJitter());
             run(op -> { core.setLiveness(v); liveness = l; return true; });
         }

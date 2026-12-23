@@ -8,6 +8,7 @@ import io.zmux.CarrierOpener;
 import io.zmux.Directions;
 import io.zmux.EventLoops;
 import io.zmux.JoinHint;
+import io.zmux.PipeId;
 import io.zmux.PipeOptions;
 import io.zmux.SessionEvent;
 import io.zmux.SessionPolicy;
@@ -169,7 +170,7 @@ class QuotaAffinitySessionTest {
                 var member = Candidate.builder("member", CarrierKind.QUIC, request -> { throw new AssertionError("the anchor is not started"); }).tier(failover ? 0 : 1).canStart(false).layout(List.of(DUPLEX)).build();
                 var options = SessionController.Options.builder(UUID.randomUUID().toString(), List.of(wide, member)).build();
                 try (var controller = new SessionController(options);
-                     var control = controller.manage(fixture.client, target(1, 1, "member"), ManageOptions.builder().bootstrapCandidate( "member").build())) {
+                     var control = controller.manage(fixture.client, target(1, 1, "member"), ManageOptions.builder().claim(new MemberClaim("member", List.of(PipeId.BOOTSTRAP))).build())) {
                     SessionTestSupport.observe(control, view -> anchor(view).equals(Optional.of("member")));
                     assertEquals(Optional.of("member"), nextChange(fixture.client).to());
                     if (failover) controller.cache.report("member", CarrierKind.QUIC, "", CarrierCache.Outcome.FAILED);

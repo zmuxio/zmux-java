@@ -497,7 +497,7 @@ class LocksAuditTest {
             var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
             try (var controller = controller(growth ? "pending-growth" : "pending-replacement", candidates,
                     SessionController.Limits.DEFAULT, cache, domain);
-                 var control = controller.manage(fixture.client, target, ManageOptions.builder().bootstrapCandidate( "base").build())) {
+                 var control = controller.manage(fixture.client, target, ManageOptions.builder().claim(new MemberClaim("base", List.of(PipeId.BOOTSTRAP))).build())) {
                 converged(control, clock, growth ? SessionControl.Blocking.NONE : SessionControl.Blocking.STABILITY, 2, growth ? 3 : 2);
                 assertEquals(List.of("TargetChanged", "BatchReserved #1", "AttemptStarted #1 " + (growth ? "GROWTH" : "REPLACE"),
                         "AttemptEnded #1 CONFIRMED"), events.take(4));

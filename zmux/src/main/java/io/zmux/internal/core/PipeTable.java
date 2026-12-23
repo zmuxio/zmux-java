@@ -89,6 +89,12 @@ public final class PipeTable {
         if (shaping != null && p.out() != null) shaping.of(p);
     }
 
+    /** Moves attached pipes to one member. The renewed list shows {@link #memberOf} readers the change. */
+    void regroup(List<Pipe> pipes, SessionCapacity.Member member) {
+        for (Pipe pipe : pipes) pipe.member(member);
+        published = List.copyOf(list);
+    }
+
     void remove(Pipe p) {
         Shaping.pipeDown(p);
         version++;

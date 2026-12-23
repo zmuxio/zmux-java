@@ -179,7 +179,8 @@ public record CoreConfig(
     public static final int DEFAULT_SPREAD_CHUNK = 16384;
     public static final long DEFAULT_OVERFLOW_DELAY = Time.SECOND;
     public static final long DEFAULT_STANDBY_PROBE = io.zmux.Liveness.DEFAULT_STANDBY_PROBE.toNanos();
-    public static final long DEFAULT_PROBE_INTERVAL = io.zmux.Liveness.DEFAULT_PROBE_INTERVAL.toNanos();
+    /** The probe interval that follows the effective idle timeout ({@link PathHealth#autoProbe}), the default. */
+    public static final long PROBE_AUTO = -1;
     public static final long DEFAULT_LATENCY_BUDGET = 100 * Time.MICROSECOND;
     /**
      * The liveness settings in effect, one set per built configuration: owned by the session's
@@ -205,6 +206,7 @@ public record CoreConfig(
         /** The dead timeout: 0 derived, negative stall-based failure off. */
         public long deadTimeout() { return deadTimeout; }
         public long standbyProbe() { return standbyProbe; }
+        /** The idle probe interval: 0 off, {@link CoreConfig#PROBE_AUTO} after the idle timeout. */
         public long probeInterval() { return probeInterval; }
         public double probeJitter() { return probeJitter; }
     }
@@ -391,7 +393,7 @@ public record CoreConfig(
         private long peerQualityMaxAge = 60 * Time.SECOND;
         private long overflowDelay = DEFAULT_OVERFLOW_DELAY;
         private long standbyProbe = DEFAULT_STANDBY_PROBE;
-        private long probeInterval = DEFAULT_PROBE_INTERVAL;
+        private long probeInterval = PROBE_AUTO;
         private double probeJitter = io.zmux.Liveness.DEFAULT_PROBE_JITTER;
         private boolean redundancy = true;
         private byte[] psk;

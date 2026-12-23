@@ -103,6 +103,8 @@ final class Transaction implements io.zmux.internal.control.TransactionState {
             fence.track(this);
             if (recovery == null) ACCESS.driver(session).controlEvent(new SessionEvent.BatchReserved(fence.generation(),
                     fence.revision(), batch, ACCESS.driver(session).core().now(), deadline, attachments));
+        } else {
+            ACCESS.driver(session).core().hostChangeBegan();
         }
     }
 
@@ -211,6 +213,10 @@ final class Transaction implements io.zmux.internal.control.TransactionState {
             if (request.drain().stream().anyMatch(id -> snapshot.members().stream().noneMatch(member -> member.id().equals(id)))) {
                 return new CapacityChangeException(CapacityChangeException.Reason.UNKNOWN_MEMBER);
             }
+            // The plan may predate a claim that keeps the member, its return to the host or a change of the host.
+            if (fence != null && !fence.mayDrain(snapshot, request.drain())) {
+                return new CapacityChangeException(CapacityChangeException.Reason.UNKNOWN_MEMBER);
+            }
             // A member another transaction already drains is occupied capacity.
             if (!ACCESS.driver(session).core().drainClaimAvailable(request.drain())) {
                 return new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
@@ -306,6 +312,7 @@ final class Transaction implements io.zmux.internal.control.TransactionState {
     private Opening launchMember(int index, MemberSpec spec, CarrierOpener opener, ControllerAttempt controlled,
                                  SessionController.Lease lease) throws CoreException {
         var member = ACCESS.driver(session).core().newMember(spec.candidate(), directions(spec.directions()), spec.attachments().size());
+        member.pending(true);
         if (lease != null) member.attribute(ACCESS.identity(lease.key(),
                 spec.attachments().stream().map(AttachmentSpec::directions).collect(Lists.toList())));
         var need = controlled == null || controlled.need() == null ? spec.directions() : controlled.need();
@@ -339,6 +346,9 @@ final class Transaction implements io.zmux.internal.control.TransactionState {
 
     /** The attempt of the change's first member, or null before it starts. */
     Opening attempt() { return attempts[0]; }
+
+    /** The drain this change holds until it ends, or null. */
+    SessionCapacity.DrainClaim drainClaim() { return drain; }
 
     boolean owns(MemberId member) {
         return members[0] != null && members[0].id().equals(member);
@@ -798,6 +808,8 @@ final class Transaction implements io.zmux.internal.control.TransactionState {
             ACCESS.driver(session).controlEvent(new SessionEvent.DrainCommitted(fence.generation(), fence.revision(),
                     batch, ACCESS.driver(session).core().now(), drained));
         }
+        for (var member : members) if (member != null) member.pending(false);
+        if (fence == null) ACCESS.driver(session).core().hostChangeEnded();
         ACCESS.driver(session).publishCompletion(() -> done.complete(null));
     }
 

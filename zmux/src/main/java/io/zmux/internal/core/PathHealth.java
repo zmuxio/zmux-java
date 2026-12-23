@@ -46,6 +46,9 @@ final class PathHealth {
         /** Whether the session is closing. */
         boolean isClosing();
 
+        /** The effective idle timeout as known now, 0 when none. */
+        long idleTimeout();
+
         /** The inbound linger after a graceful close. */
         long lingerTimeout();
 
@@ -319,7 +322,26 @@ final class PathHealth {
 
     /** The probe interval k of the pipe: its own (-1: none), else the session's; at most 15 s, and never 0, without a peer outbound direction. */
     long probeInterval(Pipe p) {
-        return probeInterval(p.mp().probeInterval(), cfg.probeInterval(), p.in() == null);
+        long session = cfg.probeInterval();
+        return probeInterval(p.mp().probeInterval(), session == CoreConfig.PROBE_AUTO ? autoProbe(port.idleTimeout()) : session, p.in() == null);
+    }
+
+    /**
+     * The interval of {@link CoreConfig#PROBE_AUTO}: the probes of an idle session are as far apart as its keep-alive may
+     * be, so that two ends which agreed on a long idle timeout are left alone that long.
+     */
+    static long autoProbe(long idleTimeout) {
+        return idleTimeout > 0 ? Math.max(idleTimeout / 2, Time.SECOND) : UNPAIRED_PROBE;
+    }
+
+    /**
+     * How often SESSION_EPOCH repeats on the pipe: its probe interval, or 15 s where its probes are off or follow a longer
+     * idle timeout, since an epoch change is not idle.
+     */
+    long epochRepeat(Pipe p) {
+        long k = probeInterval(p);
+        boolean auto = p.mp().probeInterval() < 0 && cfg.probeInterval() == CoreConfig.PROBE_AUTO;
+        return k == 0 || (auto && k > UNPAIRED_PROBE) ? UNPAIRED_PROBE : k;
     }
 
     static long probeInterval(long own, long session, boolean unpaired) {

@@ -20,8 +20,9 @@ class CounterSemanticsTest {
         var session = established();
         PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_OPEN);
         var bootstrap = session.pipes().get(0);
-        session.bindBootstrapCandidate("initial", new SessionCapacity.CandidateIdentity(
-                "initial", bootstrap.carrier(), bootstrap.variant(), java.util.List.of(io.zmux.Directions.BOTH)));
+        session.attributeMembers(session.checkAttributions(java.util.List.of(new SessionCapacity.Attribution("initial", new SessionCapacity.CandidateIdentity(
+                "initial", bootstrap.carrier(), bootstrap.variant(), java.util.List.of(io.zmux.Directions.BOTH)),
+                java.util.List.of(io.zmux.PipeId.BOOTSTRAP), false)), java.util.List.of(), java.util.List.of()));
         session.pipeHealth(0);
         var changes = new java.util.ArrayList<SessionCapacity.MemberHealth>();
         session.memberFeedback(changes::add);

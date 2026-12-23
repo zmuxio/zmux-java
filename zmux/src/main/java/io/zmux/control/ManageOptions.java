@@ -1,23 +1,28 @@
 package io.zmux.control;
 
-/** Attribution of the existing bootstrap pipe when binding a controller. */
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/** The existing pipes a controller takes over as members when it binds a session. */
 @SuppressWarnings("ClassCanBeRecord") // Built like the other options, so a new setting does not change a constructor.
 public final class ManageOptions {
     public static final ManageOptions DEFAULT = builder().build();
-    private final String bootstrapCandidate;
+    private final List<MemberClaim> claims;
 
-    private ManageOptions(Builder b) { bootstrapCandidate = b.bootstrapCandidate; }
-    public String bootstrapCandidate() { return bootstrapCandidate; }
+    private ManageOptions(Builder b) { claims = List.copyOf(b.claims); }
+    public List<MemberClaim> claims() { return claims; }
     public static Builder builder() { return new Builder(); }
 
     /** Builds immutable {@link ManageOptions} values. */
     public static final class Builder {
-        private String bootstrapCandidate = "";
+        private final List<MemberClaim> claims = new ArrayList<>();
 
         private Builder() {}
 
-        public Builder bootstrapCandidate(String id) {
-            bootstrapCandidate = java.util.Objects.requireNonNull(id);
+        /** Adds a claim. Every claim applies in the same step as the binding, so the first plan counts its member. */
+        public Builder claim(MemberClaim claim) {
+            claims.add(Objects.requireNonNull(claim));
             return this;
         }
 

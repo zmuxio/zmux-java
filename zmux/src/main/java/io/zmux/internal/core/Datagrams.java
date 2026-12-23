@@ -500,11 +500,9 @@ public final class Datagrams {
 
     boolean reportPending() { return feedback != null && feedback.reportPending(); }
 
-    private boolean exhausted() { return exhausted(1); }
+    boolean exhausted() { return exhausted(1); }
 
     boolean exhausted(int count) { return sequenced && count - 1L > VarInt.MAX - nextSequence; }
-    int sequenceWidth() { return exhausted() ? -1 : sequenceLength(); }
-
     private int sequenceLength() { return sequenced ? VarInt.length(Math.min(VarInt.MAX, nextSequence)) : 0; }
     private int dataLength(Out out) {
         return out.length + (sequenced ? sequenceLength() + out.flowLength() : 0);
@@ -599,7 +597,9 @@ public final class Datagrams {
         return (int) d;
     }
 
-    /** The largest datagram payload the peer accepts now with a flow prefix of flowLen bytes, 0 when none. */
+    private static final int SEQUENCE_ROOM = VarInt.length(VarInt.MAX);
+
+    /** The largest datagram payload the peer accepts with a flow prefix of flowLen bytes, 0 when none. */
     public int maxPayload(int flowLen) { return Math.max(0, admissionPayload(flowLen)); }
 
     int admissionPayload(int flowLen) {
@@ -626,8 +626,12 @@ public final class Datagrams {
         return (int) Math.min(peerMax - 1, channel);
     }
 
+    /**
+     * Reserves the widest Sequence, so that the sizes an application takes as its MTU stay the same as the sequence
+     * grows.
+     */
     private int payload(int data, int flow) {
-        return Math.max(-1, sequenced ? data - flow - sequenceLength() : data);
+        return Math.max(-1, sequenced ? data - flow - SEQUENCE_ROOM : data);
     }
 
     /** Observed outgoing datagram delivery and loss feedback. */

@@ -50,8 +50,10 @@ final class PathSession implements PathLayer {
 
         boolean isClosing();
 
-        long lingerTimeout();
+        /** The effective idle timeout, 0 when none. */
+        long idleTimeout();
 
+        long lingerTimeout();
 
         /** The usable capacity may have changed (quality floor). */
         void capacityChanged();
@@ -587,13 +589,7 @@ final class PathSession implements PathLayer {
         if (FrameClass.CONTROL.maySend(p) && !joins.writeOwedAbandons(w)) return;
         for (Pipe q : pipes.all()) if (tiers.statusReady(q, p) && !tiers.writeStatus(w, q)) return;
         // A closing session exchanges no epoch: no join follows.
-        if (!port.isClosing()) joins.writeEpoch(w, p, epochRepeat(p));
-    }
-
-    /** How often SESSION_EPOCH repeats on p: its probe interval, or 15 s where its probes are off. */
-    private long epochRepeat(Pipe p) {
-        long k = health.probeInterval(p);
-        return k > 0 ? k : PathHealth.UNPAIRED_PROBE;
+        if (!port.isClosing()) joins.writeEpoch(w, p, health.epochRepeat(p));
     }
 
     private static boolean writableControl(Pipe p) {
@@ -916,6 +912,7 @@ final class PathSession implements PathLayer {
         @Override public boolean gateUsable(Tiers.Gate g, Pipe p) { return tiers.gateUsable(g, p); }
         @Override public boolean idleCopied(Stream st) { return scheduler.idleCopied(st); }
         @Override public boolean isClosing() { return port.isClosing(); }
+        @Override public long idleTimeout() { return port.idleTimeout(); }
         @Override public long lingerTimeout() { return port.lingerTimeout(); }
         @Override public void maybeRetire(Pipe p) { health.maybeRetire(p); }
         @Override public void abandonAcked(Pipe p) { health.abandonAcked(p); }

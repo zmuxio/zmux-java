@@ -95,9 +95,8 @@ class WebTransportSetupTest {
                     stream.writeAndFlush(Unpooled.wrappedBuffer(headers(":method", "CONNECT", ":protocol", "webtransport",
                             ":scheme", "https", ":authority", "localhost", ":path", "/carrier"))).sync();
                     if (lost) {
-                        // The request holds the only slot once the listener has none to give.
-                        var peer = new InetSocketAddress("127.0.0.1", 1);
-                        for (io.zmux.adapter.Slot free; (free = listener.adapter().reserve(peer, null)) != null; Thread.sleep(5)) free.release();
+                        // The request is the only one to take a slot.
+                        while (listener.stats().peakPending() == 0) Thread.sleep(5);
                         connection.close();
                     } else assertInstanceOf(QuicStreamResetException.class, reset.get(10, TimeUnit.SECONDS));
                     List<Long> counts;

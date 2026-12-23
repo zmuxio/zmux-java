@@ -16,6 +16,7 @@ import io.zmux.MemberId;
 import io.zmux.MemberSpec;
 import io.zmux.SessionClosedException;
 import io.zmux.SessionEvent;
+import io.zmux.ZmuxException;
 import io.zmux.ZmuxSession;
 
 import io.zmux.internal.util.Seq;
@@ -27,6 +28,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.LinkedHashMap;
+import io.zmux.internal.core.SessionCapacity;
 import io.zmux.internal.core.Time;
 import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.util.Bytes;
@@ -224,6 +226,8 @@ public final class SessionControl implements AutoCloseable {
     private final Set<MemberId> replaced = new java.util.HashSet<>();
     // The capacity the planner last read; anchor availability applies its topology.
     private volatile CapacitySnapshot planned;
+    // The host's capacity changes as of planned.
+    private volatile SessionCapacity.HostChanges plannedHost;
     // The host's accepted direction degradations; replaced whole on the session owner.
     private volatile CandidateEligibility eligibility = CandidateEligibility.NONE;
     // Per quota with affinity: outstanding starts already charged one in-flight suppression.
@@ -258,6 +262,22 @@ public final class SessionControl implements AutoCloseable {
 
         long generation() { return generation; }
         long revision() { return desired.value().revision(); }
+
+        /**
+         * Whether a plan of the last pass may still drain the members: the target names each for replacement, or it is the
+         * controller's to drain and no change of the host is unfinished or began since the pass.
+         */
+        boolean mayDrain(CapacitySnapshot capacity, Set<MemberId> members) {
+            var host = ACCESS.driver(session).core().hostChanges();
+            boolean undisturbed = host.unfinished() == 0 && host.equals(plannedHost);
+            return capacity.members().stream().filter(member -> members.contains(member.id()) && !named(member.id()))
+                    .allMatch(member -> undisturbed && !member.kept() && !member.candidate().isEmpty());
+        }
+
+        /** Whether a replacement intent of the target names the member. */
+        private boolean named(MemberId member) {
+            return desired.value().replace().stream().anyMatch(intent -> intent.members().contains(member));
+        }
 
         /** Whether the retirement this target asked for still holds: the owner-side drain admission. */
         boolean evidenceValid(CapacitySnapshot capacity) {
@@ -412,7 +432,7 @@ public final class SessionControl implements AutoCloseable {
     private Set<Candidate> wanted(CapacitySnapshot capacity, Directions need) {
         var result = new LinkedHashSet<Candidate>();
         for (var c : controller.candidates()) {
-            if (!c.attachments().isEmpty() && intersects(need, c.member().directions()) && allowed(capacity, c)) result.add(c);
+            if (c.opener().isPresent() && !c.attachments().isEmpty() && intersects(need, c.member().directions()) && allowed(capacity, c)) result.add(c);
         }
         return result;
     }
@@ -426,8 +446,11 @@ public final class SessionControl implements AutoCloseable {
         feedback.close();
     }
 
+    /** Withdraws the unfinished changes of the current binding; on the owner. */
+    void withdrawChanges() { fence().commit(() -> terminateChanges(CapacityChange.Status.CANCELLED)); }
+
     private void revoke() {
-        fence().commit(() -> terminateChanges(CapacityChange.Status.CANCELLED));
+        withdrawChanges();
         stop.complete(null);
         owner.recoveryDemand(Set.of());
         owner.withdraw();
@@ -481,6 +504,85 @@ public final class SessionControl implements AutoCloseable {
                     || old.minEpoch() != fresh.minEpoch() || !old.avoid().equals(fresh.avoid())) return false;
         }
         return true;
+    }
+
+    /**
+     * Attributes confirmed pipes, such as one the host added after the binding, to a registered candidate as one
+     * member. The controller then treats the member as one it opened: it fills quotas, rotates and drains once the
+     * target no longer wants it. Claiming a member of the same candidate again succeeds without a change,
+     * whatever its state, and with another {@code keep} only sets that; keeping it withdraws this binding's own unfinished
+     * change that would drain it. A refused claim changes nothing either. A claim starts nothing and leaves an attempt already
+     * running alone.
+     *
+     * @throws io.zmux.NoEligibleCandidateException if the candidate is unregistered
+     * @throws io.zmux.PipeGoneException if a pipe is unknown or gone
+     * @throws io.zmux.CapacityChangeException if an unfinished capacity change added a member or is going to drain it
+     *         ({@link io.zmux.CapacityChangeException.Reason#BLOCKED_CAPACITY})
+     * @throws IllegalArgumentException if a pipe is named twice, was joined by the peer, is draining, is not confirmed
+     *         or differs from the candidate in kind or variant; if the pipes do not match its layout one to one; or if
+     *         they are not whole members without a candidate; or if the claim changes {@code keep} of a draining member
+     * @throws SessionController.StaleDecisionException if the member was attributed under another registration of the
+     *         candidate
+     * @throws SessionController.StaleBindingException if this binding no longer owns the session
+     */
+    public synchronized void claim(MemberClaim claim) throws IOException {
+        Objects.requireNonNull(claim);
+        fence().submit(op -> {
+            try {
+                var checked = controller.check(session, List.of(claim), null, List.of(), drains());
+                withdraw(checked.superseded());
+                ACCESS.driver(session).core().attributeMembers(checked);
+            } catch (IllegalArgumentException | SessionController.StaleDecisionException | ZmuxException refused) {
+                return refused;
+            }
+            feedback.track();
+            return null;
+        }, new SessionController.StaleBindingException());
+    }
+
+    /**
+     * Returns an attributed member to the host. It keeps its pipes, ID, join time and the pipe settings in force, and
+     * loses its candidate and {@code keep}: it fills no quota, reports nothing to the carrier cache, does not rotate and
+     * is not drained. This binding's own unfinished change that would drain it is withdrawn first, and the quota it
+     * filled is filled again. A member without a candidate is the host's already, which succeeds without a change.
+     *
+     * @throws io.zmux.CapacityChangeException if the member is unknown
+     *         ({@link io.zmux.CapacityChangeException.Reason#UNKNOWN_MEMBER}), or if an unfinished capacity change added it
+     *         or one of the host is going to drain it ({@link io.zmux.CapacityChangeException.Reason#BLOCKED_CAPACITY})
+     * @throws IllegalArgumentException if the member is draining
+     * @throws SessionController.StaleBindingException if this binding no longer owns the session
+     */
+    public synchronized void unclaim(MemberId member) throws IOException {
+        Objects.requireNonNull(member);
+        fence().submit(op -> {
+            var core = ACCESS.driver(session).core();
+            SessionCapacity.Return checked;
+            try {
+                checked = core.checkReturn(member, drains());
+                if (checked == null) return new CapacityChangeException(CapacityChangeException.Reason.UNKNOWN_MEMBER);
+                SessionController.refuse(checked.conflict());
+            } catch (IllegalArgumentException | CapacityChangeException refused) {
+                return refused;
+            }
+            if (!checked.changes()) return null;
+            if (checked.superseded() != null) withdraw(Set.of(checked.superseded()));
+            feedback.forget(member);
+            // A later claim gets its quota's settings again.
+            var policies = new LinkedHashMap<>(installed);
+            policies.remove(member);
+            installed = Map.copyOf(policies);
+            core.returnMember(checked);
+            return null;
+        }, new SessionController.StaleBindingException());
+    }
+
+    /** Ends this binding's unfinished changes that hold one of {@code drains}; on the owner. The planner plans again. */
+    private void withdraw(Set<SessionCapacity.DrainClaim> drains) {
+        for (var change : List.copyOf(changes)) {
+            if (SessionCapacity.holds(drains, change.drainClaim())) {
+                change.terminateOnOwner(CapacityChange.Status.CANCELLED, Attempt.Disposition.NO_LONGER_NEEDED);
+            }
+        }
     }
 
     /** Sets this session's earliest start for a candidate in the controller clock domain. Zero clears it. */
@@ -571,8 +673,13 @@ public final class SessionControl implements AutoCloseable {
 
     public CompletableFuture<Void> done() { return Futures.copy(done); }
 
-    synchronized SessionControl replaceWith(SessionController replacement, SessionTarget target, String bootstrapCandidate) throws IOException {
-        return replacement.bind(session, target, bootstrapCandidate, false, replacement.new Owner(), this);
+    synchronized SessionControl replaceWith(SessionController replacement, SessionTarget target, List<MemberClaim> claims) throws IOException {
+        return replacement.bind(session, target, claims, null, replacement.new Owner(), this);
+    }
+
+    /** The drains of this binding's unfinished changes, which end with the binding; on the owner. */
+    List<SessionCapacity.DrainClaim> drains() {
+        return changes.stream().map(Transaction::drainClaim).filter(Objects::nonNull).collect(Lists.toList());
     }
 
     /** Releases this binding if it still owns the session. */
@@ -604,7 +711,10 @@ public final class SessionControl implements AutoCloseable {
                 }
                 Target desired = target;
                 long seen = controller.changes().version();
-                var capacity = session.membership().capacity();
+                var capacity = (CapacitySnapshot) ACCESS.run(session, op -> {
+                    plannedHost = ACCESS.driver(session).core().hostChanges();
+                    return ACCESS.capacity(session);
+                });
                 planned = capacity;
                 Directions need = missing(capacity);
                 owner.prepare(desired.value().revision());
@@ -804,6 +914,9 @@ public final class SessionControl implements AutoCloseable {
         private final List<SessionController.BlockedStart> suppressed;
         private final Map<MemberId, MemberPolicy> policies;
         private final boolean recovering;
+        // Rotation, surplus, upgrades and affinity wait while a change of the host is unfinished: a member it adds is
+        // beyond the quota until the change commits. The end of the change wakes the planner.
+        private final boolean hostChanging = plannedHost.unfinished() != 0;
         private final List<CapacitySnapshot.Member> members;
         private final ReplacementPlan replacement;
         private final LinkedHashSet<MemberId> retire;
@@ -838,14 +951,55 @@ public final class SessionControl implements AutoCloseable {
                 }));
             matches = new int[members.size()];
             java.util.Arrays.fill(matches, -1);
-            for (int i = 0; i < slots.size(); i++) match(i, slots, members, retire, matches, new boolean[matches.length]);
+            // A maximum matching with as many kept members as it can hold: an augmenting path never releases a member.
+            for (int i = 0; i < matches.length; i++) if (members.get(i).kept()) place(i, new boolean[slots.size()]);
+            for (int i = 0; i < slots.size(); i++) if (!filled(i)) match(i, new boolean[matches.length]);
             fulfilled = new boolean[slots.size()];
             memberForSlot = new int[slots.size()];
             now = controller.clock().now();
             refusal = joinRefusalUntil(targetAtPlan);
         }
 
-        /** Records each matched member's policy and whether its slot is filled, and retires the members that match nothing. */
+        private boolean filled(int slot) {
+            for (int match : matches) if (match == slot) return true;
+            return false;
+        }
+
+        private boolean fits(int slot, CapacitySnapshot.Member member) {
+            var quota = slots.get(slot).quota();
+            return !retire.contains(member.id()) && quota.candidates().contains(member.candidate())
+                    && SessionController.includes(member.expected(), quota.directions()) && member.complete();
+        }
+
+        /** Gives the member a slot, moving members already placed among the slots. */
+        private boolean place(int member, boolean[] seen) {
+            for (int slot = 0; slot < seen.length; slot++) {
+                if (seen[slot] || !fits(slot, members.get(member))) continue;
+                seen[slot] = true;
+                int holder = 0;
+                while (holder < matches.length && matches[holder] != slot) holder++;
+                if (holder == matches.length || place(holder, seen)) {
+                    matches[member] = slot;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Gives the slot a member, moving members already placed among the slots. */
+        private boolean match(int slot, boolean[] seen) {
+            for (int i = 0; i < members.size(); i++) {
+                if (seen[i] || !fits(slot, members.get(i))) continue;
+                seen[i] = true;
+                if (matches[i] < 0 || match(matches[i], seen)) {
+                    matches[i] = slot;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Records each matched member's policy and whether its slot is filled, and retires the managed members that match nothing. */
         void matchMembers() {
             for (int i = 0; i < matches.length; i++) {
                 var member = members.get(i);
@@ -856,15 +1010,19 @@ public final class SessionControl implements AutoCloseable {
                     var rotation = slot.group().rotation();
                     policies.put(member.id(), new MemberPolicy(candidate.preferences(slot.quota()), rotation,
                             new QuotaAnchors.Key(slot.group().id(), slot.quota().id()), slot.quota().primaryPercent() != 0, false));
+                    if (member.kept()) {
+                        fulfilled[matches[i]] = true;
+                        continue;
+                    }
                     long ageDue = rotation.maxAge().isZero() ? Time.NEVER : Time.add(member.joinedAt(), Time.nanos(rotation.maxAge()));
                     if (member.rotationDue() || ageDue <= now) {
-                        if (!recovering) retire.add(member.id());
+                        if (!recovering && !hostChanging) retire.add(member.id());
                         else fulfilled[matches[i]] = true;
                     } else {
                         fulfilled[matches[i]] = true;
                         if (ageDue != Time.NEVER) retry = earliest(retry, ageDue);
                     }
-                } else if (!desired.groups().isEmpty() && !member.draining() && !member.candidate().isEmpty()) retire.add(member.id());
+                } else if (!hostChanging && !desired.groups().isEmpty() && !member.draining() && !member.kept() && !member.candidate().isEmpty()) retire.add(member.id());
             }
         }
 
@@ -886,7 +1044,7 @@ public final class SessionControl implements AutoCloseable {
 
         /** Every slot is filled: maintain the anchored quotas, upgrade members, else only drain one stale member. */
         Plan maintainFilled() {
-            if (!recovering && retire.isEmpty()) {
+            if (!recovering && !hostChanging && retire.isEmpty()) {
                 for (int offset = 0; offset < slots.size(); offset++) {
                     int i = slotAt(offset);
                     var plan = QuotaAnchors.enabled(slots.get(i).quota()) ? maintainAnchored(slots.get(i)) : upgradeMember(i);
@@ -923,7 +1081,7 @@ public final class SessionControl implements AutoCloseable {
         private Plan upgradeMember(int i) {
             var quota = slots.get(i).quota();
             var member = members.get(memberForSlot[i]);
-            if (member.stable() != member.expected()) return null;
+            if (member.kept() || member.stable() != member.expected()) return null;
             var degradedUpgrades = degraded(quota.candidates(), quota.directions());
             for (var upgrade : controller.upgrades(controller.candidate(member.candidate()), quota, capacity, degradedUpgrades)) {
                 var gate = controller.gate(upgrade, false, Time.NEVER, after(upgrade),
@@ -978,6 +1136,7 @@ public final class SessionControl implements AutoCloseable {
             var directions = slot.quota().directions();
             for (var candidate : controller.ranked(slot.quota().candidates(), false, now, Set.of(),
                     degraded(slot.quota().candidates(), directions))) {
+                if (candidate.opener().isEmpty()) continue;
                 var gate = controller.gate(candidate, false, Time.NEVER, after(candidate),
                         recovering ? 0 : degradedUntil(candidate, directions), refusal, false);
                 if (!passesGates(candidate, gate)) continue;
@@ -1110,7 +1269,7 @@ public final class SessionControl implements AutoCloseable {
         long refusal = joinRefusalUntil(desired);
         var avoid = planReplacements(desired, capacity.members()).avoid();
         for (var candidate : controller.ranked(ids, true, now, anchors.anchors(), degraded(ids, need))) {
-            if (candidate.attachments().isEmpty() || !intersects(need, candidate.member().directions())) continue;
+            if (candidate.opener().isEmpty() || candidate.attachments().isEmpty() || !intersects(need, candidate.member().directions())) continue;
             boolean allowed = allowed(capacity, candidate);
             if (skipped.contains(candidate.id())) {
                 if (!allowed && first == null) first = Blocking.UNAUTHORIZED;
@@ -1388,18 +1547,22 @@ public final class SessionControl implements AutoCloseable {
         if (stop.isDone() || target != targetAtPlan || installed.equals(policies)) return;
         new Fence(targetAtPlan).submit(op -> {
             var previous = installed;
+            var applied = new LinkedHashMap<MemberId, MemberPolicy>();
             boolean flipped = false;
             for (var entry : policies.entrySet()) {
                 var policy = entry.getValue();
-                flipped |= policy.flips(previous.get(entry.getKey()));
                 var send = policy.preferences().send();
                 var receive = policy.preferences().receive();
                 var settings = io.zmux.internal.core.Tiers.PipeSettings.builder()
                         .sendPriority(send.tier()).sendStandby(send.standby()).weight(send.weight())
                         .recvPriority(receive.tier()).recvStandby(receive.standby()).build();
-                ACCESS.driver(session).core().setMemberPolicy(entry.getKey(), settings, policy.rotation().sendBytes(), policy.rotation().receiveBytes());
+                // The member may have ended or been returned to the host since the pass read it.
+                if (!ACCESS.driver(session).core().setMemberPolicy(entry.getKey(), settings,
+                        policy.rotation().sendBytes(), policy.rotation().receiveBytes())) continue;
+                applied.put(entry.getKey(), policy);
+                flipped |= policy.flips(previous.get(entry.getKey()));
             }
-            installed = Map.copyOf(policies);
+            installed = Map.copyOf(applied);
             // A role flip is a capacity change: hosts watching capacity see it without another event.
             if (flipped) {
                 ACCESS.driver(session).core().notifyCapacity();
@@ -1513,22 +1676,6 @@ public final class SessionControl implements AutoCloseable {
     private static boolean allowed(CapacitySnapshot capacity, Candidate candidate) {
         return SessionController.includes(capacity.topology().getOrDefault(candidate.id(), Directions.BOTH),
                 candidate.member().directions());
-    }
-
-    private static boolean match(int index, List<Slot> slots, List<CapacitySnapshot.Member> members, Set<MemberId> excluded,
-                                 int[] matches, boolean[] seen) {
-        var quota = slots.get(index).quota();
-        for (int i = 0; i < members.size(); i++) {
-            var member = members.get(i);
-            if (seen[i] || excluded.contains(member.id()) || !quota.candidates().contains(member.candidate())
-                    || !SessionController.includes(member.expected(), quota.directions()) || !member.complete()) continue;
-            seen[i] = true;
-            if (matches[i] < 0 || match(matches[i], slots, members, excluded, matches, seen)) {
-                matches[i] = index;
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -1726,7 +1873,7 @@ public final class SessionControl implements AutoCloseable {
     private static Opening startAttempt(Transaction change, int index, Candidate candidate,
                                  Directions need, Attempt.Cause cause, CarrierCache.HostGates host) throws IOException {
         CarrierOpener opener = open -> {
-            var result = candidate.opener().open(open);
+            var result = candidate.opener().orElseThrow().open(open);
             return new CarrierOpener.Opened(result.carriers().stream()
                     .map(io -> io.withCarrier(candidate.kind()).withVariant(candidate.variant())).collect(Lists.toList()), result.failure());
         };

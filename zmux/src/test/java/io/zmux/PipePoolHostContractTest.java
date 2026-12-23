@@ -3,6 +3,7 @@ package io.zmux;
 import io.zmux.control.Candidate;
 import io.zmux.control.ControlTestAccess;
 import io.zmux.control.ManageOptions;
+import io.zmux.control.MemberClaim;
 import io.zmux.control.SessionControl;
 import io.zmux.control.SessionController;
 import io.zmux.control.SessionTarget;
@@ -526,7 +527,7 @@ public final class PipePoolHostContractTest {
             try (var controller = new SessionController(options)) {
                 var primary = SessionTarget.Quota.builder("primary").count(1).directions(Directions.SEND).candidates(List.of(oldName, newName)).build();
                 var target = SessionTarget.builder(1).groups(List.of(new SessionTarget.Group("paths", List.of(primary), SessionTarget.Rotation.NONE, 1))).build();
-                try (var control = controller.manage(session, target, ManageOptions.builder().bootstrapCandidate( oldName).build())) {
+                try (var control = controller.manage(session, target, ManageOptions.builder().claim(new MemberClaim(oldName, List.of(PipeId.BOOTSTRAP))).build())) {
                     var blocker = new ControlTestAccess.Blocker(controller);
                     var references = new LinkedHashMap<String, CapacitySnapshot.QualitySample>();
                     long watermark = 0;

@@ -151,6 +151,8 @@ final class TraceRunner {
         Map<String, Object> ov = header.get("overrides") == null ? Map.of() : map(header.get("overrides"));
         Map<String, Object> tp = merge(p.get("tp"), ov.get("tp"));
         Map<String, Object> cf = merge(p.get("config"), ov.get("config"));
+        // Traces name the moment of each probe, whatever idle timeout they negotiate.
+        cf.putIfAbsent("probe_interval", 15000L);
         if (cf.containsKey("sender")) {
             if (!"test-mode".equals(cf.get("sender"))) throw new IllegalArgumentException("unknown sender " + cf.get("sender"));
             cf.putIfAbsent("scheduler", "spread-eta");
@@ -217,6 +219,7 @@ final class TraceRunner {
                 case "suspect_floor" -> { if (v != null) cfg.suspectFloor(ms(v)); }
                 case "dead_timeout" -> { if (v != null) cfg.deadTimeout(ms(v)); }
                 case "overflow_delay" -> { if (v != null) cfg.overflowDelay(ms(v)); }
+                case "probe_interval" -> { if (v != null) cfg.probeInterval(ms(v)); }
                 case "standby_probe" -> { if (v != null) cfg.standbyProbe(ms(v)); }
                 case "probe_jitter" -> { if (v != null) cfg.probeJitter(((Number) v).doubleValue()); }
                 case "redundancy" -> cfg.redundancy("urgent".equals(v));

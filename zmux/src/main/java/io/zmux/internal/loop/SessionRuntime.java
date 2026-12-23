@@ -2359,12 +2359,13 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
     /**
      * What the session negotiated, as of the loop's last round.
      *
+     * @param idleTimeout the effective idle timeout in nanoseconds, 0 when none
      * @param datagramLimit the largest datagram payload the peer accepts now before a flow prefix, 0 when none
      * @param datagramPathLimit the eligible path maximum before a flow prefix
      * @param datagramNativeLimit the eligible native-channel maximum before a flow prefix, or -1 if unavailable
      * @param goAway the received GOAWAY watermarks [maxBidi, maxUni, code], null while none was received
      */
-    public record SessionInfo(io.zmux.internal.join.Mode weakestMode, boolean established, boolean initiator, boolean peerIsZmux, boolean preamble,
+    public record SessionInfo(io.zmux.internal.join.Mode weakestMode, long idleTimeout, boolean established, boolean initiator, boolean peerIsZmux, boolean preamble,
                        boolean priority, boolean datagramFlows, boolean pipeAck, boolean multipath, boolean resume,
                        boolean lanesToPeer, boolean localDatagrams, boolean peerDatagrams, boolean localResetStreamAt,
                        boolean peerResetStreamAt, int datagramLimit, int datagramPathLimit, int datagramNativeLimit, boolean joinPending, boolean joinSecurityUnavailable,
@@ -2544,7 +2545,8 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         // The pipes' record caps move it as pipes join and leave.
         int maxDatagram = core.datagrams().maxPayload(0), pathDatagram = core.datagrams().pathPayload(0);
         int nativeDatagram = core.datagrams().nativePayload(0);
-        if (info == null || info.weakestMode() != core.weakestMode() || est != infoEstablished || maxDatagram != infoMaxDatagram || pathDatagram != infoPathDatagram || nativeDatagram != infoNativeDatagram || !java.util.Arrays.equals(away, infoGoAway) || pending != infoSecretPending
+        long idle = core.idleTimeout();
+        if (info == null || info.weakestMode() != core.weakestMode() || idle != info.idleTimeout() || est != infoEstablished || maxDatagram != infoMaxDatagram || pathDatagram != infoPathDatagram || nativeDatagram != infoNativeDatagram || !java.util.Arrays.equals(away, infoGoAway) || pending != infoSecretPending
                 || suspended != infoSuspended) {
             infoSecretPending = pending;
             infoEstablished = est;
@@ -2555,7 +2557,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
             infoNativeDatagram = nativeDatagram;
             var p = core.peerParams();
             var local = core.config().local();
-            info = new SessionInfo(core.weakestMode(), est, core.initiator(), p != null && p.isZmux(), f.preamble(), f.priority(), f.flows(),
+            info = new SessionInfo(core.weakestMode(), idle, est, core.initiator(), p != null && p.isZmux(), f.preamble(), f.priority(), f.flows(),
                     f.pipeAck(), f.multipath(), f.resume(), f.lanesOut(), core.config().datagrams(),
                     p != null && p.datagramLimit() > 0,
                     local.has(io.zmux.internal.wire.TransportParams.RESET_AT),
@@ -2564,17 +2566,8 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         }
     }
 
-    /** The session's error as last published by the loop: read by other threads instead of the core. */
-    private volatile SessionError published;
-
-    /** The session's error once it is closing or closed; any thread. */
-    public SessionError error() {
-        return loop.inLoop() ? core.error() : published;
-    }
-
-    private void publishError() {
-        if (published == null) published = core.error();
-    }
+    /** The session's error once it is closing or closed, set before any operation fails with it; any thread. */
+    public SessionError error() { return core.error(); }
 
     SessionError terminal() {
         SessionError e = error();
@@ -2654,7 +2647,6 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         }
         // Run again next round only for work this pass produced: queued output, new wake-ups
         // or actions, or a policy answer that changes what can be sent.
-        publishError();
         runHooks();
         publishResources();
         publishSnapshots();
@@ -3066,7 +3058,6 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         pickers.clear();
         callbacks.close();
         publishResources();
-        publishError();
         SessionError e = terminal();
         CoreException ended = CoreException.session(e);
         mailbox.close(ended);

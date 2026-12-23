@@ -1206,6 +1206,11 @@ public final class Joins {
      * attachment that is otherwise attached and healthy is complete, not broken.
      */
     int attachedCoverage(Pipe pipe) {
+        return pipe.mp() == null ? 0 : workingDirections(pipe) & ~pipe.mp().topologyExcluded();
+    }
+
+    /** The directions a confirmed attachment works in, whatever the topology lets it serve. */
+    int workingDirections(Pipe pipe) {
         Attach a = pipe.mp();
         if (a == null || a.health.retired() || a.health.draining() || !port.peerAttached(pipe)) return 0;
         int mask = 0;
@@ -1213,7 +1218,7 @@ public final class Joins {
         if (pipe.liveOut() && a.health.out() == Attach.OUT_ACTIVE) {
             mask |= Action.DIR_OUT;
         }
-        return mask & ~a.topologyExcluded();
+        return mask;
     }
 
     /**

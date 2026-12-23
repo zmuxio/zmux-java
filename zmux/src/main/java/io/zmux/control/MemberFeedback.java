@@ -58,11 +58,19 @@ final class MemberFeedback {
                     new CarrierCache.Observation(ACCESS.wallTime(controller.clock(), at), java.time.Duration.ZERO,
                             rtt, rate, java.time.Duration.ofNanos(validUntil - at), CarrierCache.MeasurementSource.PROTOCOL));
         });
+        track();
+    }
+
+    /** Observes the members that carry a registered candidate and are not known yet. */
+    void track() {
         long now = ACCESS.driver(session).core().now();
         for (var member : ACCESS.driver(session).core().capacity().members()) {
             if (known.containsKey(member.id())) continue;
-            observe(new MemberHealth(member.id(), member.candidate(), member.expected(), member.covered(), member.stable(),
-                    now, false, false, null));
+            var edge = new MemberHealth(member.id(), member.candidate(), member.expected(), member.covered(), member.stable(),
+                    now, false, false, null);
+            // A held member covers nothing yet, but its observation window starts now.
+            if (member.complete()) begin(edge);
+            observe(edge);
         }
     }
 
@@ -101,17 +109,30 @@ final class MemberFeedback {
         outage();
     }
 
+    private static boolean stable(MemberHealth edge) {
+        return edge.covered() == edge.expected() && edge.stable() == edge.expected();
+    }
+
+    /** Starts the observation window of a member; null when its candidate is not registered here. */
+    private Member begin(MemberHealth edge) {
+        var candidate = controller.candidate(edge.candidate());
+        if (candidate == null) return null;
+        boolean stable = stable(edge);
+        var member = new Member(candidate, Time.add(edge.at(), Time.nanos(controller.cache.config().dropWindow())), stable);
+        known.put(edge.id(), member);
+        if (stable) health(member, edge.at());
+        return member;
+    }
+
     private void observeEdge(MemberHealth edge) {
         Member member = known.get(edge.id());
         boolean full = edge.covered() == edge.expected();
-        boolean stable = full && edge.stable() == edge.expected();
+        boolean stable = stable(edge);
         long at = edge.at();
         if (member == null) {
-            var candidate = controller.candidate(edge.candidate());
-            if (candidate == null || (!edge.failed() && (edge.covered() == Directions.NONE || edge.retired()))) return;
-            member = new Member(candidate, Time.add(at, Time.nanos(controller.cache.config().dropWindow())), stable);
-            known.put(edge.id(), member);
-            if (stable) health(member, at);
+            if (!edge.failed() && (edge.covered() == Directions.NONE || edge.retired())) return;
+            member = begin(edge);
+            if (member == null) return;
         }
         advance(member, at);
         if (edge.failed() && !member.failedRound) {
@@ -133,6 +154,20 @@ final class MemberFeedback {
         member.stable = stable;
         if (edge.retired()) known.remove(edge.id());
         arm();
+    }
+
+    /** Ends the observation of a member returned to the host, which is no failure. */
+    void forget(MemberId id) {
+        var member = known.remove(id);
+        if (member == null) return;
+        end(member, ACCESS.driver(session).core().now());
+        arm();
+    }
+
+    private void end(Member member, long at) {
+        advance(member, at);
+        health(member, null);
+        closeExposure(member, at);
     }
 
     private void advance(Member member, long at) {
@@ -177,11 +212,7 @@ final class MemberFeedback {
         ACCESS.driver(session).core().performanceFeedback(null);
         cancel.run();
         long at = ACCESS.driver(session).now();
-        for (Member member : known.values()) {
-            advance(member, at);
-            health(member, null);
-            closeExposure(member, at);
-        }
+        for (Member member : known.values()) end(member, at);
         known.clear();
         // Without a success the provisional failures become final. The finished journal stays installed so a
         // failure settled concurrently with the detach is committed as an ordinary fault, never lost.

@@ -106,12 +106,15 @@ class QuicServerNameTest {
             try (var listener = Zmux.listener(listening(config));
                  var server = new QuicServer(QuicTest.any(), server(), QuicOptions.builder().serverNames(true).build(), listener)) {
                 String at = "127.0.0.1:" + server.address().getPort();
+                String session;
                 var first = openssl(output, "s_client", "-quic", "-alpn", "qmux-02", "-connect", at, "-servername", "a.test", "-sess_out", ticket.toString());
                 try {
                     write(first);
                     asked("a.test");
-                    await(ticket, "END SSL SESSION");
+                    session = await(ticket, "END SSL SESSION");
                 } finally { first.destroyForcibly().waitFor(); }
+                // The client rewrites its file for each ticket, and may have been stopped while doing so.
+                Files.writeString(ticket, session);
                 var second = openssl(output, "s_client", "-quic", "-alpn", "qmux-02", "-connect", at, "-servername", "b.test", "-sess_in", ticket.toString());
                 try {
                     write(second);
@@ -130,9 +133,12 @@ class QuicServerNameTest {
         client.getOutputStream().flush();
     }
 
-    private static void await(Path file, String text) throws Exception {
+    /** The file's content once it holds the text. */
+    private static String await(Path file, String text) throws Exception {
         long end = System.nanoTime() + 20_000_000_000L;
-        while (!Files.readString(file).contains(text)) {
+        for (;;) {
+            var content = Files.readString(file);
+            if (content.contains(text)) return content;
             assertTrue(System.nanoTime() - end < 0, () -> "missing " + text);
             Thread.sleep(10);
         }

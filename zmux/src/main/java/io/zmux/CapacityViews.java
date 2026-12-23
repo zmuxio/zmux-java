@@ -22,7 +22,7 @@ final class CapacityViews {
     }
 
     private static CapacitySnapshot.Member member(SessionCapacity.MemberView view) {
-        return new CapacitySnapshot.Member(view.id(), view.candidate(), view.pipes(), view.expected(), view.covered(),
+        return new CapacitySnapshot.Member(view.id(), view.candidate(), view.kept(), view.pipes(), view.expected(), view.covered(),
                 view.stable(), view.complete(), view.draining(), view.joinedAt(), view.rotationDue(),
                 view.paths().stream().map(CapacityViews::path).collect(Lists.toList()));
     }

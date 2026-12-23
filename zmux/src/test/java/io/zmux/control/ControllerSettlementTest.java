@@ -14,6 +14,7 @@ import io.zmux.Hooks;
 import io.zmux.ManualClock;
 import io.zmux.MemberId;
 import io.zmux.OpenRequest;
+import io.zmux.PipeId;
 import io.zmux.PipeOptions;
 import io.zmux.RuntimeConfig;
 import io.zmux.SessionEvent;
@@ -402,9 +403,9 @@ class ControllerSettlementTest {
              var wrong = controller("member-incompatible", domain, null, List.of(incompatible))) {
             var session = fixture.client;
             var target = SessionTarget.builder(0).build();
-            assertThrows(IllegalArgumentException.class, () -> splitDomain.manage(session, target, ManageOptions.builder().bootstrapCandidate( split.id()).build()));
+            assertThrows(IllegalArgumentException.class, () -> splitDomain.manage(session, target, ManageOptions.builder().claim(new MemberClaim(split.id(), List.of(PipeId.BOOTSTRAP))).build()));
             assertEquals("", session.membership().capacity().members().getFirst().candidate());
-            var attributed = first.manage(session, target, ManageOptions.builder().bootstrapCandidate( duplex.id()).build());
+            var attributed = first.manage(session, target, ManageOptions.builder().claim(new MemberClaim(duplex.id(), List.of(PipeId.BOOTSTRAP))).build());
             var intermediate = unknown.takeOver(attributed, target, ManageOptions.DEFAULT);
             // A different cache key is no conflict: the key is the registration's to change (rekeyCandidates).
             var rekeyed = wrong.takeOver(intermediate, target, ManageOptions.DEFAULT);

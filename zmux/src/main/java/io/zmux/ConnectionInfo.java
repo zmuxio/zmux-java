@@ -13,6 +13,8 @@ import java.util.Optional;
  * @param initiator whether this endpoint has the initiator role
  * @param qmuxVersion the QMux version in use, {@link #QMUX_VERSION} (the only one)
  * @param applicationProtocol the application protocol the bootstrap carrier negotiated, or "" when none
+ * @param idleTimeout the effective idle timeout: the smaller of the two ends' values, this end's own before the peer's
+ *     is known; empty when neither end has one
  * @param tls the TLS session of the handshake this process ran for the bootstrap carrier; empty where
  *     TLS ended outside the process, or the carrier has none or does not report it (the QUIC adapter)
  * @param peerIsZmux whether the peer sent zmux parameters (otherwise it is a plain QMux peer)
@@ -35,6 +37,7 @@ import java.util.Optional;
  * @param lanesToPeer whether lanes toward the peer are available
  */
 public record ConnectionInfo(boolean established, boolean initiator, String qmuxVersion, String applicationProtocol,
+                             Optional<java.time.Duration> idleTimeout,
                              Optional<javax.net.ssl.SSLSession> tls, boolean peerIsZmux, boolean localDatagrams,
                              boolean peerDatagrams, boolean localResetStreamAt, boolean peerResetStreamAt,
                              boolean multipath, boolean pipeAck, boolean resume, boolean joinSecurityUnavailable,

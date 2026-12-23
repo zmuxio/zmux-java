@@ -5,6 +5,7 @@ import static io.zmux.control.Ports.ACCESS;
 import io.zmux.Attempt;
 import io.zmux.CandidateOutcome;
 import io.zmux.CandidateResult;
+import io.zmux.CapacityChangeException;
 import io.zmux.CapacitySnapshot;
 import io.zmux.CarrierChoiceException;
 import io.zmux.ClockDomain;
@@ -12,11 +13,14 @@ import io.zmux.Directions;
 import io.zmux.NoEligibleCandidateException;
 import io.zmux.NotNegotiatedException;
 import io.zmux.PipeGoneException;
+import io.zmux.PipeId;
 import io.zmux.ZmuxConfig;
+import io.zmux.ZmuxException;
 import io.zmux.ZmuxSession;
 
 import io.zmux.carrier.PipeIo;
 import io.zmux.internal.core.CoreException;
+import io.zmux.internal.core.SessionCapacity;
 import io.zmux.internal.core.Time;
 import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.AdapterPorts;
@@ -41,9 +45,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Register candidates with stable IDs, cache keys and their exact join layouts. An opener
  * receives the layout, credential and cancellation signal. It hands opened carriers to the
  * controller, and the session owns confirmed attachments. To include a listener's
- * already-confirmed bootstrap in a controller quota, manage the session with a matching
- * bootstrap candidate. The candidate kind and variant must match. Closing the controller
- * releases its work while the session keeps the attached members.
+ * already-confirmed bootstrap, or pipes the host added itself, in a controller quota, name them
+ * in a {@link MemberClaim}. Closing the controller releases its work while the session keeps
+ * the attached members.
  * The controller and its cache use the same clock domain as each managed session.
  */
 public final class SessionController implements AutoCloseable {
@@ -292,7 +296,7 @@ public final class SessionController implements AutoCloseable {
                 });
                 ACCESS.binding(session).bindBootstrapAttempt(opening.id);
                 var opened = publish(session, race, opening, tries,
-                        bind(session, target, candidate.id(), candidate, true, race.owner, null));
+                        bind(session, target, List.of(new MemberClaim(candidate.id(), List.of(PipeId.BOOTSTRAP))), candidate, race.owner, null));
                 published = true;
                 return opened;
             } catch (IOException | RuntimeException error) {
@@ -354,17 +358,18 @@ public final class SessionController implements AutoCloseable {
     }
 
     /**
-     * Binds an established multipath session to a reconciler. A nonempty bootstrap candidate
-     * ID attributes the existing member on pipe 0 before the target is reconciled, preserving
-     * the member, its attachments and accounting.
+     * Binds an established multipath session to a reconciler. The claims of {@code options} attribute existing pipes
+     * to its candidates before the target is reconciled. Pipes that nobody claims stay the host's own: they fill no
+     * quota and are not drained. The member view shows each member's candidate and whether it is kept; both outlive the
+     * binding. A failure leaves the session alive and unbound, with none of the claims applied.
      *
-     * @throws NoEligibleCandidateException if the bootstrap candidate ID is unregistered
-     * @throws PipeGoneException if the bootstrap pipe is gone
-     * @throws IllegalArgumentException if the bootstrap carrier differs in kind or variant, or
-     *         the bootstrap member is unavailable or already attributed to another candidate
+     * @throws NoEligibleCandidateException if a claimed candidate is unregistered
+     * @throws PipeGoneException if a claimed pipe is unknown or gone
+     * @throws CapacityChangeException if an unfinished capacity change holds a claimed member
+     * @throws IllegalArgumentException if a claim is refused for another reason of {@link SessionControl#claim}
      */
     public SessionControl manage(ZmuxSession session, SessionTarget target, ManageOptions options) throws IOException {
-        return bind(session, target, options.bootstrapCandidate(), false, new Owner(), null);
+        return bind(session, target, options.claims(), null, new Owner(), null);
     }
 
     /** Calls {@code takeOver} with {@code ManageOptions.DEFAULT}. */
@@ -372,14 +377,19 @@ public final class SessionController implements AutoCloseable {
         return takeOver(previous, target, ManageOptions.DEFAULT);
     }
 
-    /** Optionally attributes an existing confirmed bootstrap member during the same commit. */
+    /**
+     * Replaces the binding {@code previous} and applies the claims of {@code options} in the same commit, as
+     * {@link #manage(ZmuxSession, SessionTarget, ManageOptions)} does. Drains that {@code previous} had not finished end
+     * with it and do not refuse a claim; members its unfinished changes added are rolled back and do. A failure leaves
+     * {@code previous} in place.
+     */
     public SessionControl takeOver(SessionControl previous, SessionTarget target, ManageOptions options) throws IOException {
-        return previous.replaceWith(this, target, options.bootstrapCandidate());
+        return previous.replaceWith(this, target, options.claims());
     }
 
     /** The handle used for a release or takeover is no longer current. */
     public static final class StaleDecisionException extends IllegalStateException {
-        StaleDecisionException() { super("stale quality decision"); }
+        StaleDecisionException() { super("stale decision"); }
     }
 
     /** An eligibility update of an older generation, or with a repeated or older sequence in the current one. */
@@ -408,12 +418,40 @@ public final class SessionController implements AutoCloseable {
         }
     }
 
-    SessionControl bind(ZmuxSession session, SessionTarget target, String bootstrapCandidate, boolean opened, Owner owner, SessionControl previous) throws IOException {
-        return bind(session, target, bootstrapCandidate, null, opened, owner, previous);
+    /**
+     * Checks all claims on the session owner and changes nothing. {@code admitted} replaces the registration of the
+     * candidate this controller opened the session with; {@code withdrawn} are drains that end before the claims apply,
+     * {@code own} those of the binding that claims.
+     */
+    SessionCapacity.Attributions check(ZmuxSession session, List<MemberClaim> claims, Candidate admitted,
+                                       List<SessionCapacity.DrainClaim> withdrawn, List<SessionCapacity.DrainClaim> own)
+            throws ZmuxException {
+        var table = candidates;
+        var attributions = new ArrayList<SessionCapacity.Attribution>(claims.size());
+        for (var claim : claims) {
+            var candidate = admitted != null ? admitted : table.get(claim.candidate());
+            if (candidate == null) throw new NoEligibleCandidateException(claim.candidate());
+            attributions.add(new SessionCapacity.Attribution(candidate.id(),
+                    ACCESS.identity(key(candidate), candidate.registeredLayout()), claim.pipes(), claim.keep()));
+        }
+        var checked = ACCESS.driver(session).core().checkAttributions(attributions, withdrawn, own);
+        refuse(checked.conflict());
+        return checked;
     }
 
-    /** {@code admitted}: the bootstrap candidate as its attempt was admitted; the bootstrap member belongs to that key. */
-    SessionControl bind(ZmuxSession session, SessionTarget target, String bootstrapCandidate, Candidate admitted, boolean opened, Owner owner, SessionControl previous) throws IOException {
+    static void refuse(SessionCapacity.Conflict conflict) throws CapacityChangeException {
+        if (conflict == SessionCapacity.Conflict.REGISTRATION) throw new StaleDecisionException();
+        if (conflict == SessionCapacity.Conflict.CHANGE) {
+            throw new CapacityChangeException(CapacityChangeException.Reason.BLOCKED_CAPACITY);
+        }
+    }
+
+    /**
+     * {@code admitted}: the candidate this controller opened the session with, as its attempt was admitted; the
+     * bootstrap member belongs to that key. Null for a session of the host.
+     */
+    SessionControl bind(ZmuxSession session, SessionTarget target, List<MemberClaim> claims, Candidate admitted, Owner owner, SessionControl previous) throws IOException {
+        boolean opened = admitted != null;
         ACCESS.driver(session).checkBlocking();
         if (ACCESS.driver(session).clockDomain() != clock()) throw new IllegalArgumentException("session clock domain differs from controller");
         synchronized (this) {
@@ -423,7 +461,7 @@ public final class SessionController implements AutoCloseable {
             if (!opened) owner.enqueue();
             boolean bound = false;
             try {
-                // The owner serializes bootstrap attribution with competing bindings, retirement and close.
+                // The owner serializes the claims with competing bindings, retirement and close.
                 var control = (SessionControl) ACCESS.run(session, op -> {
                     var core = ACCESS.driver(session).core();
                     if (core.error() != null) return CoreException.session(core.error());
@@ -447,15 +485,11 @@ public final class SessionController implements AutoCloseable {
                     if (ACCESS.binding(session).controlGeneration == Long.MAX_VALUE) return new IllegalStateException("binding generation exhausted");
                     long generation = ACCESS.binding(session).controlGeneration + 1;
 
-                    if (!bootstrapCandidate.isEmpty()) {
-                        var candidate = admitted != null ? admitted : candidates.get(bootstrapCandidate);
-                        if (candidate == null) return new NoEligibleCandidateException(bootstrapCandidate);
-                        try {
-                            core.bindBootstrapCandidate(candidate.id(), ACCESS.identity(key(candidate), candidate.registeredLayout()));
-                        } catch (IllegalArgumentException | PipeGoneException error) {
-                            return error;
-                        }
-                    }
+                    SessionCapacity.Attributions checked;
+                    try { checked = check(session, claims, admitted, previous == null ? List.of() : previous.drains(), List.of()); }
+                    catch (IllegalArgumentException | StaleDecisionException | ZmuxException refused) { return refused; }
+                    if (previous != null) previous.withdrawChanges();
+                    core.attributeMembers(checked);
                     if (!multipath) return null;
                     var binding = new SessionControl(this, owner, session, target, ACCESS.capacity(session), generation,
                             previous == null ? null : previous.generation());
@@ -520,7 +554,7 @@ public final class SessionController implements AutoCloseable {
         if (options.choice() != Choice.D160) return List.of();
         long now = clock().now();
         return ranked(quota.candidates(), false, now, java.util.Set.of(), degraded).stream().filter(candidate -> {
-            if (candidate == current || candidate.standby() || candidate.tier() > current.tier()
+            if (candidate == current || candidate.opener().isEmpty() || candidate.standby() || candidate.tier() > current.tier()
                     || !includes(capacity.topology().getOrDefault(candidate.id(), Directions.BOTH), candidate.member().directions())) return false;
             return retryDelay(candidate) == 0 && upgradeGate(candidate, current, now);
         }).collect(Lists.toList());

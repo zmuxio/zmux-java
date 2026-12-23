@@ -371,7 +371,7 @@ public final class ZmuxConfig {
         c.policy(Scheduling.policy(scheduling.scheduler));
         c.spreadChunk(scheduling.spreadChunk); c.overflowDelay(nanos(scheduling.overflowDelay));
         c.standbyProbe(scheduling.liveness.standbyProbe().map(ZmuxConfig::nanos).orElse(0L));
-        c.probeInterval(scheduling.liveness.probeInterval().map(ZmuxConfig::nanos).orElse(0L)); c.probeJitter(scheduling.liveness.probeJitter());
+        c.probeInterval(scheduling.liveness.probeIntervalNanos()); c.probeJitter(scheduling.liveness.probeJitter());
         c.redundancy(scheduling.redundancy); c.latencyBudget(nanos(windows.latencyBudget));
         c.suspectFloor(nanos(scheduling.liveness.suspectFloor()));
         c.deadTimeout(scheduling.liveness.deadTimeoutNanos());

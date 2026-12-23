@@ -38,8 +38,11 @@ public record CapacitySnapshot(long observed, long policyRevision, long authGene
     /** The shared native interval and its observation and expiry in the session clock domain. */
     public record ObservedLoss(CarrierLoss interval, long sampledAt, long validUntil) {}
 
-    /** An attachment group and its current contribution to coverage. */
-    public record Member(MemberId id, String candidate, List<PipeId> pipes, Directions expected, Directions covered,
+    /**
+     * An attachment group and its current contribution to coverage. {@code candidate} is empty for a member of the host;
+     * {@code kept} marks an attributed one that its controller counts but never drains by itself.
+     */
+    public record Member(MemberId id, String candidate, boolean kept, List<PipeId> pipes, Directions expected, Directions covered,
                          Directions stable, boolean complete, boolean draining, long joinedAt, boolean rotationDue, List<Path> paths) {
         public Member { pipes = List.copyOf(pipes); paths = List.copyOf(paths); }
 

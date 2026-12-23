@@ -61,7 +61,7 @@ class DatagramLimitTest {
         assertTrue(a.statsSnapshot().datagramsDroppedSend() >= 1);
 
         int max = a.datagrams().maxPayload(1);
-        assertEquals(Datagrams.maxData(1000) - 2, max);
+        assertEquals(Datagrams.maxData(1000) - 9, max); // Sequence at its widest and Flow 0
         a.sendDatagram(null, 0, new byte[max]);
         pump(a, b);
         assertEquals(max, b.datagrams().receive().length);

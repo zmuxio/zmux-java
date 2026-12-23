@@ -32,9 +32,12 @@ class NextBatchE1Test {
         var carrier = new ChannelDatagramTest.FakeChannel(ChannelDatagram.NO_ID, 1200);
         var pair = new ChannelDatagramTest.Pair(carrier, carrier);
         pair.pump();
+        int most = pair.a.datagrams().maxPayload(1);
         for (long seq : new long[] {63, 64, 16383, 16384, (1L << 30) - 1, 1L << 30, VarInt.MAX}) {
             Poke.set(pair.a.datagrams(), "nextSequence", seq);
-            assertEquals(1198 - VarInt.length(seq), pair.a.datagrams().nativePayload(1));
+            // The sizes an application takes as its MTU do not move as the sequence grows.
+            assertEquals(1190, pair.a.datagrams().nativePayload(1));
+            assertEquals(most, pair.a.datagrams().maxPayload(1));
             pair.a.sendDatagram(null, 0, new byte[] {7});
             pair.pump();
             assertEquals(1, pair.fromA.size());

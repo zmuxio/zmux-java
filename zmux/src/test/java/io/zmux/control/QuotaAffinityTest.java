@@ -174,7 +174,7 @@ public final class QuotaAffinityTest {
 
         CapacitySnapshot.Member view() {
             var path = new CapacitySnapshot.Path(new PipeId(id.value()), held, null, Optional.empty(), Optional.empty(), List.of(), Optional.empty());
-            return new CapacitySnapshot.Member(id, candidate, List.of(), Directions.BOTH, covered,
+            return new CapacitySnapshot.Member(id, candidate, false, List.of(), Directions.BOTH, covered,
                     settled ? covered : Directions.NONE, true, false, joinedAt, false, List.of(path));
         }
     }

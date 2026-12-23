@@ -302,11 +302,11 @@ class ChannelDatagramTest {
         var p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200));
         p.b.localParams().maxDatagramFrameSize = 64;
         p.pump();
-        assertEquals(61, p.a.datagrams().nativePayload(1));
-        byte[] payload = new byte[61];
+        assertEquals(54, p.a.datagrams().nativePayload(1));
+        byte[] payload = new byte[54];
         p.a.sendDatagram(null, 0, payload);
         p.pump();
-        assertEquals(65, p.fromA.getFirst().length);
+        assertEquals(58, p.fromA.getFirst().length); // the Sequence takes one byte so far
         p.deliverToB();
         assertArrayEquals(payload, p.b.datagrams().receive());
     }
@@ -328,14 +328,14 @@ class ChannelDatagramTest {
     }
 
     /**
-     * The path datagram payload is what fits one channel datagram: a datagram of it goes on the channel, one byte more
-     * in a record; a smaller channel lowers it and DATAGRAM_PATH reports it once.
+     * The path datagram payload is what fits one channel datagram: a datagram of it goes on the channel, one the
+     * channel cannot hold in a record; a smaller channel lowers it and DATAGRAM_PATH reports it once.
      */
     @Test void nativePayloadIsWhatOneChannelDatagramTakes() throws Exception {
         Pair p = new Pair(new FakeChannel(0, 1200), new FakeChannel(0, 1200));
         p.pump();
         int path = p.a.datagrams().nativePayload(1);
-        assertEquals(1200 - 4, path); // Pipe Stream ID, type and flow 0
+        assertEquals(1200 - 11, path); // Pipe Stream ID, type, Sequence at its widest and flow 0
         assertTrue(path < p.a.datagrams().maxPayload(1));
         assertEquals(List.of((long) path), nativePathEvents(p.a));
         p.a.sendDatagram(null, 0, bytes(path, 1));
@@ -344,14 +344,14 @@ class ChannelDatagramTest {
         assertEquals(1, p.fromA.size());
         assertFalse(datagramInRecords(p.recordsA));
         p.fromA.clear();
-        p.a.sendDatagram(null, 0, bytes(path + 1, 2));
+        p.a.sendDatagram(null, 0, bytes(path + 8, 2));
         p.pump();
         assertTrue(p.fromA.isEmpty());
         assertTrue(datagramInRecords(p.recordsA));
         p.ca.max = 800;
         p.pump();
-        assertEquals(800 - 4, p.a.datagrams().nativePayload(1));
-        assertEquals(List.of(800L - 4), nativePathEvents(p.a));
+        assertEquals(800 - 11, p.a.datagrams().nativePayload(1));
+        assertEquals(List.of(800L - 11), nativePathEvents(p.a));
         p.ca.max = 0; // the carrier takes no datagrams now: they ride the records
         p.pump();
         assertEquals(-1, p.a.datagrams().nativePayload(1));
@@ -360,8 +360,8 @@ class ChannelDatagramTest {
     }
 
     @Test void emptyNativePacketRequiresRealOverheadAndWaitsForOpenAndChannelRoom() throws Exception {
-        var channel = new FakeChannel(0, 5);
-        var p = new Pair(channel, new FakeChannel(0, 5));
+        var channel = new FakeChannel(0, 12);
+        var p = new Pair(channel, new FakeChannel(0, 12));
         p.pump();
         var st = p.a.streams().openStream(true);
         var nativeOnly = io.zmux.DatagramSendOptions.builder().carriage(io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE).build();

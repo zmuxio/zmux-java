@@ -83,6 +83,7 @@ public final class Session {
     /** The resume grace deadline while SUSPENDED. */
     private long grace = Time.NEVER;
     private java.util.Set<java.util.function.LongConsumer> suspensionObservers;
+    /** Why the session ends; set once, before anything fails with it. Read by any thread. */
     private volatile SessionError err;
     final Lifecycle life;
     final SessionStats stats = new SessionStats();
@@ -246,37 +247,30 @@ public final class Session {
 
     public long capacityRevision() { return capacity.observed(); }
 
-    /** Attributes the original, confirmed bootstrap member to a matching carrier registration. */
-    public void bindBootstrapCandidate(String candidate, SessionCapacity.CandidateIdentity identity) throws io.zmux.PipeGoneException {
-        Pipe first = pipes.get(0);
-        if (first == null || (first.mp() != null && first.mp().retired())) {
-            throw new io.zmux.PipeGoneException(io.zmux.PipeId.BOOTSTRAP);
-        }
-        var member = validateBootstrapCandidate(candidate, identity, first);
-        member.checkIdentity(candidate, identity);
-        boolean changed = member.bind(candidate);
-        member.attribute(identity);
-        if (!changed) return;
-        if (path instanceof PathSession mp) applyTopology(mp, first);
-        capacity.changed();
+    /** Checks attributions without a change: see {@code SessionCapacity.check}. */
+    public SessionCapacity.Attributions checkAttributions(List<SessionCapacity.Attribution> attributions,
+            java.util.Collection<SessionCapacity.DrainClaim> withdrawn, java.util.Collection<SessionCapacity.DrainClaim> own)
+            throws io.zmux.PipeGoneException {
+        return capacity.check(attributions, withdrawn, own);
     }
 
-    private SessionCapacity.Member validateBootstrapCandidate(String candidate, SessionCapacity.CandidateIdentity identity, Pipe first) {
-        if (!identity.layout().equals(List.of(io.zmux.Directions.BOTH)) || first.out() == null || first.in() == null) {
-            throw new IllegalArgumentException("bootstrap candidate must match the duplex attachment");
-        }
-        var kind = identity.kind();
-        var variant = identity.variant();
-        if (kind != first.carrier() || !variant.equals(first.variant())) {
-            throw new IllegalArgumentException("bootstrap candidate " + candidate + " has carrier " + kind + " variant '"
-                    + variant + "', pipe 0 has carrier " + first.carrier() + " variant '" + first.variant() + "'");
-        }
-        var member = first.member();
-        var view = capacity().members().stream().filter(snapshot -> snapshot.id().equals(member.id())).findFirst();
-        if (view.isEmpty() || !view.get().complete() || view.get().draining()) {
-            throw new IllegalArgumentException("bootstrap member is not confirmed and available");
-        }
-        return member;
+    /** Checks the return of a member to the host without a change; null without such a member. */
+    public SessionCapacity.Return checkReturn(io.zmux.MemberId member, java.util.Collection<SessionCapacity.DrainClaim> own) {
+        return capacity.checkReturn(member, own);
+    }
+
+    /** Applies a return checked in this owner turn. */
+    public void returnMember(SessionCapacity.Return checked) { reattributed(capacity.giveBack(checked)); }
+
+    /** Applies attributions checked in this owner turn. */
+    public void attributeMembers(SessionCapacity.Attributions checked) {
+        var attributed = capacity.attribute(checked);
+        if (!attributed.isEmpty()) reattributed(attributed);
+    }
+
+    private void reattributed(List<Pipe> changed) {
+        if (path instanceof PathSession mp) for (var pipe : changed) applyTopology(mp, pipe);
+        capacity.changed();
     }
 
     public void checkCandidateIdentity(String candidate, SessionCapacity.CandidateIdentity identity) {
@@ -321,12 +315,18 @@ public final class Session {
 
     public void releaseDrain(SessionCapacity.DrainClaim claim) { capacity.releaseDrain(claim); }
 
+    /** See {@link SessionCapacity.HostChanges}. */
+    public SessionCapacity.HostChanges hostChanges() { return capacity.hostChanges(); }
+    public void hostChangeBegan() { capacity.hostChangeBegan(); }
+    public void hostChangeEnded() { capacity.hostChangeEnded(); }
+
     /** Reports a capacity change the controller committed, such as a role flip, to the capacity watchers. */
     public void notifyCapacity() { capacity.changed(); }
 
-    public void setMemberPolicy(io.zmux.MemberId member, Tiers.PipeSettings preferences,
+    /** Applies a quota's settings to an attributed member; false without one. */
+    public boolean setMemberPolicy(io.zmux.MemberId member, Tiers.PipeSettings preferences,
                                 long sendLimit, long receiveLimit) throws CoreException {
-        capacity.setMemberPolicy(requireMultipath(), member, preferences, sendLimit, receiveLimit);
+        return capacity.setMemberPolicy(requireMultipath(), member, preferences, sendLimit, receiveLimit);
     }
 
     /** Fresh outgoing protocol evidence committed by the session owner. */
@@ -1401,8 +1401,8 @@ public final class Session {
         decideDrain(DrainOutcome.HANDED_OFF);
     }
 
-    /** The negotiated idle timeout, 0 when none. */
-    private long idleTimeout() {
+    /** The effective idle timeout: this end's own before the peer's is known, 0 when neither end has one. */
+    public long idleTimeout() {
         long a = cfg.localIdleTimeout(), b = Time.millis(peer.maxIdleTimeoutMillis);
         if (a == 0) return b;
         if (b == 0) return a;
@@ -1964,11 +1964,11 @@ public final class Session {
     /** Claims ready work and samples the carrier only after the lane can build a batch. */
     public boolean pollReady(long pipeId, long lane, Batch b, int max, int recordWorkspace, long t, java.util.function.LongSupplier unsent) {
         setNow(t);
-        int width = dg.sequenceWidth();
+        boolean exhausted = dg.exhausted();
         boolean written = tx.poll(pipeId, lane, b, max, recordWorkspace, t, unsent);
         if (written) {
             deadlines.changed(ProtocolTimeline.RECORD);
-            if (width != dg.sequenceWidth()) noteDatagramPath();
+            if (exhausted != dg.exhausted()) noteDatagramPath();
         } else if (path instanceof PathSession || pipes.shaping() != null) {
             deadlines.changed(ProtocolTimeline.Reason.CUSTOM_PICK.bit() | ProtocolTimeline.Reason.SHAPING.bit());
         }
@@ -3868,6 +3868,7 @@ public final class Session {
         @Override public void closeWith(SessionError e, CloseFrame fr) { Session.this.closeWith(e, fr); }
         @Override public void checkLingerDone() { Session.this.checkLingerDone(); }
         @Override public boolean isClosing() { return Session.this.isClosing(); }
+        @Override public long idleTimeout() { return Session.this.idleTimeout(); }
         @Override public long lingerTimeout() { return Session.this.lingerTimeout(); }
         @Override public SessionState state() { return state; }
 

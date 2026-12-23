@@ -3,6 +3,7 @@ package io.zmux.internal.core;
 import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.Directions;
+import io.zmux.PipeId;
 import io.zmux.internal.buffer.ReadBuf;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -51,8 +52,8 @@ class HeldArrivalCapacityTest {
     @Test void heldMemberRefreshesRecoveryDemandAndMayDrainWithoutReplacementCoverage() throws Exception {
         var session = HeldFixture.session(true, 0);
         var pipe = session.pipes.get(0);
-        session.bindBootstrapCandidate("initial", new SessionCapacity.CandidateIdentity(
-                "initial", pipe.carrier(), pipe.variant(), List.of(Directions.BOTH)));
+        session.attributeMembers(session.checkAttributions(List.of(new SessionCapacity.Attribution("initial", new SessionCapacity.CandidateIdentity(
+                "initial", pipe.carrier(), pipe.variant(), List.of(Directions.BOTH)), List.of(PipeId.BOOTSTRAP), false)), List.of(), List.of()));
         var updates = new ArrayList<SessionCapacity.MemberHealth>();
         session.memberFeedback(updates::add);
         var before = session.capacity();

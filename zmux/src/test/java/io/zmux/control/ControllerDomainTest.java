@@ -64,7 +64,7 @@ class ControllerDomainTest {
             try (var change = Transaction.begin(fixture.client, request, owner, first, false, () -> 0, null, null).change()) {
                 assertNotNull(change);
                 var reserved = owner.occupancy();
-                assertThrows(PipeRefusedException.class, () -> change.startControllerMember(1, denied.opener(),
+                assertThrows(PipeRefusedException.class, () -> change.startControllerMember(1, denied.opener().orElseThrow(),
                         Directions.BOTH, Attempt.Cause.GROWTH, denied, () -> 0));
                 assertEquals(reserved, owner.occupancy());
             }

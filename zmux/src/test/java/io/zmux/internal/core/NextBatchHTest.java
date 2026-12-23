@@ -304,7 +304,7 @@ class NextBatchHTest {
         var runner = replay("ext/datagram/ack_cross_path.ndjson", 7);
         var session = runner.s;
         var before = session.pipeHealth(0);
-        session.pipes().get(0).member().bind("primary");
+        session.pipes().get(0).member().candidate("primary");
         session.observeStability(0);
         runner.flush();
         long old = runner.pipes.get(0L).lane(0).written;

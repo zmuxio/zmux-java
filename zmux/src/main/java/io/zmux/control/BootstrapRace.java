@@ -88,7 +88,7 @@ final class BootstrapRace implements AutoCloseable {
                 CarrierOpener.Opened result;
                 try {
                     startOpener(this);
-                    result = java.util.Objects.requireNonNull(candidate.opener().open(request(this)));
+                    result = java.util.Objects.requireNonNull(candidate.opener().orElseThrow().open(request(this)));
                 } catch (IOException | RuntimeException error) {
                     result = new CarrierOpener.Opened(List.of(), error);
                 } catch (Error failure) {

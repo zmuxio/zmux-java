@@ -36,6 +36,29 @@ class ProbeWaitTest {
         assertEquals(15 * Time.SECOND, PathHealth.probeInterval(0, 7 * Time.SECOND, true), "but not an unpaired attachment's");
     }
 
+    /** Seconds: this end's timeout, the peer's (0: none or not known yet), the effective one, the probe interval. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"30,30,30,15", "480,480,480,240", "480,30,30,15", "480,0,480,240", "0,60,60,30",
+            "0,0,0,15", "1,0,1,1"})
+    void theDefaultIsHalfTheEffectiveIdleTimeout(long own, long peer, long idle, long interval) {
+        var session = PipeTargetTest.session(CoreConfig.builder().localIdleTimeout(own * Time.SECOND));
+        ((io.zmux.internal.wire.TransportParams) Poke.get(session, "peer")).maxIdleTimeoutMillis = peer * 1000;
+        assertEquals(idle * Time.SECOND, session.idleTimeout());
+        var health = session.mp().health;
+        var pipe = session.pipes.get(0);
+        assertEquals(interval * Time.SECOND, health.probeInterval(pipe));
+        assertEquals(Math.min(interval, 15) * Time.SECOND, health.epochRepeat(pipe));
+        var oneWay = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
+        assertNull(oneWay.in());
+        assertEquals(Math.min(interval, 15) * Time.SECOND, health.probeInterval(oneWay));
+        pipe.mp().liveness(0, 0, 60 * Time.SECOND, Double.NaN);
+        assertEquals(60 * Time.SECOND, health.probeInterval(pipe));
+        assertEquals(60 * Time.SECOND, health.epochRepeat(pipe), "its own setting holds for both");
+        pipe.mp().liveness(0, 0, 0, Double.NaN);
+        assertEquals(0, health.probeInterval(pipe));
+        assertEquals(15 * Time.SECOND, health.epochRepeat(pipe));
+    }
+
     @Test void onlyTheSelectedPipeUsesItsOwnIdleProbeIntervalAndJitter() throws Exception {
         var session = PipeTargetTest.session(CoreConfig.builder().probeInterval(K).probeJitter(0));
         var other = PipeTargetTest.appendOut(session, true, Attach.OUT_ACTIVE, Attach.IN_OPEN);

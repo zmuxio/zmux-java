@@ -42,7 +42,7 @@ class CandidateEligibilityTest {
     }
 
     private static CapacitySnapshot capacity(long policy, boolean member) {
-        var members = member ? List.of(new CapacitySnapshot.Member(MEMBER, "a", List.of(PIPE), Directions.BOTH,
+        var members = member ? List.of(new CapacitySnapshot.Member(MEMBER, "a", false, List.of(PIPE), Directions.BOTH,
                 Directions.BOTH, Directions.BOTH, true, false, 0, false, List.of())) : List.<CapacitySnapshot.Member>of();
         return new CapacitySnapshot(0, policy, 0, 0, Directions.BOTH, Directions.BOTH, Directions.BOTH, members, 64, 0, 0,
                 0, 0, 0, 0, CapacityLimits.defaults(), Map.of());

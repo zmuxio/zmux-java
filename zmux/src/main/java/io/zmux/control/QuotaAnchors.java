@@ -17,7 +17,8 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * The anchor candidates of one binding's quotas with carrier affinity. The state is process-local and never
+ * The anchor candidates of one binding's quotas with carrier affinity: the candidate every start of the quota uses, so
+ * never a claim-only one. The state is process-local and never
  * part of the carrier cache. The binding's planner calls
  * it while the session owner is not running its commits, and {@link #observe} inside an owner commit, so accesses
  * are ordered by the owner hand-off.
@@ -194,7 +195,8 @@ final class QuotaAnchors {
             var key = new Key(group.id(), quota.id());
             var state = states.get(key);
             if (state == null) continue;
-            var candidates = members.stream().filter(member -> eligible(member, quota)).collect(Lists.toList());
+            var candidates = members.stream().filter(member -> eligible(member, quota)
+                    && ports.candidate(member.candidate()).opener().isPresent()).collect(Lists.toList());
             if (state.adopt) {
                 state.adopt = false;
                 String derived = derive(candidates.stream().filter(QuotaAnchors::settled).collect(Lists.toList()));
@@ -279,6 +281,7 @@ final class QuotaAnchors {
         Long retry = null;
         boolean avoided = false;
         for (var candidate : ports.ranked(quota, degraded)) {
+            if (candidate.opener().isEmpty()) continue;
             long until = avoid.getOrDefault(candidate.id(), Long.MIN_VALUE);
             if (now < until) {
                 Long wake = until == Time.NEVER ? null : until;
@@ -324,6 +327,7 @@ final class QuotaAnchors {
         Return next = null;
         for (var candidate : ports.ranked(quota, degraded)) {
             if (candidate.id().equals(anchor.id())) break;
+            if (candidate.opener().isEmpty()) continue;
             var blocker = ports.unavailable(candidate, quota, degraded);
             // A cooling candidate becomes eligible at the end of its hold, which follows its retry time.
             if (blocker != null && blocker != CarrierCache.Suppression.COOLING && blocker != CarrierCache.Suppression.PEER_RETRY
@@ -341,7 +345,7 @@ final class QuotaAnchors {
 
     /**
      * A return to a better candidate, otherwise the replacement of one member not on the anchor. Both start only
-     * after the anchor has a settled member and pause while the anchor is unavailable.
+     * after the anchor has a settled member and pause while the anchor is unavailable. Neither drains a kept member.
      */
     Maintenance maintain(Key key, SessionTarget.Quota quota, List<CapacitySnapshot.Member> members,
                          List<SessionController.BlockedStart> suppressed) {
@@ -355,9 +359,9 @@ final class QuotaAnchors {
                 .sorted(Comparator.comparingLong(CapacitySnapshot.Member::joinedAt)).collect(Lists.toList());
         if (live.stream().noneMatch(member -> member.candidate().equals(anchor.id()) && settled(member))) return null;
         Long retry = null;
-        var target = returnTarget(quota, anchor, now, degraded);
+        var drain = live.stream().filter(member -> !member.kept() && member.candidate().equals(anchor.id())).findFirst().orElse(null);
+        var target = drain == null ? null : returnTarget(quota, anchor, now, degraded);
         if (target != null && now >= target.eligibleAt()) {
-            var drain = live.stream().filter(member -> member.candidate().equals(anchor.id())).findFirst().orElseThrow();
             Long after = ports.dialAfter(target.candidate(), now);
             if (after == null) {
                 return new Maintenance(target.candidate(), new Start(key, AffinityCause.RETURN, null), drain.id(), null, false);
@@ -366,7 +370,7 @@ final class QuotaAnchors {
             return new Maintenance(null, null, null, after, true);
         }
         if (target != null && target.eligibleAt() != Time.NEVER) retry = target.eligibleAt();
-        var mixed = live.stream().filter(member -> !member.candidate().equals(anchor.id())).findFirst();
+        var mixed = live.stream().filter(member -> !member.kept() && !member.candidate().equals(anchor.id())).findFirst();
         if (mixed.isPresent()) {
             Long after = ports.dialAfter(anchor, now);
             if (after == null) return new Maintenance(anchor, new Start(key, null, null), mixed.get().id(), retry, false);

@@ -4,6 +4,7 @@ import io.zmux.carrier.Framing;
 import io.zmux.carrier.MemoryPipe;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -109,6 +110,27 @@ final class ClosingConventionsTest {
             assertEquals(16, e.limit());
             in.close();
             out.close();
+            p.close();
+        }
+    }
+
+    /** Another thread that hears of a failed operation finds the session's error, not only at the whole end. */
+    @Test void theErrorIsSetBeforeAnyWaitFails() throws Exception {
+        try (EventLoops loops = EventLoops.create(1)) {
+            var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            Pair p = Pair.memory(cfg);
+            var server = p.server();
+            var seen = new CompletableFuture<Boolean>();
+            var woken = new io.zmux.internal.core.Waiter() {
+                // Holds the loop where it tells a failed accept, until the other thread has read.
+                @Override public void wake() {
+                    try { seen.complete(CompletableFuture.supplyAsync(() -> server.isClosed() && server.error().isPresent()).get(5, TimeUnit.SECONDS)); }
+                    catch (Exception e) { seen.completeExceptionally(e); }
+                }
+            };
+            server.driver.loop().execute(() -> server.core.streams().waitAccept(true, woken));
+            p.client().close(7, "done");
+            assertTrue(seen.get(20, TimeUnit.SECONDS));
             p.close();
         }
     }

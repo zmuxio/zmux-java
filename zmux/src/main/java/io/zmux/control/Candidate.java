@@ -12,8 +12,15 @@ import io.zmux.internal.util.Lists;
 import java.util.List;
 import java.util.Objects;
 
-/** A carrier registration. Identity is independent of transport kind and variant. */
+/**
+ * A carrier registration. Identity is independent of transport kind and variant.
+ *
+ * <p>A {@linkplain #claimOnly(String, CarrierKind) claim-only} candidate has no opener: its members come from
+ * {@link MemberClaim}s alone. Quotas list and rank it like any other, but nothing is ever started for it.
+ */
 public final class Candidate {
+    private static final List<AttachmentSpec> DUPLEX = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
+
     private final String id;
     private final String cacheKey;
     private final CarrierKind kind;
@@ -33,7 +40,7 @@ public final class Candidate {
         }
         Objects.requireNonNull(kind);
         Objects.requireNonNull(variant);
-        Objects.requireNonNull(opener);
+        if (opener == null && canStart) throw new IllegalArgumentException("claim-only candidate " + id + " cannot start a session");
         this.id = id;
         this.cacheKey = cacheKey;
         this.kind = kind;
@@ -41,7 +48,7 @@ public final class Candidate {
         this.tier = tier;
         this.standby = standby;
         this.canStart = canStart;
-        this.attachments = List.copyOf(attachments);
+        this.attachments = List.copyOf(opener == null && attachments.isEmpty() ? DUPLEX : attachments);
         this.opener = opener;
         this.target = target;
     }
@@ -54,13 +61,14 @@ public final class Candidate {
     public boolean standby() { return standby; }
     public boolean canStart() { return canStart; }
     public List<AttachmentSpec> attachments() { return attachments; }
-    public CarrierOpener opener() { return opener; }
+    /** The opener; empty for a claim-only candidate. */
+    public java.util.Optional<CarrierOpener> opener() { return java.util.Optional.ofNullable(opener); }
     public java.util.Optional<HttpTarget> target() { return java.util.Optional.ofNullable(target); }
 
     @Override public boolean equals(Object other) {
         return other instanceof Candidate that && id.equals(that.id) && cacheKey.equals(that.cacheKey)
                 && kind == that.kind && variant.equals(that.variant) && tier == that.tier && standby == that.standby
-                && canStart == that.canStart && attachments.equals(that.attachments) && opener.equals(that.opener)
+                && canStart == that.canStart && attachments.equals(that.attachments) && Objects.equals(opener, that.opener)
                 && Objects.equals(target, that.target);
     }
 
@@ -105,8 +113,11 @@ public final class Candidate {
     }
 
     public static Builder builder(String id, CarrierKind kind, CarrierOpener opener) {
-        return new Builder(id, kind, opener);
+        return new Builder(id, kind, Objects.requireNonNull(opener));
     }
+
+    /** A candidate without an opener, for connections that only the host can make. */
+    public static Builder claimOnly(String id, CarrierKind kind) { return new Builder(id, kind, null).canStart(false); }
 
     /** Builds a candidate registration. */
     public static final class Builder {
@@ -117,7 +128,7 @@ public final class Candidate {
         private long tier;
         private HttpTarget target;
         private boolean standby, canStart = true;
-        private List<AttachmentSpec> layout = List.of(new AttachmentSpec(Directions.BOTH, PipeOptions.defaults()));
+        private List<AttachmentSpec> layout = DUPLEX;
 
         private Builder(String id, CarrierKind kind, CarrierOpener opener) {
             this.id = id;

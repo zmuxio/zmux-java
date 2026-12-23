@@ -116,6 +116,15 @@ class OptionalValuesTest {
         assertEquals(Optional.of(Duration.ofSeconds(1)), Liveness.defaults().standbyProbe());
         assertEquals(Optional.empty(), Liveness.builder().noStandbyProbe().build().standbyProbe(), "off");
         assertEquals(Optional.empty(), Liveness.builder().noProbeInterval().build().probeInterval(), "off");
+        assertTrue(Liveness.builder().noProbeInterval().build().isNoProbeInterval());
+        assertFalse(Liveness.builder().noProbeInterval().probeInterval(Duration.ofSeconds(2)).build().isNoProbeInterval());
+        assertEquals(Optional.empty(), Liveness.defaults().probeInterval(), "after the idle timeout");
+        assertFalse(Liveness.defaults().isNoProbeInterval());
+        assertNotEquals(Liveness.defaults(), Liveness.builder().noProbeInterval().build());
+        for (var settings : java.util.List.of(Liveness.defaults(), Liveness.builder().noProbeInterval().build(),
+                Liveness.builder().probeInterval(Duration.ofSeconds(2)).build())) {
+            assertEquals(settings, settings.toBuilder().build());
+        }
         assertThrows(IllegalArgumentException.class, () -> m.standbyProbe(Duration.ZERO), "0 is not off");
         assertThrows(IllegalArgumentException.class, () -> m.probeInterval(Duration.ZERO), "0 is not off");
         assertThrows(IllegalArgumentException.class, () -> m.standbyProbe(Duration.ofMillis(500)));
