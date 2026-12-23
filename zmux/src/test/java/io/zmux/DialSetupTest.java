@@ -87,7 +87,7 @@ class DialSetupTest {
                 if (sockets.size() == 1) throw new IOException("not this one");
             });
             PipeIo pipe = Zmux.dial(InetSocketAddress.createUnresolved("localhost", server.getLocalPort()), options);
-            try (var _ = server.accept()) {
+            try (var unused = server.accept()) {
                 assertEquals(2, sockets.size());
                 assertTrue(sockets.getFirst().isClosed());
             } finally {

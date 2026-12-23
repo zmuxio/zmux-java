@@ -117,7 +117,7 @@ class DeadlineEventTimeTest {
             var accepted = listener.acceptAsync();
             try (var client = Zmux.start(Zmux.dial(listener.localAddress(), io.zmux.DialOptions.DEFAULT), Role.CLIENT, ZmuxConfig.builder()
                     .runtime(RuntimeConfig.builder().eventLoops(clientLoops).build()).build());
-                 var _ = accepted.get(20, TimeUnit.SECONDS)) {
+                 var unused = accepted.get(20, TimeUnit.SECONDS)) {
                 var held = new CountDownLatch(1);
                 var stalled = new CompletableFuture<Void>();
                 io.zmux.control.Ports.ACCESS.driver(client).loop().execute(() -> {

@@ -1,12 +1,15 @@
 package io.zmux.internal.platform;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.zmux.internal.platform.bc.BcCrypto;
 import io.zmux.internal.platform.jvm.JdkCrypto;
 import io.zmux.internal.util.Hex;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
+import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.util.Random;
 import java.util.stream.Stream;
@@ -21,6 +24,16 @@ import org.junit.jupiter.params.provider.MethodSource;
 class CryptoImplementationsTest {
     static Stream<ZmuxCrypto> implementations() {
         return Stream.of(new JdkCrypto(), new BcCrypto());
+    }
+
+    private static boolean jdkHasPostQuantum() {
+        try {
+            KeyPairGenerator.getInstance("ML-KEM-768");
+            KeyPairGenerator.getInstance("ML-DSA-44");
+            return true;
+        } catch (NoSuchAlgorithmException absent) {
+            return false;
+        }
     }
 
     /** A deterministic SecureRandom: the same seed gives the same byte stream however the draws are split. */
@@ -73,6 +86,7 @@ class CryptoImplementationsTest {
     }
 
     @Test void mlKem768AgreesAcrossImplementations() throws Exception {
+        assumeTrue(jdkHasPostQuantum(), "this JDK lacks ML-KEM or ML-DSA");
         ZmuxCrypto jdk = new JdkCrypto(), bc = new BcCrypto();
         var a = jdk.mlKem768Generate(new Stream64(1));
         var b = bc.mlKem768Generate(new Stream64(1));
@@ -86,6 +100,7 @@ class CryptoImplementationsTest {
     }
 
     @Test void mlDsa44AgreesAcrossImplementations() throws Exception {
+        assumeTrue(jdkHasPostQuantum(), "this JDK lacks ML-KEM or ML-DSA");
         ZmuxCrypto jdk = new JdkCrypto(), bc = new BcCrypto();
         var a = jdk.mlDsa44Generate(new Stream64(3));
         var b = bc.mlDsa44Generate(new Stream64(3));

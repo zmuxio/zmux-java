@@ -145,7 +145,7 @@ class InboundTransformTest {
                 l.adapter().handle(PipeIo.of(up[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(token, true, upPeer));
                 var client = PipeIo.split(PipeIo.of(PipeIo.NO_READER, up[0].writer()),
                         PipeIo.of(down[0].reader(), PipeIo.NO_WRITER));
-                try (var _ = Zmux.start(client, Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(client, Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertEquals(1, hints.size());
                     var hint = hints.peek();
                     assertTrue(hint.uplink(), "the transform sees the uplink's hint");
@@ -162,7 +162,7 @@ class InboundTransformTest {
             try (var home = Zmux.listener(ListenerConfig.of(cfg)); var other = Zmux.listener(ListenerConfig.of(cfg))) {
                 var boot = MemoryPipe.pair(Framing.BYTE_STREAM);
                 home.adapter().handle(boot[1], JoinHint.inBand(TestAddr.peer("c")));
-                try (var c = Zmux.start(boot[0], Role.CLIENT, cfg); var _ = home.accept(Duration.ofSeconds(5))) {
+                try (var c = Zmux.start(boot[0], Role.CLIENT, cfg); var unused = home.accept(Duration.ofSeconds(5))) {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     other.adapter().handle(pair[1], JoinHint.inBand(TestAddr.peer("c")));
                     assertThrows(Exception.class, () -> c.addPipe(pair[0], PipeOptions.builder().noProbation().build()));

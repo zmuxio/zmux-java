@@ -614,7 +614,7 @@ class JoinAttackTest {
             try (EventLoops loops = EventLoops.create(2)) {
                 ZmuxConfig cfg = config(loops).build();
                 try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).build()).serve(NetworkTest.any());
-                     var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var _ = l.accept(WAIT)) {
+                     var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var unused = l.accept(WAIT)) {
                     PipeIo[] pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     l.adapter().handle(pair[1], JoinHint.inBand(new InetSocketAddress("127.0.0.1", 1)));
                     GatedWriter w = new GatedWriter(pair[0].writer(), 2, false); // the Hello, then the Confirm
@@ -711,7 +711,7 @@ class JoinAttackTest {
                 ZmuxConfig cfg = config(loops)
                         .shaping(ShapingConfig.builder().handshakeShaper(v -> planned ? io.zmux.carrier.HandshakeShaper.UnitPlan.NONE : null).build()).build();
                 try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).build()).serve(NetworkTest.any());
-                     var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var _ = l.accept(WAIT)) {
+                     var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var unused = l.accept(WAIT)) {
                     c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                     SessionTestSupport.await(c, () -> c.stats().pipesAdded() >= 2);
                     var stats = c.driver.shapingStats();
@@ -1048,7 +1048,7 @@ class JoinAttackTest {
             var lc = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().pendingJoinTimeout(due).build())
                     .onReject(i -> reasons.add(i.reason())).rejection(RejectInfo.Action.STALL).build();
             try (var l = Zmux.listener(lc).serve(NetworkTest.any());
-                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config(loops).build()); var _ = l.accept(WAIT);
+                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config(loops).build()); var unused = l.accept(WAIT);
                  SocketChannel ch = SocketChannel.open(l.localAddress())) {
                 byte[] h = helloFor(c, 20, Mode.SEALED, new byte[0], null);
                 h[1] = 3; // an unassigned Suite
@@ -1065,8 +1065,8 @@ class JoinAttackTest {
             var lc = ListenerConfig.builder().session(config(loops)
                     .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(new ManualClock().domain()).build()).build()).limits(ListenerLimits.builder().maxPendingPerSource(2).build())
                     .onReject(i -> infos.add(i)).rejection(RejectInfo.Action.STALL).build();
-            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel _ = SocketChannel.open(l.localAddress());
-                 SocketChannel _ = SocketChannel.open(l.localAddress())) {
+            try (var l = Zmux.listener(lc).serve(NetworkTest.any()); SocketChannel unused = SocketChannel.open(l.localAddress());
+                 SocketChannel unused2 = SocketChannel.open(l.localAddress())) {
                 until("both source slots are taken", () -> l.stats().peakPending() == 2);
                 try (SocketChannel ch = SocketChannel.open(l.localAddress())) {
                     silentEnd(ch); // at once: the source has no slot to stall in, and no deadline passes
@@ -1131,7 +1131,7 @@ class JoinAttackTest {
             ZmuxConfig cfg = config(loops).multipath(paths().steadyAttachments(4).joinHeadroom(CapacityLimits.DEFAULT_JOIN_HEADROOM).localCarriers(0).pendingPeerJoins(2).build()).build();
             var lc = ListenerConfig.builder().session(cfg).build();
             try (var l = Zmux.listener(lc).serve(NetworkTest.any());
-                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var _ = l.accept(WAIT)) {
+                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var unused = l.accept(WAIT)) {
                 SocketChannel[] held = new SocketChannel[3];
                 try {
                     for (int i = 0; i < held.length; i++) {

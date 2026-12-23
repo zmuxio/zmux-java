@@ -155,7 +155,7 @@ class ListenerRefuseTest {
 
     @Test void aFullBacklogRefusesANewSession() throws Exception {
         try (var l = Zmux.listener(ListenerConfig.builder().backlog(1).build()).serve(LOOPBACK);
-             var _ = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ZmuxConfig.defaults())) {
+             var unused = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ZmuxConfig.defaults())) {
             // The one backlog slot is taken by a session nobody accepts.
             SessionTestSupport.await(l.config().runtime().eventLoops(), () -> l.queued.get() == 1);
             var before = l.stats();

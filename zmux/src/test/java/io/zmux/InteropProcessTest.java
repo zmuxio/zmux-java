@@ -38,12 +38,12 @@ class InteropProcessTest {
                 assertTrue(Thread.currentThread().isInterrupted(), "interrupt must be restored");
                 assertFalse(process.isAlive());
             } finally {
-                boolean _ = Thread.interrupted();
+                boolean unused = Thread.interrupted();
             }
         }
     }
     public static final class Child {
-        static void main(String[] args) throws Exception {
+        public static void main(String[] args) throws Exception {
             if (args[0].equals("oversize")) {
                 for (int i = 0; i < 128; i++) System.out.print("x".repeat(1024));
                 System.out.flush();

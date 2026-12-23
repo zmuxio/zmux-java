@@ -38,7 +38,7 @@ class ShapingSendRegressionTest {
         return new Policy() {
             @Override public Set<Capability> capabilities() { return Set.of(Capability.PLAN, Capability.DATAGRAM_PLAN); }
             @Override public RecordCursor beginRecords() {
-                return _ -> new RecordPlan().delayNanos(BUDGET);
+                return unused -> new RecordPlan().delayNanos(BUDGET);
             }
             @Override public void planDatagram(DatagramView view, UnitPlan plan, Effects effects) { plan.delayNanos(BUDGET); }
         };

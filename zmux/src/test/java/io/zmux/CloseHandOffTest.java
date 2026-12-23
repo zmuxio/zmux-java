@@ -53,7 +53,7 @@ class CloseHandOffTest {
 
     /** The child process: connects, opens a stream, closes and halts as soon as close returned. */
     public static final class Child {
-        static void main(String[] args) throws Exception {
+        public static void main(String[] args) throws Exception {
             var client = Zmux.start(Zmux.dial(new java.net.InetSocketAddress("127.0.0.1", Integer.parseInt(args[0])), DialOptions.DEFAULT), Role.CLIENT, resuming(ZmuxConfig.builder()).build());
             var s = client.openBi(Preamble.EMPTY); s.write(new byte[] {1});
             if (System.in.read() == -1) throw new java.io.EOFException("parent did not acknowledge the stream");

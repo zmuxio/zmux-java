@@ -89,6 +89,7 @@ class SecureCarrierTcpTest {
     }
 
     @Test void boundOverTlsAndNeverOverPlainTcp() throws Exception {
+        TestTls.assumeExporter();
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = config(loops).security(SecurityConfig.builder().allowRecordMode((x, m, p) -> m == RecordMode.BOUND).build()).build();
             var tls = TlsOptions.client(TestTls.client(), "localhost").withSecure();

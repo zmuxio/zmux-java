@@ -125,7 +125,7 @@ class ShapingTest {
         return pipe -> new Shaper() {
             @Override public Set<Capability> capabilities() { return EnumSet.of(Capability.PLAN); }
             @Override public RecordCursor beginRecords() {
-                return _ -> {
+                return unused -> {
                     var plan = new RecordPlan();
                     f.accept(plan);
                     return plan;

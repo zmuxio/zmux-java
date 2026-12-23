@@ -51,7 +51,7 @@ class PeerAttachedTest {
                     if (graceful) p.close(); else p.abort();
                     assertTrue(Thread.currentThread().isInterrupted(), "the flag is kept");
                 } finally {
-                    boolean _ = Thread.interrupted();
+                    boolean unused = Thread.interrupted();
                 }
                 p.awaitClosed(WAIT);
                 assertFalse(f.client.pipes().stream().anyMatch(q -> q.id().value() == p.id().value()), "the pipe is still on the session");

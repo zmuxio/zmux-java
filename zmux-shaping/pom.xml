@@ -8,6 +8,7 @@
  <properties>
   <!-- Java 21 is the floor on the JVM and what D8 (Android) reads. -->
   <maven.compiler.release>21</maven.compiler.release>
+  <maven.compiler.testRelease>21</maven.compiler.testRelease>
  </properties>
  <dependencies>
   <dependency><groupId>io.github.zmuxio</groupId><artifactId>zmux</artifactId><version>${project.version}</version></dependency>

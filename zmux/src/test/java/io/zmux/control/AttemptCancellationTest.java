@@ -37,7 +37,7 @@ class AttemptCancellationTest {
         var added = candidate("new", request -> {
             setup.complete(request.setup());
             CarrierOpener.Opened opened;
-            try (var _ = request.setup().onCancel(() -> notified.complete(null))) {
+            try (var unused = request.setup().onCancel(() -> notified.complete(null))) {
                 opened = result.join();
             }
             returned.complete(null);

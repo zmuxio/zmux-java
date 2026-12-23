@@ -466,7 +466,7 @@ class AdmissionStageTest {
         };
         try (var loops = EventLoops.create(1);
              var l = listener(loops, deciding(0, new AtomicInteger(), (i,p) -> Admission.Decision.TAKEOVER),
-                     _ -> { throw new AssertionError("unflushed carrier escaped"); })) {
+                     unused -> { throw new AssertionError("unflushed carrier escaped"); })) {
             var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, null, new TestUpgrade(() -> {
                 opened.complete(null); return flush;
             }));
@@ -511,7 +511,7 @@ class AdmissionStageTest {
         };
         try (var loops = EventLoops.create(1);
              var l = listener(loops, deciding(0, new AtomicInteger(), (i,p) -> Admission.Decision.TAKEOVER),
-                     _ -> { throw new AssertionError("host received cancelled head"); })) {
+                     unused -> { throw new AssertionError("host received cancelled head"); })) {
             var h = l.adapter().handleRequest(MemoryPipe.pair(Framing.BYTE_STREAM)[1], request(), true, null, head);
             try {
                 entered.get(3, TimeUnit.SECONDS);

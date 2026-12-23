@@ -308,7 +308,7 @@ class SplitBootstrapTest {
     }
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void splitExporterBindsBothHalvesInUplinkDownlinkOrder() throws Exception {
-        try (EventLoops loops = EventLoops.create(2); var _ = Executors.newVirtualThreadPerTaskExecutor()) {
+        try (EventLoops loops = EventLoops.create(2); var unused = Executors.newVirtualThreadPerTaskExecutor()) {
             var config = ZmuxConfig.builder()
                     .runtime(RuntimeConfig.builder().eventLoops(loops).build())
                     .multipath(MultipathConfig.builder().steadyAttachments(2).pipeAuth(PipeAuth.builder().exporter(true).endToEnd(true).build()).build())
@@ -370,7 +370,7 @@ class SplitBootstrapTest {
                 try { return Zmux.start(memory[1], Role.SERVER, cfg); } catch (Exception e) { throw new CompletionException(e); }
             }, r -> Thread.ofVirtual().start(r));
             ZmuxSession client = Zmux.start(PipeIo.of(tapped, memory[0].writer()).withLabel("memory"), Role.CLIENT, cfg);
-            try (ZmuxSession _ = server.get(5, TimeUnit.SECONDS)) {
+            try (ZmuxSession unused = server.get(5, TimeUnit.SECONDS)) {
                 var released = new CountDownLatch(2);
                 var entered = new CountDownLatch(1); var proceed = new CountDownLatch(1);
                 client.driver.executeCarrier(() -> { entered.countDown(); try { proceed.await(); } catch (InterruptedException ignored) { } });
@@ -402,7 +402,7 @@ class SplitBootstrapTest {
                 var waiter = workers.submit(() -> {
                     Thread.currentThread().interrupt();
                     try { assertThrows(java.io.InterruptedIOException.class, output::awaitSetup); }
-                    finally { boolean _ = Thread.interrupted(); }
+                    finally { boolean unused = Thread.interrupted(); }
                 });
                 waiter.get(5, TimeUnit.SECONDS);
                 assertFalse(output.closed().isDone());

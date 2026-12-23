@@ -3,13 +3,18 @@ package io.zmux;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.io.FileInputStream;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSession;
 import javax.net.ssl.TrustManagerFactory;
+import org.junit.jupiter.api.Assumptions;
 
 /** A self-signed localhost certificate made with the JDK's keytool in the build directory. */
 final class TestTls {
@@ -50,6 +55,25 @@ final class TestTls {
         server.init(keys, null, null);
         client = SSLContext.getInstance("TLSv1.3");
         client.init(null, trust, null);
+    }
+
+    /** Skips a test that needs the TLS exporter of Java 25. */
+    static void assumeExporter() {
+        Assumptions.assumeTrue(io.zmux.internal.platform.Tls.exporter(), "this JDK has no TLS exporter");
+    }
+
+    /** {@code ExtendedSSLSession.exportKeyingMaterialData}, which Java 21 does not name. */
+    static byte[] export(SSLSession session, String label, byte[] context, int length) throws IOException {
+        try {
+            return (byte[]) ExtendedSSLSession.class.getMethod("exportKeyingMaterialData", String.class, byte[].class, int.class)
+                    .invoke(session, label, context, length);
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof IOException io) throw io;
+            if (e.getCause() instanceof RuntimeException failure) throw failure;
+            throw new IOException(e.getCause());
+        } catch (ReflectiveOperationException e) {
+            throw new UnsupportedOperationException("no TLS exporter", e);
+        }
     }
 
     static SSLContext server() throws Exception {

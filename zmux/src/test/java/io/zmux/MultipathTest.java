@@ -172,6 +172,7 @@ class MultipathTest {
 
     @Test
     void boundJoinOverTls() throws Exception {
+        TestTls.assumeExporter();
         try (EventLoops loops = EventLoops.create(2)) {
             ZmuxConfig cfg = mp(loops, PipeAuth.builder().exporter(true).endToEnd(true).build())
                     .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> mode == RecordMode.BOUND).build()).build();

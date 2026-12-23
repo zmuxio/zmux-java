@@ -17,6 +17,7 @@
     <properties>
         <!-- Java 21 is the floor on the JVM and what D8 (Android) reads. See README, Install. -->
         <maven.compiler.release>21</maven.compiler.release>
+        <maven.compiler.testRelease>21</maven.compiler.testRelease>
         <bouncycastle.version>1.87</bouncycastle.version>
     </properties>
 
@@ -51,6 +52,21 @@
 
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>default-testCompile</id>
+                        <configuration>
+                            <!-- Java 21 has no unnamed variables: a resource a test only holds open has a name. -->
+                            <compilerArgs combine.children="append">
+                                <arg>-Xlint:-try</arg>
+                            </compilerArgs>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>

@@ -141,7 +141,7 @@ class ProbeStormTest {
             side.s.setShaper(pipe -> new Shaper() {
                 @Override public Set<Capability> capabilities() { return Set.of(Capability.PLAN); }
                 @Override public RecordCursor beginRecords() {
-                    return _ -> new RecordPlan().delayNanos(SHAPING_DELAY);
+                    return unused -> new RecordPlan().delayNanos(SHAPING_DELAY);
                 }
                 @Override public void onEvent(Event event, Effects effects) {}
             });

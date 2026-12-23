@@ -96,7 +96,7 @@ public final class CapacityChangeTest {
                      .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(clock.domain()).build())
                      .multipath(SessionTestSupport.paths(6).steadyAttachments(6)
                              .stabilityHold(hold).build()).build())) {
-            var open = SessionTestSupport.memoryOpener(fixture.listener, (_, carrier) -> carrier);
+            var open = SessionTestSupport.memoryOpener(fixture.listener, (unused, carrier) -> carrier);
             var split = new MemberSpec("old", List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
                     new AttachmentSpec(Directions.RECEIVE, PipeOptions.defaults())));
             var initial = fixture.client.membership().capacity();

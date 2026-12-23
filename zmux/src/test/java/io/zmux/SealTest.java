@@ -652,7 +652,7 @@ class SealTest {
                 Credential cred = new Credential(5, new byte[] {1, 2});
                 PipeIo p = establish(tcp(l.localAddress()), client().credential(cred)
                         .appData((m, peer) -> java.util.concurrent.CompletableFuture.completedFuture(java.util.Optional.of(new byte[] {(byte) m}))).build());
-                try (var _ = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var unused = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     var a = seen.get();
                     assertArrayEquals(HP.handle(), a.handle());
                     Peer peer = a.peer();
@@ -748,7 +748,7 @@ class SealTest {
                     var f = Seal.establish(pipe[0], client().credential(mine).handshakeTimeout(Duration.ofSeconds(5)).build()).toCompletableFuture();
                     PipeIo p = f.get(10, TimeUnit.SECONDS); // the client is done after message 3
                     if (verdict.equals("pass")) {
-                        try (var _ = Zmux.start(p, Role.CLIENT, cfg); var srv = l.accept(WAIT)) {
+                        try (var unused = Zmux.start(p, Role.CLIENT, cfg); var srv = l.accept(WAIT)) {
                             assertEquals(Principal.NODE_KEY, ((Peer) srv.admitted().orElseThrow()).verdict().principal().type());
                         }
                     } else {
@@ -973,6 +973,7 @@ class SealTest {
     }
 
     @Test void boundOverTlsNeedsTheDeclarationOnBothEnds() throws Exception {
+        TestTls.assumeExporter();
         TestTls.init();
         try (EventLoops loops = EventLoops.create(2)) {
             ZmuxConfig cfg = sessions(loops).security(SecurityConfig.builder().allowRecordMode((c, m, p) -> true).build()).build();

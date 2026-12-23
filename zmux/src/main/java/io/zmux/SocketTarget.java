@@ -5,6 +5,7 @@ import io.zmux.internal.util.Num;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.net.InetSocketAddress;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.StandardSocketOptions;
 import java.nio.channels.SocketChannel;
@@ -72,6 +73,8 @@ final class SocketTarget {
                 channel = SocketChannel.open();
                 channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
                 setup.prepare(channel.socket());
+                // Java releases differ in what a second connect throws.
+                if (channel.isConnected()) throw new SocketException("the socket setup connected the socket");
                 prepared = true;
                 long left = remaining("connect");
                 int millis = left == Long.MAX_VALUE ? 0 : Num.clamp(Math.ceilDiv(left, 1_000_000L), 1, Integer.MAX_VALUE);

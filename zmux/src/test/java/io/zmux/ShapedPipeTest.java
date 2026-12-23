@@ -56,7 +56,7 @@ class ShapedPipeTest {
 
     /** Both sides' factories see each pipe's declared kind, joined pipes included; events and stats carry it. */
     @Test void factoriesSeeTheDeclaredKindOfEveryPipe() throws Exception {
-        try (EventLoops loops = EventLoops.create(2); var _ = Executors.newVirtualThreadPerTaskExecutor()) {
+        try (EventLoops loops = EventLoops.create(2); var unused = Executors.newVirtualThreadPerTaskExecutor()) {
             Seen cs = new Seen(), ss = new Seen();
             var ccfg = multipath(ZmuxConfig.builder()
                     .runtime(RuntimeConfig.builder().eventLoops(loops).build()))

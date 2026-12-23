@@ -78,7 +78,7 @@ class DuplicateTest {
         for (boolean mp : new boolean[] {true,false}) try (EventLoops loops = EventLoops.create(3)) {
             var cfg = mp ? SessionTestSupport.config(loops,3) : ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
             try (Pair one = mp ? Pair.memory(cfg) : symmetric(cfg); Pair two = mp ? Pair.memory(cfg) : symmetric(cfg);
-                 Held _ = Held.open(one); Held _ = Held.open(two)) {
+                 Held unused = Held.open(one); Held unused2 = Held.open(two)) {
                 if (!mp) {
                     expectReason(DuplicateUndecidedException.Reason.UNKNOWN_DIALER,one.client(),two.server(),ids(1,2));
                     one.client().membership().designateDialer(true); one.server().membership().designateDialer(false);
@@ -129,7 +129,7 @@ class DuplicateTest {
                 assertThrows(GoingAwayException.class,() -> loser.client().openBi(Preamble.EMPTY));
                 old.finish();
             }
-            try (var survivor = new SessionTestSupport.Fixture(cfg); Pair loser = Pair.memory(cfg); Held _ = Held.open(loser)) {
+            try (var survivor = new SessionTestSupport.Fixture(cfg); Pair loser = Pair.memory(cfg); Held unused = Held.open(loser)) {
                 var calls = new AtomicInteger();
                 CarrierOpener route = request -> { calls.incrementAndGet(); throw new IOException("must not dial"); };
                 var result = Zmux.resolveDuplicate(survivor.client,loser.server(),ids(1,2).withRejoin(REJOIN, route));
@@ -188,7 +188,7 @@ class DuplicateTest {
         try (EventLoops loops = EventLoops.create(3)) {
             var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).maxIncomingStreams(4).build();
             try (Pair one = Pair.memory(cfg); Pair two = Pair.memory(cfg); Held held = Held.open(two);
-                 Held _ = Held.open(two); Held _ = Held.open(two); Held _ = Held.open(two)) {
+                 Held unused = Held.open(two); Held unused2 = Held.open(two); Held unused3 = Held.open(two)) {
                 var blocked = two.client().openBiAsync(Preamble.EMPTY);
                 assertEquals(true, two.client().run(op -> two.client().core.streams().openersWaiting(true)));
                 Zmux.resolveDuplicate(one.server(),two.client(),ids(2,1));

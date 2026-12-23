@@ -30,8 +30,8 @@ class DialTest {
 
     @RepeatedTest(200) void connectFailureTriesTheOtherFamilyAndCancellationStopsRetry() throws Exception {
         var host = InetSocketAddress.createUnresolved("test.invalid", 443);
-        var first = InetAddress.ofLiteral("::1");
-        var second = InetAddress.ofLiteral("127.0.0.1");
+        var first = io.zmux.TestAddr.ip("::1");
+        var second = io.zmux.TestAddr.ip("127.0.0.1");
         var result = new CompletableFuture<InetSocketAddress>();
         Dial.resolve(host, result, (address, failed) -> {
             if (address.getAddress().equals(first)) failed.accept(new java.net.ConnectException());

@@ -35,7 +35,7 @@ class ShapedBatchEndTest {
         s.setShaper(pipe -> new Shaper() {
             @Override public Set<Capability> capabilities() { return EnumSet.of(Capability.PLAN); }
             @Override public RecordCursor beginRecords() {
-                return _ -> new RecordPlan().padTo(1000);
+                return unused -> new RecordPlan().padTo(1000);
             }
             @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
         }, io.zmux.TestBudgets.window(10, 0, 2000, Duration.ZERO));

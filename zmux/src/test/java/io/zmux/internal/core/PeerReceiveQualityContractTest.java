@@ -53,7 +53,7 @@ public final class PeerReceiveQualityContractTest {
         var test = new Case(misplacedSetup());
         test.now = 2 * Time.SECOND;
         test.deliver(test.paths.get("carrier"), out -> {
-            var encoder = new Encoder((_, _) -> 0L);
+            var encoder = new Encoder((unused, unused2) -> 0L);
             encoder.frame(out, report(1, 30_000));
             encoder.frame(out, report(2, 40_000));
         });
@@ -68,7 +68,7 @@ public final class PeerReceiveQualityContractTest {
         test.now = 2 * Time.SECOND;
         var carrier = test.paths.get("carrier");
         Poke.set(carrier.in().first().rx, "recs", 0L);
-        test.deliver(carrier, out -> new Encoder((_, _) -> 0L).frame(out, report(1, 30_000)));
+        test.deliver(carrier, out -> new Encoder((unused, unused2) -> 0L).frame(out, report(1, 30_000)));
         assertEquals(1, test.s.statsSnapshot().qualityEntriesAboveDeliveryBound());
         assertNull(PeerQuality.incoming(test.paths.get("pipe-3")).report());
     }
@@ -79,7 +79,7 @@ public final class PeerReceiveQualityContractTest {
         pipe.in().add(new Pipe.InLane(1, false, true));
         ByteBuffer record = ByteBuffer.allocate(128);
         FrameEncoder.pipeLane(record, new byte[16], pipe.id, 1);
-        new Encoder((_, _) -> 0L).frame(record, report(1, 30_000));
+        new Encoder((unused, unused2) -> 0L).frame(record, report(1, 30_000));
         record.flip();
         test.s.receiveMessage(pipe.id, 1, new ReadBuf(record, null), record, 0, record.limit(), test.now);
         assertNull(test.s.error());
@@ -238,11 +238,11 @@ public final class PeerReceiveQualityContractTest {
         Pipe a = test.path(3), b = test.path(5);
         long[][] steps = {{2, 5, 20, 20}, {1, 3, 10, 20}, {2, 3, 11, 20}, {3, 3, 30, 30}}; // sequence, pipe, sent, sent in view
         for (long[] step : steps) {
-            test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, lossReport(step[0], step[1], step[2])));
+            test.deliver(test.reportPath, out -> new Encoder((unused, unused2) -> 0L).frame(out, lossReport(step[0], step[1], step[2])));
             for (Pipe pipe : List.of(a, b)) assertEquals(step[3], test.view(pipe).physicalLoss().orElseThrow().sent());
         }
         assertEquals(0, PeerQuality.incoming(a).sequence());
-        test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, report(1, 100)));
+        test.deliver(test.reportPath, out -> new Encoder((unused, unused2) -> 0L).frame(out, report(1, 100)));
         assertEquals(100, PeerQuality.incoming(a).accepted(), "loss entries leave the delivery sequence alone");
         Pipe later = test.path(7);
         test.s.pipes().setCarrierConn(7, a.receiveCarrier());
@@ -256,7 +256,7 @@ public final class PeerReceiveQualityContractTest {
         Pipe a = test.path(3), b = test.path(5);
         long[][] steps = {{5, 3, 50, 50, 0}, {2, 5, 20, 50, 20}, {4, 3, 40, 50, 20}, {4, 5, 41, 50, 41}}; // sequence, pipe, sent, views of 3 and 5
         for (long[] step : steps) {
-            test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, lossReport(step[0], step[1], step[2])));
+            test.deliver(test.reportPath, out -> new Encoder((unused, unused2) -> 0L).frame(out, lossReport(step[0], step[1], step[2])));
             assertEquals(step[3], test.view(a).physicalLoss().orElseThrow().sent());
             assertEquals(step[4], test.view(b).physicalLoss().map(PeerReceiveQuality.PhysicalLoss::sent).orElse(0L));
         }
@@ -264,7 +264,7 @@ public final class PeerReceiveQualityContractTest {
         test.s.pipes().remove(test.paths.remove("pipe-5"));
         Pipe later = test.path(9);
         assertTrue(test.view(later).physicalLoss().isEmpty());
-        test.deliver(test.reportPath, out -> new Encoder((_, _) -> 0L).frame(out, lossReport(1, 9, 90)));
+        test.deliver(test.reportPath, out -> new Encoder((unused, unused2) -> 0L).frame(out, lossReport(1, 9, 90)));
         assertEquals(90, test.view(later).physicalLoss().orElseThrow().sent(), "a new pipe starts a sequence of its own");
         assertEquals(50, test.view(a).physicalLoss().orElseThrow().sent());
     }
@@ -518,7 +518,7 @@ public final class PeerReceiveQualityContractTest {
             };
             receive(carrier, out -> {
                 if ("before".equals(placement)) accompanying.accept(out);
-                new Encoder((_, _) -> 0L).frame(out, report);
+                new Encoder((unused, unused2) -> 0L).frame(out, report);
                 if ("after".equals(placement)) accompanying.accept(out);
                 if (args.containsKey("stream_data_bytes")) {
                     int bytes = (int) getU(args, "stream_data_bytes");
@@ -636,7 +636,7 @@ public final class PeerReceiveQualityContractTest {
                     return java.util.Set.of(io.zmux.shaping.Capability.PLAN);
                 }
                 @Override public io.zmux.shaping.RecordCursor beginRecords() {
-                    return _ -> new io.zmux.shaping.RecordPlan().padTo(ACK_RECORD + plannedPadding);
+                    return unused -> new io.zmux.shaping.RecordPlan().padTo(ACK_RECORD + plannedPadding);
                 }
                 @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
             }, io.zmux.TestBudgets.window(10, 0, plannedPadding, Duration.ZERO));
@@ -711,7 +711,7 @@ public final class PeerReceiveQualityContractTest {
                 values.put("accompanying_acks_processed", reportPath.out().snd.cum());
                 var loss = paths.values().stream().map(this::view).flatMap(v -> v.physicalLoss().stream())
                         .collect(java.util.stream.Collectors.toMap(PeerReceiveQuality.PhysicalLoss::carrierScope,
-                                PeerReceiveQuality.PhysicalLoss::sent, (left, _) -> left));
+                                PeerReceiveQuality.PhysicalLoss::sent, (left, unused) -> left));
                 values.put("unique_physical_loss_observations", loss.size());
                 values.put("physical_loss_sent", loss.values().stream().mapToLong(Long::longValue).sum());
                 values.put("new_ack_records", acks.values().stream().mapToInt(Integer::intValue).sum());
@@ -771,7 +771,7 @@ public final class PeerReceiveQualityContractTest {
 
     private static int encodedSize(Map<String, Object> frame) {
         var b = ByteBuffer.allocate(FrameEncoder.MAX_QUALITY_SIZE);
-        new Encoder((_, _) -> 0L).frame(b, frame);
+        new Encoder((unused, unused2) -> 0L).frame(b, frame);
         return b.position();
     }
 

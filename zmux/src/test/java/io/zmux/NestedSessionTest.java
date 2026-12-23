@@ -78,7 +78,7 @@ class NestedSessionTest {
                 });
                 var tlv = new Preamble.Tlv(0x1001, new byte[] {9, 8});
                 var carrier = outer.client().openPipeStream(Preamble.builder().openInfo("dst:7".getBytes(UTF_8)).tlv(tlv).build());
-                try (var _ = Zmux.start(carrier, Role.CLIENT, config); var _ = accepting.get(5, TimeUnit.SECONDS)) {
+                try (var unused = Zmux.start(carrier, Role.CLIENT, config); var unused2 = accepting.get(5, TimeUnit.SECONDS)) {
                     Preamble p = accepted.get().preamble();
                     assertTrue(p.isPipeCarrier());
                     assertArrayEquals("dst:7".getBytes(UTF_8), p.openInfo());

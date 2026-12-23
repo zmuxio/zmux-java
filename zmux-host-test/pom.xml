@@ -5,6 +5,8 @@
  <artifactId>zmux-host-test</artifactId><name>zmux-host-test</name>
  <description>Shared host-contract loading, comparison, and JSON parsing for tests.</description>
  <properties>
+  <!-- The tests of the core and shaping modules use it on Java 21. -->
+  <maven.compiler.release>21</maven.compiler.release>
   <maven.deploy.skip>true</maven.deploy.skip>
   <maven.javadoc.skip>true</maven.javadoc.skip>
   <maven.source.skip>true</maven.source.skip>

@@ -30,7 +30,6 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.ExtendedSSLSession;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
@@ -216,7 +215,7 @@ final class CarrierInteropPeer {
         };
         PipeIo.Exporter exporter = (label, context, length) -> {
             try {
-                return ((ExtendedSSLSession) socket.getSession()).exportKeyingMaterialData(label, context == null ? new byte[0] : context, length);
+                return TestTls.export(socket.getSession(), label, context == null ? new byte[0] : context, length);
             } catch (IOException | RuntimeException e) {
                 return null;
             }

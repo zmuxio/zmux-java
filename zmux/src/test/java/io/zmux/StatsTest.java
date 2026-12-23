@@ -196,7 +196,7 @@ class StatsTest {
             var writer = new SampledCarrierWriter(pair[0].writer());
             var io = PipeIo.of(pair[0].reader(), writer, pair[0].framing(), "sampled-memory", writer, PipeIo.Capabilities.NONE);
             var accepting = workers.submit(() -> Zmux.start(pair[1], Role.SERVER, cfg));
-            try (var client = Zmux.start(io, Role.CLIENT, cfg); var _ = accepting.get(30, TimeUnit.SECONDS)) {
+            try (var client = Zmux.start(io, Role.CLIENT, cfg); var unused = accepting.get(30, TimeUnit.SECONDS)) {
                 var pipe = client.pipes().getFirst();
                 assertEquals(0, writer.queries.get());
                 assertTrue(pipe.stats().orElseThrow().carrierSample().isEmpty());

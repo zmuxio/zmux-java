@@ -253,7 +253,7 @@ class UsabilityTest {
         var clientLog = new CapturingLogger();
         try (EventLoops loops = EventLoops.create(2);
              var r = Rejoinable.open(resuming(loops, new CapturingLogger()).build(), resuming(loops, clientLog).build());
-             var _ = r.client().openBi(Preamble.EMPTY)) {
+             var unused = r.client().openBi(Preamble.EMPTY)) {
             r.client().pipes().getFirst().abort();
             assertTrue(clientLog.has("the last of a direction, while streams are open"));
         }

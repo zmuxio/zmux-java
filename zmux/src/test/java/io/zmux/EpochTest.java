@@ -164,7 +164,7 @@ class EpochTest {
     @Test void advanceNeedsMultipath() throws Exception {
         try (EventLoops loops = EventLoops.create(1)) {
             var single = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
-            try (var l = Zmux.listener(ListenerConfig.of(single)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, single); var _ = l.accept(WAIT)) {
+            try (var l = Zmux.listener(ListenerConfig.of(single)).serve(NetworkTest.any()); var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, single); var unused = l.accept(WAIT)) {
                 assertThrows(NotNegotiatedException.class, c.security()::advanceEpoch);
             }
         }

@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class InteropPeer {
     private static final byte[] PSK = "zmux interop pre-shared key 0123".getBytes(StandardCharsets.US_ASCII);
     private InteropPeer() {}
-    static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws Exception {
         if (args.length < 1) throw new IllegalArgumentException("server|client|mp-server|mp-client [address] | quic-server [sessions] [exporter] | quic-client address [exporter] | tls-server | tls-client|tls-split-client address | wss-server | wss-client address | seal-server profiles [address] | seal-client address profile");
         Thread watchdog = Thread.ofPlatform().daemon(true).start(() -> {
             try { Thread.sleep(Duration.ofSeconds(90)); Runtime.getRuntime().halt(124); }

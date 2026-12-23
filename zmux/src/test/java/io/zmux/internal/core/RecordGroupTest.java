@@ -66,7 +66,7 @@ class RecordGroupTest {
 
     /** Record sizes observed at the reader, grouped by actual carrier writes. */
     private static List<List<Integer>> drain(Session s, long now) {
-        return drain(s, now, _ -> {});
+        return drain(s, now, unused -> {});
     }
 
     private static List<List<Integer>> drain(Session s, long now, Consumer<Batch> dispatched) {
@@ -180,7 +180,7 @@ class RecordGroupTest {
 
     @Test void exactTerminalLimitAndFlushHaveNoSuccessorToCharge() {
         var s = session();
-        var policy = new Policy(_ -> new RecordPlan().maxLength(71).flush(true));
+        var policy = new Policy(unused -> new RecordPlan().maxLength(71).flush(true));
         install(s, policy, 0);
         reports(s, 1);
         assertEquals(List.of(List.of(69)), drain(s, NOW));
@@ -224,7 +224,7 @@ class RecordGroupTest {
                     CoverIntent.Placement.STANDALONE, 1, false, 0, 0, null));
             return plan;
         });
-        s.setShaper(_ -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, 4, Duration.ZERO), 10, 10, 0, 0));
+        s.setShaper(unused -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, 4, Duration.ZERO), 10, 10, 0, 0));
         reports(s, 3);
         assertEquals(List.of(List.of(69, 69, 69)), drain(s, NOW));
         assertEquals(4, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
@@ -268,7 +268,7 @@ class RecordGroupTest {
             }
             return plan;
         });
-        s.setShaper(_ -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, 4, Duration.ofMillis(1)), 3, 3, 0, 0));
+        s.setShaper(unused -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(10, 0, 4, Duration.ofMillis(1)), 3, 3, 0, 0));
         s.pipes().shaping().observe(e -> {
             if (e.requestId() != 0) results.add(e);
         });
@@ -342,7 +342,7 @@ class RecordGroupTest {
         assertEquals(2, io.zmux.TestBudgets.account(s.shapingStats(), "ongoing").consumedBytes());
 
         // The replacement can use the two credits held for the cancelled PADDING and Size growth.
-        s.setPipeShaper(0, new Policy(_ -> {
+        s.setPipeShaper(0, new Policy(unused -> {
             var plan = new RecordPlan();
             plan.effects().inject(new CoverIntent(3, NOW, CoverIntent.Placement.MERGE_NEXT, 2, false, 0, 0, null));
             return plan;
@@ -412,7 +412,7 @@ class RecordGroupTest {
                 }
             }
         };
-        s.setShaper(_ -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(1, expiry ? 100_000 : 0, expiry ? 0 : 8, Duration.ofMillis(1)), 8, 8, 0, 0));
+        s.setShaper(unused -> policy, io.zmux.TestBudgets.cover(io.zmux.TestBudgets.window(1, expiry ? 100_000 : 0, expiry ? 0 : 8, Duration.ofMillis(1)), 8, 8, 0, 0));
         var events = new ArrayList<Event>();
         s.pipes().shaping().observe(e -> { if (e.requestId() > 0) events.add(e); });
         if (expiry) nativeWrite(s, NOW);

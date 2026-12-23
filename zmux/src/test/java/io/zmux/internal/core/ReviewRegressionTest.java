@@ -94,7 +94,7 @@ class ReviewRegressionTest {
         Session a = withOverhead(CoreConfig.Role.INITIATOR, over);
         a.setShaper(pipe -> new Planner() {
             @Override public RecordCursor beginRecords() {
-                return _ -> new RecordPlan().padTo(target).delayNanos(5 * Time.MILLISECOND);
+                return unused -> new RecordPlan().padTo(target).delayNanos(5 * Time.MILLISECOND);
             }
         });
         var ps = a.pipes.get(0).shape();

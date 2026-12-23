@@ -321,7 +321,7 @@ class CarrierHooksTest {
                 write(p[0], new byte[] {2});
                 more.get(5, java.util.concurrent.TimeUnit.SECONDS);
                 write(p[0], new byte[] {3, 4, 5, 6});
-                try (var _ = Zmux.start(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var unused = Zmux.start(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     assertNotNull(s);
                     assertEquals("v", s.admitted().orElse(null));
                     assertEquals(List.of(2, 6), seen);
@@ -441,7 +441,7 @@ class CarrierHooksTest {
                         }).build())) {
                     var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
                     l.adapter().handle(pair[1].withVariant("arrival"), JoinHint.inBand(TestAddr.peer("label")));
-                    try (var _ = Zmux.start(pair[0], Role.CLIENT, cfg); var server = l.accept(WAIT)) {
+                    try (var unused = Zmux.start(pair[0], Role.CLIENT, cfg); var server = l.accept(WAIT)) {
                         assertEquals(result.isEmpty() ? "admitted" : result, server.pipes().getFirst().stats().orElseThrow().variant());
                         assertEquals("admitted", l.variantStats().getFirst().name());
                     }
@@ -505,7 +505,7 @@ class CarrierHooksTest {
                 var p = MemoryPipe.pair(Framing.MESSAGES);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
                 write(p[0], new byte[] {9, 8, 7});
-                try (var _ = Zmux.start(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
+                try (var unused = Zmux.start(p[0], Role.CLIENT, cfg); var s = l.accept(WAIT)) {
                     assertNotNull(s, "the session's records follow the skipped message");
                     assertArrayEquals(new byte[] {9, 8, 7}, prefix.get());
                 }
@@ -549,7 +549,7 @@ class CarrierHooksTest {
             try (var l = Zmux.listener(ListenerConfig.builder().session(base).outboundCredential(chosenCredential).sessionConfig(request -> chosen).build())) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var _ = Zmux.start(p[0], Role.CLIENT, base); var s = l.accept(WAIT)) {
+                try (var unused = Zmux.start(p[0], Role.CLIENT, base); var s = l.accept(WAIT)) {
                     assertSame(chosenCredential, l.outboundCredential());
                     assertFalse(s.isClosed());
                 }
@@ -574,7 +574,7 @@ class CarrierHooksTest {
             try (var l = Zmux.listener(lc)) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var _ = Zmux.start(p[0], Role.CLIENT, c); var s = l.accept(WAIT)) {
+                try (var unused = Zmux.start(p[0], Role.CLIENT, c); var s = l.accept(WAIT)) {
                     assertNotNull(s);
                     assertEquals(1, infos.get());
                     SessionTestSupport.await(s, () -> s.info().joinPending());
@@ -610,7 +610,7 @@ class CarrierHooksTest {
             try (var l = Zmux.listener(ListenerConfig.of(c))) {
                 var p = MemoryPipe.pair(Framing.BYTE_STREAM);
                 l.adapter().handle(p[1], JoinHint.inBand(TestAddr.peer("peer")));
-                try (var client = Zmux.start(p[0].withVariant("w"), Role.CLIENT, c); var _ = l.accept(WAIT)) {
+                try (var client = Zmux.start(p[0].withVariant("w"), Role.CLIENT, c); var unused = l.accept(WAIT)) {
                     client.shaping().setShaper(pipe -> { shaped.add(pipe.variant()); return null; }, null);
                     try (var st = client.openBi(Preamble.EMPTY)) {
                         st.write(new byte[] {1});

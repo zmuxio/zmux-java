@@ -62,7 +62,7 @@ public final class MatrixPeer {
 
     private MatrixPeer() {}
 
-    static void main(String[] args) {
+    public static void main(String[] args) {
         int rc;
         try {
             if (args.length < 2) throw new IllegalArgumentException("usage: matrix-server <scenario> | matrix-client <scenario> <addr> ...");

@@ -252,8 +252,8 @@ class SendHistoryTest {
         var q = new SendQueue();
         var root = new ReadBuf(ByteBuffer.allocate(2), null);
         var settled = new AtomicInteger();
-        var first = new CarrierCharge(1, false, _ -> settled.incrementAndGet());
-        var second = new CarrierCharge(1, false, _ -> settled.incrementAndGet());
+        var first = new CarrierCharge(1, false, unused -> settled.incrementAndGet());
+        var second = new CarrierCharge(1, false, unused2 -> settled.incrementAndGet());
         var batch = new Batch();
         try {
             q.writeRef(root.data().slice(0, 1), root, false, new CarrierCharge.Slice(first, 0));

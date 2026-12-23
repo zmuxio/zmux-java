@@ -174,7 +174,7 @@ public final class ControllerHostSupport {
             var call = new Call(request);
             calls.add(call);
             entered.accept(call);
-            try (var _ = setup.onCancel(() -> call.cancelled.complete(null))) {
+            try (var unused = setup.onCancel(() -> call.cancelled.complete(null))) {
                 return call.result.join();
             }
         }

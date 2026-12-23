@@ -137,7 +137,7 @@ class AdmissionTest {
                 verdict.set(Admission.Decision.accept(4));
                 SocketChannel ch = SocketChannel.open(l.localAddress());
                 ch.write(ByteBuffer.wrap(new byte[] {7, 7, 7, 7}));
-                try (var _ = Zmux.start(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "accepted after the skipped prefix");
                 }
                 verdict.set(Admission.Decision.STALL);
@@ -415,7 +415,7 @@ class AdmissionTest {
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = ListenerEndpointTest.config(loops);
             try (var a = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any()); var b = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
-                 var _ = a.open(DialOptions.tcp(b.localAddress()), Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
+                 var unused = a.open(DialOptions.tcp(b.localAddress()), Role.CLIENT); var server = b.accept(Duration.ofSeconds(3))) {
                 byte[] known = (byte[]) server.run(op -> server.core.locator().clone());
                 byte[] other = known.clone();
                 other[0] ^= 1;
@@ -530,7 +530,7 @@ class AdmissionTest {
                 SocketChannel ch = SocketChannel.open(server.getLocalAddress());
                 ch.write(ByteBuffer.wrap(new byte[] {7, 7, 7, 7}));
                 var admitted = l.adapter().handle(socketPipe(server.accept()), JoinHint.inBand(TestAddr.peer("peer")));
-                try (var _ = Zmux.start(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(socketPipe(ch), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                     assertEquals(AdmissionVerdict.ACCEPT, admitted.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 }
@@ -604,7 +604,7 @@ class AdmissionTest {
             @Override public void close() { }
         };
         var opening = Thread.ofVirtual().start(() -> {
-            try (var _ = Zmux.start(PipeIo.of(r, w), Role.CLIENT, cfg)) { } catch (Exception ignored) { }
+            try (var unused = Zmux.start(PipeIo.of(r, w), Role.CLIENT, cfg)) { } catch (Exception ignored) { }
         });
         try {
             return first.get(5, TimeUnit.SECONDS);
@@ -623,8 +623,8 @@ class AdmissionTest {
     static byte[] boundToken(PrefixAuth auth, javax.net.ssl.SSLSocket sock) throws Exception {
         var session = (javax.net.ssl.ExtendedSSLSession) sock.getSession();
         var info = new Admission.CarrierInfo(null, null, "", "", (label, context, length) -> {
-            try { return session.exportKeyingMaterialData(label, context, length); }
-            catch (javax.net.ssl.SSLException e) { return null; }
+            try { return TestTls.export(session, label, context, length); }
+            catch (java.io.IOException e) { return null; }
         }, RequestHead.NONE, true, Admission.Stage.CARRIER, io.zmux.carrier.Framing.BYTE_STREAM, false, Admission.OuterSecurity.CLEAR).withOuterSecurity(Admission.OuterSecurity.tls(session.getProtocol()));
         return auth.prefix(info);
     }
@@ -636,6 +636,7 @@ class AdmissionTest {
      * without a fallback handler they close silently.
      */
     @Test void invalidPrefixesTakeTheFallbackPathAlike() throws Exception {
+        TestTls.assumeExporter();
         var auth = presenter(true);
         var got = new LinkedBlockingQueue<byte[]>();
         Admission.Fallback fallback = t -> {
@@ -668,7 +669,7 @@ class AdmissionTest {
                 var sock = dialTls(l.localAddress());
                 byte[] tok = boundToken(auth, sock);
                 sock.getOutputStream().write(tok);
-                try (var _ = Zmux.start(streamPipe(sock), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(streamPipe(sock), Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "a valid carrier is accepted");
                 }
                 byte[] valid;
@@ -721,6 +722,7 @@ class AdmissionTest {
      * admission sees the server name the client sent.
      */
     @Test void tlsDialersPresentTheConfiguredCredential() throws Exception {
+        TestTls.assumeExporter();
         var auth = presenter(true);
         var verifier = verifier(true);
         var seen = new LinkedBlockingQueue<String>();
@@ -746,11 +748,11 @@ class AdmissionTest {
                             "a session's own TLS pipe presents the credential too");
                     assertEquals("localhost true false []", seen.poll(1, TimeUnit.SECONDS));
                 }
-                try (var _ = endpoint.open(DialOptions.tls(l.localAddress(), tls), Role.CLIENT); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = endpoint.open(DialOptions.tls(l.localAddress(), tls), Role.CLIENT); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s, "a listener's dialer presents its sessions' credential");
                     assertEquals("localhost true false []", seen.poll(1, TimeUnit.SECONDS));
                 }
-                try (var _ = endpoint.open(DialOptions.tcp(new InetSocketAddress("127.0.0.1", l.localAddress().getPort())), Role.CLIENT)) {
+                try (var unused = endpoint.open(DialOptions.tcp(new InetSocketAddress("127.0.0.1", l.localAddress().getPort())), Role.CLIENT)) {
                     fail("a bound credential on a carrier without TLS fails the dial");
                 } catch (IOException expected) {
                     assertTrue(expected.getMessage().contains("prefix authentication"), expected.toString());
@@ -775,6 +777,7 @@ class AdmissionTest {
     }
 
     @Test void boundTicketAndInnerPeerSurviveEstablishTogether() throws Exception {
+        TestTls.assumeExporter();
         var auth = presenter(true);
         try (EventLoops loops = EventLoops.create(2)) {
             var cfg = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
@@ -784,7 +787,7 @@ class AdmissionTest {
             try (var listener = Zmux.listener(options).serve(NetworkTest.any()); var socket = dialTls(listener.localAddress())) {
                 socket.getOutputStream().write(boundToken(auth, socket));
                 var established = SealTest.establish(streamPipe(socket), SealTest.client().allowedProfiles(io.zmux.seal.Profile.XXHFS_PSK0_CHACHA).build());
-                try (var _ = Zmux.start(established, Role.CLIENT, cfg); var accepted = listener.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(established, Role.CLIENT, cfg); var accepted = listener.accept(Duration.ofSeconds(5))) {
                     assertEquals(TICKET_ID, PrefixAuth.boundPrincipal(accepted).orElseThrow());
                     assertEquals(io.zmux.seal.Profile.XXHFS_PSK0_CHACHA, accepted.admitted(io.zmux.seal.Peer.class).orElseThrow().profile());
                 }
@@ -820,7 +823,7 @@ class AdmissionTest {
                 // Decided before the client writes anything: a prefix read would wait out the peek timeout.
                 assertEquals(AdmissionVerdict.ACCEPT, admitted.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 assertEquals("peer example.com true 0 [1]", seen.poll(1, TimeUnit.SECONDS));
-                try (var _ = Zmux.start(pair[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(pair[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                 }
                 // The same token again, and none at all: both close.

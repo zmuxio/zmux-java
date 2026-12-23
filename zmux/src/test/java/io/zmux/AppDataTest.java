@@ -61,7 +61,7 @@ class AppDataTest {
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(sc)).build()).serve(NetworkTest.any())) {
                 PipeIo p = SealTest.establish(SealTest.tcp(l.localAddress()), SealTest.client().appData(answering(client, m -> new byte[] {(byte) m})).build());
                 List<AppData> fromClient = List.of(new AppData(1, new byte[] {1}, false, false), new AppData(3, new byte[] {3}, true, true));
-                try (var _ = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(SealTest.WAIT)) {
+                try (var unused = Zmux.start(p, Role.CLIENT, cfg); var s = l.accept(SealTest.WAIT)) {
                     same(fromClient, ((Peer) s.admitted().orElseThrow()).appData());
                 }
                 same(List.of(new AppData(2, "two".getBytes(UTF_8), true, true)), Seal.peerOf(p).orElseThrow().appData());

@@ -35,7 +35,7 @@ class ListenerEntryTest {
     }
 
     static InetSocketAddress ip(String literal, int port) {
-        return new InetSocketAddress(java.net.InetAddress.ofLiteral(literal), port);
+        return new InetSocketAddress(TestAddr.ip(literal), port);
     }
 
     /** Ends when the listener closes the carrier's other side. */
@@ -113,7 +113,7 @@ class ListenerEntryTest {
                 clock.advance(peek.minusNanos(1));
                 assertFalse(d.expired());
                 later.get().complete(Admission.Decision.accept(0)); // off the loop, later
-                try (var _ = Zmux.start(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
+                try (var unused = Zmux.start(boot[0], Role.CLIENT, cfg); var s = l.accept(Duration.ofSeconds(5))) {
                     assertNotNull(s);
                     assertEquals(AdmissionVerdict.ACCEPT, handled.verdict().toCompletableFuture().get(5, TimeUnit.SECONDS));
                 }
@@ -236,8 +236,8 @@ class ListenerEntryTest {
                 var b = ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(handshake).maxPendingPerSource(2).build()).tls(TlsOptions.server(TestTls.server()));
                 if (admission) b.admission(Admission.builder(0, Admission.Decider.immediate((info, prefix) -> Admission.Decision.accept(0))).build());
                 try (var l = Zmux.listener(b.build()).serve(new InetSocketAddress("127.0.0.1", 0));
-                     var _ = new Socket("127.0.0.1", l.localAddress().getPort());
-                     var _ = new Socket("127.0.0.1", l.localAddress().getPort())) {
+                     var unused = new Socket("127.0.0.1", l.localAddress().getPort());
+                     var unused2 = new Socket("127.0.0.1", l.localAddress().getPort())) {
                     await(() -> l.stats().peakPending() == 2);
                     try (var second = new Socket("127.0.0.1", l.localAddress().getPort())) {
                         second.setSoTimeout(3000);

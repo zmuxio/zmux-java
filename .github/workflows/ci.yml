@@ -50,6 +50,28 @@ jobs:
         if: runner.os == 'Linux'
         run: $MVNW -B -Prelease -Dgpg.skip=true -DskipTests verify
 
+  java21:
+    name: Test (core and shaping on JDK 21)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The last version listed builds; the tests run on Java 21.
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            25
+          check-latest: true
+          cache: maven
+
+      - name: Test on Java 21
+        run: ./mvnw -B -pl zmux,zmux-shaping -am test -Djvm="$JAVA_HOME_21_X64/bin/java"
+
   android:
     name: Android (D8/R8 --min-api 26, Android paths on JDK 25)
     runs-on: ubuntu-latest

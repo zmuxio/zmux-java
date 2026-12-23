@@ -176,7 +176,7 @@ class HooksTest {
         try {
             var error = assertThrows(InterruptedIOException.class, () -> LimitedStreams.output(new ByteArrayOutputStream(), cancelled).write(new byte[5]));
             assertEquals(2, error.bytesTransferred); assertEquals(2, cancelled.charged.get());
-        } finally { boolean _ = Thread.interrupted(); }
+        } finally { boolean unused = Thread.interrupted(); }
     }
 
     @Test void datagramLimitersRunOffLoopAndChargeAcceptedPayloads() throws Exception {
