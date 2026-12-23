@@ -34,7 +34,11 @@ jobs:
       - name: Validate tag
         shell: bash
         run: |
-          version="$(./mvnw -q -DforceStdout help:evaluate -Dexpression=project.version)"
+          # Maven reports its errors on standard output, which the substitution captures.
+          if ! version="$(./mvnw -q -DforceStdout help:evaluate -Dexpression=project.version)"; then
+            echo "${version}" >&2
+            exit 1
+          fi
           tag="${GITHUB_REF_NAME}"
           if [[ "${version}" == *-SNAPSHOT ]]; then
             echo "Refusing to release SNAPSHOT version ${version}" >&2
