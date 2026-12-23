@@ -116,7 +116,9 @@ public final class AndroidSmoke {
     /** (a) Plain TCP: a session pair, several streams, echo. */
     private static String plain(ZmuxConfig cfg) throws Exception {
         try (ZmuxListener l = Zmux.listener(ListenerConfig.builder().session(cfg).limits(ListenerLimits.builder().handshakeTimeout(WAIT).build()).build()).serve(ANY);
-             ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.from(cfg)), Role.CLIENT, cfg);
+             // The socket setup sees each socket before it connects, as binding it to a network needs.
+             ZmuxSession c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.from(cfg)
+                     .withSocketSetup(socket -> socket.setKeepAlive(true))), Role.CLIENT, cfg);
              ZmuxSession s = l.accept(WAIT)) {
             for (int i = 0; i < 4; i++) echo(c, s, 64 * 1024 + i);
             return "4 streams echoed over " + l.localAddress();

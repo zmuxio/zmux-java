@@ -53,7 +53,8 @@ The `zmux` and `zmux-shaping` artifacts also run on Android from API 26.
 For authenticated joins or the secure carrier on Android, add
 `org.bouncycastle:bcprov-jdk18on:1.87`. TLS ALPN needs API 29 and the TLS exporter
 needs API 31. See [ZmuxRuntime](zmux/src/main/java/io/zmux/ZmuxRuntime.java)
-for Android runtime settings.
+for Android runtime settings. To protect a dialed socket from your VPN or bind it
+to a network before it connects, use `DialOptions.withSocketSetup`.
 
 The JVM adapters use the same group and version. See
 [zmux-http](zmux-http/README.md) for HTTP/1.1, HTTP/2 and WebSocket,

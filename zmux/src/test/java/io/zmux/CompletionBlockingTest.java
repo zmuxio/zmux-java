@@ -82,6 +82,21 @@ class CompletionBlockingTest {
         }
     }
 
+    @Test void aBlockingPacketReceiveThrowsOnlyWhenItWouldWait() throws Exception {
+        try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+            ZmuxStream[] target = accepted(pair), trigger = accepted(pair);
+            var packets = io.zmux.helper.PacketStream.wrap(target[0]);
+            var blocked = onCompletionThread(trigger[0], trigger[1], packets::receivePacket);
+            assertInstanceOf(CompletionThreadBlockedException.class,
+                    assertThrows(java.util.concurrent.ExecutionException.class, () -> blocked.get(5, TimeUnit.SECONDS)).getCause());
+            pair.client().run(op -> { assertThrows(IllegalStateException.class, packets::receivePacket, "on the event loop"); return null; });
+            target[1].write(new byte[] {0, 1, 7, 0, 1, 8}); // two empty packets, contexts 7 and 8
+            assertEquals(7, packets.receivePacket(java.time.Duration.ofSeconds(5)).context(), "the refused receives took nothing");
+            assertEquals(8, onCompletionThread(trigger[0], trigger[1], packets::receivePacket).get(5, TimeUnit.SECONDS).context());
+            packets.close();
+        }
+    }
+
     @Test void aRefusedSpliceLeavesBothStreamsToTheApplication() throws Exception {
         try (EventLoops loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build())) {
             ZmuxStream[] target = accepted(pair), other = accepted(pair), trigger = accepted(pair);

@@ -703,13 +703,24 @@ public final class ZmuxSession implements AutoCloseable {
 
     /** Waits until deadline (System.nanoTime; Long.MAX_VALUE: none) for the next session datagram. */
     byte[] receiveSessionDatagram(long deadline) throws IOException {
-        return (byte[]) call(op -> {
-            byte[] d = core.datagrams().receive();
-            if (d != null) return d;
-            if (core.error() != null) throw CoreException.session(core.error());
-            core.datagrams().waitReceive(op);
-            return Operation.PENDING;
-        }, op -> core.datagrams().cancelReceiveWait(op), deadline);
+        return (byte[]) call(this::receiveSessionDatagramStep, this::withdrawSessionDatagram, deadline);
+    }
+
+    ZmuxFuture<byte[]> receiveSessionDatagramAsync() {
+        return async(this::receiveSessionDatagramStep, this::withdrawSessionDatagram, null, Long.MAX_VALUE, r -> (byte[]) r);
+    }
+
+    private Object receiveSessionDatagramStep(Operation<?> op) throws CoreException {
+        byte[] d = core.datagrams().receive();
+        if (d != null) return d;
+        if (core.error() != null) throw CoreException.session(core.error());
+        core.datagrams().waitReceive(op);
+        return Operation.PENDING;
+    }
+
+    private void withdrawSessionDatagram(Operation<?> op) {
+        core.datagrams().cancelReceiveWait(op);
+        if (op.isDone()) core.datagrams().passReceiveWake();
     }
 
     // ---- pipes ----

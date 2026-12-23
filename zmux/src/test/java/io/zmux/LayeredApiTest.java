@@ -275,7 +275,7 @@ final class LayeredApiTest {
 
     @Test void expiredBudgetAndUnknownHostCannotBecomeWildcardBinds() {
         var address = InetSocketAddress.createUnresolved("invalid host name", 1234);
-        assertThrows(SocketTimeoutException.class, () -> new SocketTarget(address, 0).connect());
+        assertThrows(SocketTimeoutException.class, () -> new SocketTarget(address, 0).connect(DialOptions.DEFAULT.socketSetup()));
         try (var listener = Zmux.listener(ListenerConfig.defaults())) {
             var error = assertThrows(CarrierFailedException.class, () -> listener.serve(address));
             assertInstanceOf(java.net.UnknownHostException.class, error.getCause());

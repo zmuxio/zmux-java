@@ -404,10 +404,17 @@ class PacketStreamTest {
             var received = destination.receivePacket(Duration.ofSeconds(30));
             assertEquals(1, received.context()); assertArrayEquals(new byte[] {1, 2, 3}, received.payload());
             assertEquals(1, destination.stats().receivedAsCapsules());
-            for (int i = 0; i < 20; i++) {
-                endpoint.sendPacket(100 + i, capsule.duplicate(), DatagramSendOptions.INHERIT);
-                endpoint.sendPacket(200 + i, ByteBuffer.wrap(new byte[] {(byte) i}), DatagramSendOptions.INHERIT);
-            }
+            // More than the windows on the way hold: sent while the destination receives.
+            var sending = new CompletableFuture<Void>();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    for (int i = 0; i < 20; i++) {
+                        endpoint.sendPacket(100 + i, capsule.duplicate(), DatagramSendOptions.INHERIT);
+                        endpoint.sendPacket(200 + i, ByteBuffer.wrap(new byte[] {(byte) i}), DatagramSendOptions.INHERIT);
+                    }
+                    sending.complete(null);
+                } catch (Throwable failure) { sending.completeExceptionally(failure); }
+            });
             int capsules = 0, small = 0;
             for (int k = 0; k < 40; k++) {
                 var p = destination.receivePacket(Duration.ofSeconds(30));
@@ -415,6 +422,7 @@ class PacketStreamTest {
                 else { assertArrayEquals(array(capsule), p.payload()); capsules++; }
             }
             assertEquals(20, capsules); assertEquals(20, small);
+            sending.get(30, TimeUnit.SECONDS);
             endpoint.close();
             assertNull(destination.receivePacket(Duration.ofSeconds(30)));
             destination.close();
@@ -741,6 +749,186 @@ class PacketStreamTest {
                 assertEquals(end.sentAsCapsules(), pair.client().stats().capsulesSent());
                 assertEquals(1000L * got.size(), pair.client().stats().capsuleBytesSent());
             }
+        }
+    }
+
+    // ---- receiving without threads ----
+
+    /** Capsules of size payload bytes with contexts from (inclusive) to (exclusive). */
+    private static byte[] capsules(int from, int to, int size) {
+        var wire = new java.io.ByteArrayOutputStream();
+        for (int i = from; i < to; i++) {
+            var head = io.zmux.internal.wire.Capsule.encodeHeader(0, i, size);
+            wire.writeBytes(array(head)); wire.writeBytes(array(bytes(size, i)));
+        }
+        return wire.toByteArray();
+    }
+
+    @Test void aSlowReceiverBackPressuresCapsulesAndLosesNone() throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            var config = ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .windows(Windows.builder().sendBuffer(4096).initialStreamReceiveWindow(4096).maxStreamReceiveWindow(4096).build()).build();
+            try (var pair = Pair.memory(config)) {
+                var raw = pair.client().openBi(HELLO); raw.flush();
+                var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(30)));
+                // One chunk, the window and the send buffer hold far less than this.
+                var sent = raw.writeAsync(ByteBuffer.wrap(capsules(0, 100, 1000)));
+                for (int i = 0; i < 100; i++) {
+                    assertEquals(i, receiver.receivePacket(Duration.ofSeconds(30)).context());
+                    if (i <= 50) assertFalse(sent.isDone(), "written ahead of the receiver");
+                    assertEquals(i + 1, receiver.stats().receivedAsCapsules(), "parsed ahead of the receiver");
+                }
+                sent.get(30, TimeUnit.SECONDS);
+                raw.finish();
+                assertNull(receiver.receivePacket(Duration.ofSeconds(30)));
+                receiver.close(); raw.close();
+            }
+        }
+    }
+
+    /** What arrived before malformed bytes is delivered before they are reported, and the report repeats. */
+    @Test void packetsBeforeMalformedBytesAreDeliveredFirst() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, true))) {
+            var raw = pair.client().openBi(HELLO);
+            var wire = new java.io.ByteArrayOutputStream();
+            wire.writeBytes(capsules(0, 3, 10)); wire.write(0); wire.write(0); // a DATAGRAM capsule without a context
+            raw.write(wire.toByteArray());
+            var stream = pair.server().acceptBi(Duration.ofSeconds(30));
+            var receiver = PacketStream.wrap(stream);
+            pair.server().run(op -> {
+                io.zmux.internal.core.DatagramTestAccess.arrive(pair.server().core, stream.st, new byte[] {9});
+                return null;
+            });
+            int capsules = 0, datagrams = 0;
+            for (int i = 0; i < 4; i++) {
+                if (receiver.receivePacket(Duration.ofSeconds(30)).payload().length == 1) datagrams++; else capsules++;
+            }
+            assertEquals(3, capsules); assertEquals(1, datagrams);
+            for (int i = 0; i < 2; i++) {
+                assertThrows(PacketErrorException.class, () -> receiver.receivePacket(Duration.ofSeconds(30)));
+                assertInstanceOf(PacketErrorException.class,
+                        assertThrows(ExecutionException.class, () -> receiver.receivePacketAsync().get(30, TimeUnit.SECONDS)).getCause());
+            }
+            receiver.close(); raw.close();
+        }
+    }
+
+    /** Close and abort with a half-parsed chunk held, with both operations waiting, and racing data that arrives. */
+    @Test void closeAndAbortReleaseWhatReceivingHoldsAndFailItsReceivers() throws Exception {
+        try (EventLoops loops = EventLoops.create(2)) {
+            var config = config(loops, true);
+            try (var listener = Zmux.listener(ListenerConfig.of(config)).serve(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0));
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, config);
+                 var server = listener.accept(Duration.ofSeconds(30))) {
+                for (int round = 0; round < 60; round++) {
+                    var raw = client.openBi(HELLO); raw.flush();
+                    var receiver = PacketStream.wrap(server.acceptBi(Duration.ofSeconds(30)));
+                    var waiting = new ArrayList<ZmuxFuture<StreamDatagram>>();
+                    switch (round % 3) {
+                        case 0 -> { // the rest of the chunk is held
+                            raw.write(capsules(0, 20, 100));
+                            assertEquals(0, receiver.receivePacket(Duration.ofSeconds(30)).context());
+                        }
+                        case 1 -> { waiting.add(receiver.receivePacketAsync()); waiting.add(receiver.receivePacketAsync()); }
+                        default -> { // the read completes while the packet stream closes
+                            waiting.add(receiver.receivePacketAsync());
+                            raw.write(capsules(0, 20, 100));
+                        }
+                    }
+                    if (round % 2 == 0) receiver.close(); else receiver.abort(0);
+                    for (var receive : waiting) {
+                        try { assertEquals(0, receive.get(30, TimeUnit.SECONDS).context()); assertEquals(2, round % 3); }
+                        catch (ExecutionException closed) { assertInstanceOf(StreamClosedException.class, closed.getCause()); }
+                    }
+                    assertThrows(StreamClosedException.class, receiver::receivePacket);
+                    raw.close();
+                }
+            }
+            Leaks.none(loops, () -> io.zmux.internal.diag.Diagnostics.outstandingTrace(loops));
+        }
+    }
+
+    /** A receive loop that lives in its own completions: no stack growth, in order, and close from inside a completion. */
+    @Test void completionsMayReceiveAndCloseAgain() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false))) {
+            int n = 100_000;
+            var raw = pair.client().openBi(HELLO); raw.flush();
+            var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(30)));
+            var done = new CompletableFuture<Integer>();
+            new Object() {
+                int next;
+                void receive() {
+                    receiver.receivePacketAsync().whenComplete((packet, failure) -> {
+                        try {
+                            if (failure != null) { assertInstanceOf(StreamClosedException.class, failure); done.complete(next); return; }
+                            assertEquals(next++, packet.context());
+                            if (next == n) receiver.close();
+                            receive();
+                        } catch (Throwable error) { done.completeExceptionally(error); }
+                    });
+                }
+            }.receive();
+            var sent = raw.writeAsync(ByteBuffer.wrap(capsules(0, n, 1)));
+            assertEquals(n, done.get(30, TimeUnit.SECONDS));
+            sent.get(30, TimeUnit.SECONDS);
+            raw.close();
+        }
+    }
+
+    /** Whichever wins, a cancel or the packet, no packet is lost and the order holds. */
+    @Test void aCancelRacingAPacketLosesNone() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false));
+             var blocking = Executors.newVirtualThreadPerTaskExecutor()) {
+            var raw = pair.client().openBi(HELLO); raw.flush();
+            var receiver = PacketStream.wrap(pair.server().acceptBi(Duration.ofSeconds(30)));
+            for (int i = 0; i < 300; i++) {
+                var receive = receiver.receivePacketAsync();
+                raw.write(capsules(i, i + 1, 10));
+                StreamDatagram packet;
+                if (i % 2 == 0) {
+                    packet = receive.cancel(true) ? receiver.receivePacket(Duration.ofSeconds(30)) : receive.get(30, TimeUnit.SECONDS);
+                } else { // a blocking receive behind the asynchronous one takes over when that is cancelled
+                    var second = blocking.submit(() -> receiver.receivePacket());
+                    if (receive.cancel(true)) packet = second.get(30, TimeUnit.SECONDS);
+                    else {
+                        packet = receive.get(30, TimeUnit.SECONDS);
+                        raw.write(capsules(1000, 1001, 10));
+                        assertEquals(1000, second.get(30, TimeUnit.SECONDS).context());
+                    }
+                }
+                assertEquals(i, packet.context());
+            }
+            receiver.close(); raw.close();
+        }
+    }
+
+    /** A packet decided for a future that is then completed from outside goes to the next receive. */
+    @Test void aPacketItsFutureCannotTakeGoesToTheNextReceive() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var pair = Pair.memory(config(loops, false))) {
+            var raw = pair.client().openBi(HELLO); raw.write(capsules(0, 200, 1));
+            var stream = pair.server().acceptBi(Duration.ofSeconds(30));
+            var receiver = PacketStream.wrap(stream);
+            int next = 0;
+            assertEquals(next++, receiver.receivePacket(Duration.ofSeconds(30)).context());
+            var release = new java.util.concurrent.CountDownLatch(1);
+            pair.server().driver.publishCompletion(() -> {
+                try { release.await(); } catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+            });
+            // With the completion context held, the first receive that is not completed in its call is decided and unpublished.
+            var decided = receiver.receivePacketAsync();
+            while (decided.isDone()) {
+                assertEquals(next++, decided.join().context());
+                decided = receiver.receivePacketAsync();
+            }
+            assertTrue(next < 200);
+            assertFalse(decided.cancel(true));
+            assertTrue(decided.complete(null));
+            release.countDown();
+            var published = new CompletableFuture<Void>();
+            pair.server().driver.publishCompletion(() -> published.complete(null)); // behind the decided one
+            published.get(30, TimeUnit.SECONDS);
+            for (; next < 200; next++) assertEquals(next, receiver.receivePacket(Duration.ofSeconds(30)).context());
+            receiver.close(); raw.close();
         }
     }
 }

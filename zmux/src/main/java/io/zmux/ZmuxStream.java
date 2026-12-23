@@ -675,14 +675,44 @@ public final class ZmuxStream implements ZmuxSendStream, ZmuxReceiveStream {
     }
 
     private StreamDatagram receiveDatagram(long deadline) throws IOException {
-        Object r = session.call(op -> {
-            Datagrams.StreamDatagram d = session.core.datagrams().receive(st);
-            if (d != null) return new StreamDatagram(d.context(), d.payload());
-            if (session.core.error() != null) throw CoreException.session(session.core.error());
-            session.core.datagrams().waitReceive(st, op);
-            return Operation.PENDING;
-        }, op -> session.core.datagrams().cancelReceiveWait(st, op), deadline);
-        return (StreamDatagram) r;
+        return (StreamDatagram) session.call(this::receiveDatagramStep, this::withdrawDatagram, deadline);
+    }
+
+    /**
+     * {@link #receiveDatagram()} without blocking. A successful {@link ZmuxFuture#cancel} takes no datagram; once one
+     * was taken, cancel returns false and the future completes with it. Only completing the future from outside
+     * ({@code orTimeout} included) at that moment loses the datagram.
+     */
+    public ZmuxFuture<StreamDatagram> receiveDatagramAsync() {
+        return session.async(this::receiveDatagramStep, this::withdrawDatagram, null, Long.MAX_VALUE, r -> (StreamDatagram) r);
+    }
+
+    private Object receiveDatagramStep(Operation<?> op) throws CoreException {
+        StreamDatagram d = queuedDatagram();
+        if (d != null) return d;
+        if (session.core.error() != null) throw CoreException.session(session.core.error());
+        session.core.datagrams().waitReceive(st, op);
+        return Operation.PENDING;
+    }
+
+    private void withdrawDatagram(Operation<?> op) {
+        session.core.datagrams().cancelReceiveWait(st, op);
+        if (op.isDone()) session.core.datagrams().passReceiveWake(st);
+    }
+
+    /** The next datagram that already arrived, or null; on the loop. */
+    private StreamDatagram queuedDatagram() {
+        Datagrams.StreamDatagram d = session.core.datagrams().receive(st);
+        return d == null ? null : new StreamDatagram(d.context(), d.payload());
+    }
+
+    /** Takes every datagram that already arrived, without waiting for one. */
+    ZmuxFuture<List<StreamDatagram>> takeQueuedDatagrams() {
+        var taken = new ArrayList<StreamDatagram>();
+        return session.async(op -> {
+            for (StreamDatagram d; (d = queuedDatagram()) != null; ) taken.add(d);
+            return true;
+        }, null, null, Long.MAX_VALUE, done -> taken);
     }
 
     /**

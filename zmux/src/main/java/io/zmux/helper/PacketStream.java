@@ -1,8 +1,10 @@
 package io.zmux.helper;
 
 import io.zmux.Chunk;
+import io.zmux.CompletionThreadBlockedException;
 import io.zmux.DatagramSendOptions;
 import io.zmux.DatagramDroppedException;
+import io.zmux.internal.loop.ChunkAccess;
 import io.zmux.internal.loop.PacketQueue;
 import io.zmux.internal.core.Session.DatagramMode;
 import io.zmux.DatagramTooLargeException;
@@ -14,9 +16,9 @@ import io.zmux.StreamDatagram;
 import io.zmux.ZmuxFuture;
 import io.zmux.ZmuxSession;
 import io.zmux.ZmuxStream;
-import io.zmux.internal.platform.ZmuxThreads;
 import io.zmux.internal.spi.Spi;
 import io.zmux.internal.util.Futures;
+import io.zmux.internal.core.StreamRecv;
 import io.zmux.internal.core.Time;
 import io.zmux.internal.wire.Capsule;
 import io.zmux.internal.wire.TransportError;
@@ -27,15 +29,16 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 /**
  * A packet stream: a bidirectional stream that carries packets, each
@@ -50,10 +53,16 @@ import java.util.concurrent.locks.ReentrantLock;
  * {@link #PACKET_ERROR} and {@link #receivePacket()} throws {@link PacketErrorException}.
  *
  * <p>The wrapped stream belongs to the packet stream: do not read, write or close it directly.
- * Received packets are read by background virtual threads, started at the first receive, into a
- * small queue; a slow receiver back-pressures the sender's capsules through flow control, and
+ * Receiving starts no thread. From the first receive on, the packet stream keeps at most one asynchronous read and
+ * one asynchronous datagram receive outstanding on the stream, and reads no further ahead than what
+ * those took: a slow receiver back-pressures the sender's capsules through flow control, and
  * datagrams then wait in, or are dropped from, the session's queues. {@link #close()} or
- * {@link #abort(long)} a packet stream to end those threads.
+ * {@link #abort(long)} a packet stream to cancel both and release what they took.
+ *
+ * <p>Waiting receives, blocking and asynchronous alike, are served in order. A packet reaches a waiting receive through
+ * the session's completion context: a dependent stage that blocks there holds up later packets, and
+ * a blocking receive there that would have to wait throws {@link io.zmux.CompletionThreadBlockedException}
+ * (see {@link ZmuxFuture}).
  *
  * <p>Thread-safe: sends and receives may run concurrently. Every capsule, from {@link #sendPacket} and
  * {@link #trySendPacket} alike, enters the stream's one capsule queue in the session core and is
@@ -140,34 +149,74 @@ public final class PacketStream implements AutoCloseable {
                         long pendingCapsuleBytes) {
     }
 
-    private static final int QUEUE = 64;
     private static final int READ = 64 << 10;
+    /** One in this many asynchronous receives that find a packet completes on the completion context: a callback loop's stack stays bounded. */
+    private static final int INLINE = 64;
     private static final Object END = new Object();
+
+    /** A waiting receive. Its outcome is decided when it leaves {@link #receivers}, under the lock, and published after it. */
+    private final class Receiver {
+        final boolean blocking;
+        final ZmuxFuture<StreamDatagram> future = Spi.access().promise(this::withdraw);
+
+        Receiver(boolean blocking) { this.blocking = blocking; }
+
+        private boolean withdraw() {
+            lock.lock();
+            try { return receivers.remove(this); } finally { lock.unlock(); }
+        }
+
+        void deliver(StreamDatagram packet) {
+            if (!Spi.access().publish(future, packet) && packet != null) putBack(packet);
+        }
+
+        void fail(Throwable failure) { Spi.access().publishFailure(future, failure); }
+    }
+
+    /** An operation of the stream this packet stream has outstanding, at most one of its kind; guarded by lock. */
+    private static final class Outstanding {
+        boolean active;
+        /** Set while the operation can be cancelled. */
+        ZmuxFuture<?> future;
+    }
 
     private final PacketQueue pending = new PacketQueue();
     private final ZmuxStream stream;
     private final SendPolicy policy;
     private final int maxPacket;
-    private final AtomicLong receivedDatagrams = new AtomicLong(), receivedCapsules = new AtomicLong(), skipped = new AtomicLong();
 
-    // Receiving: guarded by lock.
+    // Guarded by lock, under which no future is completed and nothing of the stream is called.
     private final ReentrantLock lock = new ReentrantLock();
-    private final Condition readable = lock.newCondition(), writable = lock.newCondition();
-    private final ArrayDeque<StreamDatagram> queue = new ArrayDeque<>();
-    private final ArrayDeque<CompletableFuture<StreamDatagram>> receivers = new ArrayDeque<>();
-    /** {@link #END}, or the IOException the capsules ended with; null while they run. */
+    private final ArrayDeque<Receiver> receivers = new ArrayDeque<>();
+    /** Datagrams taken from the session and not delivered: one at most, until the capsules end. A packet put back is here too. */
+    private final ArrayDeque<StreamDatagram> datagrams = new ArrayDeque<>();
+    private final Outstanding chunkRead = new Outstanding(), datagramReceive = new Outstanding();
+    private final Capsule.Cursor cursor;
+    /** The bytes read and not parsed yet. */
+    private StreamRecv.Chunk chunk;
+    /** The payload of the capsule being parsed; null between capsules and for one that is skipped. */
+    private byte[] payload;
+    /** Why the capsules are malformed, until the stream was reset for it. */
+    private String malformed;
+    /** {@link #END}, or the Throwable the capsules ended with; null while they run. */
     private Object terminal;
-    /** The datagram reader has taken every datagram that arrived before the capsules ended (or stopped for good); the end is reported only after it. */
-    private boolean datagramsDone;
-    private boolean closed, started;
+    /** No further datagram is awaited: the session ended, or the capsules did and what had arrived by then is being taken. */
+    private boolean datagramsEnded, lastDatagrams;
+    /** The last packet came as a capsule: a datagram goes first next, so that neither form holds up the other. */
+    private boolean capsuleLast;
+    /** A thread runs {@link #pump}; it sees every change made under the lock meanwhile. */
+    private boolean pumping;
+    private int inline;
+    private long receivedDatagrams, receivedCapsules, skipped;
+    private boolean closed;
     /** {@link #finishAsync} was called: no packet is sent after it. */
     private boolean finishing;
-    private Thread capsuleReader, datagramReader;
 
     private PacketStream(ZmuxStream stream, Options options) {
         this.stream = Objects.requireNonNull(stream);
         this.policy = options.policy();
         this.maxPacket = options.maxPacket();
+        this.cursor = new Capsule.Cursor(maxPacket, Math.min(maxPacket + 8, Capsule.MAX_OPAQUE_VALUE), false);
     }
 
     /** Wraps an open bidirectional stream, opened or accepted, with {@link Options#defaults()}. */
@@ -230,7 +279,7 @@ public final class PacketStream implements AutoCloseable {
     private void sendUntil(long context, ByteBuffer payload, DatagramSendOptions options, long deadline) throws IOException {
         checkSend(context, payload);
         Spi.checkBlocking(stream);
-        await(Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode()), deadline);
+        await(Spi.sendPacket(stream, maxPacket, context, payload, options, datagramMode()), deadline, "before the packet was committed");
         payload.position(payload.limit());
     }
 
@@ -304,29 +353,29 @@ public final class PacketStream implements AutoCloseable {
     }
 
     /**
-     * Waits for a submission until deadline (System.nanoTime based); on interruption or timeout
-     * withdraws it when it was not committed yet, else takes the outcome it already has.
+     * Waits for an operation until deadline (System.nanoTime based); on interruption or timeout
+     * withdraws it when it was not decided yet, else takes the outcome it already has.
      */
-    private static Object await(ZmuxFuture<Object> sent, long deadline) throws IOException {
+    private static <T> T await(ZmuxFuture<T> operation, long deadline, String when) throws IOException {
         try {
-            if (deadline == Long.MAX_VALUE) return sent.get();
-            return sent.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            if (deadline == Long.MAX_VALUE) return operation.get();
+            return operation.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            if (sent.cancel(true)) throw new InterruptedIOException("interrupted before the packet was committed");
-            return join(sent);
+            if (operation.cancel(true)) throw new InterruptedIOException("interrupted " + when);
+            return join(operation);
         } catch (TimeoutException late) {
-            if (sent.cancel(true)) throw new SocketTimeoutException("packet send timed out before it was committed");
-            return join(sent);
+            if (operation.cancel(true)) throw new SocketTimeoutException("timed out " + when);
+            return join(operation);
         } catch (ExecutionException failed) {
             throw rethrow(failed.getCause());
         }
     }
 
     /** The outcome, waiting uninterruptibly: it was decided already or is decided without waiting for the stream. */
-    private static Object join(ZmuxFuture<Object> sent) throws IOException {
+    private static <T> T join(ZmuxFuture<T> operation) throws IOException {
         try {
-            return sent.join();
+            return operation.join();
         } catch (CompletionException failed) {
             throw rethrow(failed.getCause());
         }
@@ -342,223 +391,231 @@ public final class PacketStream implements AutoCloseable {
     // ---- receiving ----
 
     /** Waits for the next packet; null once the peer finished the stream at a capsule boundary. */
-    public StreamDatagram receivePacket() throws IOException { return receivePacket(Long.MAX_VALUE); }
+    public StreamDatagram receivePacket() throws IOException { return receiveUntil(Long.MAX_VALUE); }
 
     /** Waits at most timeout for the next packet; {@link SocketTimeoutException} after it, the stream staying usable. */
     public StreamDatagram receivePacket(Duration timeout) throws IOException {
-        return receivePacket(Time.nanos(timeout));
+        return receiveUntil(Time.deadline(timeout));
     }
 
-    /** Waits at most nanos; Long.MAX_VALUE: no bound. */
-    private StreamDatagram receivePacket(long nanos) throws IOException {
-        lock.lock();
-        try {
-            start();
-            while (true) {
-                if (closed) throw new StreamClosedException(-1, "packet stream closed");
-                StreamDatagram next = queue.poll();
-                if (next != null) { writable.signal(); return next; }
-                Object end = terminal;
-                if (end == END && datagramsDone) return null;
-                if (end != null && end != END) throw (IOException) end;
-                if (nanos == Long.MAX_VALUE) readable.await();
-                else if (nanos <= 0) throw new SocketTimeoutException("packet receive timed out");
-                else nanos = readable.awaitNanos(nanos);
-            }
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException("interrupted while receiving a packet");
-        } finally {
-            lock.unlock();
+    private StreamDatagram receiveUntil(long deadline) throws IOException {
+        Spi.checkBlocking(stream);
+        var receiver = new Receiver(true);
+        receive(receiver);
+        var packet = receiver.future;
+        if (!packet.isDone() && Spi.access().onCompletionContext(stream)
+                && (deadline == Long.MAX_VALUE || deadline - System.nanoTime() > 0) && packet.cancel(true)) {
+            throw new CompletionThreadBlockedException("a blocking packet receive on the session's completion thread would wait"
+                    + " for a packet, which needs that thread to arrive");
         }
+        return await(packet, deadline, "while receiving a packet");
     }
 
-    /** {@link #receivePacket()} without blocking; cancelling the future leaves the stream usable. */
+    /**
+     * {@link #receivePacket()} without blocking. A successful {@link ZmuxFuture#cancel} takes no packet; once one was
+     * taken for the future, cancel returns false and the future completes with it. A packet the future can no longer
+     * take, as it was completed from outside, goes to the next receive. The stream stays usable either way.
+     *
+     * <p>A packet at hand completes the future before it is returned, except now and then, so that dependent stages
+     * which receive again do not nest without bound: those complete on the session's completion context.
+     */
     public ZmuxFuture<StreamDatagram> receivePacketAsync() {
-        var waiter = new CompletableFuture<StreamDatagram>();
+        var receiver = new Receiver(false);
+        receive(receiver);
+        return receiver.future;
+    }
+
+    private void receive(Receiver receiver) {
+        boolean open;
         lock.lock();
         try {
-            start();
-            StreamDatagram next = closed ? null : queue.poll();
-            if (closed) waiter.completeExceptionally(new StreamClosedException(-1, "packet stream closed"));
-            else if (next != null) { writable.signal(); waiter.complete(next); }
-            else if (terminal == END) { if (datagramsDone) waiter.complete(null); else receivers.add(waiter); }
-            else if (terminal != null) waiter.completeExceptionally((IOException) terminal);
-            else receivers.add(waiter);
+            open = !closed;
+            if (open) receivers.add(receiver);
         } finally {
             lock.unlock();
         }
-        return Spi.future(waiter, () -> {
-            lock.lock();
-            try { receivers.removeIf(w -> w == waiter); } finally { lock.unlock(); }
-        });
+        if (open) pump(receiver);
+        else receiver.fail(packetStreamClosed());
     }
 
-    /** Starts the readers; holds lock. */
-    private void start() {
-        if (started || closed) return;
-        started = true;
-        capsuleReader = ZmuxThreads.start("zmux-packets", this::readCapsules);
-        datagramReader = ZmuxThreads.start("zmux-packet-datagrams", this::readDatagrams);
-    }
+    private static StreamClosedException packetStreamClosed() { return new StreamClosedException(-1, "packet stream closed"); }
 
-    /** Queues a packet, waiting for room; false once the packet stream is closed. */
-    private boolean deliver(StreamDatagram packet) throws InterruptedException {
-        CompletableFuture<StreamDatagram> waiter;
-        lock.lock();
-        try {
-            while (true) {
-                if (closed) return false;
-                waiter = receivers.poll();
-                if (waiter != null) break;
-                if (queue.size() < QUEUE) { queue.add(packet); readable.signal(); return true; }
-                writable.await();
-            }
-        } finally {
-            lock.unlock();
-        }
-        waiter.complete(packet);
-        return true;
-    }
-
-    /** Ends the capsules with outcome ({@link #END} or an IOException) and stops the datagram reader. */
-    private void end(Object outcome) {
-        var waiting = new ArrayDeque<CompletableFuture<StreamDatagram>>();
-        Thread datagrams;
-        lock.lock();
-        try {
-            if (terminal != null || closed) return;
-            terminal = outcome;
-            readable.signalAll();
-            // At the end, the datagram reader still hands over the datagrams that arrived before it and then reports it.
-            if (outcome != END && queue.isEmpty()) { waiting.addAll(receivers); receivers.clear(); }
-            datagrams = datagramReader;
-        } finally {
-            lock.unlock();
-        }
-        if (datagrams != null) datagrams.interrupt();
-        for (var w : waiting) {
-            w.completeExceptionally((IOException) outcome); // waiting is only filled for a failure
-        }
-    }
-
-    private void readDatagrams() {
-        StreamDatagram held = null;
-        try {
-            while (true) {
-                held = stream.receiveDatagram();
-                receivedDatagrams.incrementAndGet();
-                StreamDatagram d = held;
-                if (!deliver(d)) return;
-                held = null;
-            }
-        } catch (IOException | InterruptedException error) {
-            // The capsules decide how the packet stream ends.
-        }
-        // An interrupt that stopped the reader is held off while the arrived datagrams drain, and restored after.
-        boolean interrupted = Thread.interrupted();
-        try {
-            if (held != null) offer(held);
-            boolean ended;
-            lock.lock();
-            try { ended = terminal == END && !closed; } finally { lock.unlock(); }
-            // The stream ended at a capsule boundary: datagrams that arrived before the end are still packets.
-            if (ended) {
-                while (true) {
-                    StreamDatagram d;
-                    try { d = stream.receiveDatagram(Duration.ZERO); } catch (IOException none) { break; }
-                    receivedDatagrams.incrementAndGet();
-                    offer(d);
-                }
-            }
-        } finally {
-            datagramsDone();
-            if (interrupted) Thread.currentThread().interrupt();
-        }
-    }
-
-    /** Queues a packet past the queue bound (the session's own queue bounds how many there are) or gives it to a waiting receiver. */
-    private void offer(StreamDatagram packet) {
-        CompletableFuture<StreamDatagram> waiter;
+    /** A packet its receive could not take is the next one again. */
+    private void putBack(StreamDatagram packet) {
         lock.lock();
         try {
             if (closed) return;
-            waiter = receivers.poll();
-            if (waiter == null) { queue.add(packet); readable.signal(); return; }
+            datagrams.addFirst(packet);
+            capsuleLast = true;
         } finally {
             lock.unlock();
         }
-        waiter.complete(packet);
+        pump(null);
     }
 
-    /** The datagram reader is finished: a pending end is reported now. */
-    private void datagramsDone() {
-        var waiting = new ArrayDeque<CompletableFuture<StreamDatagram>>();
+    /**
+     * Advances the receiving side until it waits for the stream or for a receive. Called after every change;
+     * one thread at a time runs it, so an operation that completes in the call that starts it never recurses.
+     *
+     * @param caller the receive the calling thread is making, or null
+     */
+    private void pump(Receiver caller) {
         lock.lock();
         try {
-            datagramsDone = true;
-            readable.signalAll();
-            if (terminal == END && queue.isEmpty()) { waiting.addAll(receivers); receivers.clear(); }
+            if (pumping) return;
+            pumping = true;
+            try {
+                for (Runnable action; (action = next(caller)) != null; ) {
+                    lock.unlock();
+                    try { action.run(); } finally { lock.lock(); }
+                }
+            } finally {
+                pumping = false;
+            }
         } finally {
             lock.unlock();
         }
-        for (var w : waiting) w.complete(null);
     }
 
-    private void readCapsules() {
-        var cursor = new Capsule.Cursor(maxPacket, Math.min(maxPacket + 8, Capsule.MAX_OPAQUE_VALUE), false);
-        byte[] payload = null;
-        try {
-            while (true) {
-                Chunk chunk = stream.readChunk(READ);
-                if (chunk == null) {
-                    if (!cursor.atBoundary()) { malformed("stream ended inside a capsule"); return; }
-                    end(END);
-                    return;
-                }
-                var owned = io.zmux.internal.loop.ChunkAccess.take(chunk);
-                try {
-                    ByteBuffer bytes = owned.data();
-                    while (bytes.hasRemaining()) {
-                        if (!cursor.headerReady()) {
-                            if (!cursor.readHeader(bytes)) { malformed("invalid capsule header or length"); return; }
-                            if (!cursor.headerReady()) continue;
-                            if (cursor.type() == Capsule.DATAGRAM) payload = new byte[cursor.remaining()];
-                            else skipped.incrementAndGet();
-                        }
-                        int n = Math.min(cursor.remaining(), bytes.remaining());
-                        if (payload != null) bytes.get(payload, payload.length - cursor.remaining(), n);
-                        else bytes.position(bytes.position() + n);
-                        cursor.readValue(n);
-                        if (cursor.remaining() == 0) {
-                            long context = cursor.context();
-                            cursor.clear();
-                            if (payload != null && !packet(context, payload)) return;
-                            payload = null;
-                        }
-                    }
-                } finally {
-                    owned.buf().unref();
-                }
-            }
-        } catch (InterruptedException interrupted) {
-            // Closed.
-        } catch (IOException error) {
-            end(error);
+    /** The next thing to do without the lock, or null when there is nothing; holds lock. */
+    private Runnable next(Receiver caller) {
+        if (closed) return null;
+        if (chunk != null && !chunk.data().hasRemaining()) {
+            var parsed = chunk.buf();
+            chunk = null;
+            return parsed::unref;
         }
+        if (malformed != null) return this::failMalformed;
+        if (terminal != null && !lastDatagrams) {
+            if (!datagramReceive.active) {
+                // Datagrams that arrived before the end are still packets.
+                lastDatagrams = datagramReceive.active = true;
+                return () -> start(datagramReceive, () -> Spi.access().takeQueuedDatagrams(stream), this::lastDatagramsTaken);
+            }
+            var waiting = datagramReceive.future;
+            if (waiting != null) {
+                datagramReceive.future = null;
+                return () -> waiting.cancel(true);
+            }
+        }
+        // One datagram ahead of the receives: taking it needs a turn of the session's loop, which then overlaps the application's work.
+        if (terminal == null && datagrams.isEmpty() && !datagramReceive.active && !datagramsEnded) {
+            datagramReceive.active = true;
+            return () -> start(datagramReceive, stream::receiveDatagramAsync, this::datagramTaken);
+        }
+        if (receivers.isEmpty()) return null;
+        if (terminal == null && chunk == null && !chunkRead.active) {
+            chunkRead.active = true;
+            return () -> start(chunkRead, () -> stream.readChunkAsync(READ), this::chunkTaken);
+        }
+        StreamDatagram packet = capsuleLast ? datagrams.poll() : null;
+        capsuleLast = packet == null && (packet = parse()) != null;
+        if (packet == null) packet = datagrams.poll();
+        if (packet == null) {
+            if (chunk != null) return next(caller); // Parsed to its end, or malformed.
+            if (!lastDatagrams || datagramReceive.active) return null;
+        }
+        Receiver receiver = receivers.remove();
+        StreamDatagram delivered = packet;
+        Runnable publish = packet == null && terminal != END ? () -> receiver.fail((Throwable) terminal) : () -> receiver.deliver(delivered);
+        // Completing these runs no application code: the caller has not got its future yet, and a blocked thread has no stages.
+        if (receiver.blocking || (receiver == caller && ++inline % INLINE != 0)) return publish;
+        return () -> Spi.access().executeCompletion(stream, publish);
     }
 
-    private boolean packet(long context, byte[] payload) throws InterruptedException {
-        receivedCapsules.incrementAndGet();
-        return deliver(new StreamDatagram(context, payload));
+    /** Starts an operation marked active and hands its outcome to taken, under the lock, unless the packet stream was closed. */
+    private <T> void start(Outstanding slot, Supplier<ZmuxFuture<T>> operation, BiConsumer<T, Throwable> taken) {
+        ZmuxFuture<T> future;
+        try {
+            future = operation.get();
+        } catch (RuntimeException refused) {
+            finished(slot, null, refused, taken);
+            return;
+        }
+        future.whenComplete((value, failure) -> finished(slot, value, failure, taken));
+        boolean cancel;
+        lock.lock();
+        try {
+            cancel = closed;
+            if (slot.active && !closed) slot.future = future;
+        } finally {
+            lock.unlock();
+        }
+        if (cancel) future.cancel(true);
     }
 
-    private void malformed(String why) {
+    private <T> void finished(Outstanding slot, T value, Throwable failure, BiConsumer<T, Throwable> taken) {
+        boolean discard;
+        lock.lock();
+        try {
+            slot.active = false;
+            slot.future = null;
+            discard = closed;
+            if (!closed) taken.accept(value, failure);
+        } finally {
+            lock.unlock();
+        }
+        if (discard) Spi.access().discard(value);
+        else pump(null);
+    }
+
+    private void chunkTaken(Chunk read, Throwable failure) {
+        if (failure != null) terminal = failure;
+        else if (read != null) chunk = ChunkAccess.take(read);
+        else if (cursor.atBoundary()) terminal = END;
+        else malformed = "stream ended inside a capsule";
+    }
+
+    private void datagramTaken(StreamDatagram datagram, Throwable failure) {
+        if (failure != null) datagramsEnded = true; // The capsules decide how the packet stream ends.
+        else { receivedDatagrams++; datagrams.add(datagram); }
+    }
+
+    private void lastDatagramsTaken(List<StreamDatagram> arrived, Throwable failure) {
+        if (failure != null) return; // The session ended: none is left.
+        receivedDatagrams += arrived.size();
+        datagrams.addAll(arrived);
+    }
+
+    /** The next packet of the chunk; null once it is used up or {@link #malformed}. Holds lock. */
+    private StreamDatagram parse() {
+        if (chunk == null) return null;
+        ByteBuffer bytes = chunk.data();
+        while (bytes.hasRemaining()) {
+            if (!cursor.headerReady()) {
+                if (!cursor.readHeader(bytes)) {
+                    malformed = "invalid capsule header or length";
+                    bytes.position(bytes.limit());
+                    return null;
+                }
+                if (!cursor.headerReady()) continue;
+                if (cursor.type() == Capsule.DATAGRAM) payload = new byte[cursor.remaining()];
+                else skipped++;
+            }
+            int n = Math.min(cursor.remaining(), bytes.remaining());
+            if (payload != null) bytes.get(payload, payload.length - cursor.remaining(), n);
+            else bytes.position(bytes.position() + n);
+            cursor.readValue(n);
+            if (cursor.remaining() > 0) continue;
+            var packet = payload == null ? null : new StreamDatagram(cursor.context(), payload);
+            cursor.clear();
+            payload = null;
+            if (packet != null) { receivedCapsules++; return packet; }
+        }
+        return null;
+    }
+
+    private void failMalformed() {
         stream.stop(PACKET_ERROR);
         stream.reset(PACKET_ERROR);
-        long id;
-        try { id = stream.pinId(); } catch (IOException e) { id = -1; }
-        end(new PacketErrorException(id, why));
+        long id = stream.id().orElse(-1);
+        lock.lock();
+        try {
+            terminal = new PacketErrorException(id, malformed);
+            malformed = null;
+        } finally {
+            lock.unlock();
+        }
     }
 
     // ---- both ----
@@ -568,9 +625,14 @@ public final class PacketStream implements AutoCloseable {
         var c = Spi.packetCounters(stream);
         long dropped = c.droppedTooLarge() + c.droppedLimited() + c.droppedOverflow() + c.droppedDeadline()
                 + c.droppedClosed() + c.droppedOther();
-        return new Stats(c.sentDatagrams(), c.sentCapsules(), c.droppedTooLarge(), c.droppedLimited(),
-                receivedDatagrams.get(), receivedCapsules.get(), skipped.get(), dropped, c.queuedCapsules(),
-                c.droppedOverflow(), c.droppedDeadline(), c.droppedClosed(), c.pendingCapsuleBytes());
+        lock.lock();
+        try {
+            return new Stats(c.sentDatagrams(), c.sentCapsules(), c.droppedTooLarge(), c.droppedLimited(),
+                    receivedDatagrams, receivedCapsules, skipped, dropped, c.queuedCapsules(),
+                    c.droppedOverflow(), c.droppedDeadline(), c.droppedClosed(), c.pendingCapsuleBytes());
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -605,24 +667,31 @@ public final class PacketStream implements AutoCloseable {
         stream.close();
     }
 
-    /** Marks the packet stream closed and ends its readers; false when it already was. */
+    /** Marks the packet stream closed, ends its receiving and fails the waiting receives; false when it already was. */
     private boolean shut() {
-        Thread capsules, datagrams;
-        ArrayDeque<CompletableFuture<StreamDatagram>> waiting;
+        List<Receiver> waiting;
+        StreamRecv.Chunk held;
+        ZmuxFuture<?> reading, receiving;
         lock.lock();
         try {
             if (closed) return false;
             closed = true;
-            queue.clear();
-            waiting = new ArrayDeque<>(receivers); receivers.clear();
-            readable.signalAll(); writable.signalAll();
-            capsules = capsuleReader; datagrams = datagramReader;
+            waiting = new ArrayList<>(receivers); receivers.clear();
+            datagrams.clear();
+            held = chunk; chunk = null;
+            payload = null;
+            reading = chunkRead.future; receiving = datagramReceive.future;
         } finally {
             lock.unlock();
         }
-        if (capsules != null) capsules.interrupt();
-        if (datagrams != null) datagrams.interrupt();
-        for (var w : waiting) w.completeExceptionally(new StreamClosedException(-1, "packet stream closed"));
+        if (held != null) held.buf().unref();
+        // An operation whose outcome was decided already hands it to finished, which releases it.
+        if (reading != null) reading.cancel(true);
+        if (receiving != null) receiving.cancel(true);
+        for (var receiver : waiting) {
+            if (receiver.blocking) receiver.fail(packetStreamClosed());
+            else Spi.access().executeCompletion(stream, () -> receiver.fail(packetStreamClosed()));
+        }
         return true;
     }
 }

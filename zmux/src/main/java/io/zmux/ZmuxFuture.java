@@ -29,7 +29,8 @@ import java.util.function.BooleanSupplier;
  * there, except that a call that would wait for its stream direction's turn behind an asynchronous operation of that
  * direction still in progress throws {@link CompletionThreadBlockedException} (an {@link IllegalStateException}), as that operation needs this thread to go
  * on: a blocking read, {@code readChunk}, write or {@code finish}, and a transfer of the
- * stream ({@link Zmux#streamPipe}, {@link io.zmux.helper.Splice#splice}), which waits for both directions. {@code awaitReadable} never waits for the
+ * stream ({@link Zmux#streamPipe}, {@link io.zmux.helper.Splice#splice}), which waits for both directions. A blocking
+ * {@link io.zmux.helper.PacketStream#receivePacket()} that has to wait there throws it too, as packets arrive through this thread. {@code awaitReadable} never waits for the
  * direction's turn.
  * A future that could complete at once is returned completed, and its dependents run on the calling thread.
  *
@@ -120,6 +121,22 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
             }
 
             @Override public void checkBlocking(ZmuxStream stream) { stream.session.driver.checkBlocking(); }
+
+            @Override public ZmuxFuture<java.util.List<StreamDatagram>> takeQueuedDatagrams(ZmuxStream stream) {
+                return stream.takeQueuedDatagrams();
+            }
+
+            @Override public boolean onCompletionContext(ZmuxStream stream) { return stream.session.driver.onCompletionContext(); }
+
+            @Override public void executeCompletion(ZmuxStream stream, Runnable task) {
+                stream.session.driver.publishCompletion(task);
+            }
+
+            @Override public <V> ZmuxFuture<V> promise(BooleanSupplier withdraw) { return new ZmuxFuture<>(withdraw); }
+
+            @Override public <V> boolean publish(ZmuxFuture<V> promise, V value) { return promise.publish(value); }
+
+            @Override public void publishFailure(ZmuxFuture<?> promise, Throwable failure) { promise.publishFailure(failure); }
         });
     }
 
@@ -192,7 +209,7 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
      * closeable is closed.
      */
     void publishOrDiscard(T value) {
-        if (!super.complete(value)) discard(value);
+        if (!publish(value)) discard(value);
     }
 
     static void discard(Object value) {
@@ -216,8 +233,9 @@ public final class ZmuxFuture<T> extends CompletableFuture<T> {
         }
     }
 
-    void publish(T value) {
-        super.complete(value);
+    /** Completes with value; false when the future was completed before. */
+    boolean publish(T value) {
+        return super.complete(value);
     }
 
     void publishFailure(Throwable error) {

@@ -82,7 +82,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
     SerialCallbacks completions() { return completions; }
 
     /** Whether the calling thread runs this session's completions now. */
-    boolean onCompletionContext() { return SerialCallbacks.onContext(completions); }
+    public boolean onCompletionContext() { return SerialCallbacks.onContext(completions); }
     /** Events handed to the tracer and not yet delivered (the loop adds, the hook context subtracts). */
     private final java.util.concurrent.atomic.AtomicInteger traceBacklog = new java.util.concurrent.atomic.AtomicInteger();
     /** Events lost to a full backlog and not yet reported (loop only). */

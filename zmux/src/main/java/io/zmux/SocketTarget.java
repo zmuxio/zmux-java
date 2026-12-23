@@ -62,25 +62,30 @@ final class SocketTarget {
         }
     }
 
-    SocketChannel connect() throws IOException {
+    SocketChannel connect(SocketSetup setup) throws IOException {
         IOException last = null;
         for (var address : resolve()) {
-            long left = remaining("connect");
-            int millis = left == Long.MAX_VALUE ? 0 : Num.clamp(Math.ceilDiv(left, 1_000_000L), 1, Integer.MAX_VALUE);
+            remaining("connect");
             SocketChannel channel = null;
+            boolean prepared = false;
             try {
                 channel = SocketChannel.open();
                 channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
+                setup.prepare(channel.socket());
+                prepared = true;
+                long left = remaining("connect");
+                int millis = left == Long.MAX_VALUE ? 0 : Num.clamp(Math.ceilDiv(left, 1_000_000L), 1, Integer.MAX_VALUE);
                 channel.socket().connect(address, millis);
                 remaining("connect");
                 return channel;
-            } catch (IOException | RuntimeException failure) {
+            } catch (Throwable failure) {
                 if (channel != null) {
                     try { channel.close(); } catch (IOException close) { failure.addSuppressed(close); }
                 }
-                if (failure instanceof SocketTimeoutException) throw timeout("connect", failure);
-                if (failure instanceof RuntimeException invalid) throw invalid;
-                last = (IOException) failure;
+                // A timeout thrown by the setup is its own, not the end of the dial budget.
+                if (prepared && failure instanceof SocketTimeoutException) throw timeout("connect", failure);
+                if (!(failure instanceof IOException io)) throw failure;
+                last = io;
             }
         }
         remaining("connect");

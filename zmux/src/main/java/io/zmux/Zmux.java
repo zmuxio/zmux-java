@@ -74,7 +74,7 @@ public final class Zmux {
         var target = new SocketTarget(address, options.config.handshakeNanos());
         return ZmuxFuture.onThread("zmux-dial", () -> {
             options.config.runtime().checkOpen();
-            var channel = target.connect();
+            var channel = target.connect(options.socketSetup());
             try {
                 present(channel, options.credential(), address);
                 return Bootstrap.socketPipe(channel);
@@ -167,7 +167,7 @@ public final class Zmux {
             SSLEngine engine = tls.clientEngine(address.getPort(), cfg.runtime().protocols());
             EventLoop loop = cfg.nextLoop();
             if (result.isDone()) return;
-            SocketChannel ch = target.connect();
+            SocketChannel ch = target.connect(options.socketSetup());
             try {
                 Bootstrap.tlsPipe(loop, budget, cfg.runtime().clockDomain(), target.remaining("TLS"), ch, engine, tls.secure(),
                         presenter(options.credential(), address), result);

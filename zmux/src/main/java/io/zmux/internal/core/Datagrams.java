@@ -2078,6 +2078,11 @@ public final class Datagrams {
         queues().recvW.remove(w);
     }
 
+    /** Wakes the next waiter while a datagram is queued: the one woken for it gave up before taking it. */
+    public void passReceiveWake() {
+        if (!queues().recv.isEmpty()) queues().recvW.wakeFirst(outbox);
+    }
+
     /** Pops a stream datagram, or null; those queued longer than the queue delay allows are dropped on the way, counted. */
     public StreamDatagram receive(Stream st) {
         Queued head = readableHead(st);
@@ -2149,6 +2154,12 @@ public final class Datagrams {
     public void cancelReceiveWait(Stream st, Waiter w) {
         PerStream ps = queues().streams.get(st);
         if (ps != null) ps.waiters.remove(w);
+    }
+
+    /** {@link #passReceiveWake()} for st's datagrams. */
+    public void passReceiveWake(Stream st) {
+        PerStream ps = queues().streams.get(st);
+        if (ps != null && !ps.q.isEmpty()) ps.waiters.wakeFirst(outbox);
     }
 
     // ---- ends ----

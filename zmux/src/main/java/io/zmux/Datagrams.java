@@ -59,6 +59,15 @@ public final class Datagrams {
         return session.receiveSessionDatagram(ZmuxSession.deadline(timeout));
     }
 
+    /**
+     * {@link #receiveDatagram()} without blocking. A successful {@link ZmuxFuture#cancel} takes no datagram; once one
+     * was taken, cancel returns false and the future completes with it. Only completing the future from outside
+     * ({@code orTimeout} included) at that moment loses the datagram.
+     */
+    public ZmuxFuture<byte[]> receiveDatagramAsync() {
+        return session.receiveSessionDatagramAsync();
+    }
+
     /** The largest payload as of the loop's last round; 0 until negotiated. */
     public int maxDatagramPayload() {
         var info = session.driver.info();

@@ -1,6 +1,7 @@
 package io.zmux;
 
 import static org.junit.jupiter.api.Assertions.*;
+import io.zmux.internal.core.DatagramTestAccess;
 import io.zmux.internal.loop.Operation;
 import java.io.ByteArrayOutputStream;
 import java.net.SocketTimeoutException;
@@ -309,6 +310,33 @@ class AsyncApiTest {
             afterOp.submit();
             get(after);
             assertEquals(1, released.get(), "the undelivered chunk was not released");
+        }
+    }
+    /** A cancelled datagram receive takes nothing and passes on the wake-up it was given; a taken datagram cannot be cancelled. */
+    @Test void asyncDatagramReceivesKeepOrderAndPassOnAWakeup() throws Exception {
+        try (var loops = EventLoops.create(1); var pair = Pair.memory(ZmuxConfig.builder()
+                .runtime(RuntimeConfig.builder().eventLoops(loops).build()).enableDatagrams(true).build())) {
+            var sender = pair.client().openBi(); sender.flush();
+            var stream = pair.server().acceptBi();
+            var session = pair.server();
+            var first = stream.receiveDatagramAsync(); var second = stream.receiveDatagramAsync();
+            var one = session.datagrams().receiveDatagramAsync(); var two = session.datagrams().receiveDatagramAsync();
+            session.run(op -> { // Both datagrams wake a receive that is cancelled before the loop gets to it.
+                assertTrue(first.cancel(true)); assertTrue(one.cancel(true));
+                DatagramTestAccess.arrive(session.core, stream.st, new byte[] {1});
+                DatagramTestAccess.arrive(session.core, null, new byte[] {2});
+                return null;
+            });
+            assertArrayEquals(new byte[] {1}, get(second).payload()); assertArrayEquals(new byte[] {2}, get(two));
+            assertTrue(first.isCancelled()); assertFalse(second.cancel(true));
+            var queued = stream.receiveDatagramAsync();
+            sender.trySendDatagram(5, ByteBuffer.wrap(new byte[] {3}));
+            assertEquals(5, get(queued).context());
+            var ended = stream.receiveDatagramAsync(); var sessionEnded = session.datagrams().receiveDatagramAsync();
+            session.abort(1, "gone");
+            for (var receive : java.util.List.of(ended, sessionEnded)) {
+                assertInstanceOf(SessionClosedException.class, assertThrows(ExecutionException.class, () -> get(receive)).getCause());
+            }
         }
     }
 }

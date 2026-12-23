@@ -1,6 +1,7 @@
 package io.zmux.internal.spi;
 
 import io.zmux.DatagramSendOptions;
+import io.zmux.StreamDatagram;
 import io.zmux.ZmuxFuture;
 import io.zmux.ZmuxStream;
 import io.zmux.internal.core.PacketSend;
@@ -8,9 +9,11 @@ import io.zmux.internal.core.Session.DatagramAdmission;
 import io.zmux.internal.core.Session.DatagramMode;
 import java.nio.ByteBuffer;
 import io.zmux.helper.Permit;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 
 /**
  * The entry points the carrier modules (zmux-http, zmux-quic) need beyond the public API,
@@ -31,6 +34,17 @@ public final class Spi {
         long sendDeadline(ZmuxStream stream);
         /** Throws when the calling thread must not block on the stream's session. */
         void checkBlocking(ZmuxStream stream);
+        /** Takes every datagram of the stream that already arrived, without waiting for one. */
+        ZmuxFuture<List<StreamDatagram>> takeQueuedDatagrams(ZmuxStream stream);
+        /** Whether the calling thread runs the completions of the stream's session now. */
+        boolean onCompletionContext(ZmuxStream stream);
+        /** Runs task on the completion context of the stream's session, after what was queued there before. */
+        void executeCompletion(ZmuxStream stream, Runnable task);
+        /** A future settled by {@link #publish} or {@link #publishFailure}; withdraw tells a cancel whether its outcome was still open, and closes it. */
+        <T> ZmuxFuture<T> promise(BooleanSupplier withdraw);
+        /** Completes a promise; false when it was completed from outside before, and nobody receives value. */
+        <T> boolean publish(ZmuxFuture<T> promise, T value);
+        void publishFailure(ZmuxFuture<?> promise, Throwable failure);
     }
 
     private static volatile Access access;

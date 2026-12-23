@@ -26,10 +26,8 @@ if [ "${1:-}" != "--no-build" ]; then
 fi
 bc_version=$(sed -n 's:.*<bouncycastle.version>\(.*\)</bouncycastle.version>.*:\1:p' zmux/pom.xml)
 bc="$HOME/.m2/repository/org/bouncycastle/bcprov-jdk18on/$bc_version/bcprov-jdk18on-$bc_version.jar"
-set --
-for jar in zmux/target/zmux-*.jar zmux-shaping/target/zmux-shaping-*.jar; do
-    case $jar in *-sources.jar | *-javadoc.jar) ;; *) set -- "$@" "$jar" ;; esac
-done
+version=$(sed -n 's:^    <version>\(.*\)</version>.*:\1:p' pom.xml)
+set -- "zmux/target/zmux-$version.jar" "zmux-shaping/target/zmux-shaping-$version.jar"
 rules=zmux/src/main/resources/META-INF/proguard/zmux.pro
 out=target/android-check
 rm -rf "$out"
