@@ -15,7 +15,7 @@
     <url>https://github.com/zmuxio/zmux-java/tree/main/zmux</url>
 
     <properties>
-        <!-- Bytecode 21 for D8 (Android); the JVM floor stays JDK 25. See README, Android. -->
+        <!-- Java 21 is the floor on the JVM and what D8 (Android) reads. See README, Install. -->
         <maven.compiler.release>21</maven.compiler.release>
         <bouncycastle.version>1.87</bouncycastle.version>
     </properties>

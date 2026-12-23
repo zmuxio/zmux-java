@@ -30,7 +30,8 @@ handles when traffic moves between them.
 
 ## Install
 
-Use Java 25 or newer on the JVM. The core has no runtime dependencies.
+`zmux` and `zmux-shaping` need Java 21 or newer. The HTTP and QUIC adapters need Java 25.
+On Java 25 the core has no runtime dependencies.
 Replace `VERSION` with a version from [Maven Central](https://central.sonatype.com/artifact/io.github.zmuxio/zmux).
 
 Maven
@@ -50,9 +51,10 @@ implementation("io.github.zmuxio:zmux:VERSION")
 ```
 
 The `zmux` and `zmux-shaping` artifacts also run on Android from API 26.
-For authenticated joins or the secure carrier on Android, add
-`org.bouncycastle:bcprov-jdk18on:1.87`. TLS ALPN needs API 29 and the TLS exporter
-needs API 31. See [ZmuxRuntime](zmux/src/main/java/io/zmux/ZmuxRuntime.java)
+For authenticated joins or the secure carrier on Android or on Java 21 to 24, add
+`org.bouncycastle:bcprov-jdk18on:1.87`. Binding them to a TLS connection uses the TLS
+exporter, which needs Java 25 or Android API 31. TLS ALPN on Android needs API 29.
+See [ZmuxRuntime](zmux/src/main/java/io/zmux/ZmuxRuntime.java)
 for Android runtime settings. To protect a dialed socket from your VPN or bind it
 to a network before it connects, use `DialOptions.withSocketSetup`.
 

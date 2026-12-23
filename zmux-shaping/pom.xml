@@ -6,7 +6,7 @@
  <description>A Shaper driven by state machines read from a definition.</description>
  <url>https://github.com/zmuxio/zmux-java/tree/main/zmux-shaping</url>
  <properties>
-  <!-- Bytecode 21 for D8 (Android); the JVM floor stays JDK 25. -->
+  <!-- Java 21 is the floor on the JVM and what D8 (Android) reads. -->
   <maven.compiler.release>21</maven.compiler.release>
  </properties>
  <dependencies>
