@@ -374,7 +374,11 @@ final class AckEngine {
                 ps.delivery.discard();
             }
             ps.elicitEnd = Math.max(ps.elicitEnd, end);
-            boolean bubble = ps.re.bubbleInFlight(ps.cum);
+            if (w.paced() != 0) ps.pacedEnd = end;
+            // The limiter holds data but lets control pass. Bytes in flight that are all control take up none of the
+            // path's rate, and over the peer's ACK Delay they would read as a rate of a few bytes a millisecond: they
+            // are application-limited however much data waits.
+            boolean bubble = ps.re.bubbleInFlight(ps.cum) || ps.pacedEnd <= ps.cum;
             var sample = new Pipe.Sample(end, now, ps.delivered, ps.deliveredAt, ps.firstSentAt,
                     ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspicion(), end - so, ps.so - end, 0, 0, 0,
                     w.streamData(), p.mp() == null ? 0 : p.out().queuedBytes(), sentLimits(p, ps, w), false);
@@ -782,6 +786,8 @@ final class AckEngine {
         long rttSampleEnd() { return rttSampleEnd; }
 
         private long elicitEnd;
+        /** The send order after the last write that carried what the limiter paces. */
+        private long pacedEnd;
         /** The send time of the last batch an earlier advance acknowledged, and when that advance arrived (paced). */
         private long prevSent, prevAckAt;
         private boolean prevOk;
