@@ -29,21 +29,19 @@ public final class ReceiveLoans {
     }
 
     private final Budget budget;
-    private volatile Runnable returned;
     private int slots;
     // Test instrumentation: refused borrow checks, the peak of pinned lease bytes, and the cumulative root capacity
     // of each lease moved to a splice (a plain sum: no lookup on the transfer path).
     private long borrowLimitFailures, peakBorrowed, transferredRoots;
 
     public ReceiveLoans(long limit, int slotLimit) {
-        this(limit, slotLimit, null, null);
+        this(limit, slotLimit, null);
     }
 
-    public ReceiveLoans(long limit, int slotLimit, Budget budget, Runnable returned) {
+    public ReceiveLoans(long limit, int slotLimit, Budget budget) {
         this.limit = limit;
         this.slotLimit = slotLimit;
         this.budget = budget;
-        this.returned = returned;
     }
 
     /**
@@ -52,7 +50,7 @@ public final class ReceiveLoans {
      * still owns it.
      */
     public ReadBuf acquire(ReadBuf source, boolean move) {
-        return acquire(source, move, null, null, null);
+        return acquire(source, move, null);
     }
 
     /**
@@ -61,23 +59,19 @@ public final class ReceiveLoans {
      * the moved reference, which no longer occupies an application loan slot.
      */
     public ReadBuf transfer(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
-        return acquire(source, move, java.util.Objects.requireNonNull(fits), null, null);
+        return acquire(source, move, java.util.Objects.requireNonNull(fits));
     }
 
-    public ReadBuf take(ReadBuf source, boolean move, Runnable reader, Runnable wake) {
-        return acquire(source, move, null, reader, wake);
-    }
-
-    private ReadBuf acquire(ReadBuf source, boolean move, Predicate<ReadBuf> fits, Runnable request, Runnable wake) {
+    private ReadBuf acquire(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
         // Compete with an exclusive transfer before reading the charging
         // identity. The temporary reference never escapes this attempt.
-        if (!source.mayMove()) return acquirePinned(source, move, fits, request, wake);
+        if (!source.mayMove()) return acquirePinned(source, move, fits);
         if (!source.tryRef()) return null;
-        try { return acquirePinned(source, move, fits, request, wake); }
+        try { return acquirePinned(source, move, fits); }
         finally { source.unref(); }
     }
 
-    private ReadBuf acquirePinned(ReadBuf source, boolean move, Predicate<ReadBuf> fits, Runnable request, Runnable wake) {
+    private ReadBuf acquirePinned(ReadBuf source, boolean move, Predicate<ReadBuf> fits) {
         Receive account = budget instanceof Receive a ? a : null;
         Receive.Loan result;
         synchronized (this) {
@@ -89,7 +83,7 @@ public final class ReceiveLoans {
             long before = funded.bytes();
             funded.pin(source, Long.MAX_VALUE);
             long replacement = source.claimsReceiveCredit() ? funded.bytes() - before : 0;
-            if (account != null) result = account.borrow(replacement, DESCRIPTOR, request, wake);
+            if (account != null) result = account.borrow(replacement, DESCRIPTOR);
             else result = budget == null || budget.reserveLoan(replacement, DESCRIPTOR)
                     ? Receive.Loan.GRANTED : Receive.Loan.REFUSED;
             if (result.granted()) slots++;
@@ -141,20 +135,11 @@ public final class ReceiveLoans {
             refund = unpin(lease);
         }
         if (budget != null) budget.releaseLoan(refund, DESCRIPTOR);
-        returned();
     }
 
     boolean owns(Budget account) { return account == budget; }
 
     synchronized void detach(ReadBuf root) { funded.unpin(root); }
-
-    void returned() {
-        Runnable notify = returned;
-        if (notify != null) notify.run();
-    }
-
-    /** The accounting stays live for external leases after the session owner stops. */
-    public void stopNotifications() { returned = null; }
 
     private long unpin(ReadBuf lease) {
         long before = funded.bytes();

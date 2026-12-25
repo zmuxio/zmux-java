@@ -228,7 +228,7 @@ public record CoreConfig(
         boolean multipath = local.has(TransportParams.MULTIPATH);
         long bidi = Math.min(1, local.maxStreamsBidi);
         long uni = Math.min(1, local.maxStreamsUni);
-        return ReceiveLayout.WORKING + Math.min(local.initialMaxData, ConnFlow.MIN_INITIAL_WINDOW) * ConnFlow.RECEIVE_COST
+        return ConnFlow.working(multipath) + Math.min(local.initialMaxData, ConnFlow.MIN_INITIAL_WINDOW) * ConnFlow.RECEIVE_COST
                 + ConnFlow.receiveSlots(bidi, uni, multipath);
     }
 

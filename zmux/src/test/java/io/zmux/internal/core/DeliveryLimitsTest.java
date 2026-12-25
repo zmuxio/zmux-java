@@ -19,7 +19,7 @@ class DeliveryLimitsTest {
         w.addFrame(FrameDesc.stream(1, 0, n, false));
         w.addRecord((int) n, true, false);
         if (restricted) w.constrainDelivery();
-        r.engine.onSent(r.pipe, r.lane, start, w, 0, 0);
+        r.engine.onSent(r.pipe, r.lane, start, w, 0);
     }
 
     private int last() { return r.ps.samples().get(r.ps.samples().size() - 1).limits(); }
@@ -60,7 +60,7 @@ class DeliveryLimitsTest {
         var w = new WriteHandoff();
         w.addFrame(FrameDesc.copy(1, 0, 100, false));
         w.addRecord(100, true, false);
-        r.engine.onSent(r.pipe, r.lane, start, w, 0, 0);
+        r.engine.onSent(r.pipe, r.lane, start, w, 0);
         var sample = r.ps.samples().get(r.ps.samples().size() - 1);
         assertFalse(sample.streamData(), "a batch of copies alone is no stream data");
         assertEquals(0, sample.limits() & DeliveryWindow.RESTRICTED);

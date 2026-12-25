@@ -21,6 +21,36 @@ class NestedSessionTest {
             return new Pair(client, listener.accept(Duration.ofSeconds(5)));
         }
     }
+    /** Views that the application keeps of one outer stream take the whole loan allowance. */
+    @Test void heldViewsOfAnotherStreamDoNotStopANestedSession() throws Exception {
+        try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var budget = MemoryBudget.unlimited();
+            var config = ZmuxConfig.builder().memoryBudget(budget).runtime(RuntimeConfig.builder().eventLoops(loops).build()).build();
+            try (var outer = Pair.memory(config)) {
+                var accepting = workers.submit(() -> Zmux.start(Zmux.streamPipe(outer.server().acceptBi()), Role.SERVER, config));
+                try (var client = Zmux.start(outer.client().openPipeStream(Preamble.EMPTY), Role.CLIENT, config);
+                     var server = accepting.get(5, TimeUnit.SECONDS); var sending = client.openBi(Preamble.EMPTY)) {
+                    sending.write(new byte[] {1});
+                    var receiving = server.acceptBi();
+                    var other = outer.client().openUni(Preamble.EMPTY);
+                    other.write(new byte[512 << 10]);
+                    var source = outer.server().acceptUni();
+                    budget.setLimit(0);
+                    var held = new java.util.ArrayList<Chunk>();
+                    assertThrows(ChunkBudgetException.class, () -> { while (true) held.add(source.readChunk(1)); });
+                    byte[] payload = new byte[1 << 20];
+                    new Random(13).nextBytes(payload);
+                    var writing = workers.submit(() -> { sending.write(payload); sending.finish(); return null; });
+                    assertEquals(1, receiving.read(new byte[1], 0, 1));
+                    assertArrayEquals(payload, receiving.inputStream().readAllBytes());
+                    writing.get(10, TimeUnit.SECONDS);
+                    assertEquals(1, source.read(new byte[1], 0, 1), "a copying read goes on as well");
+                    held.forEach(Chunk::close);
+                }
+            }
+        }
+    }
+
     @SuppressWarnings("try") // closes a resource of the try early on purpose; closing it again is a no-op
     @Test void nestedSessionsUseOwnedBuffersAndPreserveOuterOwnership() throws Exception {
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {

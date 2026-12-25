@@ -99,9 +99,16 @@ class WebTransportProtocolTest {
         for (int code : List.of(100, 103, 200, 204, 299)) {
             assertEquals(code, WebTransportConnect.status(response.status(Integer.toString(code))));
         }
-        for (int code : List.of(101, 302, 403, 405, 425, 429, 599)) {
+        for (int code : List.of(101, 304, 403, 405, 425, 429, 599)) {
             assertEquals(code, assertThrows(HttpStatusException.class,
                     () -> WebTransportConnect.status(response.status(Integer.toString(code)))).status());
+        }
+        for (var location : java.util.Arrays.asList("https://other.example/wt", null)) {
+            if (location != null) response.set("location", location);
+            else response.remove("location");
+            var redirect = assertThrows(io.zmux.HttpRedirectException.class, () -> WebTransportConnect.status(response.status("302")));
+            assertEquals(302, redirect.status());
+            assertEquals(location == null ? "" : location, redirect.location());
         }
         assertThrows(IOException.class, () -> WebTransportConnect.status(response.status("999")));
         assertThrows(IllegalArgumentException.class,

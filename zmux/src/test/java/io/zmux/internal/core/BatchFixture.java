@@ -29,7 +29,7 @@ public final class BatchFixture {
     public static void inline(Batch batch, ReadBuf.SendPool pool, SharedMemory.Receive account, int queued) {
         var conn = new ConnFlow(account.window(), () -> {}, account, false, () -> {});
         conn.pool(pool);
-        conn.refresh(new Stream(true, true).snd, queued, false, 0, false);
+        conn.refresh(new Stream(true, true).snd, queued, queued, false, 0, false);
         assertTrue(batch.beginEncoding(0, 0));
         var writer = new RecordWriter();
         writer.init(batch, Framing.BYTES, 65535, batch.fund(conn, Session.DEFAULT_BATCH, 0, false));

@@ -244,7 +244,7 @@ final class Connections {
                             ch.pipeline().addLast(new ApplicationProtocolNegotiationHandler(ApplicationProtocolNames.HTTP_1_1) {
                                 @Override protected void configurePipeline(ChannelHandlerContext ctx, String protocol) {
                                     if (!http1 && ApplicationProtocolNames.HTTP_2.equals(protocol)) h2(ctx.channel());
-                                    else ctx.pipeline().addLast(new HttpClientCodec(), TransportErrors.INSTANCE);
+                                    else h1(ctx.channel());
                                     f.complete(ctx.channel());
                                 }
 
@@ -259,7 +259,7 @@ final class Connections {
                         } else if (priorKnowledge) {
                             h2(ch);
                         } else {
-                            ch.pipeline().addLast(new HttpClientCodec(), TransportErrors.INSTANCE);
+                            h1(ch);
                         }
                     }
                 });
@@ -281,6 +281,12 @@ final class Connections {
         // Adding before reading closed means a racing close is handled by one of the two.
         channels.add(channel);
         if (closed) channel.close();
+    }
+
+    /** A failed write leaves the input open: a server that refuses a request may answer and close before it has read it. */
+    private static void h1(Channel ch) {
+        ch.config().setAutoClose(false);
+        ch.pipeline().addLast(new HttpClientCodec(), TransportErrors.INSTANCE);
     }
 
     private static void h2(Channel ch) {

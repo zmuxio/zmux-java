@@ -138,7 +138,6 @@ class MemberKeepTest {
                 rig.cache.report(BETTER, KIND, "", CarrierCache.Outcome.USABLE);
                 rig.cache.report(ROUTE, KIND, "", CarrierCache.Outcome.FAILED);
             }
-            stabilize(rig, PipeId.BOOTSTRAP);
             try (var control = controller.manage(rig.session, quotas(1, quota("quota", 1, ROUTE, BETTER).build()),
                     claims(keep(ROUTE, PipeId.BOOTSTRAP)))) {
                 settle(control, quotas(2, quota("quota", 1, ROUTE, BETTER).build()));
@@ -154,7 +153,6 @@ class MemberKeepTest {
         try (var rig = new Rig()) {
             var route = rig.add();
             var mixed = rig.add();
-            for (var pipe : List.of(PipeId.BOOTSTRAP, route, mixed)) stabilize(rig, pipe);
             var quota = quota("quota", 3, ROUTE, BETTER).affinity(QuotaAffinity.neverReturn()).build();
             try (var control = rig.controller(rig.dialing(ROUTE), rig.dialing(BETTER)).manage(rig.session, quotas(1, quota),
                     claims(claim(ROUTE, PipeId.BOOTSTRAP), claim(ROUTE, route), keep(BETTER, mixed)))) {
@@ -171,7 +169,6 @@ class MemberKeepTest {
     /** The better candidate may take the anchor, but the only member to replace is kept: no start and no repeated pass. */
     @Test void anAffinityReturnWaitsForAMemberItMayDrain() throws Exception {
         try (var rig = new Rig()) {
-            stabilize(rig, PipeId.BOOTSTRAP);
             for (int i = 0; i < 3; i++) rig.cache.report(BETTER, KIND, "", CarrierCache.Outcome.USABLE);
             var quota = quota("quota", 1, ROUTE, BETTER).affinity(QuotaAffinity.returnHold(Duration.ZERO)).build();
             try (var control = rig.controller(rig.dialing(BETTER), rig.dialing(ROUTE)).manage(rig.session, quotas(1, quota),
@@ -193,6 +190,25 @@ class MemberKeepTest {
         });
         awaitCapacity(rig.session, view -> view.members().stream().filter(m -> m.pipes().contains(pipe))
                 .allMatch(m -> m.stable() == m.expected()), rig::tick);
+    }
+
+    /** A better member claimed later stands by until it settles, then takes the primary role. */
+    @Test void aBetterStandbyBecomesPrimaryOnceItSettles() throws Exception {
+        try (var rig = new Rig()) {
+            var quota = quota("quota", 2, BETTER, ROUTE).primaryPercent(50).build();
+            var controller = rig.controller(rig.candidate(BETTER, KIND, "", List.of(DUPLEX)), rig.candidate(ROUTE, KIND, "", List.of(DUPLEX)));
+            var pipe = rig.add();
+            var incumbent = rig.member(pipe).id();
+            try (var control = controller.manage(rig.session, quotas(1, quota("quota", 1, BETTER, ROUTE).primaryPercent(50).build()),
+                    claims(keep(ROUTE, pipe)))) {
+                observe(control, view -> !view.roles().isEmpty()
+                        && view.roles().getFirst().primary().equals(List.of(incumbent)));
+                control.claim(keep(BETTER, PipeId.BOOTSTRAP));
+                control.setTarget(quotas(2, quota));
+                var id = rig.member(PipeId.BOOTSTRAP).id();
+                observe(control, view -> view.targetRevision() == 2 && view.roles().getFirst().primary().equals(List.of(id)), rig::tick);
+            }
+        }
     }
 
     @Test void theSlotOfABrokenKeptMemberIsFilledAgain() throws Exception {

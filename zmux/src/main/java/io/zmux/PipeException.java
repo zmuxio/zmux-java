@@ -6,4 +6,8 @@ public abstract sealed class PipeException extends ZmuxException permits PipeGon
     PipeException(String message) {
         super(message);
     }
+
+    PipeException(String message, Throwable cause) {
+        super(message, cause);
+    }
 }

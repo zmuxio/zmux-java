@@ -142,7 +142,8 @@ class QuotaAffinitySessionTest {
 
     /**
      * A failover or a return whose member finds no join room starts nothing and leaves the anchor as it was; with room
-     * the same move runs, and the anchor follows its confirmed member with that move's cause.
+     * the same move runs, and the anchor follows its confirmed member with that move's cause. Neither end probes an
+     * idle pipe, so a return depends on the evidence it asks for.
      */
     @ParameterizedTest @EnumSource(value = AffinityCause.class, names = {"FAILOVER", "RETURN"})
     void aMoveWaitsForJoinRoomWithoutTouchingTheAnchor(AffinityCause cause) throws Exception {
@@ -151,8 +152,8 @@ class QuotaAffinitySessionTest {
             var roomy = SessionPolicy.defaults().withStabilityHold(Duration.ZERO)
                     .withLimits(CapacityLimits.defaults().withSteadyAttachments(4).withJoinHeadroom(4));
             var io = MemoryPipe.pair(Framing.BYTE_STREAM);
-            try (var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 4).multipath(SessionTestSupport.paths(4).steadyAttachments(4).joinHeadroom(4).stabilityHold(Duration.ZERO).build()).build(),
-                    SessionTestSupport.config(loops, 8), new PipeIo[] {io[0].withCarrier(CarrierKind.QUIC), io[1]})) {
+            try (var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 4).multipath(SessionTestSupport.paths(4).steadyAttachments(4).joinHeadroom(4).stabilityHold(Duration.ZERO).build()).scheduling(MemberClaimTest.QUIET).build(),
+                    SessionTestSupport.configBuilder(loops, 8).scheduling(MemberClaimTest.QUIET).build(), new PipeIo[] {io[0].withCarrier(CarrierKind.QUIC), io[1]})) {
                 fixture.client.membership().setSessionPolicy(roomy.withRevision(1)
                         .withLimits(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(0)));
                 var opened = new java.util.concurrent.atomic.AtomicInteger();

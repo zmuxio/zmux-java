@@ -240,7 +240,7 @@ class SealTest {
     }
 
     /** The largest application data of message 2 the handshake accepts, measured: message 2 is then at the floor, and no first bytes fit beside it. */
-    private static int largestAppData(ZmuxConfig cfg, Profile profile) throws Exception {
+    static int largestAppData(ZmuxConfig cfg, Profile profile) throws Exception {
         int fits = 0;
         int over = 8192 + 1; // the handshake message floor
         while (over - fits > 1) {

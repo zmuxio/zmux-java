@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @Timeout(30)
 class JoinReceiptTest {
-    // The session arms only its earliest protocol timer. Keep the proof deadline ahead of delayed ACKs.
+    // Ahead of every delayed ACK: a jump to the deadline leaves none overdue.
     private static final long PROOF_DEADLINE = ManualClock.ACK_DELAY_NANOS / 2;
 
     private static ZmuxConfig config(EventLoops loops, int cap) {
@@ -89,6 +89,14 @@ class JoinReceiptTest {
         }
     }
 
+    /**
+     * The owner registers the proof wait and its deadline in one turn. The clock does not show that deadline while
+     * another protocol timer, such as the randomly drawn first idle probe, is due earlier.
+     */
+    private static void awaitProofWait(ZmuxSession session) throws Exception {
+        SessionTestSupport.await(session, () -> (boolean) session.run(op -> io.zmux.internal.core.CoreProbe.peerAttachedWaiting(session.core)));
+    }
+
     /** A send-only join's proof must travel on the bootstrap pipe. Hold that exact write in flight. */
     private static final class AckGate implements PipeWriter {
         private final PipeWriter inner;
@@ -156,7 +164,7 @@ class JoinReceiptTest {
                     try {
                         var attached = observed.waitAttached();
                         assertFalse(attached.isDone(), "the peer's positive PIPE_ACK is still in flight");
-                        SessionTestSupport.await(c, () -> clock.pending().contains(deadline));
+                        awaitProofWait(c);
                         clock.jump(Duration.ofNanos(deadline));
                         c.driver.executeCarrier(() -> io.zmux.internal.core.ObserverFixture.wakeWaiters(c.core));
                         reason = early ? assertThrows(JoinTimeoutException.class, returned::awaitAttached)
@@ -196,7 +204,7 @@ class JoinReceiptTest {
                 var attempt = c.driver.addPipe(PipeIo.of(pair[0].reader(), new SessionTestSupport.LateConfirm(pair[0].writer(), send::complete)), opts.join());
                 attempt.get(5, TimeUnit.SECONDS);
                 var joining = workers.submit(() -> c.joinCarrier(attempt, opts, deadline));
-                SessionTestSupport.await(c, () -> clock.pending().contains(deadline));
+                awaitProofWait(c);
                 var handle = early ? joining.get(5, TimeUnit.SECONDS)
                         : c.pipes().stream().filter(p -> !p.id().equals(PipeId.BOOTSTRAP)).findFirst().orElseThrow();
                 var waiting = handle.waitAttached();

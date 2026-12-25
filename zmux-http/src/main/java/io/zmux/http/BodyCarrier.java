@@ -78,6 +78,8 @@ final class BodyCarrier {
     private ChannelFuture lastWrite;
     /** Why the carrier was lost (a refusing response, say); later writes fail with it. */
     private Throwable lostCause;
+    /** The first failed write: what the channel's end reports when nothing arrived that explains it. */
+    private Throwable writeFailure;
     /**
      * The body bytes this carrier handed to the channel whose write has not completed (flushed to the socket, or to the
      * stream's connection). Changed on the loop, read by the writer's unsent() on the driver's thread.
@@ -109,7 +111,7 @@ final class BodyCarrier {
         // that is shutting down runs no more of zmux's calls, so its input fails outright.
         ch.closeFuture().addListener(f -> {
             if (loop.isShuttingDown()) input.fail(new ClosedChannelException());
-            lost(new ClosedChannelException());
+            lost(writeFailure != null ? writeFailure : new ClosedChannelException());
             channelEnded = true;
             if (loop.isShuttingDown()) { input.close(); inClosed = true; }
             checkRelease();
@@ -405,6 +407,7 @@ final class BodyCarrier {
         written.addListener(result -> {
             if (result.isSuccess()) completion.completed();
             else {
+                writeFailed(result.cause());
                 int confirmed = 0;
                 int from = 0;
                 for (int i = 0; i < messages.size() && messages.get(i).isSuccess(); i++) {
@@ -414,6 +417,11 @@ final class BodyCarrier {
                 completion.failed(result.cause(), confirmed);
             }
         });
+    }
+
+    /** A write failed; the response may still arrive (see {@link io.zmux.http.internal.HttpTransport#writeFailed}). */
+    void writeFailed(Throwable cause) {
+        if (writeFailure == null) writeFailure = cause;
     }
 
     /** Counts n bytes as handed to the channel until write completes, whatever its outcome. */

@@ -347,8 +347,8 @@ final class AckEngine {
 
     boolean canMarkActivity(Pipe.OutLane lane) { return lane.activity.size() < lane.log.capacity(); }
 
-    /** Records a produced batch for RTT samples and idle accounting; ahead is queue_p at its hand-over (unsent_ahead over R_p, both then). */
-    void onSent(Pipe p, Pipe.OutLane ol, long startPos, WriteHandoff w, long now, long queue) {
+    /** Records a produced batch for RTT samples and idle accounting. */
+    void onSent(Pipe p, Pipe.OutLane ol, long startPos, WriteHandoff w, long now) {
         if (w.activity()) ol.activity.add(ol.tx.pos());
         if (ol.lane != 0 && !ol.st.confirmed()) return;
         AckEngine.Send ps = p.out().snd;
@@ -369,6 +369,7 @@ final class AckEngine {
             long end = so + w.elicitEnd();
             if (ps.samples.isEmpty()) {
                 // Nothing was in flight: the pipe was idle, and a delivery window never spans a gap.
+                Pacer.idle(p, now, Time.sub(now, ps.deliveredAt));
                 ps.deliveredAt = now;
                 ps.firstSentAt = now;
                 ps.delivery.discard();
@@ -380,7 +381,7 @@ final class AckEngine {
             // are application-limited however much data waits.
             boolean bubble = ps.re.bubbleInFlight(ps.cum) || ps.pacedEnd <= ps.cum;
             var sample = new Pipe.Sample(end, now, ps.delivered, ps.deliveredAt, ps.firstSentAt,
-                    ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), queue, w.suspicion(), end - so, ps.so - end, 0, 0, 0,
+                    ps.re.blockEpoch(), bubble, Math.max(0, so - ps.cum), w.suspicion(), end - so, ps.so - end, 0, 0, 0,
                     w.streamData(), p.mp() == null ? 0 : p.out().queuedBytes(), sentLimits(p, ps, w), false);
             // Reserve the oldest unacknowledged samples for stall timing. Emergency
             // control may replace the last estimator sample while data stays held; it keeps that sample's limits.
@@ -588,7 +589,7 @@ final class AckEngine {
             port.advanced(p, ol, false);
             return;
         }
-        long newly = cum - ps.cum;
+        long from = ps.cum, newly = cum - from;
         ps.cum = cum;
         int covered = 0;
         while (covered < ps.deliveryEnds.size() && ps.deliveryEnds.get(covered) <= cum) covered++;
@@ -601,12 +602,12 @@ final class AckEngine {
         long sampleRtt = 0, sampleSentAt = 0, sampleFwd = 0;
         boolean hasRtt = false, hasFwd = false;
         double sampleRate = 0;
-        Pipe.Sample last = null;
+        Pipe.Sample last = null, newest = null;
         int i = 0;
         int limits = 0;
         boolean carried = false;
         while (i < ps.samples.size() && ps.samples.get(i).end() <= cum) {
-            last = ps.samples.get(i++);
+            newest = last = ps.samples.get(i++);
             limits |= last.limits();
             carried |= last.streamData();
         }
@@ -617,7 +618,16 @@ final class AckEngine {
             boolean reached = next.end() - next.lead() < cum;
             if (reached || next.merged()) limits |= next.limits();
             carried |= reached && next.streamData();
+            if (reached) newest = next;
         }
+        if (p.mp() != null) {
+            // Before the advance changes the stall clock or the RTT estimate.
+            long held = top == cum ? Math.min(Time.mul(delayMicros, Time.MICROSECOND), peerDelay) : 0;
+            p.mp().service.advanced(from, cum, ps.samples.isEmpty() ? null : Seq.first(ps.samples),
+                    newest == null || newest.merged() ? null : newest, held, ps.rtt, peerDelay, now);
+        }
+        // With all that asked for an acknowledgement acknowledged, no data was waiting.
+        if (cum > ps.elicitEnd) limits |= DeliveryWindow.BUBBLE;
         ps.delivery.acknowledged(limits, carried);
         Pipe.Sample complete = last;
         if (covered > 0 && i < ps.samples.size()) {
@@ -663,14 +673,18 @@ final class AckEngine {
                     sampleFwd = Time.sub(Time.sub(Time.mul(rxAckTime, Time.MICROSECOND), ad), sent);
                     hasFwd = true;
                 }
-                if (first && r.has()) p.firstRtt.settle(null);
+                if (first && r.has()) p.receipt.firstRtt().settle(null);
                 ps.rttSampleEnd = complete.end();
                 port.rttSampled(p, r.min());
             }
             long iv = Math.max(Time.sub(last.sent(), last.firstSentAt()), Time.sub(now, last.deliveredAt()));
-            if (iv > 0 && rateOk) {
+            double rate = (ps.delivered - last.delivered()) * 1e9 / iv;
+            // The queue kept the pipe busy for the adjusted delay. Where that is less than half of the interval, the
+            // sample measures a pause of the sender or an ACK the peer held back: the pipe is at least as fast.
+            boolean idle = proven && rate <= ps.re.value() && ps.re.limited(last.bubble(), last.epoch())
+                    && 2 * Time.sub(rtt, Math.min(ad, peerDelay)) < iv;
+            if (iv > 0 && rateOk && !idle) {
                 ps.re.bind(quality);
-                double rate = (ps.delivered - last.delivered()) * 1e9 / iv;
                 sampleRate = p.mp() == null ? ps.re.sample(rate, last.bubble(), last.epoch(), proven, now)
                         : ps.re.acknowledge(rate, last, proven, r, sampleRtt, sameWrite && hasRtt && ad <= peerDelay, now);
             }
@@ -781,6 +795,9 @@ final class AckEngine {
         private RttEstimator rtt = new RttEstimator();
         private final RateEstimator re = new RateEstimator();
         private final LongList deliveryEnds = new LongList();
+        /** The end of the first unacknowledged ack-eliciting record, no later than end. */
+        long firstDeliveryEnd(long end) { return deliveryEnds.size() == 0 ? end : Math.min(end, deliveryEnds.get(0)); }
+
         private long ackedElicitEnd, rttSampleEnd;
         long ackedElicitEnd() { return ackedElicitEnd; }
         long rttSampleEnd() { return rttSampleEnd; }

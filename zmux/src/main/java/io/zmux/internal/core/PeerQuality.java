@@ -231,16 +231,6 @@ final class PeerQuality {
 
     long window() { return window; }
 
-    boolean reserveRate(long now) {
-        if (budget != null && !budget.reserveReceiveView(RateEstimator.CHARGE)) return false;
-        track(Time.add(now, RateEstimator.WINDOW + 1));
-        return true;
-    }
-
-    void releaseRate() {
-        if (budget != null) budget.releaseView(RateEstimator.CHARGE);
-    }
-
     long deadline() { return reclaimAt; }
 
     void track(long expiry) { reclaimAt = Math.min(reclaimAt, expiry); }

@@ -127,7 +127,7 @@ public final class QuotaAffinityTest {
                     only(anchors.observe(target, members)));
 
             clock.advance(Duration.ofMinutes(5));
-            var back = anchors.maintain(KEY, quota, members, new ArrayList<>());
+            var back = anchors.maintain(KEY, quota, members, new ArrayList<>(), new java.util.HashSet<>());
             assertEquals("x", back.add().id());
             assertEquals(List.of(), anchors.observe(target, members), "a choice moves nothing");
             anchors.started(back.start(), java.util.Set.of(new MemberId(5)));
@@ -199,6 +199,8 @@ public final class QuotaAffinityTest {
         private final List<String> starts = new ArrayList<>(), drained = new ArrayList<>();
         private final List<QuotaAnchors.Change> events = new ArrayList<>();
         private final Map<String, Long> suppressions = new HashMap<>();
+        /** The candidates whose members were asked for proof at the last barrier. */
+        private final java.util.Set<String> proofs = new java.util.LinkedHashSet<>();
         private String lastWait, blockedReason, replacementCandidate;
         private Long nextWake;
         private int replacements, uncovered;
@@ -423,6 +425,7 @@ public final class QuotaAffinityTest {
         private MemberId intent;
 
         private void quiesce() {
+            proofs.clear();
             if (measuredRatio != null) {
                 long now = clock.now();
                 double measured = cache.scoreAt(key((String) measuredRatio.get("candidate")), now).reliability()
@@ -492,7 +495,9 @@ public final class QuotaAffinityTest {
                 return true;
             }
             if (missing || !open.isEmpty() || !QuotaAnchors.enabled(quota)) return false;
-            var maintenance = anchors.maintain(KEY, quota, live.stream().map(Member::view).toList(), new ArrayList<>());
+            var unsettled = new java.util.HashSet<MemberId>();
+            var maintenance = anchors.maintain(KEY, quota, live.stream().map(Member::view).toList(), new ArrayList<>(), unsettled);
+            live.stream().filter(m -> unsettled.contains(m.id)).forEach(m -> proofs.add(m.candidate));
             if (maintenance == null || maintenance.add() == null) {
                 nextWake = maintenance == null ? null : maintenance.retry();
                 return false;
@@ -553,6 +558,7 @@ public final class QuotaAffinityTest {
                     case "replacements_started" -> (long) replacements;
                     case "replacement_candidate" -> replacementCandidate;
                     case "drained_candidates" -> drained;
+                    case "proof_requested" -> List.copyOf(proofs);
                     case "members_by_candidate" -> {
                         var result = new LinkedHashMap<String, Object>();
                         for (var m : members) result.merge(m.candidate, 1L, (a, b) -> (Long) a + (Long) b);

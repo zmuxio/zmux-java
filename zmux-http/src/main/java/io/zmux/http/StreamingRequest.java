@@ -37,6 +37,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * One streaming carrier ({@link HttpCarrierClient#dial(URI, HttpDialOptions)}) and the redirects of its request. Until
@@ -70,6 +71,8 @@ final class StreamingRequest {
     private boolean redirecting;
     /** A response that is not a redirect arrived: nothing more is kept or followed. */
     private boolean settled, accepted;
+    /** The last request whose response a failed write waits for. */
+    private BodyCarrier awaited;
     /** Copies of the uplink bytes written so far; null once beyond the bound or settled. */
     private ArrayList<ByteBuf> kept = new ArrayList<>();
     private long keptBytes;
@@ -169,8 +172,9 @@ final class StreamingRequest {
         boolean h1 = !Requests.multiplexed(ch);
         HttpRequest req = openingHead(u, headers, field, get, h1);
         ChannelPromise opening = ch.newPromise();
+        ChannelPromise head = ch.newPromise(); // opening's result, a failure once no response can follow it
         BodyCarrier c = new BodyCarrier(ch, Framing.BYTE_STREAM, reads, writes, new BodyCarrier.Out() {
-            @Override public ChannelFuture head() { return opening; }
+            @Override public ChannelFuture head() { return head; }
             @Override public Object content(ByteBuf data) { return new DefaultHttpContent(data); }
             @Override public Object end() { return new DefaultLastHttpContent(); }
         }, ch::close, cause -> { HttpTransport.abort(ch); return null; });
@@ -181,10 +185,13 @@ final class StreamingRequest {
             @Override public void response(boolean ok) { settle(gen, ok); }
         }));
         opening.addListener(done -> {
-            if (!done.isSuccess()) {
-                c.lost(done.cause());
-                HttpTransport.abort(ch);
+            if (done.isSuccess()) {
+                head.setSuccess();
+                return;
             }
+            c.writeFailed(done.cause());
+            boundResponse(c, gen);
+            HttpTransport.writeFailed(ch, done.cause(), () -> head.setFailure(done.cause()));
         });
         var preface = prefix;
         var held = replay.isEmpty() ? List.<ByteBuf>of() : replay.stream().map(ByteBuf::retainedDuplicate).toList();
@@ -197,7 +204,7 @@ final class StreamingRequest {
             for (ByteBuf bytes : held) bytes.release();
             opening.tryFailure(new java.nio.channels.ClosedChannelException());
         });
-        return new Opened(c, opening);
+        return new Opened(c, head);
     }
 
     static HttpRequest openingHead(URI u, Map<String, List<String>> headers, CarrierCredential.HeaderField field,
@@ -231,6 +238,26 @@ final class StreamingRequest {
         for (ByteBuf bytes : replay) writes.add(ch.write(new DefaultHttpContent(bytes)));
         writes.finish(opening);
         ch.flush();
+    }
+
+    /**
+     * A write on request gen failed: its channel closes. Before the response, that is once the response or the
+     * connection's end was read, or after the client's timeout; the response brings the first input, so nothing has
+     * paused reading yet. After it nothing is awaited, and a paused reader would never see the connection's end: the
+     * channel closes at once.
+     */
+    private void boundResponse(BodyCarrier c, int gen) {
+        boolean answered, first;
+        synchronized (this) {
+            answered = settled || gen != generation;
+            first = awaited != c;
+            awaited = c;
+        }
+        if (answered) HttpTransport.abort(c.ch);
+        else if (first && c.ch.isActive()) {
+            var bound = Loops.schedule(c.ch.eventLoop(), () -> HttpTransport.abort(c.ch), client.timeout.toNanos(), TimeUnit.NANOSECONDS, () -> {});
+            c.ch.closeFuture().addListener(closed -> Loops.cancel(bound));
+        }
     }
 
     /** The first response that is not a redirect: the carrier keeps no more. */
@@ -299,9 +326,11 @@ final class StreamingRequest {
                 List<PipeWriter.Completion> done;
                 PipeReader.Sink s;
                 boolean closeReader, closeWriter;
+                int replayGeneration;
                 Throwable why = null;
                 synchronized (this) {
                     if (failure != null) { ch.close(); return; }
+                    replayGeneration = generation;
                     // Every byte kept so far, the writes made while redirecting among them, goes
                     // first on the new request, and later writes go to it: one step under the lock.
                     try {
@@ -341,9 +370,7 @@ final class StreamingRequest {
                     else if (s != null) readerOf(nc).start(s);
                 }
                 if (writes && closeWriter) writerOf(nc).close();
-                replayed.addListener(result -> {
-                    for (PipeWriter.Completion completion : done) completeWrite(completion, result.cause());
-                });
+                for (PipeWriter.Completion completion : done) replayed(replayed, replayGeneration, completion);
             }, () -> { ch.close(); fail(new java.nio.channels.ClosedChannelException()); });
         });
         return true;
@@ -511,22 +538,10 @@ final class StreamingRequest {
                 @Override public void failed(Throwable cause) {
                     // The response may still be on its way (a front that answers and closes): it
                     // decides, read before the connection's end is.
+                    boundResponse(c, gen);
                     // report is safe on any thread: a loop that refuses it has it here.
-                    c.ch.closeFuture().addListener(x -> Loops.run(c.ch.eventLoop(), () -> report(cause), () -> report(cause)));
-                }
-
-                private void report(Throwable cause) {
-                    ChannelFuture replayed = null;
-                    Throwable why;
-                    synchronized (StreamingRequest.this) {
-                        if (kept && gen != generation && failure == null) {
-                            if (redirecting) { deferred.add(done); return; }
-                            replayed = currentOpening;
-                        }
-                        why = failure;
-                    }
-                    if (replayed != null) replayed.addListener(result -> completeWrite(done, result.cause()));
-                    else done.failed(why != null ? why : cause);
+                    c.ch.closeFuture().addListener(x -> Loops.run(c.ch.eventLoop(), () -> writeFailed(gen, kept, done, cause),
+                            () -> writeFailed(gen, kept, done, cause)));
                 }
             });
         }
@@ -545,8 +560,28 @@ final class StreamingRequest {
         }
     }
 
-    private static void completeWrite(PipeWriter.Completion completion, Throwable cause) {
-        if (cause == null) completion.completed();
-        else completion.failed(cause);
+    /** A write that request gen repeats with its opening. */
+    private void replayed(ChannelFuture opening, int gen, PipeWriter.Completion done) {
+        opening.addListener(result -> {
+            if (result.isSuccess()) done.completed();
+            else writeFailed(gen, true, done, result.cause());
+        });
+    }
+
+    /** A write on request gen failed: a kept one goes with the request that followed a redirect, any other fails. */
+    private void writeFailed(int gen, boolean kept, PipeWriter.Completion done, Throwable cause) {
+        ChannelFuture next = null;
+        int nextGeneration;
+        Throwable why;
+        synchronized (this) {
+            nextGeneration = generation;
+            if (kept && gen != nextGeneration && failure == null) {
+                if (redirecting) { deferred.add(done); return; }
+                next = currentOpening;
+            }
+            why = failure;
+        }
+        if (next != null) replayed(next, nextGeneration, done);
+        else done.failed(why != null ? why : cause);
     }
 }

@@ -28,7 +28,7 @@ class BufferPoolTrimTest {
         pool.holdTrim();
         var budget = new MemoryBudget(16L << 20, null);
         var account = budget.reserveReceive(new SharedMemory.Admission(1, 1, 2, Batch.ENCODING_WORKSPACE,
-                0, 0, 0, 1, 1, 65535));
+                0, 0, 0, 1, 1, 65535, SharedMemory.SendSpace.NONE), false);
         long initial = budget.used();
         var batch = new Batch();
         batch.workspace(new WriteWorkspace());

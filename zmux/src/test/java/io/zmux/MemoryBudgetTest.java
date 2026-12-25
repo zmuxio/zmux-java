@@ -92,9 +92,12 @@ class MemoryBudgetTest {
         assertTrue(budget.ledger.tryCharge(2));
         assertEquals(Long.MAX_VALUE, budget.used());
         assertTrue(budget.snapshot().overflow());
-        assertThrows(IllegalArgumentException.class, () -> budget.setLimit(2));
-        budget.ledger.release(Long.MAX_VALUE);
+        budget.setLimit(Long.MAX_VALUE - 1);
+        assertFalse(budget.ledger.tryCharge(1), "a total beyond the counter leaves nothing free");
         budget.setLimit(2);
+        assertTrue(budget.pressure());
+        assertEquals(1, budget.snapshot().sequence());
+        budget.ledger.release(Long.MAX_VALUE);
         assertFalse(budget.snapshot().overflow());
         assertTrue(budget.pressure());
     }
@@ -112,7 +115,7 @@ class MemoryBudgetTest {
         try {
             assertEquals(128, session.localParams().maxStreamsBidi);
             assertEquals(16, session.localParams().maxStreamsUni);
-            assertEquals(2_818_304, a.budget().used());
+            assertEquals(2_885_888, a.budget().used());
             assertEquals(0, b.budget().used());
         } finally { session.abandon(); }
         assertEquals(0, a.budget().used());
@@ -126,8 +129,10 @@ class MemoryBudgetTest {
         assertTrue(budget.ledger.tryCharge((24L << 20) - hook));
         assertTrue(budget.pressure());
         assertFalse(budget.ledger.tryCharge(1));
-        assertThrows(IllegalArgumentException.class, () -> budget.setLimit(budget.used() - 1));
-        assertEquals(24L << 20, budget.limit());
+        budget.setLimit(budget.used() - 1);
+        assertEquals((24L << 20) - 1, budget.limit());
+        assertEquals(24L << 20, budget.used());
+        budget.setLimit(24L << 20);
         assertEquals(24L << 20, snapshots.poll(5, TimeUnit.SECONDS));
         budget.ledger.release(6L << 20);
         assertTrue(budget.pressure());

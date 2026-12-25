@@ -152,7 +152,7 @@ class DeliveryCapacityTest {
 
     @Test void shortAckExchangesSpillOnlyTheFifthReceiptAndRefundOnExpiry() {
         var budget = new MemoryBudget(16L << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535);
+        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535, false);
         var timing = new ReceiveTiming(account);
         long initial = budget.used();
         long step = Time.MILLISECOND;
@@ -176,7 +176,7 @@ class DeliveryCapacityTest {
 
     @Test void equalAckOffsetsRetainExactExpiryWithoutOneNodePerReceipt() {
         var budget = new MemoryBudget(16L << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535);
+        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535, false);
         long initial = budget.used();
         var timing = new ReceiveTiming(account);
         long step = Time.MILLISECOND;
@@ -209,7 +209,7 @@ class DeliveryCapacityTest {
 
     @Test void timedAckHistoryExpiresAndAnUnfundedMinimumCannotBiasTheEstimate() {
         var budget = new MemoryBudget(16L << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535);
+        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535, false);
         long initial = budget.used();
         var timing = new ReceiveTiming(account);
         long step = Time.MILLISECOND;

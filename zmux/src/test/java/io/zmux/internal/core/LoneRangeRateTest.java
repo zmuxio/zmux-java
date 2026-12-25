@@ -9,7 +9,8 @@ import org.junit.jupiter.api.Test;
 /**
  * A rise of the propagation delay delays a lone range as much as a queue would: with nothing of the
  * pipe unacknowledged ahead it proves no queue, so its few bytes over the idle time before it do not
- * replace R_p, nor do a few control bytes ahead. The same delay behind a deep backlog is queue-proven.
+ * replace R_p, nor do a few control bytes ahead. The same delay behind a deep backlog is queue-proven,
+ * but a sample over more than twice that delay tells only that the pipe is at least as fast.
  */
 class LoneRangeRateTest {
     private static final long MS = Time.MILLISECOND;
@@ -18,6 +19,8 @@ class LoneRangeRateTest {
     private final Pipe.OutLane lane = pipe.out().lanes.getFirst();
     private final AckEngine engine;
     private long end;
+    /** From the last acknowledged range to each range. */
+    private long pause;
 
     LoneRangeRateTest() {
         TransportParams none = new TransportParams();
@@ -37,7 +40,7 @@ class LoneRangeRateTest {
         long start = end;
         end += n;
         Poke.set(ps, "so", end);
-        ps.samples().add(new Pipe.Sample(end, sent, start, now - 100 * MS, sent, 0, true, backlog, 0, false));
+        ps.samples().add(new Pipe.Sample(end, sent, start, now - 100 * MS, sent - pause, 0, true, backlog, false));
         Poke.set(ps, "deliveredAt", now - 100 * MS);
         lane.segs.add(start, end, start);
         engine.acked(lane, end);
@@ -63,5 +66,28 @@ class LoneRangeRateTest {
             at += 100 * MS;
         }
         assertEquals(3e4, pipe.out().snd.re().value(), "a backlog behind the same delay is queue-proven");
+    }
+
+    @Test
+    void aQueueForLessThanHalfTheIntervalIsNoRate() throws Exception {
+        ack(0, MS / 10, 3000, 0); // min_rtt 100 us
+        double before = pipe.out().snd.re().value();
+        ack(Time.SECOND, Time.SECOND + 40 * MS, 100, 1 << 20); // of 100 ms
+        assertEquals(before, pipe.out().snd.re().value(), "an ACK held back replaced R_p");
+        pause = Time.SECOND;
+        long at = 2 * Time.SECOND;
+        for (int i = 0; i < 20; i++) {
+            ack(at, at + 10 * MS, 100, 1 << 20);
+            at += Time.SECOND;
+        }
+        assertEquals(before, pipe.out().snd.re().value(), "a pause replaced R_p");
+        ack(at, at + 10 * MS, 4 << 20, 1 << 20);
+        assertEquals(4 << 20, pipe.out().snd.re().value(), "carried in spite of the pause");
+        pause = 0;
+        for (int i = 0; i < 20; i++) {
+            at += Time.SECOND;
+            ack(at, at + 60 * MS, 3000, 1 << 20);
+        }
+        assertEquals(3e4, pipe.out().snd.re().value(), "queue-proven");
     }
 }

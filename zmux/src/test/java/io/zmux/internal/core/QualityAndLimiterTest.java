@@ -45,8 +45,8 @@ class QualityAndLimiterTest {
     }
 
     @Test void delayedWindowPermissionCannotSpendAnExhaustedBudget() {
-        long initial = ReceiveLayout.WORKING + CoreConfig.DEFAULT_CONNECTION_WINDOW * ConnFlow.RECEIVE_COST;
-        long slack = 100 + ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR + 65535 * ConnFlow.RECEIVE_COST + 1;
+        long initial = ConnFlow.working(false) + CoreConfig.DEFAULT_CONNECTION_WINDOW * ConnFlow.RECEIVE_COST;
+        long slack = 100 + ReceiveLayout.STREAM_CHARGE + SendBacking.PREAMBLE_CHARGE + 65535 * ConnFlow.RECEIVE_COST + 1;
         var budget = new MemoryBudget(initial + slack, null);
         var config = CoreConfig.builder().windowPredicate(true).budget(budget);
         config.local().maxStreamsBidi = 0;

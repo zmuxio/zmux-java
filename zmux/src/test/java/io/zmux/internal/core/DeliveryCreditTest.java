@@ -34,12 +34,6 @@ class DeliveryCreditTest {
         return n;
     }
 
-    private static PathScheduler.Decision on(Pipe pipe) {
-        var d = new PathScheduler.Decision();
-        Poke.set(d, "p", pipe);
-        return d;
-    }
-
     private Stream stream(int n) throws Exception {
         var st = s.streams().openStream(true);
         write(st, n);
@@ -134,7 +128,7 @@ class DeliveryCreditTest {
         var other = PipeTargetTest.appendOut(s, true, Attach.OUT_ACTIVE, Attach.IN_NONE);
         assertEquals(1, p.out().creditHold.count());
         assertEquals(0, other.out().creditHold.count() + s.pipes().creditHold.count());
-        s.mp().scheduler.bindOnSend(on(other), st);
+        s.mp().scheduler.bindOnSend(other, st, 0);
         assertEquals(0, p.out().creditHold.count());
         assertEquals(1, other.out().creditHold.count());
         s.setStreamPolicy(st, CoreConfig.Policy.SPREAD_RATE_WEIGHTED);

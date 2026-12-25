@@ -11,7 +11,6 @@ import io.zmux.internal.util.Num;
  */
 final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     private final Runnable creditDue;
-    private final long sendFloor;
     private final boolean multipath;
     private final Runnable historyRoom;
     private io.zmux.internal.buffer.ReadBuf.SendPool pool;
@@ -52,7 +51,6 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
         super(budget);
         this.creditDue = creditDue;
         this.multipath = multipath;
-        this.sendFloor = sendFloor(multipath);
         this.historyRoom = historyRoom;
         this.initialWindow = initialWindow;
         win = initialWindow;
@@ -60,16 +58,16 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     }
 
     static SharedMemory.Receive reserveInitial(SharedMemory budget, long desired, long bidi, long uni,
-                                               boolean multipath, long recordSize) {
+                                               boolean multipath, long recordSize, boolean offer) {
         if (budget == null) return null;
         SharedMemory.Receive receive = budget.reserveReceive(new SharedMemory.Admission(
                 Math.min(desired, MIN_INITIAL_WINDOW), desired, RECEIVE_COST, ReceiveLayout.WORKING,
                 ReceiveLayout.LOAN_FLOOR, bidi, uni, slotMetadata(true, false, multipath), slotMetadata(false, false, multipath),
-                recordSize));
+                recordSize, sendSpace(multipath)), offer);
         if (receive == null) throw new SharedMemory.Unavailable();
         // Window growth is optional; opening a local bidirectional stream is not. Growth leaves one local
         // direction funded, and a released one returns to that reserve.
-        receive.keepFree(ReceiveLayout.STREAM_CHARGE + sendFloor(multipath));
+        receive.keepFree(slotMetadata(true, true, multipath) + SendBacking.PREAMBLE_CHARGE);
         return receive;
     }
 
@@ -102,40 +100,46 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     }
 
     boolean openImpossible(boolean bidi) {
-        long unit = slotMetadata(bidi, true, multipath) + sendFloor;
+        long unit = slotMetadata(bidi, true, multipath) + SendBacking.PREAMBLE_CHARGE;
         return budget != null && budget.decide(unit, unit) == SharedMemory.Decision.IMPOSSIBLE;
     }
 
     long reserveStreams(long n, boolean bidi, boolean local) {
-        return budget == null ? n : budget.reserveStreams(n, slotMetadata(bidi, local, multipath), local ? sendFloor : 0);
+        return budget == null ? n : budget.reserveStreams(n, slotMetadata(bidi, local, multipath), preambleCharge(local));
     }
 
     void releaseStreams(long n, boolean bidi, boolean local) {
-        if (budget != null) budget.releaseStreams(n, slotMetadata(bidi, local, multipath), local ? sendFloor : 0);
+        if (budget != null) budget.releaseStreams(n, slotMetadata(bidi, local, multipath), preambleCharge(local));
     }
 
-    // One reusable history page lets each reply dispatch independently, even if every
+    private static long preambleCharge(boolean local) { return local ? SendBacking.PREAMBLE_CHARGE : 0; }
+
+    // One reusable history page lets each direction dispatch independently, even if every
     // other direction is waiting for credit or ACK. Payload is funded at write time.
     private static long slotMetadata(boolean bidi, boolean local, boolean multipath) {
         // A local unidirectional stream also owns a handle, direction and index.
-        if (local) return ReceiveLayout.STREAM_CHARGE;
-        return ReceiveLayout.STREAM_CHARGE + (bidi ? SendBacking.REPLY_METADATA + (multipath ? SendHistory.PAGE_CHARGE : 0) : 0);
+        return ReceiveLayout.STREAM_CHARGE + (!local && bidi ? SendBacking.REPLY_METADATA : 0)
+                + (multipath && (local || bidi) ? SendHistory.PAGE_CHARGE : 0);
     }
 
-    static long sendFloor(boolean multipath) {
-        return SendBacking.FLOOR + (multipath ? SendHistory.FLOOR : 0);
+    /** What a session prepays beside its credit and stream slots. */
+    static long working(boolean multipath) {
+        var send = sendSpace(multipath);
+        return ReceiveLayout.WORKING + send.blocks() + send.history();
     }
 
-    SendBacking newBacking() { return newBacking(true); }
+    static SharedMemory.SendSpace sendSpace(boolean multipath) {
+        return new SharedMemory.SendSpace(SendBacking.SPACE, multipath ? SendHistory.SPACE : 0);
+    }
 
-    SendBacking newBacking(boolean prepaid) {
-        return new SendBacking(this, budget, prepaid || budget == null ? sendFloor : 0);
+    SendBacking newBacking(Direction direction, boolean local) {
+        return new SendBacking(this, budget, direction, local);
     }
 
     void materialize(boolean bidi, boolean local, int delta) {
         if (budget == null) return;
         long metadata = slotMetadata(bidi, local, multipath);
-        if (!local && bidi && multipath) metadata -= SendHistory.PAGE_CHARGE;
+        if ((local || bidi) && multipath) metadata -= SendHistory.PAGE_CHARGE;
         budget.materialize(delta * metadata);
     }
 
@@ -150,13 +154,13 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
 
     void waitOpen(boolean bidi, Object request, Runnable wake) {
         if (budget == null) return;
-        long charge = slotMetadata(bidi, true, multipath) + sendFloor;
+        long charge = slotMetadata(bidi, true, multipath) + SendBacking.PREAMBLE_CHARGE;
         budget.register(request, charge, charge, 0, false, wake);
     }
     void withdraw(Waiter request) { if (budget != null) request.removeMemoryWait(budget); }
 
     long reserveOpen(boolean bidi, Waiter request) {
-        return budget == null ? 1 : budget.reserveStreams(request, 1, slotMetadata(bidi, true, multipath), sendFloor);
+        return budget == null ? 1 : budget.reserveStreams(request, 1, slotMetadata(bidi, true, multipath), SendBacking.PREAMBLE_CHARGE);
     }
 
     boolean reserveOptional(long bytes) { return budget == null || budget.reserveView(bytes); }
@@ -165,10 +169,22 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
         if (budget != null) budget.releaseView(bytes);
     }
 
+    boolean reserveHistory(long bytes) { return budget == null || budget.reserveHistory(bytes); }
+
+    void releaseHistory(long bytes) {
+        if (budget != null) budget.releaseHistory(bytes);
+    }
+
+    private void registerHistory(SendHistory history) {
+        long page = SendHistory.PAGE_CHARGE;
+        budget.register(history, page, page <= budget.sendSpace().history() ? 0 : page, 0, false, roomReady);
+        budget.offerSendSpace(history, page, false);
+    }
+
     void waitHistory(SendHistory history, boolean waiting) {
         if (waiting) {
             historyWaiters.add(history.roomLink);
-            if (roomReady != null) budget.register(history, SendHistory.PAGE_CHARGE, SendHistory.PAGE_CHARGE, 0, false, roomReady);
+            if (roomReady != null) registerHistory(history);
         } else {
             history.roomLink.remove();
             budget.withdraw(history);
@@ -202,7 +218,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
         for (var link = historyWaiters.first(); link != null; ) {
             var history = link.value();
             link = link.next();
-            budget.register(history, SendHistory.PAGE_CHARGE, SendHistory.PAGE_CHARGE, 0, false, ready);
+            registerHistory(history);
         }
     }
 
@@ -405,6 +421,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     }
 
     void restartEarly() {
+        if (budget != null) budget.disownSends();
         sent = 0;
         sendMax = 0;
         blocked = 0;
@@ -477,13 +494,13 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
 
     /** Follows every change of st's unsent bytes and the end of its sending part. */
     void refresh(Stream st) {
-        refresh(st.snd, st.unsent(), st.snd.wwait(), 0, st.discarded || st.snd.cancelled());
+        refresh(st.snd, st.unsent(), st.snd.queueEnd(), st.snd.wwait(), 0, st.discarded || st.snd.cancelled());
         unsentStreams += st.snd.syncUnsent();
     }
 
     /** {@link #refresh(Stream)} once n leased bytes left the lane for the queue. */
     void drained(Stream st, int n) {
-        refresh(st.snd, st.unsent(), st.snd.wwait(), n, false);
+        refresh(st.snd, st.unsent(), st.snd.queueEnd(), st.snd.wwait(), n, false);
         unsentStreams += st.snd.syncUnsent();
     }
 

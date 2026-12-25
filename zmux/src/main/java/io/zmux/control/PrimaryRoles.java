@@ -40,8 +40,9 @@ final class PrimaryRoles {
 
     /**
      * The primary members. Zero percent keeps every member primary. A held member keeps its role and is not counted.
+     * A standby that would replace a primary once it settles is added to {@code unsettled}.
      */
-    static Set<MemberId> primaries(int percent, Ranking ranking, List<Member> members) {
+    static Set<MemberId> primaries(int percent, Ranking ranking, List<Member> members, Set<MemberId> unsettled) {
         var out = new HashSet<MemberId>();
         var rank = new HashMap<String, Integer>();
         var byId = new HashMap<String, Candidate>();
@@ -57,7 +58,7 @@ final class PrimaryRoles {
             counted.add(new Ranked(m, byId.get(m.candidate()), rank.getOrDefault(m.candidate(), ranking.order().size())));
         }
         counted.sort(Comparator.comparingInt(Ranked::rank).thenComparingLong(r -> r.member().id().value()));
-        boolean[] primary = choose(percent, counted, ranking);
+        boolean[] primary = choose(percent, counted, ranking, unsettled);
         for (int i = 0; i < counted.size(); i++) if (primary[i]) out.add(counted.get(i).member().id());
         return out;
     }
@@ -68,7 +69,7 @@ final class PrimaryRoles {
      * candidate ranks strictly before it. Each swap improves the rank of the primary set, so the loop ends; members
      * of one candidate share a rank and never swap.
      */
-    private static boolean[] choose(int percent, List<Ranked> members, Ranking ranking) {
+    private static boolean[] choose(int percent, List<Ranked> members, Ranking ranking, Set<MemberId> unsettled) {
         int k = primaryCount(members.size(), percent);
         var primary = new boolean[members.size()];
         int count = 0;
@@ -95,7 +96,10 @@ final class PrimaryRoles {
             for (int i = members.size() - 1; i >= 0 && worst < 0; i--) if (primary[i]) worst = i;
             boolean swapped = false;
             for (int i = 0; worst >= 0 && i < members.size() && members.get(i).rank() < members.get(worst).rank(); i++) {
-                if (!primary[i] && qualifies(members.get(i), members.get(worst), ranking)) {
+                if (primary[i] || !qualifies(members.get(i), members.get(worst), ranking)) continue;
+                if (!members.get(i).member().settled()) {
+                    unsettled.add(members.get(i).member().id());
+                } else {
                     primary[i] = true;
                     primary[worst] = false;
                     swapped = true;
@@ -107,14 +111,14 @@ final class PrimaryRoles {
     }
 
     /**
-     * Whether standby {@code x} may replace primary {@code y}: settled, not degraded, and either a better standby
+     * Whether standby {@code x} may replace primary {@code y} once settled: not degraded, and either a better standby
      * status or tier, static choice (registration order is a standing preference), or, under score ranking at the
      * same standby status and tier, through the automatic upgrade gate. A pending retry holds it back under every
      * choice; the shared gate does not read it.
      */
     private static boolean qualifies(Ranked x, Ranked y, Ranking ranking) {
         var a = x.candidate();
-        if (!x.member().settled() || ranking.degraded().test(x.member().candidate()) || ranking.retryPending().test(a)) return false;
+        if (ranking.degraded().test(x.member().candidate()) || ranking.retryPending().test(a)) return false;
         var b = y.candidate();
         // x ranks before y, so x's candidate is in the order; y's unranked candidate yields to any ranked one.
         if (b == null || a.standby() != b.standby() || a.tier() != b.tier() || !ranking.scoreRanked()) return true;

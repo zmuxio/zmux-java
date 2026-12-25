@@ -27,14 +27,14 @@ final class SessionOffer {
     private OfferDriver driver;
 
     /**
-     * Reserves what cfg's parameters promise.
+     * Reserves what cfg's parameters promise, within the share of the memory that offers may hold.
      *
      * @throws io.zmux.internal.memory.SharedMemory.Unavailable without the memory for it
      */
     SessionOffer(SessionRegistry registry, CoreConfig cfg, RecordMode mode) {
         this.registry = registry;
         this.mode = mode;
-        grant = ReceiveGrant.reserve(cfg);
+        grant = ReceiveGrant.offer(cfg);
         this.cfg = grant.config();
         size = mode == null ? 0 : OfferWriter.encode(this.cfg.local(), true).length;
         try {
@@ -71,10 +71,16 @@ final class SessionOffer {
     /** The peer has the parameters, or a write of them started. */
     boolean sent() { return delivered || (driver != null && driver.submitted()); }
 
+    /** Whether the parameters are at the peer or planned on the carrier: a refusal then follows them. */
+    boolean planned() { return sent() || driver != null; }
+
     /** The writer of a close on carrier behind the parameters. */
     OfferDriver closer(Transport carrier, CarrierInfo info, SetupClock clock) {
         return driver != null ? driver : driver(carrier, info, clock, OfferReceipt.carried(size));
     }
+
+    /** The carrier starts a session: its capacity is no longer an offer. */
+    void identified() { grant.identified(); }
 
     /** The offered capacity under the session's final settings; null when they contradict the offered parameters. */
     ReceiveGrant adopt(CoreConfig chosen) { return grant.adopt(chosen); }

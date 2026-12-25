@@ -23,9 +23,9 @@ record FrameDesc(Kind kind, boolean bidi, boolean fin, long id, long off, long n
         return new FrameDesc(kind, false, false, id, 0, 0, value);
     }
 
-    static FrameDesc prefixRepair(long id, long off, long n, Pipe penalizedSource) {
+    static FrameDesc prefixRepair(long id, long off, long n, boolean fin, Pipe penalizedSource) {
         long source = penalizedSource == null ? -1 : penalizedSource.id + 1;
-        return new FrameDesc(Kind.STREAM, false, false, id, off, n, source);
+        return new FrameDesc(Kind.STREAM, false, fin, id, off, n, source);
     }
 
     boolean prefixRepair() { return kind == Kind.STREAM && (val == -1 || val > 0); }

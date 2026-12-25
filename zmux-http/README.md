@@ -114,7 +114,8 @@ shutdown closes their connections.
 Streaming, split and WebSocket requests follow redirects on the same host name
 (another path, or an upgrade from http to https), at most five hops; any other
 redirect fails the carrier with `HttpRedirectException`, a status other than
-2xx with `HttpStatusException`. A carrier that fails after it was set up (an
+2xx with `HttpStatusException`. WebTransport follows no redirect: its dial fails
+with the same `HttpRedirectException`. A carrier that fails after it was set up (an
 exchange carrier's peer forgot it, its deadline passed, its framing was
 violated) reports `CarrierFailedException`. All of them are `ZmuxException`s.
 

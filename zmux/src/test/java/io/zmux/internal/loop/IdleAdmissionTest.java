@@ -96,7 +96,7 @@ final class IdleAdmissionTest {
             var releases = new ArrayList<Runnable>();
             var builder = CoreConfig.builder().role(listener ? CoreConfig.Role.RESPONDER : CoreConfig.Role.INITIATOR);
             long minimum = builder.build().minimumReceiveAdmission();
-            assertEquals(333_056, minimum);
+            assertEquals(400_640, minimum);
             try (var registration = listener ? ledger.register(0) : null) {
                 builder.budget(listener ? registration : ledger);
                 for (int i = 0; i < 9; i++) {
@@ -105,9 +105,9 @@ final class IdleAdmissionTest {
                     releases.add(release);
                     var session = new Session(builder.build(), 0);
                     sessions.add(session);
-                    assertEquals(128, session.localParams().maxStreamsBidi);
-                    assertEquals(16, session.localParams().maxStreamsUni);
-                    assertEquals(i == 8 ? 302_497 - 9 * history / 2 : 1 << 20, session.localParams().initialMaxData);
+                    assertEquals(i == 8 ? 105 : 128, session.localParams().maxStreamsBidi);
+                    assertEquals(i == 8 ? 14 : 16, session.localParams().maxStreamsUni);
+                    assertEquals(i == 8 ? 17_565 : 1 << 20, session.localParams().initialMaxData);
                 }
                 assertEquals(ledger.limit(), ledger.used());
                 assertNull(ledger.acquireCarrier(new Object(), 0, carrier));

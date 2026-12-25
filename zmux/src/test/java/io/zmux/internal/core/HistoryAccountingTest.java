@@ -20,7 +20,7 @@ final class HistoryAccountingTest {
         assertEquals(0, ledger.used());
     }
 
-    @Test void selectiveMarksConvertTheLocalFloorOrReplyMetadataOnlyOnce() throws Exception {
+    @Test void selectiveMarksConvertThePrepaidPageOnlyOnce() throws Exception {
         var budget = new MemoryBudget(32L << 20, null);
         var ends = CounterSemanticsTest.establishedPair(builder -> builder.budget(budget));
         var s = ends[0];
@@ -34,7 +34,7 @@ final class HistoryAccountingTest {
                 var marked = budget.snapshot();
                 assertEquals(before.committed(), marked.committed());
                 assertEquals(before.liveUniqueBacking() + SendHistory.PAGE_CHARGE, marked.liveUniqueBacking());
-                assertEquals(stream.local ? 0 : SendHistory.PAGE_CHARGE, before.metadataReserve() - marked.metadataReserve());
+                assertEquals(SendHistory.PAGE_CHARGE, before.metadataReserve() - marked.metadataReserve());
                 history.acknowledge(0, SIZE, 0);
                 assertEquals(before.liveUniqueBacking(), budget.snapshot().liveUniqueBacking());
                 assertEquals(SIZE, history.reserve(SIZE, SIZE));
@@ -46,7 +46,8 @@ final class HistoryAccountingTest {
         assertEquals(0, budget.used());
     }
 
-    @Test void optionalObservationWindowsWaitForRoomAndReturnOnExpiryOrRetirement() {
+    /** The window tuner is optional and waits for room. The rate estimate paces the pipe: it takes every sample. */
+    @Test void aFullBudgetHoldsBackTheTunerButNoRateSample() {
         var budget = new MemoryBudget(32L << 20, null);
         var s = PipeTargetTest.session(CoreConfig.builder().budget(budget));
         try {
@@ -57,24 +58,21 @@ final class HistoryAccountingTest {
             long idle = budget.used();
             budget.limit(idle);
             assertNull(Tuner.create(s.tuner));
-            assertEquals(0, rate.sample(1, false, 0, true, 0));
-            assertFalse(rate.hasSample());
+            assertEquals(1000, rate.sample(1000, false, 0, true, 0));
+            assertEquals(1000, rate.value());
             assertTrue(rate.advance(1, 2));
+            assertEquals(5e6, rate.sample(5e6, false, 0, true, 1));
+            assertEquals(5e6, rate.value());
+            assertEquals(idle, budget.used());
             budget.limit(32L << 20);
             var scope = Tuner.create(s.tuner);
             assertNotNull(scope);
-            assertEquals(1, rate.sample(1, false, 0, true, 0));
-            assertEquals(idle + Tuner.CHARGE + RateEstimator.CHARGE, budget.used());
-            reports.expire(RateEstimator.WINDOW);
-            assertEquals(idle + Tuner.CHARGE + RateEstimator.CHARGE, budget.used());
-            reports.expire(RateEstimator.WINDOW + 1);
             assertEquals(idle + Tuner.CHARGE, budget.used());
+            assertEquals(RateEstimator.WINDOW + 1, reports.deadline());
+            reports.expire(RateEstimator.WINDOW + 2);
+            assertEquals(Time.NEVER, reports.deadline());
             scope.close();
             scope.close();
-            assertEquals(idle, budget.used());
-            rate.sample(2, false, 0, true, 2 * RateEstimator.WINDOW);
-            assertEquals(idle + RateEstimator.CHARGE, budget.used());
-            s.pipes.releaseHistory();
             assertEquals(idle, budget.used());
         } finally { s.finishClose(); }
         assertEquals(0, budget.used());

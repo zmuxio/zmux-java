@@ -52,6 +52,25 @@ class PlainQmuxResumptionTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aFailedCarrierHandshakeIsTheCauseOfTheSessionsEnd(boolean restart) throws Exception {
+        try (var loops = EventLoops.create(1)) {
+            var wire = new Carrier();
+            var failure = new java.io.IOException("text of the carrier");
+            try (var session = Zmux.startEarly(wire.pipe(), ZmuxConfig.builder().runtime(io.zmux.RuntimeConfig.builder().eventLoops(loops).build()).build())) {
+                if (restart) {
+                    wire.verdict.complete(false);
+                    wire.restarting.get(4, TimeUnit.SECONDS);
+                    wire.restarted.completeExceptionally(failure);
+                } else wire.verdict.completeExceptionally(failure);
+                var closed = assertThrows(io.zmux.SessionClosedException.class, () -> session.awaitEstablished(Duration.ofSeconds(4)));
+                assertSame(failure, assertInstanceOf(io.zmux.SessionError.HandshakeFailed.class, closed.error()).carrierError());
+                assertSame(failure, closed.getCause());
+                assertEquals("carrier handshake failed", closed.getMessage());
+            }
+        }
+    }
+
     @Test void rejectionRestartsParametersThenReissuesDataAndFin() throws Exception {
         try (var loops = EventLoops.create(1)) {
             var wire = new Carrier();

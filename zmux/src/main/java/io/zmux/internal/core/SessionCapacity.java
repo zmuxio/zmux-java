@@ -374,7 +374,8 @@ public final class SessionCapacity {
         for (PipeId id : attribution.pipes) {
             if (!named.add(id)) throw new IllegalArgumentException("pipe " + id + " is claimed more than once");
             Pipe pipe = session.pipes.get(id.value());
-            if (pipe == null || (pipe.mp() != null && pipe.mp().retired())) throw new io.zmux.PipeGoneException(id);
+            if (pipe == null) throw new io.zmux.PipeGoneException(id, null);
+            if (pipe.mp() != null && pipe.mp().retired()) throw pipe.receipt.gone();
             if (identity.kind != pipe.carrier() || !identity.variant.equals(pipe.variant())) {
                 throw new IllegalArgumentException("candidate " + attribution.candidate + " has carrier " + identity.kind + " variant '"
                         + identity.variant + "', pipe " + id + " has carrier " + pipe.carrier() + " variant '" + pipe.variant() + "'");

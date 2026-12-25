@@ -487,6 +487,70 @@ class Http3CarrierTest {
         }
     }
 
+    /** The server stops reading the request, a write of the client fails, and only then the redirect is sent. */
+    @Test void aRedirectReachesTheCallerWhenTheWriteFailsFirst() throws Exception {
+        var writeFailed = new CompletableFuture<Throwable>();
+        var connections = new Http3ClientTransport(QuicSslContextBuilder.forClient().trustManager(H3TestSupport.tmf()), QUIC);
+        var transport = new HttpTransport.Client() {
+            @Override public CompletableFuture<Channel> connect(io.netty.channel.EventLoopGroup group, URI uri, Duration timeout,
+                    java.util.function.Consumer<Channel> track) {
+                return connections.connect(group, uri, timeout, track);
+            }
+            @Override public boolean reusable(Channel connection) { return connections.reusable(connection); }
+            @Override public CompletableFuture<Channel> stream(Channel connection, Duration timeout) {
+                return connections.stream(connection, timeout).thenApply(stream -> {
+                    stream.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
+                        @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
+                            ctx.write(msg, promise.unvoid().addListener(done -> { if (!done.isSuccess()) writeFailed.complete(done.cause()); }));
+                        }
+                    });
+                    return stream;
+                });
+            }
+        };
+        Supplier<ChannelHandler> host = () -> new ChannelInboundHandlerAdapter() {
+            @Override public void channelRead(ChannelHandlerContext ctx, Object message) {
+                ReferenceCountUtil.release(message);
+                if (!(message instanceof io.netty.handler.codec.http.HttpRequest)) return;
+                ((io.netty.handler.codec.quic.QuicStreamChannel) ctx.channel()).shutdownInput(0);
+                writeFailed.thenRun(() -> ctx.executor().execute(() -> {
+                    var reply = new io.netty.handler.codec.http.DefaultFullHttpResponse(io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+                            io.netty.handler.codec.http.HttpResponseStatus.TEMPORARY_REDIRECT);
+                    reply.headers().set("location", "https://other.example/z");
+                    ctx.writeAndFlush(reply);
+                }));
+            }
+        };
+        try (var fixture = new QuicFixture(b -> b, b -> b, host);
+             var client = HttpTransport.clientBuilder(transport).timeout(WAIT).build()) {
+            var pipe = client.dial(fixture.uri, io.zmux.http.HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
+            var refused = new CompletableFuture<Throwable>();
+            pipe.reader().start(new io.zmux.carrier.PipeReader.Sink() {
+                @Override public void onChunk(io.zmux.Chunk chunk, Runnable consumed) { chunk.close(); consumed.run(); }
+                @Override public void onEnd() { refused.complete(null); }
+                @Override public void onError(Throwable cause) { refused.complete(cause); }
+            });
+            CompletableFuture<Throwable> last = CompletableFuture.completedFuture(null);
+            // Writes go through until the stop arrives; the one that meets it stays open for the answer.
+            while (last.getNow(new IOException("pending")) == null) {
+                var written = new CompletableFuture<Throwable>();
+                pipe.writer().write(OutboundBatch.of(java.nio.ByteBuffer.wrap(new byte[1024])), new PipeWriter.Completion() {
+                    @Override public void completed() { written.complete(null); }
+                    @Override public void failed(Throwable cause) { written.complete(cause); }
+                });
+                last = written;
+                CompletableFuture.anyOf(written, writeFailed).get(5, TimeUnit.SECONDS);
+            }
+            assertInstanceOf(IOException.class, writeFailed.get(5, TimeUnit.SECONDS));
+            var redirect = assertInstanceOf(io.zmux.HttpRedirectException.class, refused.get(5, TimeUnit.SECONDS));
+            assertEquals(307, redirect.status());
+            assertEquals("https://other.example/z", redirect.location());
+            pipe.reader().close();
+            pipe.writer().abort(null);
+            assertEquals(redirect, last.get(5, TimeUnit.SECONDS));
+        }
+    }
+
     @Test void splitUsesBoundTicketsOnTheQuicRequestHeadAndBody() throws Exception {
         var slot = Duration.ofSeconds(30);
         var id = new io.zmux.PrefixStore.Id(19, 72);

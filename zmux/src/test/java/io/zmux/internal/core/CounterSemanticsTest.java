@@ -71,20 +71,7 @@ class CounterSemanticsTest {
     }
 
     static Session[] establishedPair(java.util.function.Consumer<CoreConfig.Builder> configure) throws Exception {
-        Session[] ends = new Session[2];
-        for (int i = 0; i < 2; i++) {
-            CoreConfig.Role role = i == 0 ? CoreConfig.Role.INITIATOR : CoreConfig.Role.RESPONDER;
-            CoreConfig.Builder c = CoreConfig.builder().role(role).transportRole(role).sessionPolicy(new CoreSessionPolicy(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(8)));
-            c.local().present |= TransportParams.MULTIPATH;
-            c.local().secretFlags |= TransportParams.SECRET_PSK;
-            c.local().present |= TransportParams.SESSION_CRYPTO;
-            c.local().sessionCrypto = io.zmux.internal.join.SessionCrypto.supported();
-            c.psk(new byte[32]).declaredEndToEnd(true);
-            configure.accept(c);
-            ends[i] = new Session(c.build(), 0);
-            CarrierInfo info = new CarrierInfo(Framing.BYTES, false, true, false, true).withKind(io.zmux.CarrierKind.STREAMING);
-            ends[i].attachBootstrap(info, info);
-        }
+        Session[] ends = bootstrapPair(new CarrierInfo(Framing.BYTES, false, true, false, true).withKind(io.zmux.CarrierKind.STREAMING), configure);
         Batch batch = new Batch();
         for (int round = 0; round < 20; round++) {
             for (int i = 0; i < 2; i++) {
@@ -98,6 +85,24 @@ class CounterSemanticsTest {
             }
         }
         assertNotNull(ends[0].mp(), "multipath negotiated");
+        return ends;
+    }
+
+    /** Two sessions that can hold more pipes, each with its bootstrap pipe attached and nothing sent yet. */
+    static Session[] bootstrapPair(CarrierInfo info, java.util.function.Consumer<CoreConfig.Builder> configure) throws Exception {
+        Session[] ends = new Session[2];
+        for (int i = 0; i < 2; i++) {
+            CoreConfig.Role role = i == 0 ? CoreConfig.Role.INITIATOR : CoreConfig.Role.RESPONDER;
+            CoreConfig.Builder c = CoreConfig.builder().role(role).transportRole(role).sessionPolicy(new CoreSessionPolicy(CapacityLimits.defaults().withSteadyAttachments(2).withJoinHeadroom(8)));
+            c.local().present |= TransportParams.MULTIPATH;
+            c.local().secretFlags |= TransportParams.SECRET_PSK;
+            c.local().present |= TransportParams.SESSION_CRYPTO;
+            c.local().sessionCrypto = io.zmux.internal.join.SessionCrypto.supported();
+            c.psk(new byte[32]).declaredEndToEnd(true);
+            configure.accept(c);
+            ends[i] = new Session(c.build(), 0);
+            ends[i].attachBootstrap(info, info);
+        }
         return ends;
     }
 

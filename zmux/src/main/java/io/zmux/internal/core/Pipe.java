@@ -12,7 +12,7 @@ import java.util.ArrayList;
  */
 final class Pipe {
     final long id;
-    final FirstRtt firstRtt;
+    final PipeReceipt receipt;
     private InjectionTally injection;
     private long recordSplits, recordSplitRejectedOverheadLimit;
 
@@ -34,7 +34,7 @@ final class Pipe {
     }
 
     void endFirstRtt(Throwable cause) {
-        firstRtt.settle(cause == null ? new io.zmux.PipeGoneException(io.zmux.PipeId.of(id)) : cause);
+        receipt.firstRtt().settle(cause == null ? receipt.gone() : cause);
     }
     private boolean holdLocal;
     private boolean holdPeer;
@@ -137,7 +137,7 @@ final class Pipe {
 
     Pipe(long id, InDir in, OutDir out, Attach mp, io.zmux.CarrierKind carrier) {
         this.id = id;
-        firstRtt = new FirstRtt(out == null ? CoreException.pipeDirection(id) : null);
+        receipt = new PipeReceipt(id, new FirstRtt(out == null ? CoreException.pipeDirection(id) : null));
         this.carrier = carrier;
         this.in = in;
         this.out = out;
@@ -309,6 +309,10 @@ final class Pipe {
             if (q == null) q = new QualityMonitor.PipeQ();
             return q;
         }
+        /** When a lane's carrier last took bytes. */
+        private long tookAt;
+        long tookAt() { return tookAt; }
+        void took(long now) { tookAt = now; }
         /** The directions awaiting credit that are bound to this pipe. */
         final CreditHold creditHold = new CreditHold();
         private long records;
@@ -566,12 +570,12 @@ final class Pipe {
      * before end - lead.
      */
     record Sample(long end, long sent, long delivered, long deliveredAt, long firstSentAt, long epoch,
-                  boolean bubble, long backlog, long queue, boolean probe,
+                  boolean bubble, long backlog, boolean probe,
                   long lead, long rest, long tailStart, long tailEnd, long tailSent, boolean streamData, long unsentAhead,
                   int limits, boolean merged) {
         Sample(long end, long sent, long delivered, long deliveredAt, long firstSentAt, long epoch,
-               boolean bubble, long backlog, long queue, boolean probe) {
-            this(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe, 0, 0, 0, 0, 0, false, 0, 0, false);
+               boolean bubble, long backlog, boolean probe) {
+            this(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, probe, 0, 0, 0, 0, 0, false, 0, 0, false);
         }
 
         /** Whether the newest byte of this entry belongs to the sampled write itself. */
@@ -581,13 +585,13 @@ final class Pipe {
 
         /** This sample followed by a batch over [start, end) sent at sent that elicits nothing. */
         Sample withTail(long start, long tailEnd, long sent) {
-            return new Sample(end, this.sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe,
+            return new Sample(end, this.sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, probe,
                     lead, rest, start, tailEnd, sent, streamData, unsentAhead, limits, merged);
         }
 
         /** This sample, which replaces an older one, with that one's limits kept. */
         Sample absorbing(Sample older) {
-            return new Sample(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, queue, probe,
+            return new Sample(end, sent, delivered, deliveredAt, firstSentAt, epoch, bubble, backlog, probe,
                     lead, rest, tailStart, tailEnd, tailSent, streamData, unsentAhead, limits | older.limits, true);
         }
     }

@@ -261,11 +261,17 @@ public final class RecvLane extends Turn implements Mailbox.Command {
         boolean whole = c == p.data.remaining();
         ByteBuffer d = whole ? p.data : Bufs.slice(p.data, p.data.position(), c);
         var loans = core.receiving().loans();
-        ReadBuf buf = fits != null ? loans.transfer(p.buf, whole, fits)
-                : hostReader != null ? core.receiving().hostLoan(p.buf, whole, hostReader) : loans.acquire(p.buf, whole);
-        if (buf == null) return CoreException.of(CoreException.Reason.CHUNK_BUDGET);
+        ReadBuf buf = fits != null ? loans.transfer(p.buf, whole, fits) : loans.acquire(p.buf, whole);
+        boolean moved = buf != null;
+        if (!moved) {
+            if (hostReader == null) return CoreException.of(CoreException.Reason.CHUNK_BUDGET);
+            // Views that the application keeps of other streams must not stop a nested session. It takes one chunk at
+            // a time, so this is one copy.
+            d = ByteBuffer.allocate(c).put(d.duplicate()).flip();
+            buf = new ReadBuf(d, null);
+        }
         if (whole) {
-            finishPiece(p, true);
+            finishPiece(p, moved);
         } else {
             p.data.position(p.data.position() + c);
             p.off += c;
@@ -634,7 +640,6 @@ public final class RecvLane extends Turn implements Mailbox.Command {
         if (closed) return;
         if (closedWith == null) applyReport();
         closed = true;
-        if (hostReader != null) core.receiving().cancelLoanWait(hostReader);
         core.receiving().cancelReadWait(st, this);
         SendLane.Resumable w = WAITER.getAndSet(this, null);
         if (w != null) w.resume();
@@ -668,19 +673,12 @@ public final class RecvLane extends Turn implements Mailbox.Command {
 
     /** Makes the loop this direction's only reader; reader runs after each push. */
     public void hostReader(Runnable reader) {
-        if (hostReader != null) core.receiving().cancelLoanWait(hostReader);
         hostReader = reader;
     }
 
     /** A loop-run reader's take: like a chunk read, never waiting; its consumption applies at once. */
     public Object hostTake(int max) {
         Object r = takeChunk(max);
-        if (r instanceof CoreException error && error.reason() == CoreException.Reason.CHUNK_BUDGET) {
-            core.receiving().waitLoan(hostReader);
-            r = takeChunk(max);
-            if (r instanceof CoreException retry && retry.reason() == CoreException.Reason.CHUNK_BUDGET) return null;
-        }
-        core.receiving().cancelLoanWait(hostReader);
         unreported = 0;
         if (!closed) applyReport();
         return r;

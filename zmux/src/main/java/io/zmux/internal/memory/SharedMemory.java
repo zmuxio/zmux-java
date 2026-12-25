@@ -30,7 +30,7 @@ public interface SharedMemory {
 
     /** Physical prices and requested batches. The selected plan is computed under the grant lock. */
     record Admission(long minimum, long wanted, long cost, long working, long loanFloor,
-                     long bidi, long uni, long bidiCost, long uniCost, long recordSize) {
+                     long bidi, long uni, long bidiCost, long uniCost, long recordSize, SendSpace send) {
         /** Funded connection window and initial stream slots. */
         public record Grant(long window, long bidi, long uni, long slots) {
             public long logical(long recordSize) {
@@ -47,6 +47,7 @@ public interface SharedMemory {
         }
 
         public Grant fit(long room) {
+            long working = this.working + send.blocks + send.history;
             if (room < working || (room - working) / cost < minimum) return null;
             long available = room - working - minimum * cost;
             long n = Math.max(bidi, uni);
@@ -67,7 +68,19 @@ public interface SharedMemory {
         }
     }
 
-    Receive reserveReceive(Admission plan);
+    /**
+     * Funds the receive grant of a session, or null. An offer is one made before the carrier is known to start a
+     * session: it takes a bounded share of the free bytes until {@link Receive#identified}.
+     */
+    Receive reserveReceive(Admission plan, boolean offer);
+
+    /**
+     * What a session prepays so that its streams can send without budget room: send blocks and scoreboard pages.
+     * Every direction draws on it, for bytes within the credit of its stream only. They can leave, so it always returns.
+     */
+    record SendSpace(long blocks, long history) {
+        public static final SendSpace NONE = new SendSpace(0, 0);
+    }
 
     /** The result of quoting the whole request and its independently funded minimum. */
     enum Decision { ENDED, GRANTABLE, DIVISIBLE, TEMPORARY, IMPOSSIBLE }
@@ -78,6 +91,8 @@ public interface SharedMemory {
         io.zmux.internal.loop.BufferPool.Domain cache();
         long window();
         Admission.Grant initial();
+        /** The carrier of an offer starts a session: the grant is an ordinary one from now on. */
+        void identified();
         boolean raiseSlots(long bidi, long bidiCost, long uni, long uniCost);
         /** The current reservation plus the receive positions eligible for optional growth. */
         long windowAllowance();
@@ -90,13 +105,14 @@ public interface SharedMemory {
         long renew(long floor, long wanted, long capRoom, long eligible);
         /** Budget room that optional window growth leaves to the owner's required admissions (a stream open). */
         void keepFree(long bytes);
-        default long reserveStreams(long wanted, long receive, long send) {
-            return reserveStreams(null, wanted, receive, send);
+        default long reserveStreams(long wanted, long metadata, long preamble) {
+            return reserveStreams(null, wanted, metadata, preamble);
         }
-        long reserveStreams(Object request, long wanted, long receive, long send);
-        /** Holds a prepaid sending direction through its last pin, even after the account closes. */
-        void claimSendFloor(long bytes);
-        void returnSendFloor(long bytes);
+        /** A stream opened here prepays its preamble; a peer's stream has none (0). */
+        long reserveStreams(Object request, long wanted, long metadata, long preamble);
+        /** Holds a prepaid preamble through its last pin, even after the account closes. */
+        void claimPreamble(long bytes);
+        void returnPreamble(long bytes);
         /** Notifies the registered owner when it can retry a denied commitment. */
         void onRoom(Runnable ready);
         /** The account's actual held and reserved bytes, including its attributed carrier backing. */
@@ -122,12 +138,12 @@ public interface SharedMemory {
             GRANTED, GRANTED_CHANGED, REFUSED, REFUSED_CHANGED;
             public boolean granted() { return this == GRANTED || this == GRANTED_CHANGED; }
         }
-        Loan borrow(long bytes, long descriptor, Object request, Runnable wake);
+        Loan borrow(long bytes, long descriptor);
         void publishLoan(Loan result);
         boolean pressure();
         long pressureSequence();
-        void releaseStreams(long count, long receive, long send);
-        /** Minimum after independent progress may be zero when a prepaid block can return. */
+        void releaseStreams(long count, long metadata, long preamble);
+        /** Minimum after independent progress may be zero when the send space can return enough. */
         void register(Object request, long bytes, long minimum, long dependent, boolean observer, Runnable retry);
         long offered(Object request);
         /** The commitment that consumes a pending grant. */
@@ -145,11 +161,24 @@ public interface SharedMemory {
         boolean reserveForeign(long bytes);
         void releaseForeign(long bytes);
         boolean reserveView(long bytes);
-        /** Largest whole-block grant, including any funded offer. Quote leaves the offer intact. */
-        long sendBlocks(Object request, long max, long min, int unit, boolean quote);
+        /**
+         * Largest whole-block grant, including any funded offer. Quote leaves the offer intact. With own, for bytes
+         * within their stream's credit, the send space pays first; releaseSend returns those.
+         */
+        long sendBlocks(Object request, long max, long min, int unit, boolean own, boolean quote);
+        SendSpace sendSpace();
+        /** Moves what is drawn to the budget whatever its limit: the credit behind it is gone. */
+        void disownSends();
+        /** Lets a registered request take bytes of the send space too, in turn. Blocks, else history. */
+        void offerSendSpace(Object request, long bytes, boolean blocks);
+        /** Reserves scoreboard storage from the send space, else the budget. */
+        boolean reserveHistory(long bytes);
+        void releaseHistory(long bytes);
         /** Optional receive views may fall back to the prepaid compact representation. */
         boolean reserveReceiveView(long bytes);
         void releaseView(long bytes);
+        /** Returns blocks granted within stream credit. */
+        void releaseSend(long bytes);
         /** Charges storage backed by the existing commitment, with lifetime through final release. */
         boolean tryRetainReceive(long bytes);
         void releaseRetainedReceive(long bytes);

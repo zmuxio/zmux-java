@@ -346,9 +346,10 @@ final class QuotaAnchors {
     /**
      * A return to a better candidate, otherwise the replacement of one member not on the anchor. Both start only
      * after the anchor has a settled member and pause while the anchor is unavailable. Neither drains a kept member.
+     * When one is due and only a settled member is missing, the anchor's members are added to {@code unsettled}.
      */
     Maintenance maintain(Key key, SessionTarget.Quota quota, List<CapacitySnapshot.Member> members,
-                         List<SessionController.BlockedStart> suppressed) {
+                         List<SessionController.BlockedStart> suppressed, Set<MemberId> unsettled) {
         var state = states.get(key);
         if (state.anchor == null) return null;
         var anchor = ports.candidate(state.anchor);
@@ -357,10 +358,20 @@ final class QuotaAnchors {
         if (anchor == null || ports.unavailable(anchor, quota, degraded) != null) return null;
         var live = members.stream().filter(member -> !member.draining())
                 .sorted(Comparator.comparingLong(CapacitySnapshot.Member::joinedAt)).collect(Lists.toList());
-        if (live.stream().noneMatch(member -> member.candidate().equals(anchor.id()) && settled(member))) return null;
+        var onAnchor = live.stream().filter(member -> member.candidate().equals(anchor.id())).collect(Lists.toList());
+        boolean settled = onAnchor.stream().anyMatch(QuotaAnchors::settled);
         Long retry = null;
-        var drain = live.stream().filter(member -> !member.kept() && member.candidate().equals(anchor.id())).findFirst().orElse(null);
+        var drain = onAnchor.stream().filter(member -> !member.kept()).findFirst().orElse(null);
         var target = drain == null ? null : returnTarget(quota, anchor, now, degraded);
+        var mixed = live.stream().filter(member -> !member.kept() && !member.candidate().equals(anchor.id())).findFirst();
+        if (!settled) {
+            if (mixed.isPresent() || (target != null && now >= target.eligibleAt())) {
+                for (var member : onAnchor) unsettled.add(member.id());
+                return null;
+            }
+            return target == null || target.eligibleAt() == Time.NEVER ? null
+                    : new Maintenance(null, null, null, target.eligibleAt(), false);
+        }
         if (target != null && now >= target.eligibleAt()) {
             Long after = ports.dialAfter(target.candidate(), now);
             if (after == null) {
@@ -370,7 +381,6 @@ final class QuotaAnchors {
             return new Maintenance(null, null, null, after, true);
         }
         if (target != null && target.eligibleAt() != Time.NEVER) retry = target.eligibleAt();
-        var mixed = live.stream().filter(member -> !member.kept() && !member.candidate().equals(anchor.id())).findFirst();
         if (mixed.isPresent()) {
             Long after = ports.dialAfter(anchor, now);
             if (after == null) return new Maintenance(anchor, new Start(key, null, null), mixed.get().id(), retry, false);

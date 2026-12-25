@@ -177,10 +177,28 @@ class WebTransportDataStreamTest {
                     Map.entry(307, Map.<String, List<String>>of()))) {
                 var failure = assertThrows(ExecutionException.class,
                         () -> Http3Client.dialWebTransportAsync(client, target, test.getValue(), io.zmux.CarrierCredential.NONE, LIMIT).get(5, SECONDS));
-                assertEquals(test.getKey().intValue(), assertInstanceOf(HttpStatusException.class, failure.getCause()).status());
+                if (test.getKey() == 307) {
+                    var redirect = assertInstanceOf(io.zmux.HttpRedirectException.class, failure.getCause());
+                    assertEquals(307, redirect.status());
+                    assertEquals("/different", redirect.location());
+                } else assertEquals(test.getKey().intValue(), assertInstanceOf(HttpStatusException.class, failure.getCause()).status());
                 assertEquals(Long.valueOf(Http3ErrorCode.H3_REQUEST_CANCELLED.code()), resets.poll(5, SECONDS));
             }
             assertEquals(1, fallback.get());
+
+            // The request reaches the server, its write fails here, and only then the answer arrives.
+            var stream = (QuicStreamChannel) HttpTransport.openRequest(client, target).get(5, SECONDS);
+            stream.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
+                @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
+                    ctx.write(message);
+                    promise.setFailure(new IOException("write failed"));
+                }
+            });
+            var answered = new CompletableFuture<WebTransportSession>();
+            stream.eventLoop().execute(() -> WebTransportConnect.start(stream, target, WebTransportConnect.request(target, Map.of()),
+                    io.zmux.CarrierCredential.NONE, answered));
+            var failure = assertThrows(ExecutionException.class, () -> answered.get(5, SECONDS));
+            assertEquals("/different", assertInstanceOf(io.zmux.HttpRedirectException.class, failure.getCause()).location());
             assertEquals(1, HttpTransport.openConnections(client));
         }
     }

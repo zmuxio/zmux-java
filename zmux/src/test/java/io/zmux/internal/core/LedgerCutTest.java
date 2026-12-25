@@ -42,8 +42,8 @@ class LedgerCutTest {
 
     @Test void admissionAndReleaseOfAQueuedLoanAreIndependentOfItsAliases() {
         var budget = new MemoryBudget(16L << 20, null);
-        var owner = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
-        var loans = new ReceiveLoans(8192, 3, owner, null);
+        var owner = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
+        var loans = new ReceiveLoans(8192, 3, owner);
         var root = new ReadBuf(ByteBuffer.allocate(8192), null);
         assertTrue(owner.reserve(8192));
         root.prepaid(owner, false);
@@ -61,12 +61,11 @@ class LedgerCutTest {
         assertEquals(0, budget.used());
     }
 
-    @Test void multipleProviderHandlesPinTheEntireDirectionExactlyOnce() {
+    @Test void multipleProviderHandlesPinTheirBlocksExactlyOnce() {
         var budget = new MemoryBudget(8L << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
         long base = budget.used();
-        assertEquals(1, account.reserveStreams(1, 0, SendBacking.FLOOR));
-        var backing = new SendBacking(null, account, SendBacking.FLOOR);
+        var backing = new SendBacking(null, account, null, false);
         var first = backing.block();
         var second = backing.block();
         assertEquals(budget.used(), budget.snapshot().netReleasable());
@@ -85,7 +84,7 @@ class LedgerCutTest {
         assertEquals(cut.netReleasable(), cut.committed() - budget.used());
         assertEquals(0, budget.snapshot().netReleasable());
         one.close();
-        assertEquals(SendBacking.FLOOR, budget.used());
+        assertEquals(2 * SendBacking.BLOCK_CHARGE, budget.used());
         long previous = budget.snapshot().generation();
         two.close();
         var after = budget.snapshot();
@@ -98,8 +97,8 @@ class LedgerCutTest {
 
     @Test void movedPacketAndBorrowSurviveCloseAndFinalRefundAdvancesTheCut() {
         var budget = new MemoryBudget(16L << 20, null);
-        var owner = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
-        var loans = new ReceiveLoans(8192, 3, owner, null);
+        var owner = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
+        var loans = new ReceiveLoans(8192, 3, owner);
         assertTrue(owner.reserve(1234));
         var root = new ReadBuf(ByteBuffer.allocate(1234), null);
         root.prepaid(owner, false);

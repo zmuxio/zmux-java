@@ -13,8 +13,10 @@ final class SendHistory {
     // Two fixed 512 B maps, with 512 B for wrappers, a tree node, the offset key and the index.
     static final long PAGE_CHARGE = 2L * OffsetPageBits.BITMAP_BYTES + 512;
     // 64 KiB plus the largest preamble, with both ends potentially unaligned.
-    static final int FLOOR_PAGES = (int) ((Stream.SMALL_HELD + StreamTable.MAX_PREAMBLE - 1) / SIZE + 2);
-    static final long FLOOR = FLOOR_PAGES * PAGE_CHARGE;
+    static final int SPACE_PAGES = (int) ((Stream.SMALL_HELD + StreamTable.MAX_PREAMBLE - 1) / SIZE + 2);
+    static final long SPACE = SPACE_PAGES * PAGE_CHARGE;
+    /** Paid with the stream: every direction can send, whatever holds the rest. */
+    private static final int PREPAID_PAGES = 1;
 
     private static final class Page {
         private OffsetPageBits acked, resend;
@@ -26,9 +28,6 @@ final class SendHistory {
     private TreeMap<Long, Page> pages;
     private long paidUntil;
     private long prefix;
-    // Repairs can only extend the oldest missing prefix, unlike selective
-    // ACKs and losses. Bytes below prefix have already retired.
-    private long repairedThrough;
     private long applicationAcked;
     private long acknowledged;
 
@@ -37,14 +36,7 @@ final class SendHistory {
     private long firstResend = Long.MAX_VALUE;
     private boolean waiting, closed;
 
-    private final int prepaidPages;
-
-    SendHistory(ConnFlow conn) { this(conn, true); }
-
-    SendHistory(ConnFlow conn, boolean fullFloor) {
-        prepaidPages = fullFloor ? FLOOR_PAGES : 1;
-        this.conn = conn;
-    }
+    SendHistory(ConnFlow conn) { this.conn = conn; }
 
     long prefix() { return prefix; }
     long applicationAcked() { return applicationAcked; }
@@ -62,11 +54,11 @@ final class SendHistory {
     long reserve(long off, long length) {
         long end = off + length;
         if (end <= paidUntil) return length;
-        long prepaid = Math.max(0, prepaidPages - pageCount());
+        long prepaid = Math.max(0, PREPAID_PAGES - pageCount());
         long wanted = base(end - 1) + SIZE;
         paidUntil = Math.min(wanted, paidUntil + prepaid * SIZE);
         while (paidUntil < wanted && !waiting) {
-            if (conn != null && !conn.reserveOptional(PAGE_CHARGE)) {
+            if (conn != null && !conn.reserveHistory(PAGE_CHARGE)) {
                 waiting = true;
                 conn.waitHistory(this, true);
                 break;
@@ -179,12 +171,10 @@ final class SendHistory {
         if (firstResend < to) firstResend = scanResend(Math.max(firstResend, prefix));
     }
 
-    long nextRepair() { return Math.max(prefix, repairedThrough); }
-
-    void repaired(long from, long to) {
-        if (from != nextRepair() || to <= from || to > paidUntil)
-            throw new IllegalStateException("repair must extend the outstanding prefix");
-        repairedThrough = to;
+    /** The first unacknowledged offset from from on, at most to. */
+    long nextUnacknowledged(long from, long to) {
+        from = Math.max(from, prefix);
+        return from >= to ? to : nextClear(from, to, false);
     }
 
     long unacknowledged(long from, long to) {
@@ -202,8 +192,8 @@ final class SendHistory {
         return bytes;
     }
 
-    /** End of the contiguous unsent-as-a-copy, unacknowledged range at from. */
-    long repairableEnd(long from, long to) {
+    /** The end of the unacknowledged range at from, at most to. */
+    long unacknowledgedEnd(long from, long to) {
         for (long at = base(from); at < to; at += SIZE) {
             Page p = page(at);
             if (p == null) continue;
@@ -230,9 +220,9 @@ final class SendHistory {
 
     private void released(long previous) {
         if (conn == null || previous == pageCount()) return;
-        long returned = Math.max(0, previous - prepaidPages) - Math.max(0, pageCount() - prepaidPages);
-        if (returned != 0) conn.releaseOptional(returned * PAGE_CHARGE);
-        if (waiting && pageCount() < prepaidPages) conn.historyFloorFreed(this);
+        long returned = Math.max(0, previous - PREPAID_PAGES) - Math.max(0, pageCount() - PREPAID_PAGES);
+        if (returned != 0) conn.releaseHistory(returned * PAGE_CHARGE);
+        if (waiting && pageCount() < PREPAID_PAGES) conn.historyFloorFreed(this);
     }
 
     private Page page(long at) { return pages == null ? null : pages.get(at); }
@@ -249,10 +239,9 @@ final class SendHistory {
     // Optional span extensions are live already. Convert only the prepaid
     // part, regardless of which offsets happen to carry selective marks.
     private void materialize(int before, int after) {
-        int delta = Math.min(after, prepaidPages) - Math.min(before, prepaidPages);
+        int delta = Math.min(after, PREPAID_PAGES) - Math.min(before, PREPAID_PAGES);
         if (delta == 0 || conn == null || conn.receiveAccount() == null) return;
-        if (prepaidPages == FLOOR_PAGES) conn.receiveAccount().workspace(delta * PAGE_CHARGE);
-        else conn.receiveAccount().materialize(delta * PAGE_CHARGE);
+        conn.receiveAccount().materialize(delta * PAGE_CHARGE);
     }
 
     private long scanResend(long from) {

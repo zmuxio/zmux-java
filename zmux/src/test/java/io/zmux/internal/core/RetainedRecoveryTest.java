@@ -42,7 +42,7 @@ class RetainedRecoveryTest {
             up.dropAt = 100 * MILLISECOND;
             up.dropRate = rate;
             assertEquals(data.length - 1, a.sending().write(st, ByteBuffer.wrap(data, 1, data.length - 1), true));
-            if (!exclude && rate > 65536) up.free = 500 * MILLISECOND;
+            if (!exclude) up.free = up.dropAt + 2300 * MILLISECOND;
             client.flush(up.dropAt);
             if (exclude) {
                 var limits = a.sessionPolicy().limits();
@@ -77,8 +77,9 @@ class RetainedRecoveryTest {
         }
     }
 
-    private static long join(Session a, Session b) throws Exception {
-        var info = TraceRunner.INFO;
+    private static long join(Session a, Session b) throws Exception { return join(a, b, TraceRunner.INFO); }
+
+    static long join(Session a, Session b, CarrierInfo info) throws Exception {
         long id = a.addPipe(Joins.JoinOptions.builder().dir(2).in(info).out(info).mode(Mode.TRUSTED).build());
         assertEquals("hello", a.joinPrepare(id, 0));
         byte[] hello = a.joinHello(id, STREAM, NONE, 0, 0);

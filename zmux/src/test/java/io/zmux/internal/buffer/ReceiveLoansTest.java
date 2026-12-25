@@ -18,7 +18,7 @@ class ReceiveLoansTest {
             @Override public boolean reserve(long bytes) { return true; }
             @Override public void release(long bytes) { }
         }, true);
-        var loans = new ReceiveLoans(root.capacity(), 4, budget, null);
+        var loans = new ReceiveLoans(root.capacity(), 4, budget);
 
         ReadBuf first = loans.transfer(root, false, lease -> true);
         ReadBuf second = loans.transfer(root, false, lease -> true);

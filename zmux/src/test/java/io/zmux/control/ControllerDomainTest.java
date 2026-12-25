@@ -71,6 +71,26 @@ class ControllerDomainTest {
         }
     }
 
+    @Test void aCarrierTheMemoryBudgetCannotFundIsARefusedJoin() throws Exception {
+        var budget = io.zmux.MemoryBudget.unlimited();
+        try (var loops = EventLoops.create(2);
+             var fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 3).memoryBudget(budget).build(),
+                     SessionTestSupport.config(loops, 3), io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM))) {
+            var opener = SessionTestSupport.memoryOpener(fixture.listener, (spec, io) -> { budget.setLimit(0); return io; });
+            var candidate = Candidate.builder("unfunded", CarrierKind.STREAMING, opener).build();
+            var snapshot = fixture.client.membership().capacity();
+            var request = ChangeRequest.builder(snapshot.policyRevision(), snapshot.observed(), Duration.ofSeconds(30)).add(List.of(candidate.member())).build();
+            try (var controller = new SessionController(SessionController.Options.builder("unfunded", List.of(candidate)).build());
+                 var change = Transaction.begin(fixture.client, request, controller.new Owner(), candidate, false, () -> 0, null, null).change()) {
+                var result = change.startControllerMember(0, opener, null, Attempt.Cause.GROWTH).completion().get(20, TimeUnit.SECONDS);
+                assertInstanceOf(io.zmux.MemoryBudgetException.class, result.error());
+                assertEquals(Attempt.Disposition.JOIN_REFUSED, result.disposition());
+            } finally {
+                budget.setLimit(Long.MAX_VALUE);
+            }
+        }
+    }
+
     /**
      * An owner blocked by its own retry stays queued, counting toward the pending bound, and keeps its place on its
      * next acquisition: a new owner beyond the bound is refused meanwhile.

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.core.CoreConfig;
+import io.zmux.internal.core.CoreProbe;
 import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Session;
 
@@ -100,8 +101,10 @@ final class SendBackingWaitTest {
     @Test void aDrainedTailReleasesBothProducerAndRingReferences() throws Exception {
         var memory = new MemoryBudget(CoreConfig.UNLIMITED, null);
         var host = new ControlledSession(CoreConfig.builder().budget(memory).build());
+        long idle = memory.snapshot().liveUniqueBacking();
         var stream = host.core.streams().openStream(false);
         var lane = host.owner.lanes.of(stream).send();
+        var before = host.core.statsSnapshot().gauges().memory();
         assertEquals(1, lane.tryWrite(ByteBuffer.wrap(new byte[] {1})));
         var published = host.core.statsSnapshot().gauges().memory();
         assertEquals(1, published.sendBuffered());
@@ -110,24 +113,26 @@ final class SendBackingWaitTest {
         var cut = host.core.statsSnapshot().gauges().memory();
         assertEquals(1, cut.sendBuffered());
         assertEquals(0, cut.reservedUncommitted());
-        assertEquals(16896, cut.workspaceInUse());
+        assertEquals(0, cut.workspaceInUse(), "the budget had room");
+        assertEquals(16896, cut.liveUniqueBacking() - before.liveUniqueBacking());
         host.core.sending().reset(stream, 0);
-        assertEquals(0, memory.snapshot().workspaceInUse());
+        assertEquals(idle, memory.snapshot().liveUniqueBacking());
         host.core.abandon();
         assertEquals(0, memory.snapshot().committed());
     }
 
-    @Test void writableObserversLeaveTheTurnFreeUntilPrepaidStorageReturns() throws Exception {
+    @Test void writableObserversLeaveTheTurnFreeUntilTheSendSpaceReturns() throws Exception {
         var budget = new MemoryBudget(CoreConfig.UNLIMITED, null);
-        var core = new Session(CoreConfig.builder().budget(budget).build(), 0);
+        var core = new Session(CoreConfig.builder().role(CoreConfig.Role.RESPONDER).budget(budget).build(), 0);
         var host = new Host();
         var driver = new SessionRuntime(host, core, DriverHooks.NONE);
-        var st = core.streams().openStream(false);
+        var st = CoreProbe.peerStream(core, 1 << 20);
         var lane = driver.lanes.of(st).send();
         var backing = core.sending().backing(st);
         budget.limit(budget.used());
         var held = new ArrayList<ReadBuf>();
         for (ReadBuf block; (block = backing.block()) != null;) held.add(block);
+        assertEquals(4, held.size());
         try (var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
             var first = workers.submit(() -> lane.awaitWritable(Long.MAX_VALUE));
             var second = workers.submit(() -> lane.awaitWritable(Long.MAX_VALUE));
@@ -159,17 +164,17 @@ final class SendBackingWaitTest {
 
     @Test void aWriteWaitingForBackingCanBeCancelledTimedOutAndClosed() throws Exception {
         var budget = new MemoryBudget(CoreConfig.UNLIMITED, null);
-        var config = CoreConfig.builder().budget(budget);
-        config.local().maxStreamsBidi = config.local().maxStreamsUni = 0;
+        var config = CoreConfig.builder().role(CoreConfig.Role.RESPONDER).budget(budget);
         var core = new Session(config.build(), 0);
         var host = new Host();
         var driver = new SessionRuntime(host, core, DriverHooks.NONE);
-        var stream = core.streams().openStream(false);
+        var stream = CoreProbe.peerStream(core, 1 << 20);
         var lane = driver.lanes.of(stream).send();
         budget.limit(budget.used());
         var held = new ArrayList<ReadBuf>();
         var backing = core.sending().backing(stream);
         for (ReadBuf block; (block = backing.block()) != null;) held.add(block);
+        assertEquals(4, held.size());
         try {
             var cancelled = lane.writeAsync(ByteBuffer.allocate(1), null, null, Time.NEVER);
             host.deliver();

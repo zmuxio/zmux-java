@@ -13,11 +13,11 @@ import org.junit.jupiter.api.Test;
 class WindowTurnoverTest {
     private static final int M = 65535;
     private static final long W = M + 1;
-    private static final long KEEP = ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
+    private static final long KEEP = ReceiveLayout.STREAM_CHARGE + SendBacking.PREAMBLE_CHARGE;
 
     private static SharedMemory.Receive reserve(SharedMemory budget, long initial, long cost, long record) {
         return budget.reserveReceive(new SharedMemory.Admission(initial, initial, cost,
-                0, 0, 0, 0, 1, 1, record));
+                0, 0, 0, 0, 1, 1, record, SharedMemory.SendSpace.NONE), false);
     }
 
     private record Tick(long creditAt, long advertised, long delivered) {}
@@ -35,10 +35,10 @@ class WindowTurnoverTest {
 
     private static List<Tick> replay(long cost, long keep, boolean growth) {
         long initial = growth ? M : W;
-        long working = cost == 1 ? 0 : ReceiveLayout.WORKING;
+        long working = cost == 1 ? 0 : ConnFlow.working(false);
         var budget = new MemoryBudget(working + keep + cost * (W + M) + 1, null);
         var account = cost == 1 ? reserve(budget, initial, cost, M)
-                : ConnFlow.reserveInitial(budget, initial, 0, 0, false, M);
+                : ConnFlow.reserveInitial(budget, initial, 0, 0, false, M, false);
         account.keepFree(keep);
         long[] clock = {0}, due = {-1};
         var flow = new ConnFlow(initial, () -> due[0] = clock[0], account, false, () -> {});
@@ -68,9 +68,9 @@ class WindowTurnoverTest {
                 flow.buffer(M);
                 assertEquals(keep + 1, budget.limit() - budget.used());
                 if (keep != 0) {
-                    assertEquals(1, account.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.FLOOR));
+                    assertEquals(1, account.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.PREAMBLE_CHARGE));
                     assertEquals(1, budget.limit() - budget.used());
-                    account.releaseStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.FLOOR);
+                    account.releaseStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.PREAMBLE_CHARGE);
                 }
                 assertEquals(clock[0], due[0]);
                 assertEquals(W + (long) tick * M, flow.maxDataValue());

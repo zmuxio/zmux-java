@@ -6,6 +6,7 @@ import io.zmux.internal.wire.VarInt;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 /**
  * What a multipath session retains of sent frames until acknowledged: lane logs, acknowledgement, loss and
@@ -34,9 +35,21 @@ final class Retention {
         long reinjectAllowance(Pipe p);
         void prefixResent(Pipe p, long bytes);
 
+        /** See {@link PathScheduler}. */
+        void refreshBindings(Tiers.Gate g);
+        Pipe leavingTarget(Tiers.Gate g, Stream st);
+        double bindingRate(Pipe p);
+        double backlog(Pipe p, double rate);
+
+        /** Whether the policy of st uses several pipes for one direction. */
+        boolean spreads(Stream st);
+
         /** The scheduler's current queue-aware ETA, in nanoseconds. */
         long eta(Pipe p, long bytes);
         PathScheduler.Arrival arrival(Pipe p);
+
+        /** The deadline of {@link #prefixTimers} may have changed. */
+        void prefixRepairChanged();
 
         /** The usable capacity may have changed (quality floor). */
         void capacityChanged();
@@ -73,6 +86,8 @@ final class Retention {
     }
 
     static final long IDLE_COPY_MIN = Time.SECOND;
+    /** A pipe with more than so many times the rate of another is much faster. */
+    static final int MUCH_FASTER = 2;
 
     private boolean deferredControls;
     private final Port port;
@@ -99,6 +114,14 @@ final class Retention {
     private final OwnerQueue<Stream> prefixWatch = new OwnerQueue<>();
     private final HashSet<Pipe> prefixReady = new HashSet<>();
     private final OwnerQueue<Retained> repairFlight = new OwnerQueue<>();
+    /** The queued copies of directions that leave slow pipes. */
+    private final OwnerQueue<Leaving> leaving = new OwnerQueue<>();
+    /** Directions may leave a slow pipe: looked at with the next pass of the prefix timers. */
+    private boolean checkLeaving;
+    /** When the first unacknowledged byte of another direction is overdue on its pipe: a reason to look as well. */
+    private long nextOverdue = Time.NEVER;
+    /** One is, and no pipe takes a copy of it: every acknowledgement may change what the pipes have shown. */
+    private boolean overdue;
     // A copy and three intrusive links, including object headers and alignment.
     static final long COPY_CHARGE = 256;
 
@@ -162,19 +185,19 @@ final class Retention {
             if (originalRange && confirmation == null) {
                 long halfRtt = metrics.srtt(p) / 2;
                 long feedback = Time.add(halfRtt, Time.add(Math.min(metrics.deviation(p), halfRtt), ack.peerDelay()));
-                confirmation = new Confirmation(port.arrival(p), feedback);
+                confirmation = new Confirmation(port.arrival(p), feedback, p.out().snd.so() - ol.tx.pos());
             }
             Retained e = new Retained(end, d, now, originalRange ? confirmation : null);
             ol.log.add(e);
-            if (!originalRange && !d.prefixRepair()) continue;
+            if (d.kind() != FrameDesc.Kind.STREAM || d.n() == 0) continue;
             Stream st = streams.get(d.id());
             if (st == null) continue;
             StreamSlot slot = st.snd.mp().ret;
-            if (d.prefixRepair()) {
-                e.index(null, slot.repairs, repairFlight);
-            } else {
+            if (originalRange) {
                 e.index(p, slot.originals, null);
                 prefixWatch.add(slot.watched);
+            } else {
+                e.index(null, slot.resent, d.prefixRepair() ? repairFlight : null);
             }
         }
         for (FrameDesc d : w.descs) {
@@ -186,8 +209,11 @@ final class Retention {
         w.descs.clear();
     }
 
-    /** The handoff estimate shared by all original ranges of a batch. */
-    record Confirmation(PathScheduler.Arrival arrival, long feedback) {
+    /**
+     * What all original ranges of a batch share: the handoff estimate, and how far the send order of the pipe is ahead of
+     * the lane's positions.
+     */
+    record Confirmation(PathScheduler.Arrival arrival, long feedback, long orderBase) {
         long due(long sent, long bytes) {
             return Time.add(sent, Time.add(arrival.nanos(bytes), feedback));
         }
@@ -207,9 +233,6 @@ final class Retention {
     /** Marks the unacknowledged information of a pipe for sending again, once until recovery. */
     void reinjectPipe(Pipe p) {
         if (p.out() == null) return;
-        for (Pipe.OutLane ol : p.out().lanes) {
-            for (Retained e : ol.log) e.forgetPrefix();
-        }
         boolean any = false;
         for (Pipe.OutLane ol : p.out().lanes) {
             for (Retained e : ol.log) {
@@ -221,6 +244,7 @@ final class Retention {
         if (any) {
             subtractLive(p);
             stats.reinjection();
+            checkLeaving();
         }
         pipes.wakeWriters();
     }
@@ -240,6 +264,7 @@ final class Retention {
                 cancelRepair(entry.d);
             }
         }
+        checkLeaving();
     }
 
     /** Subtract surviving copies by byte range. FIN has independent coverage. */
@@ -429,7 +454,7 @@ final class Retention {
             streams.releaseAcked(st, Math.min(pre, sp.queueEnd()));
         }
         reclaimCopies(m.ret.copies);
-        m.ret.advanceOriginals(pre);
+        if (m.ret.advanceOriginals(pre)) checkLeaving();
         long end = sp.reset() ? sp.resetRel() : sp.queueEnd();
         if (sp.reset() && m.ret.resetAcked && pre >= end) streams.sendTerminal(st, Stream.SEND_RESET_RECVD);
         if (!sp.reset() && sp.finSent() && m.ret.finAcked && pre >= end) streams.sendTerminal(st, Stream.SEND_DATA_RECVD);
@@ -446,6 +471,7 @@ final class Retention {
                 PathStreamState m = sp.mp();
                 long lo = d.off(), hi = d.off() + d.n();
                 if (sp.reset()) hi = Math.min(hi, sp.resetRel());
+                endLeaving(st); // the loss owns the bytes
                 m.ret.lose(lo, Math.min(hi, sp.sent()));
                 if (d.fin() && !m.ret.finAcked && !sp.reset()) m.ret.finResend = true;
                 sched.ensure(st);
@@ -547,8 +573,12 @@ final class Retention {
             Stream st = streams.get(entry.d.id());
             long n = st == null || st.discarded || st.snd.reset() ? 0
                     : st.snd.mp().ret.history.unacknowledged(entry.d.off(), entry.d.off() + entry.d.n());
-            if (n == 0) entry.forgetPrefix();
+            if (n == 0) entry.settleCopy();
             else total += n;
+        }
+        for (var link = leaving.first(); link != null; link = link.next()) {
+            Leaving run = link.value();
+            total += run.st.snd.mp().ret.history.unacknowledged(run.at, run.end);
         }
         return total;
     }
@@ -583,7 +613,8 @@ final class Retention {
         if (st.hasSend && st.snd.mps() != null) {
             StreamSlot slot = st.snd.mps().ret;
             slot.clearOriginals();
-            slot.clearRepairs();
+            slot.clearResent();
+            slot.clearLeaving();
             destroyCopies(slot.copies);
         }
     }
@@ -592,7 +623,8 @@ final class Retention {
         destroyCopies(copies);
         copyMsd.clear();
         while (prefixWatch.first() != null) prefixWatch.first().value().snd.mp().ret.clearOriginals();
-        while (repairFlight.first() != null) repairFlight.first().value().forgetPrefix();
+        while (repairFlight.first() != null) repairFlight.first().value().forget();
+        while (leaving.first() != null) leaving.first().value().st.snd.mp().ret.clearLeaving();
         prefixReady.clear();
     }
 
@@ -664,7 +696,7 @@ final class Retention {
             if (start < sp.preLen()) start = 0;
             long end = Math.min(c.end, sp.queueEnd());
             if (sp.reset()) end = Math.min(end, sp.resetRel());
-            boolean fin = c.fin && !sp.reset() && (sp.mps() == null || !sp.mps().ret.finAcked) && end == sp.queueEnd();
+            boolean fin = sp.mp().ret.finOwed(sp, end);
             if (start > end) start = end;
             long n = end - start;
             int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.id, start, (int) n, true));
@@ -738,16 +770,11 @@ final class Retention {
         return null;
     }
 
-    /**
-     * Whether new data of a listed direction is held back: by its stream credit, or by a binding
-     * that moves and so takes no new data until its data on the old pipe is acknowledged. A small
-     * credit that arrives during the move (a blocked direction gets credit at once) leaves it as
-     * held as before: the data that blocks it still sits on the old pipe.
-     */
+    /** Whether the stream credit of a listed direction holds its new data back. */
     static boolean streamBlocked(Stream st) {
         StreamSend.SendPart sp = st.snd;
         if (st.discarded || !st.hasSend || sp.reset() || !st.idSet || sp.sendEnd() <= Math.max(sp.sent(), sp.queueBase())) return false;
-        return sp.sent() >= sp.maxData() || (sp.mps() != null && sp.mps().sched.moving());
+        return sp.sent() >= sp.maxData();
     }
 
     private boolean connBlocked() {
@@ -760,20 +787,146 @@ final class Retention {
 
     boolean prefixReady(Pipe p) { return hasPrefixWork() && prefixReady.contains(p); }
 
+    void eachAwaitingAck(Consumer<Stream> visitor) {
+        for (var link = prefixWatch.first(); link != null; link = link.next()) {
+            if (!StreamScheduler.contains(link.value())) visitor.accept(link.value());
+        }
+    }
+
+    /** Has the directions looked at that may leave a slow pipe. */
+    void checkLeaving() {
+        checkLeaving = true;
+        port.prefixRepairChanged();
+    }
+
+    /** A pipe's data was acknowledged further. */
+    void acknowledged() {
+        if (overdue) checkLeaving();
+    }
+
+    /** An affinity direction is bound to another pipe now, which may have no other reason to write. */
+    void moved(Stream st) {
+        endLeaving(st);
+        checkLeaving();
+        pipes.wakeWriters();
+    }
+
+    /** No copies of st wait any more, sent or not: what is left may leave again. */
+    void endLeaving(Stream st) {
+        StreamSlot slot = st.snd.mp().ret;
+        if (slot.leaving == null) return;
+        slot.clearLeaving();
+        checkLeaving();
+    }
+
+    /** Copies of n bytes up to end went on p. */
+    void leavingSent(Pipe p, Stream st, long end, long n) {
+        opportunisticSent(p, n);
+        Leaving run = st.snd.mp().ret.leaving;
+        run.at = end;
+        if (end >= run.end) endLeaving(st);
+    }
+
+    /** Whether some pipe with data in flight is so much slower than another that directions may leave it. */
+    private boolean unevenPipes() {
+        double most = 0, least = Double.POSITIVE_INFINITY;
+        for (Pipe p : pipes.all()) {
+            if (p.mp() == null || p.out() == null || !p.mp().liveOut()) continue;
+            double rate = port.bindingRate(p);
+            most = Math.max(most, rate);
+            if (p.out().snd.so() > p.out().snd.cum()) least = Math.min(least, rate);
+        }
+        return most > MUCH_FASTER * least;
+    }
+
+    private void leaveSlowPipes(Tiers.Gate gate) {
+        checkLeaving = false;
+        for (var link = prefixWatch.first(); link != null; link = link.next()) leaveSlow(gate, link.value());
+    }
+
+    /**
+     * Lets a direction leave the pipes that its own is much faster than at once: what they still hold of it, and the
+     * faster pipe would deliver earlier, goes out once more there, and its new data follows. A policy that spreads uses
+     * slow pipes on purpose: a direction leaves them only while its credit lets it send no useful piece of new data.
+     */
+    private void leaveSlow(Tiers.Gate gate, Stream st) {
+        StreamSend.SendPart sp = st.snd;
+        StreamSlot slot = sp.mp().ret;
+        if (st.discarded || sp.cancelled() || sp.reset() || slot.leaving != null || slot.history.resendBytes() != 0) return;
+        if (port.spreads(st) && sendsUsefulPiece(st)) return;
+        Pipe target = port.leavingTarget(gate, st);
+        if (target == null) return;
+        double fast = port.bindingRate(target);
+        double first = port.backlog(target, fast) / fast + target.mp().rtt().min() / 2e9;
+        long start = 0, end = 0; // one contiguous run of what was not sent twice yet
+        long pos = 0; // everything below is looked at
+        long once = 0; // nothing from pos to here was sent twice
+        Pipe source = null;
+        double slow = 0;
+        for (var link = slot.originals.first(); link != null; link = link.next()) {
+            Retained e = link.value();
+            long from = Math.max(pos, e.d.off()), to = e.d.off() + e.d.n();
+            if (end != 0 && from != end) break;
+            if (e.source() != source) {
+                source = e.source();
+                slow = port.bindingRate(source);
+            }
+            int state = source.mp().out();
+            if ((state != Attach.OUT_ACTIVE && state != Attach.OUT_DRAINING) || fast <= MUCH_FASTER * slow
+                    || (e.order() - Math.min(e.order(), source.out().snd.cum())) / slow <= first + source.mp().rtt().min() / 2e9
+                    || overlapsCopy(st, e.d.off(), to)) continue;
+            while ((from = slot.history.nextUnacknowledged(from, to)) < to) {
+                if (from >= once) {
+                    long twice = slot.resentEnd(from);
+                    if (twice > from) {
+                        from = twice;
+                        continue;
+                    }
+                    once = slot.nextResent(from);
+                }
+                if (end == 0) start = from;
+                else if (from != end) break;
+                from = end = slot.history.unacknowledgedEnd(from, Math.min(to, once));
+            }
+            pos = from;
+        }
+        if (end == 0) return;
+        slot.leaving = new Leaving(st, target, start, end);
+        leaving.add(slot.leaving.link);
+        sched.ensure(st);
+        pipes.wakeWriters();
+    }
+
+    /** Whether the credit covers a spread chunk of the direction's new data, or all of a shorter rest. */
+    private boolean sendsUsefulPiece(Stream st) {
+        long unsent = st.unsent();
+        return unsent != 0 && Math.min(st.snd.maxData() - st.snd.sent(), conn.room()) >= Math.min(unsent, cfg.spreadChunk());
+    }
+
     /** Computes the owner deadline, or at expiry wakes only the writer selected for the exact range. */
     long prefixTimers(Tiers.Gate gate, boolean apply) {
         prefixReady.clear();
         if (!hasPrefixWork() || gate == null) return Time.NEVER;
         long now = port.now();
+        checkLeaving = (checkLeaving || now >= nextOverdue) && unevenPipes();
+        if (apply) {
+            port.refreshBindings(gate);
+            if (checkLeaving) leaveSlowPipes(gate);
+        } else if (checkLeaving) {
+            return now;
+        }
         long next = Time.NEVER;
+        overdue = false;
         long room = copyRoom();
         for (Prefix head : prefixes()) {
             Prefix range = head.limitedBy(room);
             Retained e = range.entry;
             Pipe dest = prefixDestination(gate, range, now);
-            if (dest == null || range.bytes() > room || overlapsCopy(range)) {
+            if (dest == null || range.bytes() > room || overlapsCopy(range.stream, range.start, range.end)) {
                 e.targetRepair(null);
-                if (e.repairDue() > now) next = Math.min(next, e.repairDue());
+                long due = Math.min(e.repairDue(), e.confirmation.due(e.sent, range.bytes()));
+                if (due > now) next = Math.min(next, due);
+                else overdue = true;
                 continue;
             }
             if (now < e.repairDue()) {
@@ -788,6 +941,7 @@ final class Retention {
                 next = Math.min(next, e.repairDue());
             }
         }
+        nextOverdue = next;
         return next;
     }
 
@@ -801,30 +955,33 @@ final class Retention {
             Retained e = range.entry;
             if (e.repairTarget() != dest || e.repairDue() > now || prefixDestination(gate, range, now) != dest) continue;
             long n = range.bytes();
-            if (n > copyRoom || overlapsCopy(range)) continue;
+            if (n > copyRoom || overlapsCopy(range.stream, range.start, range.end)) continue;
             Stream st = range.stream;
             var sp = st.snd;
             int room = w.streamRoom(FrameEncoder.streamHeaderLength(st.id, range.start, (int) n, true));
             if (room <= 0 || (range.start < sp.preLen() && range.start + Math.min(room, n) < sp.preLen())) return;
             long limit = Math.min(n, room);
             n = 0;
+            boolean fin = false;
             while (n < limit) {
                 long offset = range.start + n;
                 SendQueue.Peek pk = sp.q().peek(offset, (int) (limit - n));
-                if (pk == null || !w.stream(st, offset, pk, false, false)) break;
-                n += pk.data().remaining();
+                if (pk == null) break;
+                long next = n + pk.data().remaining();
+                boolean last = sp.mp().ret.finOwed(sp, range.start + next);
+                if (!w.stream(st, offset, pk, last, false)) break;
+                n = next;
+                fin = last;
             }
             if (n == 0) return;
             Pipe penalized = streamBlocked(st) || (connBlocked() && sp.sendEnd() > sp.sent()) ? e.source() : null;
-            w.logFrame(FrameDesc.prefixRepair(st.id, range.start, n, penalized));
+            w.logFrame(FrameDesc.prefixRepair(st.id, range.start, n, fin, penalized));
+            if (fin) sp.mp().ret.finResendDone();
             st.payloadSent(range.start, n);
             w.spendData(n);
-            e.repairedThrough(range.end);
+            e.repaired(range.start + n, range.end);
             copyRoom -= n;
-            sp.mp().ret.history.repaired(range.start, range.start + n);
-            stats.opportunistic(n);
-            dest.mp().ret.oppBytes += n;
-            port.prefixResent(dest, n);
+            opportunisticSent(dest, n);
         }
     }
 
@@ -838,10 +995,17 @@ final class Retention {
         }
     }
 
-    private boolean overlapsCopy(Prefix range) {
-        for (var link = range.stream.snd.mp().ret.copies.first(); link != null; link = link.next()) {
+    private void opportunisticSent(Pipe dest, long n) {
+        stats.opportunistic(n);
+        dest.mp().ret.oppBytes += n;
+        port.prefixResent(dest, n);
+    }
+
+    /** Whether a redundant copy of some of [start, end) is queued or in flight. */
+    private boolean overlapsCopy(Stream st, long start, long end) {
+        for (var link = st.snd.mp().ret.copies.first(); link != null; link = link.next()) {
             var copy = link.value();
-            if (copy.off < range.end && copy.end > range.start && copyLeft(copy) != 0) return true;
+            if (copy.off < end && copy.end > start && copyLeft(copy) != 0) return true;
         }
         return false;
     }
@@ -855,6 +1019,7 @@ final class Retention {
             link = link.next();
             if (st.discarded || st.snd.cancelled() || st.snd.reset()) {
                 slot.clearOriginals();
+                slot.clearLeaving();
                 continue;
             }
             if (slot.originals.isEmpty()) {
@@ -865,14 +1030,14 @@ final class Retention {
             Pipe p = e.source();
             if (p.mp().out() != Attach.OUT_ACTIVE || p.out().failed()
                     || (p.mp().topologyExcluded() & Action.DIR_OUT) != 0 || !port.peerAttached(p)
-                    || slot.history.resendBytes() != 0) continue;
+                    || slot.history.resendBytes() != 0 || slot.leaving != null) continue;
             long prefix = slot.history.prefix();
             if (e.d.off() > prefix) continue;
             long end = e.d.off() + e.d.n();
-            long from = slot.history.nextRepair();
+            long from = Math.max(prefix, e.repairedTo());
             if (prefix < e.repairEnd()) end = Math.min(end, e.repairEnd());
-            else if (from > prefix) continue;
-            end = slot.history.repairableEnd(from, Math.min(end, from + cfg.spreadChunk()));
+            else if (slot.resentEnd(prefix) > prefix) continue;
+            end = slot.history.unacknowledgedEnd(from, Math.min(end, from + cfg.spreadChunk()));
             if (from < end && (from >= st.snd.preLen() || end >= st.snd.preLen())) {
                 ranges.add(new Prefix(e, st, from, end));
             }
@@ -921,6 +1086,7 @@ final class Retention {
         port.healthChanged(p);
         port.capacityChanged();
         port.checkTakeover();
+        checkLeaving();
     }
 
     void penaltyAcked(Pipe p) {
@@ -1026,7 +1192,10 @@ final class Retention {
         private final OwnerQueue<CopyRec> copies = new OwnerQueue<>();
         private final OwnerQueue.Link<Stream> watched;
         private final OwnerQueue<Retained> originals = new OwnerQueue<>();
-        private final OwnerQueue<Retained> repairs = new OwnerQueue<>();
+        /** The unacknowledged frames that repeat earlier bytes, for whatever reason. */
+        private final OwnerQueue<Retained> resent = new OwnerQueue<>();
+        /** The copies that wait to go out, so that the direction leaves slow pipes; null without any. */
+        private Leaving leaving;
         private boolean finAcked;
         private boolean resetAcked;
         private boolean finResend;
@@ -1036,30 +1205,78 @@ final class Retention {
             this.watched = new OwnerQueue.Link<>(stream);
         }
 
-        void advanceOriginals(long prefix) {
+        /** Whether originals above the acknowledged prefix remain. */
+        boolean advanceOriginals(long prefix) {
             while (originals.first() != null) {
                 Retained first = originals.first().value();
-                if (first.d.off() + first.d.n() > prefix) return;
-                first.forgetPrefix();
+                if (first.d.off() + first.d.n() > prefix) return true;
+                first.forget();
             }
             watched.remove();
+            return false;
         }
 
         void clearOriginals() {
             watched.remove();
-            while (originals.first() != null) originals.first().value().forgetPrefix();
+            while (originals.first() != null) originals.first().value().forget();
         }
 
-        void clearRepairs() {
-            while (repairs.first() != null) repairs.first().value().forgetPrefix();
+        void clearResent() {
+            while (resent.first() != null) resent.first().value().forget();
         }
 
-        /** Only uncovered bytes need another send while a prefix copy is already outstanding. */
+        void clearLeaving() {
+            if (leaving != null) leaving.link.remove();
+            leaving = null;
+        }
+
+        Leaving leaving() { return leaving; }
+
+        /** Whether lost data or a lost FIN waits to go out again. */
+        boolean lossPending() { return finResend || history.resendBytes() != 0; }
+
+        /** The bytes that wait to go out again. */
+        long waitingBytes() {
+            return history.resendBytes() + (leaving == null ? 0 : history.unacknowledged(leaving.at, leaving.end));
+        }
+
+        /** Whether a repeated range that ends at end carries the FIN: it was sent, and the last byte repeats it. */
+        boolean finOwed(StreamSend.SendPart sp, long end) {
+            return end == sp.queueEnd() && sp.finSent() && !finAcked && !sp.reset();
+        }
+
+        /** The end of what was sent twice from from on; from when that byte was sent once. */
+        long resentEnd(long from) {
+            long end = from;
+            for (boolean more = true; more; ) {
+                more = false;
+                for (var link = resent.first(); link != null; link = link.next()) {
+                    FrameDesc copy = link.value().d;
+                    if (copy.off() > end || copy.off() + copy.n() <= end) continue;
+                    end = copy.off() + copy.n();
+                    more = true;
+                }
+            }
+            return end;
+        }
+
+        /** The first offset above from that was sent twice. */
+        long nextResent(long from) {
+            long next = Long.MAX_VALUE;
+            for (var link = resent.first(); link != null; link = link.next()) {
+                long off = link.value().d.off();
+                if (off > from) next = Math.min(next, off);
+            }
+            return next;
+        }
+
+        /** Only uncovered bytes need another send while a copy is already outstanding. */
         void lose(long from, long to) {
             long pos = from;
             while (pos < to) {
                 long next = to, covered = pos;
-                for (var link = repairs.first(); link != null; link = link.next()) {
+                for (var link = resent.first(); link != null; link = link.next()) {
+                    if (link.value().reinjected()) continue;
                     FrameDesc copy = link.value().d;
                     if (copy.off() <= pos) covered = Math.max(covered, copy.off() + copy.n());
                     else next = Math.min(next, copy.off());
@@ -1087,6 +1304,28 @@ final class Retention {
         void finResendDone() {
             finResend = false;
         }
+    }
+
+    /** The copies, one contiguous range, that a direction leaves slow pipes with. They keep the pipe they were chosen for. */
+    static final class Leaving {
+        private final Stream st;
+        private final Pipe to;
+        private long at;
+        private final long end;
+        private final OwnerQueue.Link<Leaving> link = new OwnerQueue.Link<>(this);
+
+        Leaving(Stream st, Pipe to, long at, long end) {
+            this.st = st;
+            this.to = to;
+            this.at = at;
+            this.end = end;
+        }
+
+        Pipe to() { return to; }
+
+        long at() { return at; }
+
+        long end() { return end; }
     }
 
     /** One redundant copy, queued or sent, counted against the copy bound until acknowledged or no longer owed. */

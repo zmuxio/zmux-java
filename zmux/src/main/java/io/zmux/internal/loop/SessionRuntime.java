@@ -797,7 +797,12 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         /** Fails the attachment and the carrier. */
         void fail(Throwable cause) {
             if (done) return;
-            end(cause);
+            future.receipt.fail(cause);
+            remove(cause);
+        }
+
+        private void remove(Throwable outcome) {
+            end(outcome);
             try { core.removePipe(id, false); } catch (CoreException gone) { /* Already retired. */ }
             markDirty();
         }
@@ -875,7 +880,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                     else joinPlan(this, c, "confirm", () -> !done, this::finish);
                 }
                 case DECLINED -> end(CoreException.joinRefused(id));
-                case FAILED -> end(st.failure() != null ? st.failure() : new io.zmux.PipeGoneException(io.zmux.PipeId.of(id)));
+                case FAILED -> end(st.failure() != null ? st.failure() : future.receipt.gone());
             }
             markDirty();
             return st.consumed();
@@ -893,7 +898,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
             catch (io.zmux.seal.SecureCarrierException failure) { end(failure); markDirty(); return; }
             markDirty();
             if (f == null) {
-                end(new io.zmux.PipeGoneException(io.zmux.PipeId.of(id)));
+                end(future.receipt.gone());
                 return;
             }
             finishedJoin = f;
@@ -932,7 +937,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                 // Proven made the attachment live in the core, so a close waits for it to take
                 // CONNECTION_CLOSE: it has no carrier now (as in endHandshakes).
                 if (ended) core.closingWithoutPipe(id);
-                handshakeFailed(ended ? CoreException.session(terminal()) : new io.zmux.PipeGoneException(io.zmux.PipeId.of(id)));
+                handshakeFailed(ended ? CoreException.session(terminal()) : future.receipt.gone());
                 markDirty();
                 return;
             }
@@ -964,9 +969,9 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                 endedGracefully = graceful;
                 return;
             }
-            var gone = new io.zmux.PipeGoneException(io.zmux.PipeId.of(id));
-            if (t.inputError() != null) gone.initCause(t.inputError());
-            fail(gone);
+            if (done) return;
+            future.receipt.fail(t.inputError());
+            remove(future.receipt.gone());
         }
         @Override void unitWritten(Throwable cause) {
             if (done) return;
@@ -1036,8 +1041,8 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         private final CompletableFuture<Void> confirmation = new CompletableFuture<>();
 
         public CompletableFuture<Void> confirmation() { return confirmation; }
-        private io.zmux.internal.core.FirstRtt firstRtt;
-        public io.zmux.internal.core.FirstRtt firstRtt() { return firstRtt; }
+        private io.zmux.internal.core.PipeReceipt receipt;
+        public io.zmux.internal.core.PipeReceipt receipt() { return receipt; }
 
         /** The I/O tail that still owns the handed-off carrier, even after this Join finishes. */
         public java.util.concurrent.CompletionStage<Void> released() { return released == null ? Transport.RELEASED : released; }
@@ -1363,6 +1368,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         private final long pipe;
         private final int directions;
         private final InboundReport report;
+        private final io.zmux.internal.core.PipeReceipt receipt;
         private final boolean inputEnded, endedGracefully;
         private final io.zmux.Cancellation cancellation = new io.zmux.Cancellation();
 
@@ -1373,6 +1379,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
             this.pipe = pipe;
             this.directions = directions;
             this.report = report;
+            receipt = core.receipt(pipe);
             this.inputEnded = inputEnded;
             this.endedGracefully = endedGracefully;
         }
@@ -1427,10 +1434,11 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                 return;
             }
             Throwable cause = failed != null ? new io.zmux.JoinRefusedException(io.zmux.PipeId.of(pipe), failed)
-                    : ended ? sessionEnded() : new io.zmux.PipeGoneException(io.zmux.PipeId.of(pipe));
+                    : ended ? sessionEnded() : receipt.gone();
             // Failed (or ended while held): the pipe never writes, CONNECTION_CLOSE included.
             if (failed != null) core.holdActive(pipe, io.zmux.internal.core.HoldState.FAILED);
             if (failed != null && !ended) {
+                receipt.fail(failed);
                 core.endFirstRtt(pipe, cause);
                 try { core.removePipe(pipe, false); } catch (CoreException gone) { /* Already retired. */ }
             }
@@ -1471,7 +1479,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         void verdict(Boolean result, Throwable failure) {
             if (finished || core.state().compareTo(SessionState.CLOSING) >= 0) return;
             if (failure != null || result == null) {
-                fail();
+                fail(failure);
                 return;
             }
             core.quiesceEarlyData();
@@ -1489,17 +1497,18 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                     resumption.restart().whenComplete((ignored, failure) ->
                             executeCarrier(() -> {
                                 if (failure == null) settle(false);
-                                else fail();
+                                else fail(failure);
                             }));
                 } catch (RuntimeException failure) {
-                    fail();
+                    fail(failure);
                 }
             }
         }
 
-        private void fail() {
+        private void fail(Throwable cause) {
             earlyHandshake = null;
-            core.carrierHandshakeFailed();
+            core.carrierHandshakeFailed(cause instanceof java.util.concurrent.CompletionException wrapped && wrapped.getCause() != null
+                    ? wrapped.getCause() : cause);
         }
 
         private void settle(boolean result) {
@@ -1982,9 +1991,11 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
                 case 1 -> Action.DIR_IN;
                 default -> Action.DIR_BIDI;
             };
-            if (!carriers.accountingAdmits(c, io.zmux.PipeId.UNASSIGNED.value(), directions)
-                    || !CarrierCapacity.reserve(c, core.sharedBudget(), o.mode() == io.zmux.internal.join.Mode.SEALED)) {
+            if (!carriers.accountingAdmits(c, io.zmux.PipeId.UNASSIGNED.value(), directions)) {
                 throw CoreException.of(CoreException.Reason.PIPE_REFUSED);
+            }
+            if (!CarrierCapacity.reserve(c, core.sharedBudget(), o.mode() == io.zmux.internal.join.Mode.SEALED)) {
+                throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
             }
             // JOINING and its carrier gate must start from the same owner-clock sample.
             core.setNow(now());
@@ -2001,7 +2012,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
         }
         long id = r < 0 ? -r - 1 : r;
         f.identify(id);
-        f.firstRtt = core.firstRtt(id);
+        f.receipt = core.receipt(id);
         confirmations.put(id, f.confirmation);
         core.pipes().setCarrierConn(id, c.info().connection());
         var gate = new JoinerGate(c, id, o.dir(), edge, f, lease, admitted);
@@ -2431,10 +2442,10 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
     /** What the pipes of the {@link #pipes} snapshot were fixed as, by pipe ID; published with it. */
     private volatile java.util.Map<Long, io.zmux.internal.core.Session.PipeFixed> pipesFixed = java.util.Map.of();
 
-    public io.zmux.internal.core.FirstRtt firstRtt(long id) {
-        if (loop.inLoop()) return core.firstRtt(id);
-        var done = new CompletableFuture<io.zmux.internal.core.FirstRtt>();
-        return executeCarrier(() -> done.complete(core.firstRtt(id))) ? done.join() : null;
+    public io.zmux.internal.core.PipeReceipt receipt(long id) {
+        if (loop.inLoop()) return core.receipt(id);
+        var done = new CompletableFuture<io.zmux.internal.core.PipeReceipt>();
+        return executeCarrier(() -> done.complete(core.receipt(id))) ? done.join() : null;
     }
 
     /** What the pipes of the last {@link #pipeSnapshot} were fixed as; any thread, never waits. */
@@ -2846,7 +2857,7 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
             if (g != null) {
                 Throwable cause = core.state().compareTo(SessionState.CLOSING) >= 0 ? CoreException.session(terminal())
                         : a.cause() instanceof io.zmux.JoinTimeoutException timeout ? timeout
-                        : new io.zmux.PipeGoneException(io.zmux.PipeId.of(g.id));
+                        : g.future.receipt.gone();
                 if (!g.withdraw(cause)) g.end(cause);
                 return;
             }
@@ -2906,14 +2917,14 @@ public final class SessionRuntime implements SessionHost.RoundEnd {
 
     public CompletableFuture<Void> confirmation(long id) { return confirmations.get(id); }
 
-    private java.util.function.BiConsumer<Long, io.zmux.internal.core.FirstRtt> inboundAttachment;
+    private java.util.function.BiConsumer<Long, io.zmux.internal.core.PipeReceipt> inboundAttachment;
 
-    public void inboundAttachment(java.util.function.BiConsumer<Long, io.zmux.internal.core.FirstRtt> listener) {
+    public void inboundAttachment(java.util.function.BiConsumer<Long, io.zmux.internal.core.PipeReceipt> listener) {
         inboundAttachment = listener;
     }
 
     private void inboundAttached(long pipe) {
-        if (inboundAttachment != null) inboundAttachment.accept(pipe, core.firstRtt(pipe));
+        if (inboundAttachment != null) inboundAttachment.accept(pipe, core.receipt(pipe));
     }
 
     private java.util.function.LongConsumer pipeEnded;

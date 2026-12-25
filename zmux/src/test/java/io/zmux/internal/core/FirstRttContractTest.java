@@ -30,13 +30,13 @@ public final class FirstRttContractTest {
         peer.present &= ~(TransportParams.PIPE_ACK | TransportParams.MULTIPATH | TransportParams.ACK_TIME);
         var session = new Session(config.build(), 0);
         session.attachBootstrap(IO, IO);
-        var early = session.pipes().get(0).firstRtt.waitFor(Runnable::run, cause -> cause);
+        var early = session.pipes().get(0).receipt.firstRtt().waitFor(Runnable::run, cause -> cause);
         assertFalse(early.isDone(), "until the peer's parameters say, the wait may still get a sample");
         session.processPeerParams(peer);
         assertFalse(session.features().acked());
         assertEquals(CoreException.Reason.PIPE_ACK_NOT_NEGOTIATED,
                 assertInstanceOf(CoreException.class, early.exceptionNow()).reason());
-        var late = session.pipes().get(0).firstRtt.waitFor(Runnable::run, cause -> cause);
+        var late = session.pipes().get(0).receipt.firstRtt().waitFor(Runnable::run, cause -> cause);
         assertEquals(CoreException.Reason.PIPE_ACK_NOT_NEGOTIATED,
                 assertInstanceOf(CoreException.class, late.exceptionNow()).reason());
     }
@@ -154,7 +154,7 @@ public final class FirstRttContractTest {
         private void call(String target, String action, Map<String, Object> args) {
             switch (action) {
                 case "wait_first_rtt" -> waits.put((String) args.get("bind"),
-                        new Wait(attachment.firstRtt.waitFor(publish::addLast, cause -> cause),
+                        new Wait(attachment.receipt.firstRtt().waitFor(publish::addLast, cause -> cause),
                                 args.containsKey("deadline_us") ? getU(args, "deadline_us") * Time.MICROSECOND : Time.NEVER));
                 case "cancel" -> waits.get(target).stage.cancel(false);
                 case "close" -> {

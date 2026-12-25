@@ -155,7 +155,7 @@
       <Class name="io.zmux.PipeHealth"/>
       <Class name="io.zmux.PipeHealthChange"/>
       <Class name="~io\.zmux\.RejectInfo"/>
-      <Class name="~io\.zmux\.SessionError\$(PipesLost|ResumeTimeout)"/>
+      <Class name="~io\.zmux\.SessionError\$(HandshakeFailed|PipesLost|ResumeTimeout)"/>
       <Class name="~io\.zmux\.SessionEvent\$PipesRetired"/>
       <Class name="~io\.zmux\.StreamDatagram"/>
       <Class name="~io\.zmux\.Takeover\$(Socket|Messages)"/>
@@ -488,11 +488,11 @@
     <Method name="attempt"/>
   </Match>
 
-  <!-- An exact tie between two computed arrival estimates falls back to the pipe id. -->
+  <!-- An exact tie between two computed arrival estimates, costs or rates falls back to the pipe id. -->
   <Match>
     <Bug pattern="FE_FLOATING_POINT_EQUALITY"/>
     <Class name="io.zmux.internal.core.PathScheduler"/>
-    <Method name="earliestTwo"/>
+    <Method name="~earliestTwo|bindingChoice|leavingTarget"/>
   </Match>
 
   <!-- The test-support leak check collects garbage and sleeps on purpose: a leaked buffer is reported only once collected. -->

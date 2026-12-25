@@ -735,8 +735,10 @@ public final class SessionControl implements AutoCloseable {
                     // The choice is pure: the snapshot and anchor observations are applied before it, and what it
                     // decides (member policies, blocked starts) after it, here, in one place.
                     observeAnchors(desired, capacity.members());
-                    plan = plan(desired, capacity, suppressed, policies);
+                    var unsettled = new LinkedHashSet<MemberId>();
+                    plan = plan(desired, capacity, suppressed, policies, unsettled);
                     applyMemberPolicies(desired, policies);
+                    observeStability(desired, unsettled);
                     if (plan.epoch() <= capacity.epoch()) suppress(desired, suppressed);
                 } else {
                     suppress(desired, recovery.suppressed());
@@ -892,14 +894,14 @@ public final class SessionControl implements AutoCloseable {
 
     /**
      * The candidate choice of one pass: a pure function of the target, the capacity snapshot and the anchor and cache
-     * views. It records nothing: it returns the plan and adds the blocked starts to suppressed and the member
-     * policies to policies, for its caller to apply.
+     * views. It records nothing: it returns the plan and adds the blocked starts to suppressed, the member
+     * policies to policies and the members that only have to settle for a move to unsettled, for its caller to apply.
      */
     private Plan plan(Target targetAtPlan, CapacitySnapshot capacity, List<SessionController.BlockedStart> suppressed,
-                      Map<MemberId, MemberPolicy> policies) throws IOException {
-        var pass = new PlanPass(targetAtPlan, capacity, suppressed, policies);
+                      Map<MemberId, MemberPolicy> policies, Set<MemberId> unsettled) throws IOException {
+        var pass = new PlanPass(targetAtPlan, capacity, suppressed, policies, unsettled);
         pass.matchMembers();
-        assignRoles(pass.slots, pass.matches, pass.members, policies, pass.now);
+        assignRoles(pass.slots, pass.matches, pass.members, policies, pass.now, unsettled);
         pass.pivot = pass.firstSlotAfterLastPool();
         return pass.deficit() ? pass.growDeficit() : pass.maintainFilled();
     }
@@ -913,6 +915,7 @@ public final class SessionControl implements AutoCloseable {
         private final CapacitySnapshot capacity;
         private final List<SessionController.BlockedStart> suppressed;
         private final Map<MemberId, MemberPolicy> policies;
+        private final Set<MemberId> unsettled;
         private final boolean recovering;
         // Rotation, surplus, upgrades and affinity wait while a change of the host is unfinished: a member it adds is
         // beyond the quota until the change commits. The end of the change wakes the planner.
@@ -935,11 +938,12 @@ public final class SessionControl implements AutoCloseable {
         private int pivot;
 
         PlanPass(Target targetAtPlan, CapacitySnapshot capacity, List<SessionController.BlockedStart> suppressed,
-                 Map<MemberId, MemberPolicy> policies) throws IOException {
+                 Map<MemberId, MemberPolicy> policies, Set<MemberId> unsettled) throws IOException {
             this.desired = targetAtPlan.value();
             this.capacity = capacity;
             this.suppressed = suppressed;
             this.policies = policies;
+            this.unsettled = unsettled;
             this.recovering = missing(capacity) != Directions.NONE;
             this.members = capacity.members();
             this.replacement = planReplacements(targetAtPlan, members);
@@ -1067,7 +1071,7 @@ public final class SessionControl implements AutoCloseable {
                     matched.add(members.get(m));
                 }
             }
-            var maintenance = anchors.maintain(key, quota, matched, suppressed);
+            var maintenance = anchors.maintain(key, quota, matched, suppressed, unsettled);
             if (maintenance == null) return null;
             if (maintenance.add() != null) {
                 return new Plan(List.of(new Provision(maintenance.add(), quota)), Set.of(maintenance.drain()), 0,
@@ -1081,9 +1085,14 @@ public final class SessionControl implements AutoCloseable {
         private Plan upgradeMember(int i) {
             var quota = slots.get(i).quota();
             var member = members.get(memberForSlot[i]);
-            if (member.kept() || member.stable() != member.expected()) return null;
+            if (member.kept()) return null;
             var degradedUpgrades = degraded(quota.candidates(), quota.directions());
-            for (var upgrade : controller.upgrades(controller.candidate(member.candidate()), quota, capacity, degradedUpgrades)) {
+            var upgrades = controller.upgrades(controller.candidate(member.candidate()), quota, capacity, degradedUpgrades);
+            if (member.stable() != member.expected()) {
+                if (!upgrades.isEmpty()) unsettled.add(member.id());
+                return null;
+            }
+            for (var upgrade : upgrades) {
                 var gate = controller.gate(upgrade, false, Time.NEVER, after(upgrade),
                         degradedUntil(upgrade, quota.directions()), refusal, false);
                 if (gate.reason() == null) {
@@ -1210,6 +1219,18 @@ public final class SessionControl implements AutoCloseable {
             return new Plan(java.util.Collections.nCopies(batchSize, provision), drains, epoch,
                     Blocking.NONE, wake, slot.group().id(), Math.max(0, sameCandidate - batchSize), start);
         }
+    }
+
+    /** Asks for the evidence that settles these members: an idle pipe is otherwise probed late or never. */
+    private void observeStability(Target desired, Set<MemberId> unsettled) throws IOException {
+        if (unsettled.isEmpty()) return;
+        new Fence(desired).submit(op -> {
+            for (var member : ACCESS.capacity(session).members()) {
+                if (!unsettled.contains(member.id())) continue;
+                for (var pipe : member.pipes()) ACCESS.driver(session).core().observeStability(pipe.value());
+            }
+            return null;
+        }, null);
     }
 
     /** Applies the anchor commit points on the owner, publishing each change in the same commit. */
@@ -1577,7 +1598,7 @@ public final class SessionControl implements AutoCloseable {
      * applied. A held or draining member keeps its role and is not counted.
      */
     private void assignRoles(List<Slot> slots, int[] matches, List<CapacitySnapshot.Member> members,
-                             Map<MemberId, MemberPolicy> policies, long now) {
+                             Map<MemberId, MemberPolicy> policies, long now, Set<MemberId> unsettled) {
         var byQuota = new LinkedHashMap<QuotaAnchors.Key, List<CapacitySnapshot.Member>>();
         var quotas = new java.util.HashMap<QuotaAnchors.Key, SessionTarget.Quota>();
         for (int i = 0; i < matches.length; i++) {
@@ -1600,7 +1621,7 @@ public final class SessionControl implements AutoCloseable {
                 return new PrimaryRoles.Member(member.id(), member.candidate(), member.stable() == member.expected(),
                         member.heldAttachments() > 0 || member.draining(), prior != null && key.equals(prior.quota()) && !prior.standby());
             }).collect(Lists.toList());
-            var primaries = PrimaryRoles.primaries(quota.primaryPercent(), ranking, inputs);
+            var primaries = PrimaryRoles.primaries(quota.primaryPercent(), ranking, inputs, unsettled);
             for (var member : matched) {
                 if (primaries.contains(member.id())) continue;
                 policies.compute(member.id(), (id, policy) -> {

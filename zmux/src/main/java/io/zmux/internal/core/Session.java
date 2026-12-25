@@ -206,7 +206,6 @@ public final class Session {
         streams.receiveRoom();
         dg.wakeSend();
         conn.backingRoom();
-        recv.loanRoom();
         conn.receiveCreditRoom();
     }
     public SessionState state() { return state; }
@@ -825,10 +824,10 @@ public final class Session {
         return cfg.secureFirstPipe() ? cfg.firstPipeMode() : null;
     }
 
-    /** First RTT receipt for the current attachment, on the owner. */
-    public FirstRtt firstRtt(long pipe) {
+    /** The receipt of the current attachment, on the owner. */
+    public PipeReceipt receipt(long pipe) {
         Pipe p = pipes.get(pipe);
-        return p == null || (p.mp() != null && p.mp().retired()) ? null : p.firstRtt;
+        return p == null || (p.mp() != null && p.mp().retired()) ? null : p.receipt;
     }
 
     /** Ends a provisional attachment's wait with its setup cause. On the owner. */
@@ -1417,7 +1416,7 @@ public final class Session {
             if (r.isPresent()) return r.getAsLong();
         }
         if (cfg.test().rtt() > 0) return cfg.test().rtt();
-        return 333 * Time.MILLISECOND;
+        return RttEstimator.INITIAL;
     }
 
     public static final long MAX_LINGER = 2 * Time.SECOND;
@@ -1494,9 +1493,9 @@ public final class Session {
      * no CONNECTION_CLOSE, the carriers close at once, and nothing that
      * arrived before completion was processed. False when the session is closing already.
      */
-    public boolean carrierHandshakeFailed() {
+    public boolean carrierHandshakeFailed(Throwable cause) {
         if (isClosing()) return false;
-        closeWith(SessionError.of(SessionError.Kind.HANDSHAKE_FAILED, false), null);
+        closeWith(SessionError.handshakeFailed(cause), null);
         return true;
     }
 
@@ -1681,7 +1680,6 @@ public final class Session {
 
     /** Drops every buffer of the session (CLOSED). */
     void releaseAll() {
-        recv.closeLoanWaits();
         streams.releaseBuffers();
         dg.releaseAll();
         conn.clearBuffers();
@@ -2175,7 +2173,7 @@ public final class Session {
         // A pipe that failed, closed or is draining is gone for the wait: its retirement may
         // wait for a peer that never learns of it.
         if (p.mp() != null && p.mp().ended(p.out() != null)) {
-            throw p.mp().health.aborted() ? CoreException.pipeAborted(id) : CoreException.of(CoreException.Reason.INVALID);
+            throw CoreException.of(CoreException.Reason.INVALID);
         }
         if (err != null) throw CoreException.session(err);
         path.waitPeerAttached(sig);
@@ -2322,7 +2320,7 @@ public final class Session {
                 epoch < 0 ? -1 : epoch, hasReplaceBy, hasReplaceBy ? nanoTime + Time.sub(replaceBy, snapshotTime) : 0,
                 path.peerAttached(p), p.holdLocal(), p.holdPeer(), a != null && p.holdLocal() && a.hold.settled(),
                 a == null ? 0 : a.health.suspects(), a == null ? 0 : a.health.failures(),
-                a == null || a.health.failCode() < 0 ? null : new io.zmux.PipeStats.Failure(a.health.failCode(), a.health.failCause()),
+                a == null || a.health.failCode() < 0 ? null : new io.zmux.PipeStats.Failure(a.health.failCode(), p.receipt.failure()),
                 a == null ? 0 : a.effPrio(), settingSource(a, a != null && a.tier.sendPrio() != null, peerRequest),
                 a != null && a.effStandby(), settingSource(a, a != null && a.tier.sendStandby() != null, peerRequest),
                 a == null ? 0 : a.tier.recvPrio(), a != null && a.tier.recvStandby(), a == null ? 0 : a.tier.statusSeq(),
@@ -3871,6 +3869,9 @@ public final class Session {
         @Override public long idleTimeout() { return Session.this.idleTimeout(); }
         @Override public long lingerTimeout() { return Session.this.lingerTimeout(); }
         @Override public SessionState state() { return state; }
+
+        @Override
+        public void prefixRepairChanged() { deadlines.changed(ProtocolTimeline.Reason.PREFIX_REPAIR.bit()); }
 
         @Override
         public void capacityChanged() {

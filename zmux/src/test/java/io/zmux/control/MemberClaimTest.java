@@ -12,6 +12,7 @@ import io.zmux.CarrierOpener;
 import io.zmux.Directions;
 import io.zmux.EventLoops;
 import io.zmux.JoinHint;
+import io.zmux.Liveness;
 import io.zmux.ManualClock;
 import io.zmux.MemberId;
 import io.zmux.MemberSpec;
@@ -20,6 +21,7 @@ import io.zmux.PipeGoneException;
 import io.zmux.PipeId;
 import io.zmux.PipeOptions;
 import io.zmux.RuntimeConfig;
+import io.zmux.Scheduling;
 import io.zmux.SessionTestSupport;
 import io.zmux.ZmuxSession;
 import io.zmux.carrier.Framing;
@@ -47,6 +49,10 @@ class MemberClaimTest {
     static final AttachmentSpec DUPLEX = spec(Directions.BOTH);
     static final Duration RESET = Duration.ofMillis(10);
 
+    /** Nothing probes an idle pipe on its own: what waits for its evidence has to ask for it. */
+    static final Scheduling QUIET = Scheduling.builder().noProbation()
+            .liveness(Liveness.builder().noKeepAlivePeriod().noProbeInterval().noStandbyProbe().build()).build();
+
     /** A session on a manual clock whose controllers share one cache and count every opener they start. */
     static final class Rig implements AutoCloseable {
         final ManualClock clock = new ManualClock();
@@ -67,6 +73,7 @@ class MemberClaimTest {
             try {
                 fixture = new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 8)
                         .multipath(SessionTestSupport.paths(8).resumeTimeout(Duration.ofMinutes(2)).build())
+                        .scheduling(QUIET)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build()).build(), pair);
             } catch (Exception | Error failure) {
                 loops.close();

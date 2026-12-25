@@ -2,53 +2,77 @@ package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.CarrierCharge;
 import io.zmux.internal.buffer.ReadBuf;
+import io.zmux.internal.memory.MemoryBudget.SendLedger;
 import io.zmux.internal.memory.SharedMemory;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 /** Physical backing for one admitted sending direction. Releases may run off the owner. */
-public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memory.MemoryBudget.SendLedger.Backing {
+public final class SendBacking implements ReadBuf.Account, SendLedger.Backing {
     /** Direction state, lane, send queue and indexes, excluding payload and history. */
     static final int REPLY_METADATA = 1024;
     public static final int BLOCK_BYTES = 16 << 10;
     /** Buffer owner, byte view, bridge entry, send segment and their array headers. */
     static final int BLOCK_CHARGE = BLOCK_BYTES + 512;
     static final int VIEW_CHARGE = 512;
-    private static final int FLOOR_BLOCKS = (int) (Stream.SMALL_HELD / BLOCK_BYTES) + 2;
     static final int PREAMBLE_CHARGE = StreamTable.MAX_PREAMBLE + VIEW_CHARGE;
-    static final long FLOOR = (long) FLOOR_BLOCKS * BLOCK_CHARGE + PREAMBLE_CHARGE;
+    /** The blocks a session prepays for all its directions together: one full small direction. */
+    static final long SPACE = Stream.SMALL_HELD / BLOCK_BYTES * BLOCK_CHARGE;
 
     /** Peak for the next minimum, including the copy alternative when available. */
     public record Need(long bytes, long dependent, int blocks) {
         public static Need receipt(long bytes) { return new Need(bytes, 0, 0); }
     }
 
-    private record BackingWait(Need need, long price, Runnable wake, java.util.concurrent.atomic.AtomicBoolean notified) {}
+    private static final class BackingWait {
+        final Need need;
+        final Runnable wake;
+        final java.util.concurrent.atomic.AtomicBoolean notified = new java.util.concurrent.atomic.AtomicBoolean();
+        /** Waits for credit or for room in the budget, and takes no turn from bytes that can leave. */
+        private volatile boolean beyond;
+
+        BackingWait(Need need, Runnable wake) {
+            this.need = need;
+            this.wake = wake;
+            beyond = need.blocks != 0;
+        }
+    }
 
     private static final int CLOSED = Integer.MIN_VALUE;
-    private static final int PREAMBLE = 1 << 8;
+    private static final int PREAMBLE = 1;
     private volatile ConnFlow conn;
     private final SharedMemory.Receive account;
-    private final long floor;
+    private final SendLedger.Direction direction;
+    /** What this direction prepaid besides its slot: the preamble of a stream opened here. */
+    private final long prepaid;
 
     record Layout(int bytes, int charge, int descriptor) {}
     private static final Layout STANDARD = new Layout(BLOCK_BYTES, BLOCK_CHARGE, VIEW_CHARGE);
     private final Layout layout;
     private static final Need BLOCK_NEED = new Need(BLOCK_CHARGE, 0, 1);
-    // Owned by the direction's sole producer. A grant outlives neither its
-    // input nor the turn. Materializing a block transfers its paid slot.
-    private final class Grant implements ReadBuf.Account {
-        // Leases outlive this turn. Capture the kind once per direction so
-        // their final release never consults the next grant's counters.
-        private final Runnable returnPrepaid = () -> releaseBlock(true);
-        private final Runnable returnOptional = () -> releaseBlock(false);
-        private int prepaidBlocks, optionalBlocks;
-        private boolean slice;
+
+    /** Storage that is already paid when a buffer takes it. */
+    private final class Paid implements ReadBuf.Account {
+        private final long charge;
+        Paid(long charge) { this.charge = charge; }
         @Override public Object domain() { return account.domain(); }
-        @Override public boolean reserve(long bytes) { throw new AssertionError("block already paid"); }
+        @Override public boolean reserve(long bytes) { throw new AssertionError("already paid"); }
         @Override public void release(long bytes) {}
-        @Override public void pinned(long delta) { account.pinned(delta > 0 ? layout.charge : -layout.charge); }
+        @Override public void pinned(long delta) { account.pinned(delta > 0 ? charge : -charge); }
+    }
+
+    // One grant is live per direction. It pins neither the caller's
+    // input nor the turn. Materializing a block transfers its paid slot.
+    private final class Grant {
+        private final Paid block = new Paid(layout.charge);
+        // Leases outlive this turn.
+        private final Runnable returned = () -> releaseBlocks(layout.charge, false);
+        private final Runnable returnedWithin = () -> releaseBlocks(layout.charge, true);
+        private int blocks;
+        /** Who pays for these blocks, and for the last one taken: the send space first, or the budget alone. */
+        private boolean within, tailWithin;
+        private boolean slice, fresh;
     }
     private volatile Grant grant;
 
@@ -72,7 +96,11 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
     }
 
     public void observeCopy(Runnable wake) {
-        if (account != null) account.register(wake, layout.charge, floor == 0 ? layout.charge : 0, floor, true, wake);
+        if (account != null) {
+            long own = own(layout.charge);
+            account.register(wake, layout.charge, own == 0 ? layout.charge : 0, prepaid, true, wake);
+            if (own != 0 && creditLeft() > 0) account.offerSendSpace(wake, own, true);
+        }
         if (blockReady()) wake.run();
     }
 
@@ -98,22 +126,29 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
     }
     @Override public void release(long bytes) { if (account != null) account.releaseForeign(bytes); }
 
-    private final ReadBuf.Account managed;
-
-    SendBacking(ConnFlow conn, SharedMemory.Receive account, long floor) {
-        this(conn, account, floor, STANDARD);
+    /** A null conn leaves only the budget, and a null account nothing to pay. */
+    SendBacking(ConnFlow conn, SharedMemory.Receive account, SendLedger.Direction direction, boolean local) {
+        this(conn, account, direction, local, STANDARD);
     }
 
-    SendBacking(ConnFlow conn, SharedMemory.Receive account, long floor, Layout layout) {
+    SendBacking(ConnFlow conn, SharedMemory.Receive account, SendLedger.Direction direction, boolean local, Layout layout) {
         this.layout = layout;
         this.conn = conn;
         this.account = account;
-        this.floor = floor;
-        managed = account == null || floor == 0 ? null : new ReadBuf.Managed(account, floor);
-        if (account != null && floor != 0) account.claimSendFloor(floor);
+        this.direction = direction;
+        prepaid = local ? PREAMBLE_CHARGE : 0;
+        if (account != null && local) account.claimPreamble(prepaid);
     }
 
-    SendHistory newHistory() { return new SendHistory(conn, floor != 0); }
+    SendHistory newHistory() { return new SendHistory(conn); }
+
+    private long creditLeft() {
+        var owner = conn;
+        return owner == null ? 0 : owner.creditLeft(direction);
+    }
+
+    /** What the session's send space can give toward copies of this price, or 0. */
+    private long own(long price) { return price <= account.sendSpace().blocks() ? price : 0; }
 
     public ReadBuf block() {
         return reservePrefix(layout.bytes, 1, 0, null) == 0 ? null : grantedBlock();
@@ -127,128 +162,113 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
         return bytes <= tail ? 0 : 1 + (bytes - tail - 1) / layout.bytes;
     }
 
-    /** The logical limit has already been applied. A covered view wins ties.
-     * A failed minimum consumes neither a ticket nor any optional capacity. */
+    /** Whether the granted copy must leave the open tail alone: the send space pays for it, not for these bytes. */
+    public boolean freshGranted() { return grant != null && grant.fresh; }
+
+    /**
+     * The logical limit has already been applied. The bytes choose who pays for them, for good: the send space for a
+     * prefix within the stream's credit, else the budget. Without room there the prefix ends at the credit. A covered
+     * view wins ties; the budget alone pays for it, since its owner may keep it. A failed minimum consumes neither a
+     * ticket nor any optional capacity.
+     */
     @Override public int reservePrefix(int max, int min, int tail, ReadBuf input) {
         if (max < min || live < 0) return 0;
         if (grant == null) grant = new Grant();
+        grant.fresh = false;
         grant.slice = input != null && reserveSlice(input);
-        return grant.slice ? max : (int) copyPrefix(max, min, tail, false);
+        if (grant.slice) return max;
+        long credit = creditLeft();
+        if (max > credit) {
+            int n = (int) copyPrefix(max, (int) Math.max(min, credit + 1), sharedTail(tail), false, false);
+            if (n > 0) {
+                grant.fresh = grant.tailWithin;
+                return n;
+            }
+        }
+        return (int) copyPrefix(Math.min(max, credit), min, tail, true, false);
     }
 
-    private long copyPrefix(long max, int min, int tail, boolean quote) {
+    /** What of the open tail bytes beyond the credit may take. */
+    private int sharedTail(int tail) { return grant != null && grant.tailWithin ? 0 : tail; }
+
+    /** Within: max is within the stream's credit, and the send space pays first. */
+    private long copyPrefix(long max, int min, int tail, boolean within, boolean quote) {
+        if (max < min) return 0;
         if (max <= tail) {
             if (!quote && waiting != null) cancelWait(null);
             return max;
         }
         long wanted = 1 + (max - tail - 1) / layout.bytes;
-        int paid = 0;
-        if (floor != 0) {
-            for (;;) {
-                int current = live;
-                if (current < 0) return 0;
-                paid = (int) Math.min(wanted, FLOOR_BLOCKS - (current & (PREAMBLE - 1)));
-                if (quote || paid == 0 || LIVE.compareAndSet(this, current, current + paid)) break;
-            }
-        }
-        long extra = wanted - paid;
         BackingWait w = quote ? null : waiting;
         int required = blocks(min, tail);
-        if (extra > 0 && account != null) {
-            extra = account.sendBlocks(w, extra, Math.max(0, required - paid), layout.charge, quote);
+        long got = account == null ? wanted : account.sendBlocks(w, wanted, required, layout.charge, within && own(layout.charge) != 0, quote);
+        if (got < required) return 0;
+        if (!quote) {
+            grant.blocks = (int) got;
+            grant.within = within && account != null;
+            if (w != null) cancelWait(null);
         }
-        if (paid + extra < required) {
-            if (!quote && paid > 0 && LIVE.addAndGet(this, -paid) == CLOSED) notifyRetired();
-            return 0;
-        }
-        long prefix = paid + extra == wanted ? max : tail + (paid + extra) * layout.bytes;
-        if (quote) return prefix;
-        if (paid > 0 && account != null) account.workspace((long) paid * layout.charge);
-        grant.prepaidBlocks = paid;
-        grant.optionalBlocks = (int) extra;
-        if (w != null) cancelWait(null);
-        return prefix;
+        return got == wanted ? max : tail + got * layout.bytes;
     }
 
     public void refundBlocks() {
-        if (grant == null) return;
-        while (grant.prepaidBlocks > 0) {
-            grant.prepaidBlocks--;
-            releaseBlock(true);
-        }
-        if (grant.optionalBlocks > 0) {
-            long charge = (long) grant.optionalBlocks * layout.charge;
-            grant.optionalBlocks = 0;
-            releaseView(charge);
-        }
+        if (grant == null || grant.blocks == 0) return;
+        long charge = (long) grant.blocks * layout.charge;
+        grant.blocks = 0;
+        releaseBlocks(charge, grant.within);
     }
 
     public ReadBuf grantedBlock() {
-        boolean prepaid = grant.prepaidBlocks != 0;
-        if (prepaid) grant.prepaidBlocks--;
-        else if (grant.optionalBlocks > 0) grant.optionalBlocks--;
-        else throw new IllegalStateException("no granted block");
+        if (grant.blocks == 0) throw new IllegalStateException("no granted block");
+        grant.blocks--;
+        boolean within = grant.within;
+        grant.tailWithin = within;
+        Runnable returned = within ? grant.returnedWithin : grant.returned;
         try {
             var owner = conn;
             var pool = owner == null ? null : owner.pool();
             if (pool == null && account != null && layout == STANDARD)
                 pool = io.zmux.internal.memory.MemoryBudget.DEFAULT_SEND_POOL;
-            var root = pool == null ? new ReadBuf(ByteBuffer.allocate(layout.bytes), ignored -> releaseBlock(prepaid))
-                    : pool.sendBlock(layout.bytes, account, prepaid ? grant.returnPrepaid : grant.returnOptional);
-            if (account != null) root.prepaid(prepaid ? managed : grant, false);
+            var root = pool == null ? new ReadBuf(ByteBuffer.allocate(layout.bytes), ignored -> returned.run())
+                    : pool.sendBlock(layout.bytes, account, returned);
+            if (account != null) root.prepaid(grant.block, false);
             return root;
         } catch (RuntimeException | Error failure) {
-            releaseBlock(prepaid);
+            releaseBlocks(layout.charge, within);
             throw failure;
         }
     }
 
     ReadBuf preamble(byte[] data) {
-        if (floor == 0 || data.length + VIEW_CHARGE > PREAMBLE_CHARGE || !takeFloor(PREAMBLE)) {
+        if (data.length + VIEW_CHARGE > prepaid || !LIVE.compareAndSet(this, 0, PREAMBLE)) {
             throw new IllegalStateException("preamble outside its reserved backing");
         }
+        if (account != null) account.workspace(prepaid);
         try {
-            var root = new ReadBuf(ByteBuffer.wrap(data), ignored -> retiredBlock(PREAMBLE));
-            if (account != null) root.prepaid(managed, false);
+            var root = new ReadBuf(ByteBuffer.wrap(data), ignored -> retirePreamble());
+            if (account != null) root.prepaid(new Paid(prepaid), false);
             return root;
         } catch (RuntimeException | Error failure) {
-            retiredBlock(PREAMBLE);
+            retirePreamble();
             throw failure;
         }
     }
 
-    private boolean takeFloor(int kind) {
-        for (int current = live; current >= 0; current = live) {
-            if (!floorRoom(current, kind)) return false;
-            if (LIVE.compareAndSet(this, current, current + kind)) {
-                if (account != null) account.workspace(kind == PREAMBLE ? PREAMBLE_CHARGE : BLOCK_CHARGE);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean floorRoom(int current, int kind) {
-        return kind == PREAMBLE ? (current & PREAMBLE) == 0 : (current & (PREAMBLE - 1)) < FLOOR_BLOCKS;
-    }
-
-    private void releaseBlock(boolean prepaid) {
-        if (prepaid) retiredBlock(1);
-        else releaseView(layout.charge);
-    }
-
-    private void retiredBlock(int kind) {
-        if (account != null) account.workspace(-(kind == PREAMBLE ? PREAMBLE_CHARGE : BLOCK_CHARGE));
-        int left = LIVE.addAndGet(this, -kind);
-        if (left == CLOSED) notifyRetired();
-        else if (left >= 0) {
-            ready(waiting);
-            wakeObservers();
-        }
+    private void retirePreamble() {
+        if (account != null) account.workspace(-prepaid);
+        if (LIVE.addAndGet(this, -PREAMBLE) == CLOSED) notifyRetired();
     }
 
     private boolean reserveView(long charge) {
         return live >= 0 && (account == null || account.reserveView(charge));
+    }
+
+    private void releaseBlocks(long charge, boolean within) {
+        if (account != null) {
+            if (within) account.releaseSend(charge);
+            else account.releaseView(charge);
+        }
+        ready(waiting);
     }
 
     private void releaseView(long charge) {
@@ -266,15 +286,6 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
             if (root < price - layout.descriptor) price = root + layout.descriptor;
         }
         return new Need(price, dependent, count);
-    }
-
-    private long price(Need need, int prepaid) {
-        if (floor == 0 || need.blocks == 0) return need.bytes;
-        return Math.min(need.bytes, (long) Math.max(0, need.blocks - prepaid) * layout.charge);
-    }
-
-    private int availableBlocks() {
-        return FLOOR_BLOCKS - (live & (PREAMBLE - 1));
     }
 
     /** Roots are billed through their last reference. Each slice pays its own descriptor. */
@@ -309,30 +320,47 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
     public void waitForBacking(Need need, Runnable wake) {
         var existing = waiting;
         if (existing != null && existing.wake == wake && existing.need.equals(need)) return;
-        var next = new BackingWait(need, price(need, availableBlocks()), wake, new java.util.concurrent.atomic.AtomicBoolean());
+        var next = new BackingWait(need, wake);
         var previous = WAITING.getAndSet(this, next);
         if (account != null) {
             if (previous != null) account.withdraw(previous);
-            if (live >= 0 && next.price > 0) {
-                long held = need.dependent + Math.min(Long.MAX_VALUE - need.dependent, floor);
-                long minimum = price(need, FLOOR_BLOCKS);
-                account.register(next, next.price, minimum, held, false, () -> ready(next));
+            if (live >= 0 && need.bytes > 0) {
+                // The credit is read after the wait is visible: credited() wakes one that missed it.
+                boolean beyond = need.blocks != 0 && creditLeft() == 0;
+                next.beyond = beyond;
+                account.register(next, need.bytes, minimum(need), held(need), beyond, () -> wake(next));
+                long own = own((long) need.blocks * layout.charge);
+                if (!beyond && own != 0) account.offerSendSpace(next, own, true);
                 if (waiting != next) account.withdraw(next);
             }
         }
         ready(next);
     }
 
-    /** Bytes a copying write could take now, including the producer's open tail. */
-    @Override public long writableBytes(int tail) {
-        return live < 0 ? 0 : copyPrefix(Long.MAX_VALUE, 0, tail, true);
+    /** The stream's credit grew: a copy that waits for it tries again. */
+    void credited() {
+        var current = waiting;
+        if (current != null && current.beyond && creditLeft() > 0) wake(current);
     }
 
-    /** A prepaid block can be recycled by a carrier or an ACK even at a full limit. */
+    /** What must fit beside the session's fixed commitments: nothing when the send space suffices. */
+    private long minimum(Need need) {
+        return need.blocks != 0 && own((long) need.blocks * layout.charge) != 0 ? 0 : need.bytes;
+    }
+
+    private long held(Need need) { return need.dependent + Math.min(Long.MAX_VALUE - need.dependent, prepaid); }
+
+    /** Bytes a copying write could take now, including the producer's open tail. */
+    @Override public long writableBytes(int tail) {
+        if (live < 0) return 0;
+        long credit = creditLeft();
+        long n = copyPrefix(Long.MAX_VALUE, 0, sharedTail(tail), false, true);
+        return n > credit ? n : copyPrefix(credit, 0, tail, true, true);
+    }
+
+    /** The send space returns even at a full limit. */
     public boolean impossible(Need need) {
-        if (account == null || price(need, FLOOR_BLOCKS) == 0) return false;
-        long held = need.dependent + Math.min(Long.MAX_VALUE - need.dependent, floor);
-        return account.decide(price(need, availableBlocks()), price(need, FLOOR_BLOCKS), held) == SharedMemory.Decision.IMPOSSIBLE;
+        return account != null && minimum(need) != 0 && account.decide(need.bytes, minimum(need), held(need)) == SharedMemory.Decision.IMPOSSIBLE;
     }
 
     public boolean blockReady() { return live < 0 || writableBytes(0) > 0 || impossible(minimum(null, 1, 0, 0)); }
@@ -349,10 +377,15 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
     private void ready(BackingWait wait) {
         if (wait == null || wait != waiting || wait.notified.get()) return;
         boolean ended = live < 0 || account == null || impossible(wait.need);
-        boolean recycle = wait.price == 0 || price(wait.need, availableBlocks()) < wait.price;
-        if (!ended && !recycle && account.offered(wait) == 0) return;
+        if (ended || (wait.beyond ? writableBytes(0) > 0 : wait.need.bytes == 0 || account.offered(wait) != 0)) wake(wait);
+    }
+
+    /** The budget's notice of an observed wait comes once, so it always reaches the writer. */
+    private void wake(BackingWait wait) {
+        if (!wait.beyond && !(live < 0 || account == null || impossible(wait.need) || account.offered(wait) != 0)) return;
         if (!wait.notified.compareAndSet(false, true) || waiting != wait) return;
-        if ((ended || recycle) && WAITING.compareAndSet(this, wait, null) && account != null) account.withdraw(wait);
+        if ((live < 0 || account == null || impossible(wait.need)) && WAITING.compareAndSet(this, wait, null) && account != null)
+            account.withdraw(wait);
         wait.wake.run();
     }
 
@@ -367,7 +400,7 @@ public final class SendBacking implements ReadBuf.Account, io.zmux.internal.memo
     }
 
     private void notifyRetired() {
-        if (account != null && floor != 0) account.returnSendFloor(floor);
+        if (account != null && prepaid != 0) account.returnPreamble(prepaid);
         Runnable notify = retired;
         retired = null;
         notify.run();

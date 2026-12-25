@@ -191,11 +191,11 @@ public final class SendLane extends Turn implements Mailbox.Command {
             left = grant;
             if (grant == 0) {
                 if (core.sending().logicalRoom(st) > 0)
-                    backingNeeded = new BackingNeed(backing.minimum(buf, 1, tailRoom, charge == null ? 0 : charge.heldBytes()));
+                    backingNeeded = new BackingNeed(backing.minimum(buf, 1, 0, charge == null ? 0 : charge.heldBytes()));
                 return 0;
             }
             boolean paid = backing.sliceGranted();
-            if ((paid || charge != null) && current != null) {
+            if ((paid || charge != null || backing.freshGranted()) && current != null) {
                 current.sealed = true;
                 current = null;
             }
@@ -718,6 +718,7 @@ public final class SendLane extends Turn implements Mailbox.Command {
         }
         boolean observed = open && backing.observed();
         core.sending().watchRoom(st, observed);
+        if (observed) core.sending().expectCredit(st);
         if (observed && turnAvailable() && core.sending().writable(st, 0) > 0)
             backing.wakeObservers();
         Resumable w = waiter;
@@ -726,6 +727,7 @@ public final class SendLane extends Turn implements Mailbox.Command {
             if (core.sending().logicalRoom(st) == 0) {
                 if (needed == null || BACKING_NEEDED.compareAndSet(this, needed, null)) backing.cancelWait(null);
             } else if (needed != null) {
+                core.sending().expectCredit(st);
                 backing.waitForBacking(needed.plan, needed);
                 if (waiter != w && !needed.delivered) backing.cancelWait(needed);
             }

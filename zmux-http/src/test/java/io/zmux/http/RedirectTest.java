@@ -293,6 +293,174 @@ class RedirectTest {
         }
     }
 
+    /** Answers every connection with a redirect to another host without reading the request. */
+    private static final class EarlyAnswer implements AutoCloseable {
+        private record Connection(java.util.concurrent.CountDownLatch asked, java.util.concurrent.CountDownLatch answered) {}
+
+        final java.net.ServerSocket server = new java.net.ServerSocket(0, 64, java.net.InetAddress.getLoopbackAddress());
+        final URI base = URI.create("http://localhost:" + server.getLocalPort() + "/old");
+        private final java.util.concurrent.ConcurrentHashMap<Integer, Connection> connections = new java.util.concurrent.ConcurrentHashMap<>();
+
+        EarlyAnswer() throws IOException {
+            Thread.ofVirtual().start(() -> {
+                while (true) {
+                    java.net.Socket s;
+                    try { s = server.accept(); } catch (IOException closed) { return; }
+                    Thread.ofPlatform().daemon().start(() -> answer(s));
+                }
+            });
+        }
+
+        private Connection connection(int port) {
+            return connections.computeIfAbsent(port, p -> new Connection(new java.util.concurrent.CountDownLatch(1), new java.util.concurrent.CountDownLatch(1)));
+        }
+
+        private void answer(java.net.Socket s) {
+            try (s) {
+                var connection = connection(s.getPort());
+                if (!connection.asked.await(20, java.util.concurrent.TimeUnit.SECONDS)) return;
+                s.getOutputStream().write("HTTP/1.1 302 Found\r\nLocation: http://other.example/z\r\nContent-Length: 0\r\n\r\n".getBytes(UTF_8));
+                s.getOutputStream().flush();
+                connection.answered.countDown();
+                while (s.getInputStream().read() >= 0) { /* Until the client closes. */ }
+            } catch (IOException | InterruptedException gone) {
+                // The client closed.
+            }
+        }
+
+        /** Has the answer sent, then closes the client's sending side, so that its next write fails before it reads. */
+        void breakOutput(io.netty.channel.Channel ch) throws Exception {
+            var connection = connection(((java.net.InetSocketAddress) ch.localAddress()).getPort());
+            connection.asked.countDown();
+            assertTrue(connection.answered.await(20, java.util.concurrent.TimeUnit.SECONDS));
+            shutdownOutput(ch);
+        }
+
+        @Override public void close() throws IOException { server.close(); }
+    }
+
+    private static void shutdownOutput(io.netty.channel.Channel ch) throws IOException {
+        ((java.nio.channels.SocketChannel) ((io.netty.channel.nio.AbstractNioChannel.NioUnsafe) ch.unsafe()).ch()).shutdownOutput();
+    }
+
+    @FunctionalInterface
+    private interface Break { void output(io.netty.channel.Channel ch) throws Exception; }
+
+    /** A group whose channels break their output, once, before the first flush while breaking is set. */
+    private static io.netty.channel.EventLoopGroup breakingLoops(java.util.concurrent.atomic.AtomicBoolean breaking, Break how) {
+        return new io.netty.channel.MultiThreadIoEventLoopGroup(1, io.netty.channel.nio.NioIoHandler.newFactory()) {
+            @Override public io.netty.channel.ChannelFuture register(io.netty.channel.Channel ch) {
+                ch.pipeline().addFirst(new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                    private boolean broken;
+                    @Override public void flush(io.netty.channel.ChannelHandlerContext ctx) throws Exception {
+                        if (breaking.get() && !broken) {
+                            broken = true;
+                            how.output(ch);
+                        }
+                        ctx.flush();
+                    }
+                });
+                return super.register(ch);
+            }
+        };
+    }
+
+    /** A front may refuse a request before it has read it: its answer counts although a write failed first. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"streaming head", "streaming body", "exchange", "websocket"})
+    void aRedirectReachesTheCallerWhenTheWriteFailsFirst(String carrier) throws Exception {
+        var breaking = new java.util.concurrent.atomic.AtomicBoolean(!carrier.equals("streaming body"));
+        try (var early = new EarlyAnswer(); var f = Fixture.plain(b -> b)) {
+            var loops = breakingLoops(breaking, early::breakOutput);
+            try (var client = HttpCarrierClient.builder().group(loops).http1().build()) {
+                HttpRedirectException refused = switch (carrier) {
+                    case "exchange" -> refusal(f, client, ExchangeTest.cfg().build(), early.base);
+                    case "websocket" -> assertThrows(HttpRedirectException.class,
+                            () -> client.dial(WebSocketTest.ws(early.base), HttpDialOptions.webSocket(Map.of(), List.of())));
+                    default -> {
+                        var pipe = client.dial(early.base, HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
+                        var sink = new LoopShutdownTest.ErrorSink();
+                        pipe.reader().start(sink);
+                        breaking.set(true);
+                        var error = assertThrows(java.util.concurrent.ExecutionException.class, () -> write(pipe, "body"));
+                        pipe.reader().close();
+                        pipe.writer().abort(null);
+                        assertSame(error.getCause(), sink.errors.getFirst());
+                        yield assertInstanceOf(HttpRedirectException.class, error.getCause());
+                    }
+                };
+                assertEquals(302, refused.status());
+                assertEquals("http://other.example/z", refused.location());
+            } finally {
+                loops.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
+            }
+        }
+    }
+
+    /** The connection is reset after the response while zmux takes nothing: reading is paused, and the failed write still ends the carrier. */
+    @Test void aResetWhileReadingIsPausedEndsTheCarrier() throws Exception {
+        try (var server = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+             var client = HttpCarrierClient.builder().http1().build()) {
+            var reset = new java.util.concurrent.CompletableFuture<Void>();
+            var done = new java.util.concurrent.CompletableFuture<Void>();
+            Thread.ofPlatform().daemon().start(() -> {
+                try (var s = server.accept()) {
+                    for (int line = 0, b; line < 2 && (b = s.getInputStream().read()) >= 0; ) { // to the empty line after the head
+                        if (b == '\n') line++;
+                        else if (b != '\r') line = 0;
+                    }
+                    var out = s.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".getBytes(UTF_8));
+                    byte[] chunk = ("10000\r\n" + "x".repeat(1 << 16) + "\r\n").getBytes(UTF_8);
+                    for (int sent = 0; sent < BodyCarrier.RECEIVE_MEMORY / 2; sent += 1 << 16) out.write(chunk);
+                    reset.join();
+                    s.setSoLinger(true, 0);
+                } catch (IOException | RuntimeException failed) {
+                    done.completeExceptionally(failed);
+                }
+                done.complete(null);
+            });
+            var pipe = client.dial(URI.create("http://localhost:" + server.getLocalPort() + "/z"),
+                    HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
+            var ended = new java.util.concurrent.CompletableFuture<Throwable>();
+            pipe.reader().start(new io.zmux.carrier.PipeReader.Sink() {
+                @Override public void onChunk(io.zmux.Chunk chunk, Runnable consumed) { chunk.close(); } // never consumed
+                @Override public void onEnd() { ended.complete(null); }
+                @Override public void onError(Throwable cause) { ended.complete(cause); }
+            });
+            var ch = ((Requests.CarrierHalf) pipe.reader()).carrierRequest();
+            long deadline = System.nanoTime() + java.time.Duration.ofSeconds(20).toNanos();
+            while (ch.config().isAutoRead()) {
+                assertTrue(System.nanoTime() < deadline, "reading never paused");
+                Thread.sleep(1);
+            }
+            reset.complete(null);
+            done.get(20, java.util.concurrent.TimeUnit.SECONDS);
+            // The kernel may take a write before it has seen the reset.
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> { while (true) write(pipe, "body"); });
+            assertInstanceOf(IOException.class, failure.getCause());
+            assertInstanceOf(IOException.class, ended.get(20, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(ch.closeFuture().await(20, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    /** A peer that neither answers nor closes after a failed write is not awaited beyond the client's timeout. */
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aFailedWriteAwaitsNoResponseForever(boolean head) throws Exception {
+        var breaking = new java.util.concurrent.atomic.AtomicBoolean(head);
+        var loops = breakingLoops(breaking, RedirectTest::shutdownOutput);
+        try (var silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress());
+             var client = HttpCarrierClient.builder().group(loops).http1().timeout(java.time.Duration.ofSeconds(1)).build()) {
+            var pipe = client.dial(URI.create("http://localhost:" + silent.getLocalPort() + "/z"),
+                    HttpDialOptions.streaming(Map.of(), PipeOptions.Direction.BIDIRECTIONAL));
+            breaking.set(true);
+            assertInstanceOf(IOException.class, assertThrows(java.util.concurrent.ExecutionException.class, () -> write(pipe, "body")).getCause());
+        } finally {
+            loops.shutdownGracefully(0, 1, java.util.concurrent.TimeUnit.SECONDS).sync();
+        }
+    }
+
     @Test void anotherHostAndEndlessRedirectsAreRefused() throws Exception {
         try (var f = new Fixture(b -> b, b -> b, b -> b.webSocket().streaming(), false, null); var c = f.client(b -> b.http1());
              var away = new Front(f.base, 302, u -> "http://other.example/z");
@@ -348,15 +516,15 @@ class RedirectTest {
              var moved = new Front(f.base, 301, u -> u.replaceFirst("^/old", "/z"));
              var away = new Front(f.base, 308, u -> "http://other.example/z");
              var loop = new Front(f.base, 307, u -> u.replaceFirst("^/old", "/oldx"))) {
-            assertEquals("would change POST to GET", refusal(f, hc, c, moved).reason());
-            assertEquals("another host", refusal(f, hc, c, away).reason());
-            assertEquals("too many redirects", refusal(f, hc, c, loop).reason());
+            assertEquals("would change POST to GET", refusal(f, hc, c, moved.base).reason());
+            assertEquals("another host", refusal(f, hc, c, away.base).reason());
+            assertEquals("too many redirects", refusal(f, hc, c, loop.base).reason());
         }
     }
 
-    private static HttpRedirectException refusal(Fixture f, HttpCarrierClient hc, ExchangeConfig c, Front front) {
+    private static HttpRedirectException refusal(Fixture f, HttpCarrierClient hc, ExchangeConfig c, URI target) {
         var e = assertThrows(java.io.IOException.class, () -> {
-            try (var s = Zmux.start(hc.dial(front.base.toString(), c), Role.CLIENT, f.config)) {
+            try (var s = Zmux.start(hc.dial(target.toString(), c), Role.CLIENT, f.config)) {
                 s.awaitClosed();
             }
         });

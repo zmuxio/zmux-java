@@ -133,7 +133,7 @@ final class HealthProjection {
         if (prevSend.canCarry() && !slot.send.running()) slot.held = true;
         if (send.settled()) slot.held = false;
         long seq = before == null ? 0 : before.seq();
-        var cause = a.health.failCause();
+        var cause = pipe.receipt.failure();
         if (before != null && send == prevSend && receive == prevReceive && attached == before.peerAttached()
                 && joined.equals(before.joinedAt()) && cause == before.failure()) return before;
         Duration age = joined.isEmpty() ? Duration.ZERO : sinceJoin(now, joined.getAsLong());
@@ -168,7 +168,7 @@ final class HealthProjection {
             reason = Reason.SESSION_CLOSING;
         } else if (a.health.retired() || (out ? a.out() == Attach.OUT_CLOSED || a.out() == Attach.OUT_FAILED : a.in() == Attach.IN_ENDED)) {
             state = State.ENDED;
-            if (a.health.failCause() instanceof JoinTimeoutException) reason = Reason.JOIN_TIMEOUT;
+            if (pipe.receipt.failure() instanceof JoinTimeoutException) reason = Reason.JOIN_TIMEOUT;
             else if (a.health.draining()) reason = Reason.PLANNED_DRAIN;
             else if (a.health.resLimited()) reason = Reason.CANCELLED;
             else reason = slot.fault == Reason.NONE ? Reason.CARRIER_ERROR : slot.fault;

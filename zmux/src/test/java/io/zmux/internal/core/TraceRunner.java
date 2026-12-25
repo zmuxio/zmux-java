@@ -151,8 +151,6 @@ final class TraceRunner {
         Map<String, Object> ov = header.get("overrides") == null ? Map.of() : map(header.get("overrides"));
         Map<String, Object> tp = merge(p.get("tp"), ov.get("tp"));
         Map<String, Object> cf = merge(p.get("config"), ov.get("config"));
-        // Traces name the moment of each probe, whatever idle timeout they negotiate.
-        cf.putIfAbsent("probe_interval", 15000L);
         if (cf.containsKey("sender")) {
             if (!"test-mode".equals(cf.get("sender"))) throw new IllegalArgumentException("unknown sender " + cf.get("sender"));
             cf.putIfAbsent("scheduler", "spread-eta");
@@ -374,7 +372,7 @@ final class TraceRunner {
         if (!done) {
             p.early.clear();
             s.setNow(now);
-            s.carrierHandshakeFailed();
+            s.carrierHandshakeFailed(null);
             drainEvents();
             return;
         }

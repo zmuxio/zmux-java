@@ -23,6 +23,7 @@ final class Retained {
         if (reinjected && !deferred) return false;
         deferred = false;
         reinjected = true;
+        settleCopy();
         return true;
     }
     /** When the batch was handed to the carrier. */
@@ -31,13 +32,17 @@ final class Retained {
     /** Earliest confirmation deadline observed for this retained range. */
     private long repairDue = Time.NEVER;
     private Pipe source, repairTarget;
-    private long repairEnd;
+    /** The range chosen for a prefix copy ends at repairEnd and is written up to repairedTo. */
+    private long repairedTo, repairEnd;
     private OwnerQueue.Link<Retained> streamLink, repairAccount;
 
     Pipe source() { return source; }
     Pipe repairTarget() { return repairTarget; }
     long repairDue() { return repairDue; }
+    long repairedTo() { return repairedTo; }
     long repairEnd() { return repairEnd; }
+    /** Where the frame's record ends in the send order of its pipe. */
+    long order() { return end + confirmation.orderBase(); }
 
     void index(Pipe pipe, OwnerQueue<Retained> stream, OwnerQueue<Retained> accounting) {
         source = pipe;
@@ -51,23 +56,29 @@ final class Retained {
 
     void targetRepair(Pipe target) { repairTarget = target; }
 
-    void repairedThrough(long offset) {
+    void repaired(long to, long rangeEnd) {
         repairTarget = null;
-        repairEnd = offset;
+        repairedTo = to;
+        repairEnd = rangeEnd;
     }
 
     void boundRepair(long due) { repairDue = Math.min(repairDue, due); }
 
-    /** Releases the stream index and any in-flight copy accounting with this log entry. */
-    void forgetPrefix() {
-        if (streamLink != null) {
-            streamLink.remove();
-            streamLink = null;
-        }
+    /** The frame no longer counts as an outstanding copy. */
+    void settleCopy() {
         if (repairAccount != null) {
             repairAccount.remove();
             repairAccount = null;
         }
+    }
+
+    /** Releases the stream index and any in-flight copy accounting with this log entry. */
+    void forget() {
+        if (streamLink != null) {
+            streamLink.remove();
+            streamLink = null;
+        }
+        settleCopy();
         source = repairTarget = null;
     }
 

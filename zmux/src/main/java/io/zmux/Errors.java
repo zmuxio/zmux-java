@@ -17,7 +17,7 @@ final class Errors {
                     : new SessionError.TransportClosed(e.code(), TransportError.name(e.code()), e.frameType(), e.reason(), e.details(), e.remote());
             case IDLE -> new SessionError.IdleTimeout(e.remote());
             case HANDSHAKE_TIMEOUT -> new SessionError.HandshakeTimeout();
-            case HANDSHAKE_FAILED -> new SessionError.HandshakeFailed();
+            case HANDSHAKE_FAILED -> new SessionError.HandshakeFailed(e.cause());
             case RESUME_TIMEOUT -> new SessionError.ResumeTimeout(e.cause());
             case PIPES_LOST -> new SessionError.PipesLost(e.cause());
         };
@@ -46,7 +46,6 @@ final class Errors {
             case INVALID_DATAGRAM_OPTIONS -> throw new IllegalArgumentException("invalid datagram options");
             case DATAGRAM_TOO_LARGE -> new DatagramTooLargeException(e.max());
             case PIPE_REFUSED -> new PipeRefusedException();
-            case PIPE_ABORTED -> new PipeAbortedException(PipeId.of(e.pipe()));
             case JOIN_PENDING -> new JoinPendingException((e.max() & CoreException.MISSING_END_TO_END) != 0, (e.max() & CoreException.MISSING_PSK) != 0);
             case JOIN_SECRET_SET -> new JoinSecretSetException();
             case JOIN_REFUSED -> new JoinRefusedException(PipeId.of(e.pipe()));

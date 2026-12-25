@@ -22,6 +22,7 @@ import io.zmux.RequestHead;
 import io.zmux.ZmuxConfig;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.PipeIo;
+import io.zmux.http.internal.HttpTransport;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.channels.ClosedChannelException;
@@ -107,7 +108,9 @@ final class WebSocketClient {
             // The handshake's promise completes once its request went out and the frame encoder is installed.
             ChannelPromise sent = ch.newPromise();
             ch.pipeline().addLast(new Handler(hs, frames, done, sent));
-            hs.handshake(ch, sent).addListener(f -> { if (!f.isSuccess()) done.completeExceptionally(f.cause()); });
+            hs.handshake(ch, sent).addListener(f -> {
+                if (!f.isSuccess()) HttpTransport.writeFailed(ch, f.cause(), () -> done.completeExceptionally(f.cause()));
+            });
             String protocol = http.await(done, "websocket handshake");
             return Requests.pipe(PipeIo.of(c.reader(), c.writer(), Framing.MESSAGES, "websocket", Requests.connection(ch), PipeIo.Capabilities.NONE), ch)
                     .withCapabilities(caps -> caps.applicationProtocol(protocol))

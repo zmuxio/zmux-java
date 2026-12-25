@@ -132,7 +132,7 @@ final class Pacer {
     private static long srttOf(Pipe p) {
         // An attached pipe's estimator starts at its initial estimate; a bootstrap pipe's has none before a sample.
         RttEstimator rtt = p.out().snd.rtt();
-        return rtt.has() || p.mp() != null ? rtt.smoothed() : 333 * Time.MILLISECOND;
+        return rtt.has() || p.mp() != null ? rtt.smoothed() : RttEstimator.INITIAL;
     }
 
     /** p's limiter, created when p is paced; none without pipe acknowledgement, whose sessions have no limiter. */
@@ -166,6 +166,12 @@ final class Pacer {
         l.onAck(now, ev, ps.re(), srttOf(p), params);
         schedule(p, l);
         if (was && !l.held()) port.wakeAllWriters();
+    }
+
+    /** p sends again after a time d with nothing in flight. */
+    static void idle(Pipe p, long now, long d) {
+        Limiter l = p.out().pace.lim;
+        if (l != null) l.idle(now, d);
     }
 
     /** A batch of bytes positions went out on p. */

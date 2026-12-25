@@ -22,7 +22,7 @@ public final class ZmuxPipe {
     private final long id;
     private final PipeId pipeId;
     private final CompletableFuture<Void> confirmation;
-    private final io.zmux.internal.core.FirstRtt firstRtt;
+    private final io.zmux.internal.core.PipeReceipt receipt;
     private volatile PipeAccounting.Ticket accounting;
 
     /** An accounting receipt that can outlive this attachment. */
@@ -34,19 +34,17 @@ public final class ZmuxPipe {
         }
         return Optional.ofNullable(current);
     }
-    /** This handle aborted the pipe: its waits then report the abort even after the pipe's retirement. */
-    private volatile boolean aborted;
 
     ZmuxPipe(ZmuxSession session, long id) {
-        this(session, id, session.driver.confirmation(id), session.driver.firstRtt(id));
+        this(session, id, session.driver.confirmation(id), session.driver.receipt(id));
     }
 
-    ZmuxPipe(ZmuxSession session, long id, CompletableFuture<Void> confirmation, io.zmux.internal.core.FirstRtt firstRtt) {
+    ZmuxPipe(ZmuxSession session, long id, CompletableFuture<Void> confirmation, io.zmux.internal.core.PipeReceipt receipt) {
         this.session = session;
         this.id = id;
         this.pipeId = PipeId.of(id);
         this.confirmation = confirmation;
-        this.firstRtt = firstRtt;
+        this.receipt = receipt;
         accounting = session.driver.accounting(id);
         this.held = session.heldOptions.get(id); // a pipe held before this handle was made keeps its options after its end
     }
@@ -157,7 +155,7 @@ public final class ZmuxPipe {
     /** Whether either endpoint holds this attachment. A retired attachment raises {@link PipeGoneException}. */
     public boolean held() throws IOException {
         Boolean result = (Boolean) session.run(op -> session.core.pipeHeld(id));
-        if (result == null) throw new PipeGoneException(pipeId);
+        if (result == null) throw gone();
         return result;
     }
 
@@ -285,8 +283,8 @@ public final class ZmuxPipe {
      * Cancelling or timing out the stage leaves the attachment and its other waits alone.
      */
     public java.util.concurrent.CompletionStage<Void> waitFirstRtt() {
-        if (firstRtt == null) return Futures.failed(gone());
-        return firstRtt.waitFor(io.zmux.internal.loop.SessionRuntime::publishIndependently, cause -> cause instanceof CoreException core ? Errors.io(core) : cause);
+        if (receipt == null) return Futures.failed(gone());
+        return receipt.firstRtt().waitFor(io.zmux.internal.loop.SessionRuntime::publishIndependently, cause -> cause instanceof CoreException core ? Errors.io(core) : cause);
     }
 
     /** Like {@link #awaitAttached()} without blocking; cancelling the future withdraws the wait. */
@@ -338,15 +336,14 @@ public final class ZmuxPipe {
                 return true;
             } catch (CoreException e) {
                 if (e.reason() == CoreException.Reason.INVALID) return MISSING;
-                if (e.reason() == CoreException.Reason.PIPE_ABORTED) { aborted = true; return MISSING; }
                 throw e;
             }
         };
     }
 
-    /** What a wait reports once the pipe is gone: the abort, when this endpoint aborted it, else the pipe's absence. */
-    PipeException gone() {
-        return aborted ? new PipeAbortedException(pipeId) : new PipeGoneException(pipeId);
+    /** What a call reports once the pipe is gone: the abort, when this endpoint aborted it, else the pipe's absence. */
+    PipeGoneException gone() {
+        return receipt == null ? new PipeGoneException(pipeId, null) : receipt.gone();
     }
 
     io.zmux.internal.loop.Operation.Step attachedStep() {
@@ -357,7 +354,6 @@ public final class ZmuxPipe {
                 return held != null ? held : io.zmux.internal.loop.Operation.PENDING;
             } catch (CoreException e) {
                 if (e.reason() == CoreException.Reason.INVALID) return MISSING;
-                if (e.reason() == CoreException.Reason.PIPE_ABORTED) { aborted = true; return MISSING; }
                 throw e;
             }
         };
@@ -384,7 +380,6 @@ public final class ZmuxPipe {
      * {@link #close()} is.
      */
     public void abort() {
-        aborted = true;
         remove(false);
     }
 
@@ -509,7 +504,7 @@ public final class ZmuxPipe {
             }
             return true;
         }, null).submit().await(Long.MAX_VALUE);
-        if (r == MISSING) throw new PipeGoneException(pipeId);
+        if (r == MISSING) throw gone();
         Errors.check(r);
     }
 

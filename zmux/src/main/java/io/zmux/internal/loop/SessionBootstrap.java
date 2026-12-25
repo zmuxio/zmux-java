@@ -178,12 +178,18 @@ public final class SessionBootstrap {
 
     // ---- the session ----
 
+    /** c turned out to start a new session. */
+    void identified(Transport c) {
+        candidate.identified(c.carrierPeer());
+        if (offer != null) offer.identified();
+    }
+
     /**
      * Starts the new session that c turned out to be, and returns its attachment; null when the setup ended instead.
      * firstPending: a secure handshake showed it, and the first record is still to come.
      */
     CarrierSet.Attached open(Transport c, boolean firstPending) {
-        candidate.identified(c.carrierPeer());
+        identified(c);
         // A record that did not go out with its handshake binds nothing.
         if (offer != null && offer.mode != null && !offer.sent()) withdraw();
         clock.session(firstPending);
@@ -356,7 +362,8 @@ public final class SessionBootstrap {
                     taken.endSetup(o.close());
                     setup.refused(o.cause());
                 } else {
-                    closing = c != null && (last != null ? close(o, c, last) : refuse(o, c));
+                    boolean behind = last != null && last.planned();
+                    closing = c != null && (behind ? close(o, c, last) : refuse(o, c));
                     if (!closing) {
                         if (last != null && last.driver() != null) last.driver().abandon();
                         silent.run();
@@ -374,14 +381,16 @@ public final class SessionBootstrap {
     private boolean close(SetupOutcome o, Transport c, SessionOffer offered) {
         if (o.kind() == SetupOutcome.Kind.SILENT || c.isClosed() || c.loop().stopping()) return false;
         // Planned parameters still go out before a refusal only.
-        if (!offered.sent() && (o.kind() != SetupOutcome.Kind.REFUSED || offered.driver() == null)) return false;
+        if (!offered.sent() && o.kind() != SetupOutcome.Kind.REFUSED) return false;
         offered.closer(c, carrierInfo(c), clock).close(o.close(), clock.closeBound(), inputEnded);
         return true;
     }
 
     /** Writes the parameters a refused new session is owed, promising nothing, and closes behind them. */
     private boolean refuse(SetupOutcome o, Transport c) {
-        if (o.kind() != SetupOutcome.Kind.REFUSED || !recognized || c.isClosed() || c.loop().stopping()) return false;
+        // An application close is the host's own answer to a client it knows, also before its commit.
+        if (o.kind() != SetupOutcome.Kind.REFUSED || !(recognized || o.close().application())) return false;
+        if (c.directions() != Action.DIR_BIDI || c.isClosed() || c.loop().stopping()) return false;
         var owed = selected;
         if (owed == null) {
             owed = hub.bind(base.settings());

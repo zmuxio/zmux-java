@@ -51,6 +51,9 @@ final class Attach {
 
     RttEstimator rtt() { return rtt; }
 
+    /** The pace the outbound direction has shown. */
+    final ServicePace service = new ServicePace();
+
     /** Takes r as the pipe's one estimator (Pipe shares it with the outbound direction). */
     void useRtt(RttEstimator r) { rtt = r; }
 

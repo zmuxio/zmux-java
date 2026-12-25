@@ -5,7 +5,7 @@ import io.zmux.internal.wire.TransportError;
 /**
  * The terminal error of a session.
  *
- * @param cause the last pipe error for PIPES_LOST and RESUME_TIMEOUT, or null
+ * @param cause the carrier's error for HANDSHAKE_FAILED, the last pipe error for PIPES_LOST and RESUME_TIMEOUT, or null
  */
 public record SessionError(Kind kind, long code, long frameType, String reason, String details, Throwable cause,
                            boolean remote) {
@@ -19,6 +19,10 @@ public record SessionError(Kind kind, long code, long frameType, String reason, 
 
     public static SessionError of(Kind kind, boolean remote) {
         return new SessionError(kind, 0, 0, "", "", null, remote);
+    }
+
+    static SessionError handshakeFailed(Throwable cause) {
+        return new SessionError(Kind.HANDSHAKE_FAILED, 0, 0, "", "", cause, false);
     }
 
     public static SessionError pipesLost(Throwable cause) {

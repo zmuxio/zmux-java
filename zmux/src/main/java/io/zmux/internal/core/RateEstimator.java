@@ -12,20 +12,20 @@ final class RateEstimator {
     static final long WINDOW = 10 * Time.SECOND;
     static final double INITIAL = 1e6;
 
-    // One maximum per inclusive round, in three parallel arrays.
+    // One maximum per inclusive round, in three parallel arrays. A few hundred bytes of the pipe's own state: the
+    // limiter paces by the estimate, so a sample is never refused for want of memory.
     private static final int LENGTH = ROUNDS + 1;
-    static final long CHARGE = 3L * (24 + LENGTH * Long.BYTES);
     private PeerQuality history;
 
+    /** Has owner expire the window while no sample arrives. */
     void bind(PeerQuality owner) { history = owner; }
 
-    private boolean ensureWindow(long now) {
-        if (sr.length != 0) return true;
-        if (history != null && !history.reserveRate(now)) return false;
+    private void ensureWindow(long now) {
+        if (sr.length != 0) return;
         sr = new double[LENGTH];
         sRound = new long[LENGTH];
         sAt = new long[LENGTH];
-        return true;
+        if (history != null) history.track(Time.add(now, WINDOW + 1));
     }
 
     void clearWindow() {
@@ -33,7 +33,6 @@ final class RateEstimator {
         sn = 0;
         sr = NO_VALUES;
         sRound = sAt = NO_TIMES;
-        if (history != null) history.releaseRate();
     }
 
     private double r;
@@ -56,6 +55,12 @@ final class RateEstimator {
     /** Placement probing ends only after a bottleneck observation. */
     private boolean measured;
     boolean measured() { return measured; }
+    /** When the first bottleneck sample since the window was empty was taken. */
+    private long measuredAt;
+    long measuredAt() { return measuredAt; }
+
+    /** Whether a bottleneck was observed and a sample is recent: nothing measures an unused pipe again. */
+    boolean recent(long now) { return measured && sn > 0 && Time.sub(now, sAt[sn - 1]) < WINDOW; }
 
     /** R_lo, the limiter's rate bound; 0: none. */
     double bound() { return lo; }
@@ -100,25 +105,34 @@ final class RateEstimator {
         return false;
     }
 
+    /** Whether a range is application-limited unless queue-proven. */
+    boolean limited(boolean bubbleFlag, long epoch) {
+        return bubbleFlag || (epoch == blockEpoch && !blockedNow);
+    }
+
     /**
      * Feeds one sample; returns its value when it is a bottleneck sample, else 0. A queue-proven
      * sample (proven) is a bottleneck sample whatever the writability and bubbles said.
      */
     double sample(double rate, boolean bubbleFlag, long epoch, boolean proven, long now) {
         expire(now);
-        return record(rate, proven || (!bubbleFlag && (epoch != blockEpoch || blockedNow)), now);
+        return record(rate, proven || !limited(bubbleFlag, epoch), now);
     }
 
     double acknowledge(double rate, Pipe.Sample range, boolean proven, RttEstimator rtt,
                        long adjusted, boolean allowedDelay, long now) {
         expire(now);
-        boolean bottleneck = proven || (!range.bubble() && (range.epoch() != blockEpoch || blockedNow));
+        boolean bottleneck = proven || !limited(range.bubble(), range.epoch());
         if (!bottleneck && rtt.inflated()) {
             double previous = value();
             double visible = range.unsentAhead() * 1e9 / previous;
             if (range.streamData() && allowedDelay && adjusted - visible - rtt.min() >= 4.0 * rtt.min()) {
                 clearWindow();
-                r = Math.min(previous, rate);
+                measured = false;
+                // A range of a few bytes measures its own size, not the pipe: at that rate the limiter would hold
+                // the next chunk for seconds. Credit the range with one chunk.
+                double credited = Math.max(rate, CoreConfig.DEFAULT_SPREAD_CHUNK * 1e9 / adjusted);
+                r = Math.min(previous, credited);
             }
             return 0;
         }
@@ -127,9 +141,12 @@ final class RateEstimator {
 
     private double record(double rate, boolean bottleneck, long now) {
         if (!bottleneck && rate <= value()) return 0;
-        if (!ensureWindow(now)) return 0;
+        ensureWindow(now);
         hasSample = true;
-        if (bottleneck) measured = true;
+        if (bottleneck) {
+            if (!measured || sn == 0) measuredAt = now;
+            measured = true;
+        }
         // One entry per round trip, its largest sample: R_p is a maximum, so the smaller samples of a round never
         // matter, and the window holds at most ROUNDS + 1 entries without any cap that could shorten it.
         if (sn > 0 && sRound[sn - 1] == round && Time.sub(now, sAt[sn - 1]) <= WINDOW) {

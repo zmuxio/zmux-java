@@ -35,10 +35,20 @@ public final class MemoryBudget {
     /** The live byte limit, Long.MAX_VALUE when unlimited. */
     public long limit() { return ledger.limit(); }
 
-    /** Changes the limit atomically. A value below existing commitments is rejected. */
+    /**
+     * Changes the limit atomically. It may be below {@link #used()}: nothing is taken back, sessions keep working on
+     * the memory they hold, and nothing more is granted until releases bring the use below the limit. The budget is
+     * under pressure meanwhile, which closes suspended sessions. New sessions, pipes and streams are refused, and
+     * work that cannot fit under the new limit fails with {@link MemoryBudgetException}.
+     *
+     * @param bytes zero grants nothing, Long.MAX_VALUE removes the bound
+     */
     public void setLimit(long bytes) { ledger.limit(bytes); }
 
-    /** Committed bytes including reservations, pinned backing and outstanding loans. */
+    /**
+     * Committed bytes including reservations, pinned backing and outstanding loans. More than {@link #limit()} after
+     * the limit was set below them.
+     */
     public long used() { return ledger.used(); }
 
     /** Reads the maintained ledger without visiting sessions, flows or allocations. */

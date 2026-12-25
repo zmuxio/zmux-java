@@ -47,9 +47,9 @@ class SpliceChargeTest {
         long page = CarrierCharge.PAGE_CHARGE;
         long fixed = 256;
         int size = OffsetPageBits.SIZE;
-        long working = ReceiveLayout.WORKING + 2 * ConnFlow.MIN_INITIAL_WINDOW;
+        long working = ConnFlow.working(false) + 2 * ConnFlow.MIN_INITIAL_WINDOW;
         var budget = new MemoryBudget(working + 2 * page + fixed, null);
-        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
         var settled = new ArrayList<Long>();
         var charge = new CarrierCharge(size + 2, false, settled::add);
         assertEquals(2 * page + fixed, charge.backingBytes());
@@ -57,7 +57,8 @@ class SpliceChargeTest {
         assertTrue(charge.prepare(account));
         assertTrue(charge.prepare(account));
         assertEquals(working + 2 * page + fixed, budget.used());
-        assertThrows(IllegalArgumentException.class, () -> budget.limit(working + page));
+        budget.limit(working + page);
+        assertEquals(working + 2 * page + fixed, budget.used());
 
         for (int i = 0; i < 512; i++) {
             long offset = 2L * i + 1;
@@ -83,18 +84,20 @@ class SpliceChargeTest {
     @Test void insufficientReceiptBackingWaitsForTheWholeGrantAndCanBeWithdrawn() throws Exception {
         long page = CarrierCharge.PAGE_CHARGE;
         long total = 2 * page + 256;
-        long working = ReceiveLayout.WORKING + 2 * ConnFlow.MIN_INITIAL_WINDOW + ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
+        long working = ConnFlow.working(false) + 2 * ConnFlow.MIN_INITIAL_WINDOW + ReceiveLayout.STREAM_CHARGE + SendBacking.PREAMBLE_CHARGE;
         var budget = new MemoryBudget(working + total, null);
-        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
         var conn = new ConnFlow(ConnFlow.MIN_INITIAL_WINDOW, () -> {}, account, false, () -> {});
         assertEquals(1, conn.reserveStreams(1, false, true));
-        var backing = conn.newBacking();
+        var direction = new Stream(false, true).snd;
+        direction.credit(1);
+        var backing = conn.newBacking(direction, true);
         conn.onRoom(conn::backingRoom);
         var wakes = new AtomicInteger();
         var settled = new ArrayList<Long>();
         var charge = new CarrierCharge(OffsetPageBits.SIZE + 1, true, settled::add);
         assertTrue(budget.tryCharge(total));
-        assertTrue(backing.blockReady(), "the payload floor is separate");
+        assertTrue(backing.blockReady(), "the send space is separate");
         assertFalse(backing.prepareReceipt(charge));
         backing.waitForBacking(SendBacking.Need.receipt(charge.backingBytes()), wakes::incrementAndGet);
         budget.release(page);

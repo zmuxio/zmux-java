@@ -28,7 +28,12 @@ public final class ReceiveGrant implements AutoCloseable {
      *
      * @throws SharedMemory.Unavailable when the budget does not fund the least of it
      */
-    public static ReceiveGrant reserve(CoreConfig cfg) {
+    public static ReceiveGrant reserve(CoreConfig cfg) { return reserve(cfg, false); }
+
+    /** {@link #reserve} for parameters sent before the peer is known to start a session, until {@link #identified}. */
+    public static ReceiveGrant offer(CoreConfig cfg) { return reserve(cfg, true); }
+
+    private static ReceiveGrant reserve(CoreConfig cfg, boolean offer) {
         var asked = cfg.local();
         var budget = cfg.budget();
         long bidi = asked.maxStreamsBidi, uni = asked.maxStreamsUni;
@@ -36,7 +41,7 @@ public final class ReceiveGrant implements AutoCloseable {
         if (budget == null) return new ReceiveGrant(limited(cfg, asked.initialMaxData, bidi, uni), bidi, uni, null);
         var receive = ConnFlow.reserveInitial(budget, asked.initialMaxData,
                 StreamTable.batch(bidi, asked.maxStreamDataBidiRemote, true), StreamTable.batch(uni, asked.maxStreamDataUni, false),
-                asked.has(TransportParams.MULTIPATH), recordSize(asked));
+                asked.has(TransportParams.MULTIPATH), recordSize(asked), offer);
         try {
             return new ReceiveGrant(limited(cfg, receive.window(), receive.initial().bidi(), receive.initial().uni()), bidi, uni, receive);
         } catch (RuntimeException | Error failure) {
@@ -57,6 +62,9 @@ public final class ReceiveGrant implements AutoCloseable {
         }
         return granted == cfg.local() ? cfg : cfg.toBuilder().local(granted).build();
     }
+
+    /** The carrier starts a session: the capacity no longer counts as an offer. */
+    public void identified() { if (reservation != null) reservation.identified(); }
 
     /** The configuration with the granted parameters. */
     public CoreConfig config() { return cfg; }

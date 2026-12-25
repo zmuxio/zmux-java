@@ -177,7 +177,10 @@ public final class StreamSend {
             if (sp.backing().sliceGranted()) {
                 sp.q().writeRef(Bufs.slice(data, data.position(), n), buf, true, null);
                 data.position(data.position() + n);
-            } else sp.q().writeGranted(data, n);
+            } else {
+                if (sp.backing().freshGranted()) sp.q().sealTail();
+                sp.q().writeGranted(data, n);
+            }
             stats.appWritten(n);
             sp.appWritten += n;
             if (sp.refill != null) sp.refill.accepted(n);
@@ -186,7 +189,7 @@ public final class StreamSend {
         if (n < want) {
             if (sendRoom(st) == 0) limited(st);
             else {
-                sp.shortage = sp.backing().minimum(buf, 1, sp.q().tailRoom(), 0);
+                sp.shortage = sp.backing().minimum(buf, 1, 0, 0);
                 if (n == 0 && sp.backing().impossible(sp.shortage))
                     throw CoreException.of(CoreException.Reason.MEMORY_BUDGET);
             }
@@ -229,7 +232,7 @@ public final class StreamSend {
     }
 
     public void endAdmission(Stream st) {
-        conn.refresh(st.snd, st.unsent(), false, 0, true);
+        conn.refresh(st.snd, st.unsent(), st.snd.queueEnd(), false, 0, true);
     }
 
     public long leased(Stream st) { return conn.laneBytes(st.snd); }
@@ -340,6 +343,11 @@ public final class StreamSend {
 
     public boolean resetAtInUse() { return port.peerKnown() && port.peer().has(TransportParams.RESET_AT); }
 
+    /** Before a stream has an identifier its writer goes by the credit it will open with. */
+    public void expectCredit(Stream st) {
+        if (!st.idSet) st.snd.credit(table.openingCredit(st));
+    }
+
     /** A queue-limited try supplies an observation but no pending length. */
     public void limited(Stream st) {
         var sp = st.snd;
@@ -357,6 +365,7 @@ public final class StreamSend {
         if (remaining > 0 && need != null && sendRoom(st) > 0) {
             st.snd.backingWait = true;
             st.snd.refill = null;
+            expectCredit(st);
             st.snd.backing().waitForBacking(need,
                     () -> port.memoryCommand(() -> { if (st.snd.wsig == sig) changed(st); }));
             remaining = 0;
@@ -553,6 +562,7 @@ public final class StreamSend {
         conn.sentPreamble(-Math.min(sp.sent, sp.preLen));
         sp.sent = 0;
         sp.maxData = 0;
+        sp.credit(0);
         sp.dropCreditHold(); // it goes back to the scheduler
         if (sp.finSent) {
             sp.finSent = false;
@@ -926,6 +936,8 @@ public final class StreamSend {
 
         private void raise(long credit) {
             maxData = credit;
+            credit(credit);
+            backing().credited();
             if (!awaitsCredit()) dropCreditHold();
         }
 

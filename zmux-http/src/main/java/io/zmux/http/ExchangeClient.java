@@ -523,7 +523,7 @@ final class ExchangeClient {
                     .set(HttpHeaderNames.PRAGMA, "no-cache");
             HttpUtil.setContentLength(req, b.readableBytes());
             ch.pipeline().addLast(new Collector(this, ch));
-            ch.writeAndFlush(req).addListener(f -> { if (!f.isSuccess()) ch.close(); });
+            ch.writeAndFlush(req).addListener(f -> { if (!f.isSuccess()) HttpTransport.writeFailed(ch, f.cause(), ch::close); });
         }
 
         /** Ends the attempt without taking its result (the carrier ended or the downlink closed). */

@@ -4,7 +4,12 @@ import io.zmux.internal.wire.VarInt;
 import java.io.Serial;
 import java.util.Objects;
 
-/** A {@link Gate#commit} refusal that sends an application close when the client already has the session parameters. */
+/**
+ * A host's refusal of a new session, from {@link Gate#commit} or {@link io.zmux.ListenerConfig#sessionConfig()}: the
+ * client gets an application close with the code and reason. Session parameters that were not sent yet go first and
+ * take nothing from the memory budget. Only a cancelled setup or a carrier that cannot take the parameters keeps the
+ * refusal from the client.
+ */
 public final class RefusalException extends Exception {
     @Serial
     private static final long serialVersionUID = 1L;

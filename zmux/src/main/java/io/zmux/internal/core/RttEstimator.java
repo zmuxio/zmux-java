@@ -2,6 +2,9 @@ package io.zmux.internal.core;
 
 /** RFC 9002 Section 5 with a 300 s minimum filter. */
 final class RttEstimator {
+    /** The round-trip time assumed before any sample (RFC 9002 Section 6.2.2). */
+    static final long INITIAL = 333 * Time.MILLISECOND;
+
     private boolean has;
     boolean has() { return has; }
     private long smoothed;

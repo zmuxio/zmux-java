@@ -64,16 +64,20 @@ final class SendQueue {
     long end() { return end; }
 
     SendBacking backing() {
-        if (backing == null) backing = new SendBacking(null, null, SendBacking.FLOOR);
+        if (backing == null) backing = new SendBacking(null, null, null, true);
         return backing;
     }
 
     /** Appends as many bytes as the existing tail and newly reserved blocks can back. */
     int tailRoom() { return writable == null ? 0 : backing().blockBytes() - last.limit; }
 
+    /** The next copy starts a block of its own. */
+    void sealTail() { writable = null; }
+
     int write(ByteBuffer p) {
         if (!p.hasRemaining()) return 0;
         int n = backing().reservePrefix(p.remaining(), 1, tailRoom(), null);
+        if (backing().freshGranted()) sealTail();
         writeGranted(p, n);
         return n;
     }

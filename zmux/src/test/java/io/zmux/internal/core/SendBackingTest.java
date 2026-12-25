@@ -20,8 +20,8 @@ final class SendBackingTest {
         return new Session(config.build(), 0);
     }
 
-    private static final long LOCAL_UNI = ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
-    private static final long NO_STREAMS = ReceiveLayout.WORKING + ConnFlow.MIN_INITIAL_WINDOW * ConnFlow.RECEIVE_COST;
+    private static final long LOCAL_UNI = ReceiveLayout.STREAM_CHARGE + SendBacking.PREAMBLE_CHARGE;
+    private static final long NO_STREAMS = ConnFlow.working(false) + ConnFlow.MIN_INITIAL_WINDOW * ConnFlow.RECEIVE_COST;
 
     @Test void twoDirectionsRaceForOneOptionalBlockAndReturnTheirGrants() throws Exception {
         var budget = new MemoryBudget(SharedMemory.UNLIMITED, null);
@@ -31,8 +31,7 @@ final class SendBackingTest {
             var right = session.streams.openStream(false);
             long base = budget.used();
             budget.limit(base + SendBacking.BLOCK_CHARGE);
-            int floor = (int) ((SendBacking.FLOOR - SendBacking.PREAMBLE_CHARGE) / SendBacking.BLOCK_CHARGE);
-            int max = (floor + 1) * SendBacking.BLOCK_BYTES;
+            int max = 2 * SendBacking.BLOCK_BYTES;
             var start = new java.util.concurrent.CyclicBarrier(2);
             var a = workers.submit(() -> {
                 start.await(10, java.util.concurrent.TimeUnit.SECONDS);
@@ -44,8 +43,7 @@ final class SendBackingTest {
             });
             int x = a.get(10, java.util.concurrent.TimeUnit.SECONDS);
             int y = b.get(10, java.util.concurrent.TimeUnit.SECONDS);
-            assertEquals(max, Math.max(x, y));
-            assertEquals(max - SendBacking.BLOCK_BYTES, Math.min(x, y));
+            assertEquals(SendBacking.BLOCK_BYTES, x + y, "without credit only the budget's block is there");
             assertEquals(x + y, session.conn.sendHeld());
             assertEquals(x + y, session.conn.receiveAccount().snapshot().reservedUncommitted());
             assertEquals(0, left.demand() + right.demand());
@@ -164,23 +162,26 @@ final class SendBackingTest {
             assertEquals(2, session.streams.count());
             assertEquals(budget.limit(), budget.used());
             for (Stream stream : new Stream[] {first, second}) {
-                var data = ByteBuffer.allocate((int) Stream.SMALL_HELD);
-                assertEquals(Stream.SMALL_HELD, session.send.write(stream, data, false));
+                int half = (int) Stream.SMALL_HELD / 2;
+                assertEquals(0, session.send.write(stream, ByteBuffer.allocate(half), false));
+                stream.snd.credit(half);
+                assertEquals(half, session.send.write(stream, ByteBuffer.allocate(2 * half), false));
                 assertEquals(budget.limit(), budget.used());
             }
         } finally { session.finishClose(); }
         assertEquals(0, budget.used());
     }
 
-    @Test void theEntireReceiveCommitmentAndTheSendFloorCanBeInUseTogether() throws Exception {
-        long rx = NO_STREAMS;
-        var budget = new MemoryBudget(rx + LOCAL_UNI, null);
+    @Test void theEntireReceiveCommitmentAndTheSendSpaceCanBeInUseTogether() throws Exception {
+        long rx = NO_STREAMS - SendBacking.SPACE;
+        var budget = new MemoryBudget(NO_STREAMS + LOCAL_UNI, null);
         var session = session(budget);
         var receive = session.conn.receiveAccount();
         var out = session.streams.openStream(false);
         assertTrue(receive.tryRetainReceive(rx));
         try {
-            assertFalse(receive.tryRetainReceive(1), "the prepaid send floor is outside the receive commitment");
+            assertFalse(receive.tryRetainReceive(1), "the send space is outside the receive commitment");
+            out.snd.credit(Stream.SMALL_HELD);
             assertTrue(out.snd.q().backing().blockReady());
             var data = ByteBuffer.allocate((int) Stream.SMALL_HELD);
             assertEquals(Stream.SMALL_HELD, session.send.write(out, data, false));
@@ -192,23 +193,27 @@ final class SendBackingTest {
         assertEquals(0, budget.used());
     }
 
-    @Test void floorRemainsCommittedWhileTheLastBatchPinsIt() throws Exception {
+    @Test void aSendSpaceBlockStaysTakenWhileTheLastBatchPinsIt() throws Exception {
         var budget = new MemoryBudget(NO_STREAMS + LOCAL_UNI, null);
         var session = session(budget);
         var stream = session.streams.openStream(false);
-        session.send.write(stream, ByteBuffer.wrap(new byte[] {42}), false);
+        stream.snd.credit(Stream.SMALL_HELD);
+        assertEquals(Stream.SMALL_HELD, session.send.write(stream, ByteBuffer.allocate((int) Stream.SMALL_HELD), false));
         Pin outstanding = stream.snd.q().peek(0, 1).pin();
         outstanding.ref();
         try {
             session.send.cancelUnopened(stream);
-            assertEquals(budget.limit(), budget.used());
-            assertThrows(CoreException.class, () -> session.streams.openStream(false));
-        } finally {
+            assertEquals(NO_STREAMS, budget.used());
+            var next = session.streams.openStream(false);
+            next.snd.credit(Stream.SMALL_HELD);
+            var data = ByteBuffer.allocate((int) Stream.SMALL_HELD);
+            assertEquals(3 * SendBacking.BLOCK_BYTES, session.send.write(next, data, false));
+            assertEquals(0, session.send.write(next, data, false));
             outstanding.unref();
+            assertEquals(SendBacking.BLOCK_BYTES, session.send.write(next, data, false));
+        } finally {
+            session.finishClose();
         }
-        assertEquals(NO_STREAMS, budget.used());
-        assertNotNull(session.streams.openStream(false));
-        session.finishClose();
         assertEquals(0, budget.used());
     }
 
@@ -221,7 +226,8 @@ final class SendBackingTest {
         try {
             var st = session.streams.openStream(false);
             var data = ByteBuffer.allocate(8 * SendBacking.BLOCK_BYTES);
-            assertEquals(6 * SendBacking.BLOCK_BYTES, session.send.write(st, data, false));
+            st.snd.credit(4 * SendBacking.BLOCK_BYTES);
+            assertEquals(4 * SendBacking.BLOCK_BYTES, session.send.write(st, data, false));
             assertEquals(0, session.send.write(st, data, false));
             var wakes = new AtomicInteger();
             session.send.waitWrite(st, new Waiter() {

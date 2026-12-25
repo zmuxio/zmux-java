@@ -223,7 +223,7 @@ public final class Stream {
         int st = snd.state();
         if (st == SEND_DATA_RECVD || st == SEND_RESET_RECVD || st == SEND_RESET_SENT) return false;
         if (unsent() > 0) return true;
-        if (snd.mps() != null && (snd.mps().ret.history.resendBytes() != 0 || snd.mps().ret.finResend())) return true;
+        if (snd.mps() != null && (snd.mps().ret.lossPending() || snd.mps().ret.leaving() != null)) return true;
         if (snd.finWritten() && !snd.finSent() && !snd.reset()) return true;
         return ((pinned || openWant) && !opened) || (!idSet && (snd.finWritten() || snd.queueEnd() > snd.queueBase()));
     }

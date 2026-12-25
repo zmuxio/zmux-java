@@ -65,10 +65,44 @@ final class PathMetrics {
     }
 
     /** PTO_p (RFC 9002 6.2.1 with the peer's max_ack_delay). */
-    long pto(Pipe p) {
-        long d = Time.add(srtt(p), Math.max(Time.mul(variation(p), 4), Time.MILLISECOND));
+    long pto(Pipe p) { return pto(srtt(p), variation(p)); }
+
+    /** The PTO before the first RTT sample. */
+    long initialPto() { return pto(RttEstimator.INITIAL, RttEstimator.INITIAL / 2); }
+
+    private long pto(long smoothed, long variation) {
+        long d = Time.add(smoothed, Math.max(Time.mul(variation, 4), Time.MILLISECOND));
         return Time.add(d, ack != null ? ack.peerDelay() : 25 * Time.MILLISECOND);
     }
+
+    /**
+     * The bytes whose arrival lets the peer advance p's cumulative point: the rest of the oldest unacknowledged batch up
+     * to the end of its first ack-eliciting record.
+     */
+    static long nextAckBytes(Pipe p) {
+        AckEngine.Send ps = p.out().snd;
+        if (ps.samples().isEmpty() || ps.elicitEnd() <= ps.cum()) return 0;
+        Pipe.Sample x = Seq.first(ps.samples());
+        long end = ps.firstDeliveryEnd(x.end());
+        return Math.max(0, end - Math.max(ps.cum(), x.end() - x.lead()));
+    }
+
+    /**
+     * How long n bytes may take on p. For many more than its pace comes from, the initial estimate still holds,
+     * whatever small frames measured.
+     */
+    long transmit(Pipe p, long n) {
+        return p.mp().service.transmit(n, Math.max(Time.sub(initialPto(), pto(p)), 0));
+    }
+
+    /** The longest healthy ack stall of p. */
+    long stallCost(Pipe p) { return Time.add(pto(p), transmit(p, nextAckBytes(p))); }
+
+    /** The time p has shown to need for the bytes of its next acknowledgement. */
+    static long provenTransmit(Pipe p) { return p.mp().service.proven(nextAckBytes(p)); }
+
+    /** The stall cost with only what p has shown: the measure for comparing pipes. */
+    long provenCost(Pipe p) { return Time.add(pto(p), provenTransmit(p)); }
 
     /** Live, non-held directions for session suspension and recovery. */
     int servingDirections() {

@@ -315,7 +315,7 @@ public final class Transmitter {
         CoreConfig.Policy policy = ps.scheduler.policyOf(st);
         if (pipes.all().size() == 1) return policy != CoreConfig.Policy.CUSTOM;
         if (p == null || p.mp() == null || !ps.peerAttached(p) || policy != CoreConfig.Policy.AFFINITY) return false;
-        return ps.scheduler.boundSteadily(st, p);
+        return ps.scheduler.boundPipe(st) == p;
     }
 
     /** All lanes share the pipe's send order and limiter, including when an idle lane polls. */
@@ -355,7 +355,7 @@ public final class Transmitter {
             if (m == null || sp.state() == Stream.SEND_DATA_RECVD || sp.state() == Stream.SEND_RESET_RECVD) continue;
             if (m.ret.finResend() && !sp.reset() && sp.finSent()) return true;
             long end = sp.reset() ? Math.min(sp.queueEnd(), sp.resetRel()) : sp.queueEnd();
-            if (m.ret.history.nextResend(sp.queueBase()) < end) return true;
+            if (m.ret.history.nextResend(sp.queueBase()) < end || m.ret.leaving() != null) return true;
         }
         return false;
     }
@@ -593,7 +593,6 @@ public final class Transmitter {
     }
 
     private void afterWrite(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol) {
-        long queue = p.mp() != null ? PathHealth.queueDelay(mp().metrics.queueBytes(p), mp().metrics.rateOf(p)) : 0;
         long start = ol.tx.pos;
         ol.tx.pos += w.position();
         if (w.elicitEnd() != 0) ol.tx.elicitPos = start + w.elicitEnd();
@@ -606,9 +605,9 @@ public final class Transmitter {
         if (ack != null) {
             ol.log.activate(conn);
             if (ol.lane != 0) Seq.first(p.out().lanes).log.activate(conn);
-            ack.onSent(p, ol, start, w, now, queue);
+            ack.onSent(p, ol, start, w, now);
         }
-        if (p.mp() != null) mp().afterBatch(w, b, p, ol, start, queue);
+        if (p.mp() != null) mp().afterBatch(w, b, p, ol, start);
         if (ack != null) {
             var primary = Seq.first(p.out().lanes);
             primary.log.extend(conn, primary, p.out().snd.historySize());
@@ -644,6 +643,7 @@ public final class Transmitter {
                     ol.tx.parkedWake = !parkedReady(p, ol);
                 }
                 else ol.tx.parkedObserver = null;
+                if (confirmed > 0) p.out().took(t);
                 ol.tx.inCall = 0;
                 if (ol.tx.notWritable()) ol.tx.stallAt = t;
                 if (ok && p.mp() != null) mp().tryRecover(p);
@@ -687,6 +687,7 @@ public final class Transmitter {
             if (!writable && dataForPipe(p)) e.blocked();
         }
         if (writable) {
+            p.out().took(t);
             if (p.mp() != null) mp().tryRecover(p);
             pipes.wake(p);
         }
@@ -831,6 +832,8 @@ public final class Transmitter {
         private boolean open;
         private boolean preBlocked;
         private boolean resend;
+        /** The resent bytes are copies of a direction that leaves a slow pipe. */
+        private boolean leaving;
     }
 
     /** The next frame of a stream that has an identifier. */
@@ -838,9 +841,10 @@ public final class Transmitter {
         StreamSend.SendPart sp = st.snd;
         p.n = 0;
         p.avail = 0;
-        p.fin = p.open = p.preBlocked = p.resend = false;
+        p.fin = p.open = p.preBlocked = p.resend = p.leaving = false;
         PathStreamState m = sp.mps();
-        if (m != null && (m.ret.history.resendBytes() != 0 || m.ret.finResend()) && planResend(st, p)) return p;
+        if (m != null && m.ret.lossPending() && planResend(st, p)) return p;
+        if (m != null && m.ret.leaving() != null && planLeaving(st, p)) return p;
         // A closing session sends again what it sent before, never new data: the application's writes ended at the close.
         if (port.state().compareTo(SessionState.CLOSING) >= 0) return p;
         p.off = Math.max(sp.sent(), sp.queueBase());
@@ -881,7 +885,7 @@ public final class Transmitter {
             p.off = lo;
             p.n = m.ret.history.resendEnd(lo, Math.min(end, lo + MAX_STREAM_FRAME)) - lo;
             if (lo == 0 && sp.preLen() > p.n) p.n = Math.min(sp.preLen(), sp.queueEnd());
-            p.fin = m.ret.finResend() && p.off + p.n == sp.queueEnd() && sp.finSent() && !sp.reset();
+            p.fin = m.ret.finOwed(sp, p.off + p.n);
             return true;
         }
         if (m.ret.finResend() && !sp.reset() && sp.finSent()) {
@@ -892,6 +896,24 @@ public final class Transmitter {
         m.ret.finResendDone();
         p.resend = false;
         return false;
+    }
+
+    /** Plans a frame of the copies of a direction that leaves slow pipes; false when none is left. */
+    private boolean planLeaving(Stream st, ChunkPlan p) {
+        StreamSend.SendPart sp = st.snd;
+        Retention.StreamSlot slot = sp.mps().ret;
+        Retention.Leaving run = slot.leaving();
+        long lo = sp.reset() ? run.end() : slot.history.nextUnacknowledged(run.at(), run.end());
+        if (lo == run.end()) {
+            mp().retention.endLeaving(st);
+            return false;
+        }
+        p.off = lo;
+        p.n = slot.history.unacknowledgedEnd(lo, Math.min(run.end(), lo + MAX_STREAM_FRAME)) - lo;
+        if (lo == 0 && sp.preLen() > p.n) p.n = sp.preLen();
+        p.fin = slot.finOwed(sp, p.off + p.n);
+        p.resend = p.leaving = true;
+        return true;
     }
 
     /** Writes stream data in priority order; with lanes, only the directions bound to ol. */
@@ -975,7 +997,7 @@ public final class Transmitter {
         if (w.dataRoom() == 0 && (pl.n > 0 || pl.fin)) return CHUNK_FULL;
         long off = pl.off, n = pl.n;
         boolean fin = pl.fin;
-        boolean resend = pl.resend;
+        boolean resend = pl.resend, leaving = pl.leaving;
         long turnRoom = d != null && !resend ? mp().scheduler.chunkRoom(st) : Long.MAX_VALUE;
         if (n > turnRoom) {
             // One scheduling decision per chunk; a round-robin turn takes at most what is left of its chunk.
@@ -1032,14 +1054,20 @@ public final class Transmitter {
         }
         if (trackNew) sp.finishHistory(Math.max(sp.sent(), off + n));
         if (port.earlySending()) port.earlyStreamSent();
-        w.logFrame(trackNew ? FrameDesc.originalStream(st.id, off, n, fin) : FrameDesc.stream(st.id, off, n, fin));
+        w.logFrame(trackNew ? FrameDesc.originalStream(st.id, off, n, fin)
+                : leaving ? FrameDesc.prefixRepair(st.id, off, n, fin, null) : FrameDesc.stream(st.id, off, n, fin));
         st.payloadSent(off, n);
         w.spendData(n);
         if (resend) {
-            if (d != null) mp().resume.resent(d.p(), n);
             PathStreamState m = sp.mps();
             if (off == 0 && d != null) m.openedOn(d.p()); // a reinjected copy of the opening frame
-            mp().retention.resent(st, off, n);
+            if (leaving) {
+                Pipe target = java.util.Objects.requireNonNull(d, "a leaving copy without a decision").p();
+                mp().retention.leavingSent(target, st, off + n, n);
+            } else {
+                if (d != null) mp().resume.resent(d.p(), n);
+                mp().retention.resent(st, off, n);
+            }
             m.ret.resent(off, n, fin);
             if (!st.sendable()) sched.remove(st);
             return CHUNK_SENT;

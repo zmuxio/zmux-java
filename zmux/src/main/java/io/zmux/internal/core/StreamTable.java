@@ -289,6 +289,7 @@ public final class StreamTable {
 
     /** Sets every live stream's initial credit and window once parameters are known. */
     void applyPeerParamsAll() {
+        openingCreditChanged();
         for (Stream st : streams.values()) {
             applyPeerParams(st);
             if (port.features().preamble() && st.local && st.hasSend && !st.opened && st.snd.preLen() == 0)
@@ -466,6 +467,7 @@ public final class StreamTable {
     }
 
     void wakeOpeners() {
+        openingCreditChanged();
         for (int t = 0; t < 2; t++) {
             if (openRoom(t) && !openW[t].isEmpty()) openW[t].wakeFirst(outbox);
         }
@@ -513,14 +515,36 @@ public final class StreamTable {
         }
     }
 
+    /** The stream credit st will open with; 0 while the peer may not admit it. */
+    long openingCredit(Stream st) {
+        LocalCount count = loc[Stream.typeIndex(st.bidi)];
+        if ((!port.peerKnown() && !port.earlySending()) || count.used.get() > count.limit) return 0;
+        TransportParams peer = port.peer();
+        long window = st.bidi ? peer.maxStreamDataBidiRemote : peer.maxStreamDataUni;
+        if (!port.features().preamble()) return window;
+        Preamble.Tlv grease = greaseFirst ? grease() : null;
+        return Math.max(0, window - preamble(st, grease).encodedSize());
+    }
+
+    private void openingCreditChanged() {
+        for (Stream st : provisional) {
+            if (!st.hasSend || !st.snd.backing().hasWait()) continue;
+            st.snd.credit(openingCredit(st));
+            st.snd.backing().credited();
+        }
+    }
+
+    private static Preamble preamble(Stream st, Preamble.Tlv grease) {
+        return st.pre != null ? st.pre.toPreamble(grease) : new Preamble(0, null, -1, false, false, List.of(), grease);
+    }
+
     private Stream newStream(boolean bidi, boolean local) {
         return materialize(new Stream(bidi, local));
     }
 
     private Stream materialize(Stream st) {
         conn.materialize(st.bidi, st.local, 1);
-        // Peer stream count credit does not promise outgoing payload storage.
-        if (st.hasSend) st.snd.backing(conn.newBacking(st.local));
+        if (st.hasSend) st.snd.backing(conn.newBacking(st.snd, st.local));
         return st;
     }
 
@@ -554,7 +578,7 @@ public final class StreamTable {
 
     private void prependPreamble(Stream st) {
         Preamble.Tlv grease = greaseFirst ? grease() : null;
-        Preamble pre = st.pre != null ? st.pre.toPreamble(grease) : new Preamble(0, null, -1, false, false, List.of(), grease);
+        Preamble pre = preamble(st, grease);
         java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(pre.encodedSize());
         pre.encode(b);
 

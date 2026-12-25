@@ -55,6 +55,9 @@ final class PathSession implements PathLayer {
 
         long lingerTimeout();
 
+        /** The deadline of the prefix copies may have changed. */
+        void prefixRepairChanged();
+
         /** The usable capacity may have changed (quality floor). */
         void capacityChanged();
         void memberHealth(Pipe pipe, io.zmux.PipeHealth before, io.zmux.PipeHealth after);
@@ -190,16 +193,15 @@ final class PathSession implements PathLayer {
         a.link.lastAdvance = port.now();
         if (ps.samples().isEmpty()) {
             a.link.unacked = false;
-            a.link.oldestQueue = 0;
         } else {
             a.link.unacked = true;
             a.link.oldestAt = Seq.first(ps.samples()).sent();
-            a.link.oldestQueue = Seq.first(ps.samples()).queue();
         }
         health.cumulativeAckAdvanced(p);
         tryRecover(p);
         probation.revalAcked(p);
         retention.penaltyAcked(p);
+        retention.acknowledged();
         laneAdvanced(p);
     }
 
@@ -467,6 +469,7 @@ final class PathSession implements PathLayer {
     private Stream routeStream;
 
     void beginRoute() {
+        scheduler.opportunity();
         routeBuilt = false;
         routeLane = null;
         routeStream = null;
@@ -519,6 +522,7 @@ final class PathSession implements PathLayer {
             if (ol.lane == 0) scheduler.refreshBindings(gate);
         }
         PathScheduler.Decision d = scheduler.decision();
+        scheduler.opportunity();
         scheduler.newDecision(d, p, gate);
         if (ol.lane == 0) {
             retention.writeCopies(d, w, a.ret.copyQ());
@@ -655,14 +659,13 @@ final class PathSession implements PathLayer {
     }
 
     /** Accounts a produced batch on a pipe of a multipath session. */
-    void afterBatch(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol, long start, long queue) {
+    void afterBatch(WriteHandoff w, Batch b, Pipe p, Pipe.OutLane ol, long start) {
         Attach a = p.mp();
         retention.retainBatch(w, b, p, ol, start);
         if (w.elicitEnd() != 0) {
             if (!a.link.unacked) {
                 a.link.unacked = true;
                 a.link.oldestAt = port.now();
-                a.link.oldestQueue = queue;
             }
             a.link.lastElicit = port.now();
         }
@@ -693,8 +696,11 @@ final class PathSession implements PathLayer {
     /** A record arrived on p: attachment liveness and the busy mark. */
     void recorded(Pipe p, Pipe.InLane il, boolean traffic) {
         Attach a = p.mp();
-        if (traffic) probation.markBusy();
         long now = port.now();
+        if (traffic) {
+            probation.markBusy();
+            a.link.dataAt = now;
+        }
         long gap = Time.sub(now, a.link.lastRecord);
         if (il.rx.recs() > 1 && gap > a.link.maxGap) a.link.maxGap = gap;
         a.link.lastRecord = now;
@@ -869,6 +875,7 @@ final class PathSession implements PathLayer {
         @Override public void joinFailed() { joins.joinFailed(); }
         @Override public Tiers.Gate buildGate() { return tiers.buildGate(); }
         @Override public boolean busyBackup(Pipe p, long now) { return probation.busyBackup(p, now); }
+        @Override public void prefixRepairChanged() { port.prefixRepairChanged(); }
         @Override public void capacityChanged() { port.capacityChanged(); }
         @Override public void holdChanged() { PathSession.this.holdChanged(); }
         @Override public void localHoldChanged(Pipe p) { holdSettle.localHoldChanged(p); }
@@ -935,6 +942,15 @@ final class PathSession implements PathLayer {
         }
         @Override public boolean reinjectRoom(Pipe p) { return resume.reinjectRoom(p); }
         @Override public long reinjectAllowance(Pipe p) { return resume.reinjectAllowance(p); }
+        @Override public void refreshBindings(Tiers.Gate g) { scheduler.refreshBindings(g); }
+        @Override public void moved(Stream st) { retention.moved(st); }
+        @Override public void endLeaving(Stream st) { retention.endLeaving(st); }
+        @Override public void checkLeaving() { retention.checkLeaving(); }
+        @Override public void eachAwaitingAck(java.util.function.Consumer<Stream> visitor) { retention.eachAwaitingAck(visitor); }
+        @Override public Pipe leavingTarget(Tiers.Gate g, Stream st) { return scheduler.leavingTarget(g, st); }
+        @Override public double bindingRate(Pipe p) { return scheduler.bindingRate(p); }
+        @Override public double backlog(Pipe p, double rate) { return scheduler.backlog(p, rate); }
+        @Override public boolean spreads(Stream st) { return scheduler.policyOf(st) != CoreConfig.Policy.AFFINITY; }
         @Override public void prefixResent(Pipe p, long bytes) { resume.resent(p, bytes); }
         @Override public void resumed() {
             port.resumed();
@@ -969,10 +985,10 @@ final class PathSession implements PathLayer {
         private long liveAt;
         private boolean unacked;
         private long oldestAt;
-        /** queue_p: unsent_ahead over R_p, both taken when the oldest unacknowledged ack-eliciting batch was handed over. */
-        private long oldestQueue;
         private long lastElicit;
         private long lastRecord;
+        /** The last arrival of stream data, a stream control frame or a datagram. */
+        private long dataAt = Long.MIN_VALUE;
         private long maxGap;
         private boolean ackPair;
         /** When the PIPE_PING that set ackPair arrived. */
@@ -1003,16 +1019,16 @@ final class PathSession implements PathLayer {
             return oldestAt;
         }
 
-        long oldestQueue() {
-            return oldestQueue;
-        }
-
         long lastElicit() {
             return lastElicit;
         }
 
         long lastRecord() {
             return lastRecord;
+        }
+
+        long dataAt() {
+            return dataAt;
         }
 
         long maxGap() {

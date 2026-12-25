@@ -34,6 +34,8 @@ final class StreamScheduler {
         return mask == 0 ? null : head[Integer.numberOfTrailingZeros(mask)].st;
     }
 
+    static boolean contains(Stream st) { return st.sch != null && st.sch.in; }
+
     void ensure(Stream st) {
         Node x = st.sch;
         if ((x != null && x.in) || !st.sendable()) return;

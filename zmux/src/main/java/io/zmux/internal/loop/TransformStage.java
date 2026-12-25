@@ -12,6 +12,7 @@ import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.internal.spi.AttachmentRelease;
 import io.zmux.internal.spi.SetupControl;
 import io.zmux.internal.spi.Spi;
+import io.zmux.seal.RefusalException;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -183,6 +184,11 @@ final class TransformStage implements SetupControl {
     /** Whether the client was authenticated and has the parameters: it is told of a refusal, every other one is not. */
     private boolean told() { return authenticated != null && boot.parametersSent(); }
 
+    /** The same for a decision: the host's own refusal is told without the parameters too, unless the setup was cancelled. */
+    private boolean told(Throwable decision, boolean cancelled) {
+        return told() || (authenticated != null && !cancelled && decision instanceof RefusalException);
+    }
+
     /** Closes behind the parameters, on the authenticated pipe input. */
     private void tell(SetupOutcome o) {
         clock.endHandshake(clock.now());
@@ -260,12 +266,12 @@ final class TransformStage implements SetupControl {
             Throwable reason = x.getCause() == null ? x : x.getCause();
             // A decision on the client stays one, however late; a layer that gave up at the deadline made none.
             var count = TIMEOUT.equals(x.reason()) ? clock.failure(ListenerHub.Outcome.REJECTED) : ListenerHub.Outcome.REJECTED;
-            if (!told()) silent(count, reason, true);
+            if (!told(reason, cancelled)) silent(count, reason, true);
             else if (cancelled) tell(SetupOutcome.cancelled());
             else tell(count == ListenerHub.Outcome.REJECTED ? SetupOutcome.failed(reason)
                     : SetupOutcome.closed(SetupOutcome.Close.REFUSED, count, reason));
-        } else if (told()) {
-            boolean decided = cause instanceof io.zmux.seal.RefusalException;
+        } else if (told(cause, cancelled)) {
+            boolean decided = cause instanceof RefusalException;
             tell(cancelled || decided || clock.expired(clock.now()) == SetupClock.Bound.NONE ? SetupOutcome.failed(cause)
                     : SetupOutcome.closed(SetupOutcome.Close.REFUSED, ListenerHub.Outcome.TIMED_OUT, cause));
         } else {

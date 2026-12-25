@@ -38,7 +38,7 @@ class LateAckSampleTest {
         long start = end;
         end += 100;
         Poke.set(ps, "so", end);
-        ps.samples().add(new Pipe.Sample(end, sent, 0, sent, sent, 0, false, 0, 0, false));
+        ps.samples().add(new Pipe.Sample(end, sent, 0, sent, sent, 0, false, 0, false));
         lane.segs.add(start, end, start);
         engine.acked(lane, end);
         engine.advanced(pipe, lane, end, delayMicros, now);

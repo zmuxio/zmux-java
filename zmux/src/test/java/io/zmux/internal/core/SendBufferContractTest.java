@@ -23,7 +23,7 @@ class SendBufferContractTest {
         var ledger = PipeTargetTest.session().conn;
         var direction = new Stream(true, true).snd;
         long allowance = MemoryBudget.SendLedger.SMALL;
-        ledger.refresh(direction, allowance + 1, false, 0, false);
+        ledger.refresh(direction, allowance + 1, allowance + 1, false, 0, false);
         assertEquals(0, ledger.quote(direction, allowance, null, 0));
         assertEquals(1, ledger.quote(direction, allowance + 2, null, 0));
     }

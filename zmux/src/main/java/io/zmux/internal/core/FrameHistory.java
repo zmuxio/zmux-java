@@ -106,7 +106,7 @@ final class FrameHistory implements Iterable<Retained> {
     Retained first() { return entries == null || entries.isEmpty() ? null : Seq.first(entries); }
 
     void removeFirst() {
-        Seq.first(entries).forgetPrefix();
+        Seq.first(entries).forget();
         entries.discard(1);
         if (chargeAt > 0) chargeAt--;
     }
@@ -130,7 +130,7 @@ final class FrameHistory implements Iterable<Retained> {
     }
 
     void retire() {
-        if (entries != null) for (Retained entry : entries) entry.forgetPrefix();
+        if (entries != null) for (Retained entry : entries) entry.forget();
         entries = null;
         chargeAt = 0;
         if (capacity != SLOTS) shrink(SLOTS);

@@ -10,9 +10,11 @@ import io.netty.handler.codec.http3.Http3HeadersFrame;
 import io.netty.handler.codec.quic.QuicStreamChannel;
 import io.zmux.Admission;
 import io.zmux.CarrierCredential;
+import io.zmux.HttpRedirectException;
 import io.zmux.HttpStatusException;
 import io.zmux.RequestHead;
 import io.zmux.carrier.Framing;
+import io.zmux.http.Redirects;
 import io.zmux.http.internal.HttpTransport;
 import java.io.IOException;
 import java.net.URI;
@@ -81,7 +83,10 @@ final class WebTransportConnect extends SimpleChannelInboundHandler<Http3Headers
                 if (error != null) result.completeExceptionally(error);
             });
             stream.pipeline().context(response).writeAndFlush(head).addListener(done -> {
-                if (!done.isSuccess()) session.rejected(done.cause(), Http3ErrorCode.H3_REQUEST_CANCELLED.code());
+                if (done.isSuccess()) return;
+                session.writeFailed(done.cause());
+                HttpTransport.writeFailed(stream, done.cause(),
+                        () -> session.rejected(done.cause(), Http3ErrorCode.H3_REQUEST_CANCELLED.code()));
             });
         } catch (IOException | RuntimeException failed) {
             result.completeExceptionally(failed);
@@ -99,6 +104,10 @@ final class WebTransportConnect extends SimpleChannelInboundHandler<Http3Headers
             value = 10 * value + digit;
         }
         if (value < 100 || value > 599) throw new IOException("invalid CONNECT status");
+        if (Redirects.isRedirect(value)) {
+            var location = headers.get("location");
+            throw new HttpRedirectException(value, location == null ? "" : location.toString(), "WebTransport follows no redirect");
+        }
         if (value == 101 || value >= 300) throw new HttpStatusException(value, null);
         return value;
     }
@@ -112,7 +121,8 @@ final class WebTransportConnect extends SimpleChannelInboundHandler<Http3Headers
 
     @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         result.completeExceptionally(cause);
-        session.rejected(cause, cause instanceof HttpStatusException ? Http3ErrorCode.H3_REQUEST_CANCELLED.code()
+        session.rejected(cause, cause instanceof HttpStatusException || cause instanceof HttpRedirectException
+                ? Http3ErrorCode.H3_REQUEST_CANCELLED.code()
                 : Http3ErrorCode.H3_MESSAGE_ERROR.code());
     }
 }

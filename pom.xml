@@ -5,7 +5,7 @@
 
     <groupId>io.github.zmuxio</groupId>
     <artifactId>zmux-parent</artifactId>
-    <version>1.3.9</version>
+    <version>1.3.10</version>
     <packaging>pom</packaging>
 
     <name>zmux parent</name>
@@ -331,6 +331,11 @@
                             <!-- Every doclint group but missing: the API documents each member in a summary sentence that
                                  covers its parameters and result, without one @param/@return/@throws tag per item. -->
                             <doclint>all,-missing</doclint>
+                            <!-- Packages exported only to sibling modules are not part of the API. -->
+                            <excludePackageNames>*.internal,*.internal.*</excludePackageNames>
+                            <use>false</use>
+                            <!-- The default bottom line dates the copyright from the reproducible build timestamp. -->
+                            <bottom>zmuxio, Apache License 2.0</bottom>
                             <additionalOptions>
                                 <additionalOption>-Xmaxwarns</additionalOption>
                                 <additionalOption>10000</additionalOption>

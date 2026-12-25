@@ -68,7 +68,8 @@ class DeliveryWindowTest {
             if (ps.samples().isEmpty()) ps.delivery.discard(); // as onSent does for an idle pipe
             long start = ps.so();
             Poke.set(ps, "so", start + n);
-            ps.samples().add(new Pipe.Sample(start + n, at, ps.cum(), at, at, 0, false, 0, 0, false, n, 0, 0, 0, 0, stream, 0, limits, false));
+            Poke.set(ps, "elicitEnd", start + n);
+            ps.samples().add(new Pipe.Sample(start + n, at, ps.cum(), at, at, 0, false, 0, false, n, 0, 0, 0, 0, stream, 0, limits, false));
             lane.segs.add(start, start + n, start);
         }
 
@@ -286,6 +287,26 @@ class DeliveryWindowTest {
             Load want = first < limitedEnd && limitedEnd <= last ? limited : Load.BACKLOGGED;
             assertEquals(want, w.load, "window over (" + first + ", " + last + "]");
         }
+    }
+
+    /** An acknowledgement of all that asked for one leaves no data behind, whatever the bytes after it. */
+    @Test
+    void aWindowPastTheDataIsNotBacklogged() {
+        var r = new Rig();
+        run(r, constantFlow(2 * SEC, (k, receipt) -> new Arrival(receipt, 0, 0)));
+        assertFalse(r.windows.isEmpty());
+        assertEquals(Load.BACKLOGGED, r.windows.getLast().load);
+        long now = 4 * SEC;
+        r.send(FLOW_BATCH, now);
+        r.send(FLOW_BATCH, now);
+        r.ack(r.ps.so() - FLOW_BATCH, now + 50 * MS, 0, 0);
+        int published = r.windows.size();
+        long start = r.ps.so();
+        Poke.set(r.ps, "so", start + 20); // an acknowledgement of the peer's, say
+        r.lane.segs.add(start, start + 20, start);
+        r.ack(start + 20, now + 2 * SEC, 0, 0);
+        assertEquals(published + 1, r.windows.size());
+        assertNotEquals(Load.BACKLOGGED, r.windows.getLast().load);
     }
 
     /**

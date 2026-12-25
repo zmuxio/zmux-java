@@ -38,7 +38,7 @@ final class WriteArbitrationTest {
             }
         });
         owner.set(budget);
-        var account = budget.reserveReceive(new SharedMemory.Admission(10, 10, 1, 0, 0, 0, 0, 1, 1, 1));
+        var account = budget.reserveReceive(new SharedMemory.Admission(10, 10, 1, 0, 0, 0, 0, 1, 1, 1, SharedMemory.SendSpace.NONE), false);
         try {
             receiver.set(account);
             var window = new AtomicInteger();
@@ -62,7 +62,7 @@ final class WriteArbitrationTest {
 
     @Test void throwingWakeCannotStrandItsBatchOrReentrantOffers() {
         var budget = new MemoryBudget(100, null);
-        var account = budget.reserveReceive(new SharedMemory.Admission(10, 10, 1, 0, 0, 0, 0, 1, 1, 1));
+        var account = budget.reserveReceive(new SharedMemory.Admission(10, 10, 1, 0, 0, 0, 0, 1, 1, 1, SharedMemory.SendSpace.NONE), false);
         var failure = new IllegalStateException("wake failed");
         var seen = new java.util.ArrayList<Integer>();
         try {
@@ -145,16 +145,16 @@ final class WriteArbitrationTest {
         var next = new Stream(true, true).snd;
         var independent = new Stream(true, true).snd;
         try {
-            ledger.refresh(head, 2L * floor, false, 0, false);
-            ledger.refresh(next, floor, false, 0, false);
+            ledger.refresh(head, 2L * floor, 2L * floor, false, 0, false);
+            ledger.refresh(next, floor, floor, false, 0, false);
             ledger.waitForRoom(head, floor + 1, floor + 1);
             assertEquals(floor, ledger.quote(next, limit, null, 0));
-            var storage = new SendBacking(null, null, 0);
+            var storage = new SendBacking(null, null, null, false);
             assertEquals(1, ledger.reserve(next, limit, storage, 1, 1, 1, null));
             ledger.settle(next, 0, 1, -1);
             assertEquals(0, ledger.quote(next, limit, null, 0));
             assertEquals(floor, ledger.quote(independent, limit, null, 0));
-            ledger.refresh(next, floor - 1, false, 0, false);
+            ledger.refresh(next, floor - 1, floor - 1, false, 0, false);
             assertSame(head, ledger.readyDirection(limit, null));
             ledger.waitForRoom(head, 0, 1);
             assertEquals(floor + 1, ledger.quote(next, limit, null, 0));
@@ -191,25 +191,21 @@ final class WriteArbitrationTest {
         assertEquals(0, budget.used());
     }
 
-    @Test void transferNotifiesOnlyAfterBothLedgersAreReadable() {
+    @Test void transferMovesTheChargeBetweenLedgers() {
         var a = new MemoryBudget(16L << 20, null);
         var b = new MemoryBudget(16L << 20, null);
-        var from = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535);
-        var to = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535);
+        var from = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535, false);
+        var to = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535, false);
         var conn = new ConnFlow(16384, () -> {}, to, false, () -> {});
-        var writer = new SendBacking(conn, to, 0);
+        var writer = new SendBacking(conn, to, null, false);
         var direction = new Stream(true, true).snd;
         var root = new io.zmux.internal.buffer.ReadBuf(java.nio.ByteBuffer.allocate(32), null);
         assertTrue(from.reserve(32));
         root.prepaid(from, false);
-        var observed = new CompletableFuture<Long>();
-        var loans = new io.zmux.internal.buffer.ReceiveLoans(32, 2, from, () -> {
-            Thread.startVirtualThread(() -> observed.complete(a.snapshot().loaned() + b.snapshot().foreign()));
-            assertEquals(32L, observed.orTimeout(10, java.util.concurrent.TimeUnit.SECONDS).join());
-        });
+        var loans = new io.zmux.internal.buffer.ReceiveLoans(32, 2, from);
         assertSame(root, loans.transfer(root, true, ignored -> !Thread.holdsLock(loans)));
         assertEquals(1, conn.reserve(direction, 65536, writer, 1, 1, 0, root));
-        assertTrue(observed.isDone());
+        assertEquals(32, a.snapshot().loaned() + b.snapshot().foreign());
         conn.settle(direction, 0, 1, -1);
         writer.releaseSlice();
         root.unref();

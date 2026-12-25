@@ -52,7 +52,7 @@ class HeldControlRateTest {
         }
         w.addRecord((int) n, true, false);
         Poke.set(lane.tx, "pos", start + w.position());
-        engine.onSent(pipe, lane, start, w, at, 0);
+        engine.onSent(pipe, lane, start, w, at);
         rate.blocked(); // more data waits for the limiter
         return w.position();
     }

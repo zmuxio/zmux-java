@@ -11,8 +11,8 @@ import org.junit.jupiter.api.Test;
 class ReceiveOwnershipTest {
     @Test void oldestFittingRequestProtectsGrowthAndWithdrawalPassesTheTurn() {
         var ledger = new io.zmux.internal.memory.MemoryBudget(2L << 20, null);
-        var a = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535);
-        var b = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535);
+        var a = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535, false);
+        var b = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535, false);
         long held = ledger.limit() - ledger.used();
         assertTrue(ledger.tryCharge(held));
         var seen = new java.util.ArrayList<Integer>();
@@ -44,7 +44,7 @@ class ReceiveOwnershipTest {
 
     @Test void equalAmountsWakeOneAtATimeAndLimitChangesReclassify() {
         var ledger = new io.zmux.internal.memory.MemoryBudget(2L << 20, null);
-        var a = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535);
+        var a = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535, false);
         long price = ledger.used();
         ledger.limit(price + 80);
         assertTrue(ledger.tryCharge(80));
@@ -78,7 +78,7 @@ class ReceiveOwnershipTest {
     @Test void smallRefundsAccumulateAfterOneBypassAndCancellationRemovesProtection() {
         for (boolean cancel : new boolean[]{false, true}) {
             var budget = new io.zmux.internal.memory.MemoryBudget(4L << 20, null);
-            var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+            var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
             long base = budget.used();
             budget.limit(base + 128);
             assertTrue(budget.tryCharge(128));
@@ -114,8 +114,8 @@ class ReceiveOwnershipTest {
         var use = io.zmux.internal.memory.SharedMemory.Receive.Use.VIEW;
         for (boolean cancelFirst : new boolean[]{true, false}) {
             var budget = new io.zmux.internal.memory.MemoryBudget(4L << 20, null);
-            var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
-            var b = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+            var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
+            var b = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
             long base = budget.used();
             budget.limit(base + 40);
             assertTrue(budget.tryCharge(40));
@@ -156,7 +156,7 @@ class ReceiveOwnershipTest {
 
     @Test void cancellationInsideDeliveryReassignsBeforeAStaleWakeCanRun() {
         var budget = new io.zmux.internal.memory.MemoryBudget(4L << 20, null);
-        var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+        var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
         budget.limit(budget.used() + 80);
         assertTrue(budget.tryCharge(80));
         Object first = new Object(), stale = new Object(), next = new Object();
@@ -174,7 +174,7 @@ class ReceiveOwnershipTest {
 
     @Test void irrevocableSelfDependencyIsTerminalAndDoesNotOccupyTheIndex() {
         var budget = new io.zmux.internal.memory.MemoryBudget(4L << 20, null);
-        var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+        var a = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
         budget.limit(budget.used() + 80);
         assertTrue(a.reserveView(80));
         Object self = new Object(), other = new Object();
@@ -194,8 +194,8 @@ class ReceiveOwnershipTest {
         Object identity = new Object();
         var first = ledger.acquireCarrier(identity, 4096, 200);
         var second = ledger.acquireCarrier(identity, 8192, 300);
-        var one = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535);
-        var two = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535);
+        var one = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535, false);
+        var two = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535, false);
         first.bind(one);
         second.bind(two);
         first.bind(one);
@@ -218,15 +218,19 @@ class ReceiveOwnershipTest {
 
     @Test void oneRefundDoesNotCascadeThroughAllEqualBackingWaits() {
         var budget = new io.zmux.internal.memory.MemoryBudget(2L << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
         int price = SendBacking.BLOCK_CHARGE;
+        var conn = new ConnFlow(16384, () -> {}, account, false, () -> {});
         budget.limit(budget.used() + price);
         assertTrue(budget.tryCharge(price));
         var writers = new SendBacking[20];
+        assertTrue(account.sendBlocks(null, 4, 4, price, true, false) == 4, "the send space is in use");
         var sequence = new java.util.ArrayList<Integer>();
         for (int i = 0; i < writers.length; i++) {
             int index = i;
-            writers[i] = new SendBacking(null, account, 0);
+            var stream = new Stream(true, true);
+            stream.snd.credit(1);
+            writers[i] = new SendBacking(conn, account, stream.snd, false);
             writers[i].waitForBacking(writers[i].minimum(null, 1, 0, 0), () -> sequence.add(index));
         }
         writers[1].cancelWait(null);
@@ -236,23 +240,24 @@ class ReceiveOwnershipTest {
         assertNotNull(first);
         first.unref();
         assertEquals(java.util.List.of(0, 2), sequence);
+        account.releaseSend(4L * price);
         account.close();
         assertEquals(0, budget.used());
     }
 
     @Test void aReceiptCannotWaitForItsOwnRefundOrItsOwnSendingDirection() {
         var ledger = new io.zmux.internal.memory.MemoryBudget(2L << 20, null);
-        var account = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535);
-        var reply = new SendBacking(null, account, 0);
+        var account = ConnFlow.reserveInitial(ledger, 16384, 0, 0, false, 65535, false);
+        var reply = new SendBacking(null, account, null, false);
         var receipt = new io.zmux.internal.buffer.CarrierCharge(4096, false, ignored -> {});
         ledger.limit(ledger.used() + SendBacking.BLOCK_CHARGE);
         assertTrue(reply.prepareReceipt(receipt));
-        assertTrue(reply.impossible(reply.minimum(null, 1, 0, receipt.heldBytes())));
-        assertFalse(reply.impossible(reply.minimum(null, 1, 0, 0)));
+        assertTrue(reply.impossible(reply.minimum(null, 5 * SendBacking.BLOCK_BYTES, 0, receipt.heldBytes())));
+        assertFalse(reply.impossible(reply.minimum(null, 1, 0, receipt.heldBytes())), "the send space backs it");
         receipt.release();
-        ledger.limit(ledger.used() + SendBacking.FLOOR);
-        assertEquals(1, account.reserveStreams(1, 0, SendBacking.FLOOR));
-        var local = new SendBacking(null, account, SendBacking.FLOOR);
+        ledger.limit(ledger.used() + SendBacking.PREAMBLE_CHARGE);
+        assertEquals(1, account.reserveStreams(1, 0, SendBacking.PREAMBLE_CHARGE));
+        var local = new SendBacking(null, account, null, true);
         assertTrue(local.impossible(SendBacking.Need.receipt(256)));
         local.close(() -> {});
         account.close();
@@ -261,10 +266,10 @@ class ReceiveOwnershipTest {
 
     @Test void sameDomainMoveNeedsOnlyTheViewAndCarriesTheRootPastSourceClose() {
         var budget = new io.zmux.internal.memory.MemoryBudget(2L << 20, null);
-        var source = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
-        var destination = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
-        var send = new SendBacking(null, destination, 0);
-        var loans = new ReceiveLoans(8192, 4, source, null);
+        var source = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
+        var destination = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
+        var send = new SendBacking(null, destination, null, false);
+        var loans = new ReceiveLoans(8192, 4, source);
         var root = new ReadBuf(ByteBuffer.allocate(8192), null);
         assertTrue(source.reserve(8192));
         root.prepaid(source, false);
@@ -288,11 +293,11 @@ class ReceiveOwnershipTest {
     @Test void exclusiveSpliceTransfersOnlyAfterDestinationFundingAndAliasesNeverMove() {
         var a = new io.zmux.internal.memory.MemoryBudget(16L << 20, null);
         var b = new io.zmux.internal.memory.MemoryBudget(16L << 20, null);
-        var source = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535);
-        var target = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535);
-        var send = new SendBacking(null, target, 0);
+        var source = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535, false);
+        var target = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535, false);
+        var send = new SendBacking(null, target, null, false);
         long before = a.used(), other = b.used();
-        var loans = new ReceiveLoans(8192, 4, source, null);
+        var loans = new ReceiveLoans(8192, 4, source);
         var data = new ReadBuf(ByteBuffer.allocate(8192), null);
         assertTrue(source.reserve(8192));
         data.prepaid(source, false);
@@ -319,7 +324,7 @@ class ReceiveOwnershipTest {
         assertEquals(0, b.used());
     }
 
-    @Test void peerDirectionConvertsMetadataInPlaceAndAnImpossibleReplyLeavesNoWait() throws Exception {
+    @Test void peerDirectionConvertsMetadataInPlaceAndItsReplyNeedsNoBudget() throws Exception {
         var ledger = new io.zmux.internal.memory.MemoryBudget(16L << 20, null);
         var session = new Session(CoreConfig.builder().role(CoreConfig.Role.RESPONDER).budget(ledger).build(), 0);
         try {
@@ -331,9 +336,10 @@ class ReceiveOwnershipTest {
             assertEquals(before.metadataReserve() - state, after.metadataReserve());
             assertEquals(before.liveUniqueBacking() + state, after.liveUniqueBacking());
             ledger.limit(ledger.used());
-            var error = assertThrows(CoreException.class, () -> session.send.write(peer, ByteBuffer.allocate(1), false));
-            assertEquals(CoreException.Reason.MEMORY_BUDGET, error.reason());
-            assertEquals(0, peer.unsent());
+            assertEquals(0, session.send.write(peer, ByteBuffer.allocate(1), false), "it waits for credit");
+            StreamSend.raiseCredit(peer, 1);
+            assertEquals(1, session.send.write(peer, ByteBuffer.allocate(2), false));
+            assertEquals(ledger.limit(), ledger.used());
         } finally { session.finishClose(); }
         assertEquals(0, ledger.used());
     }

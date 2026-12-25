@@ -13,6 +13,7 @@ import io.zmux.internal.core.Action;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.core.BatchFixture;
 import io.zmux.internal.core.CoreConfig;
+import io.zmux.internal.core.CoreProbe;
 import io.zmux.internal.core.DatagramChannel;
 import io.zmux.internal.core.Session;
 import io.zmux.internal.core.SessionState;
@@ -286,12 +287,11 @@ class WriteReadyTest {
     @Test void spliceWaitsBeforeConsumingLeaseAndCancellationLeavesItWritable() throws Exception {
         var host = new Host();
         var budget = new MemoryBudget(4L << 20, null);
-        var config = CoreConfig.builder().budget(budget);
-        config.local().maxStreamsBidi = config.local().maxStreamsUni = 0;
+        var config = CoreConfig.builder().role(CoreConfig.Role.RESPONDER).budget(budget);
         var local = new Session(config.build(), 0);
         var driver = new SessionRuntime(host, local, DriverHooks.NONE);
         try {
-            var stream = local.streams().openStream(false);
+            var stream = CoreProbe.peerStream(local, 2);
             var send = driver.lanes.of(stream).send();
             send.drain(); // Publish a payload lease before exercising receipt admission.
             long committed = budget.used();

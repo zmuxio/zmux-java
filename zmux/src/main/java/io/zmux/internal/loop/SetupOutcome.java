@@ -67,13 +67,15 @@ record SetupOutcome(Kind kind, Close close, ListenerHub.Outcome count, Throwable
     }
 
     /**
-     * A new session that could not start: the host's refusal is told as such, a session without memory is owed its
-     * parameters, an unchecked exception is a failure of this side and any other one a refusal.
+     * A new session that could not start: the host's refusal and a session without memory are told, an unchecked
+     * exception is a failure of this side and any other one a refusal.
      */
     static SetupOutcome failed(Throwable error) {
         if (error instanceof SharedMemory.Unavailable) return refused(error);
+        // The host's answer does not depend on whether an offer was funded.
+        if (error instanceof RefusalException r)
+            return new SetupOutcome(Kind.REFUSED, new Close(true, r.code(), r.reason()), ListenerHub.Outcome.REJECTED, r);
         Close close = switch (error) {
-            case RefusalException r -> new Close(true, r.code(), r.reason());
             case RuntimeException ignored -> Close.INTERNAL_ERROR;
             case Error ignored -> Close.INTERNAL_ERROR;
             default -> Close.REFUSED;

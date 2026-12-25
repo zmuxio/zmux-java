@@ -6,7 +6,6 @@ import io.zmux.internal.buffer.ReceiveLoans;
 import io.zmux.internal.buffer.WriteWorkspace;
 import io.zmux.internal.memory.MemoryBudget;
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -16,9 +15,9 @@ class OwnershipTransactionTest {
         for (boolean packed : new boolean[]{false, true}) {
             var a = new MemoryBudget(16L << 20, null);
             var b = new MemoryBudget(16L << 20, null);
-            var from = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535);
-            var to = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535);
-            var writer = new SendBacking(null, to, 0);
+            var from = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535, false);
+            var to = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535, false);
+            var writer = new SendBacking(null, to, null, false);
             long baseA = a.used(), baseB = b.used();
             var storage = new RecvBuffer.Storage(from);
             var data = ByteBuffer.allocate(8192).put(0, (byte) 31);
@@ -27,13 +26,7 @@ class OwnershipTransactionTest {
                 assertTrue(from.reserve(root.capacity()));
                 root.prepaid(from, false);
             }
-            var returned = new AtomicInteger();
-            var loans = new ReceiveLoans(8192, 4, from, () -> {
-                assertEquals(0, a.snapshot().loaned());
-                assertEquals(8192, b.snapshot().foreign());
-                assertEquals(1, root.refs());
-                returned.incrementAndGet();
-            });
+            var loans = new ReceiveLoans(8192, 4, from);
             assertSame(root, loans.transfer(root, true, ignored -> true));
             b.limit(baseB + 8192 + SendBacking.VIEW_CHARGE - 1);
             var source = a.snapshot();
@@ -46,13 +39,14 @@ class OwnershipTransactionTest {
                 assertThrows(IllegalStateException.class, root::data);
                 assertFalse(move.commit(writer, SendBacking.VIEW_CHARGE));
             }
-            assertEquals(0, returned.get());
             assertEquals(31, root.data().get(0));
             assertEquals(source, a.snapshot());
             assertEquals(destination, b.snapshot());
             b.limit(b.limit() + 1);
             assertTrue(writer.reserveSlice(root));
-            assertEquals(1, returned.get());
+            assertEquals(0, a.snapshot().loaned());
+            assertEquals(8192, b.snapshot().foreign());
+            assertEquals(1, root.refs());
             assertEquals(0, storage.bytes());
             assertEquals(baseA, a.used());
             assertEquals(b.limit(), b.used());
@@ -72,16 +66,16 @@ class OwnershipTransactionTest {
     @Test void newLoanWinsBeforeFreezeAndLastAliasMakesTransferEligibleAgain() {
         var a = new MemoryBudget(1L << 20, null);
         var b = new MemoryBudget(1L << 20, null);
-        var source = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535);
-        var target = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535);
+        var source = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535, false);
+        var target = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535, false);
         var data = new ReadBuf(ByteBuffer.allocate(32), null);
         assertTrue(source.reserve(32));
         data.prepaid(source, false);
-        var loans = new ReceiveLoans(32, 2, source, null);
+        var loans = new ReceiveLoans(32, 2, source);
         assertSame(data, loans.transfer(data, true, value -> true));
         var alias = loans.acquire(data, false);
         assertNotNull(alias);
-        var send = new SendBacking(null, target, 0);
+        var send = new SendBacking(null, target, null, false);
         var cut = a.snapshot();
         assertNull(data.exclusive());
         assertFalse(send.reserveSlice(data));
@@ -100,18 +94,18 @@ class OwnershipTransactionTest {
     @Test void destinationCloseBetweenFreezeAndDecisionRollsBackEveryCharge() {
         var a = new MemoryBudget(1L << 20, null);
         var b = new MemoryBudget(1L << 20, null);
-        var source = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535);
-        var target = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535);
+        var source = ConnFlow.reserveInitial(a, 16384, 0, 0, false, 65535, false);
+        var target = ConnFlow.reserveInitial(b, 16384, 0, 0, false, 65535, false);
         var root = new ReadBuf(ByteBuffer.allocate(512), null);
         assertTrue(source.reserve(512));
         root.prepaid(source, false);
-        var loans = new ReceiveLoans(512, 1, source, null);
+        var loans = new ReceiveLoans(512, 1, source);
         assertSame(root, loans.transfer(root, true, value -> true));
         var before = a.snapshot();
         try (var move = root.exclusive()) {
             assertNotNull(move);
             target.close();
-            assertFalse(move.commit(new SendBacking(null, target, 0), SendBacking.VIEW_CHARGE));
+            assertFalse(move.commit(new SendBacking(null, target, null, false), SendBacking.VIEW_CHARGE));
         }
         assertEquals(before, a.snapshot());
         assertEquals(0, b.used());
@@ -149,7 +143,7 @@ class OwnershipTransactionTest {
     @Test void shapingFundsConcurrentLayoutsOrFallsBackBeforeStaging() {
         for (int envelope : new int[]{0, 256}) {
             var budget = new MemoryBudget(16L << 20, null);
-            var owner = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+            var owner = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
             var conn = new ConnFlow(16384, () -> {}, owner, false, () -> {});
             long idle = budget.used();
             int max = 65543 + envelope;

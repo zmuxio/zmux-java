@@ -8,6 +8,7 @@ import java.util.Objects;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.IdentityHashMap;
 import java.util.function.Consumer;
@@ -210,7 +211,11 @@ public final class MemoryBudget implements SharedMemory {
     private long nextTicket;
     private Ticket accumulating;
     private TreeMap<Long, TreeSet<Ticket>> observers;
-    private long observerCount, offeredBytes, fixedBytes;
+    private long observerCount, offeredBytes;
+    /** Exact while the committed total is, else its low 64 bits; nothing is free then. The same holds for offers. */
+    private long fixedBytes;
+    /** Receive grants of carriers not yet known to start a session. */
+    private long offers;
     private boolean notifying, delivering;
 
     private enum Interest { WINDOW, RECEIVE, REPLY }
@@ -222,6 +227,9 @@ public final class MemoryBudget implements SharedMemory {
         final Object key;
         final long threshold, age;
         long amount, minimum, dependent;
+        /** The send space it may be served from as well, and the bytes it takes there. */
+        ReceiveAccount.Workspace space;
+        long own;
         boolean funded, indexed, observer;
         boolean cancelled;
         final Runnable wake;
@@ -399,14 +407,19 @@ public final class MemoryBudget implements SharedMemory {
     @Override public MemoryBudget ledger() { return this; }
     @Override public long limit() { return limit; }
 
+    /** Bounds future grants. What is committed stays, even above the new limit. */
     public void limit(long bytes) {
+        if (bytes < 0) throw new IllegalArgumentException("negative memory budget");
         boolean changed;
         synchronized (lock) {
             awaitCut();
-            if (bytes != UNLIMITED && (wideUsed != null || bytes < used.get())) throw new IllegalArgumentException("memory budget below commitments");
+            if (bytes == limit) return;
             generation++;
             boolean lowered = bytes < limit;
             limit = bytes;
+            changed = updateOver();
+            // Pressure may already be on, without an exhausted budget until now.
+            if (lowered && over && !changed) defer(suspended::reconcile);
             if (lowered && (waiting != null || observers != null)) {
                 var terminal = new java.util.ArrayList<Ticket>();
                 for (var index : java.util.Arrays.asList(waiting, observers)) {
@@ -421,7 +434,7 @@ public final class MemoryBudget implements SharedMemory {
                     enqueue(ticket);
                 }
             }
-            changed = updatePressure();
+            changed |= updatePressure();
         }
         signal(changed, true);
     }
@@ -450,8 +463,8 @@ public final class MemoryBudget implements SharedMemory {
             return ledger().acquireCarrier(connection, bytes, privateBytes);
         }
 
-        @Override public Receive reserveReceive(Admission plan) {
-            return ledger().reserveReceive(this, plan);
+        @Override public Receive reserveReceive(Admission plan, boolean offer) {
+            return ledger().reserveReceive(this, plan, offer);
         }
 
         @Override public void close() {
@@ -498,19 +511,23 @@ public final class MemoryBudget implements SharedMemory {
     }
 
     @Override
-    public Receive reserveReceive(Admission plan) { return reserveReceive(null, plan); }
+    public Receive reserveReceive(Admission plan, boolean offer) { return reserveReceive(null, plan, offer); }
 
-    private Receive reserveReceive(Listener listener, Admission plan) {
+    private Receive reserveReceive(Listener listener, Admission plan, boolean offer) {
         ReceiveAccount account = null;
         boolean changed;
         synchronized (lock) {
             awaitCut();
             if (listener != null && listener.closed) return null;
-            var grant = plan.fit(room());
+            var grant = plan.fit(offer ? offerRoom() : room());
             if (grant != null) {
                 account = new ReceiveAccount(listener, plan, grant);
                 account.updateFixed();
                 addUsed(account.charged());
+                if (offer) {
+                    account.offerHold = account.charged();
+                    offers += account.offerHold;
+                }
             }
             changed = updatePressure();
         }
@@ -518,13 +535,18 @@ public final class MemoryBudget implements SharedMemory {
         return account;
     }
 
+    /** Half of what other offers leave: together offers never hold more than they leave free. */
+    private long offerRoom() {
+        long room = room();
+        if (limit == UNLIMITED || room == 0) return room;
+        return (room - Math.min(room, offers)) / 2;
+    }
+
     private long room() {
         long free = freeBytes();
-        if (accumulating == null) return free;
-        // A claimant may reprice its own offer under a sealed settlement.
-        // Protection applies only to new spending beyond the opening balance.
-        long converted = settlementDepth == 0 ? 0 : Math.max(0, settlementUsed - used.get());
-        return Math.max(converted, free - protectedRoom());
+        if (accumulating != null) free -= protectedRoom();
+        // What a settlement released can be spent again within it, also above the limit.
+        return settlementDepth == 0 ? free : Math.max(free, settlementUsed - used.get());
     }
 
     private long freeBytes() {
@@ -541,12 +563,136 @@ public final class MemoryBudget implements SharedMemory {
         private long working;
         private long credit;
         private long receiveStreams, localMetadata;
-        private long sendPromised;
-        private long sendLive;
+        private long preamblesPromised, preamblesLive;
+        private final SendSpace sendSpace;
+        private final Workspace blocks, history;
         private long retained;
         private long optionalPaid;
         private long grants;
         private long pins, continuing;
+        /** This grant's part of the budget's offers, until the carrier is identified. */
+        private long offerHold;
+
+        /** Prepaid storage of one kind. It is drawn on and refilled before the budget. */
+        private static final class Workspace {
+            private final long size;
+            private long drawn;
+            /** In arrival order. */
+            private Set<Ticket> queue, watching;
+
+            Workspace(long size) { this.size = size; }
+
+            /** What a new request may draw: nothing past those already waiting. */
+            long room() { return queue == null ? size - drawn : 0; }
+
+            void add(Ticket ticket) {
+                ticket.space = this;
+                if (ticket.observer) {
+                    if (watching == null) watching = new LinkedHashSet<>();
+                    watching.add(ticket);
+                } else {
+                    if (queue == null) queue = new LinkedHashSet<>();
+                    queue.add(ticket);
+                }
+            }
+
+            void remove(Ticket ticket) {
+                if (queue != null && queue.remove(ticket) && queue.isEmpty()) queue = null;
+                if (watching != null && watching.remove(ticket) && watching.isEmpty()) watching = null;
+            }
+        }
+
+        private void draw(Workspace space, long bytes) {
+            space.drawn += bytes;
+            usage.add(ACTIVE, bytes);
+        }
+
+        private long repay(Workspace space, long bytes) {
+            long own = Math.min(bytes, space.drawn);
+            if (own != 0) draw(space, -own);
+            return own;
+        }
+
+        /** Serves the requests that wait for the space, in order. */
+        private void serve(Workspace space) {
+            if (closed) return;
+            while (space.queue != null) {
+                Ticket next = space.queue.iterator().next();
+                if (next.own > space.size - space.drawn) return;
+                removeTicket(next);
+                draw(space, next.own);
+                hold(next, next.own, next.own);
+                enqueue(next);
+            }
+            if (space.watching != null) for (Ticket next : java.util.List.copyOf(space.watching)) {
+                if (next.own > space.size - space.drawn) continue;
+                removeTicket(next);
+                enqueue(next);
+            }
+        }
+
+        private long drawn() { return blocks.drawn + history.drawn; }
+
+        /** Returns storage, to the space it may have come from first. Null returns it to the budget. */
+        private void refund(Workspace from, long bytes) {
+            if (from == null || from.drawn == 0) {
+                addUsed(-bytes);
+                return;
+            }
+            addUsed(repay(from, bytes) - bytes);
+            serve(from);
+        }
+
+        @Override public SendSpace sendSpace() { return sendSpace; }
+
+        @Override public void disownSends() {
+            boolean changed;
+            synchronized (lock) {
+                awaitCut();
+                if (closed || drawn() == 0) return;
+                disown();
+                changed = updatePressure();
+            }
+            signal(changed);
+        }
+
+        private void disown() {
+            addUsed(repay(blocks, blocks.drawn) + repay(history, history.drawn));
+            serve(blocks);
+            serve(history);
+            reconcile();
+        }
+
+        @Override public void offerSendSpace(Object request, long bytes, boolean fromBlocks) {
+            boolean changed;
+            synchronized (lock) {
+                awaitCut();
+                Ticket ticket = offer(request);
+                var space = fromBlocks ? blocks : history;
+                if (closed || ticket == null || !ticket.indexed || ticket.space != null || bytes > space.size) return;
+                ticket.own = bytes;
+                space.add(ticket);
+                serve(space);
+                changed = updatePressure();
+            }
+            signal(changed);
+        }
+
+        @Override public boolean reserveHistory(long bytes) {
+            boolean changed;
+            synchronized (lock) {
+                awaitCut();
+                if (closed) return false;
+                boolean own = history.room() >= bytes;
+                if (!own && room() < bytes) return false;
+                if (own) draw(history, bytes);
+                changed = charge(bytes, own ? bytes : 0, null);
+            }
+            signal(changed);
+            return true;
+        }
+
+        @Override public void releaseHistory(long bytes) { releaseOptional(history, bytes, null); }
 
         private void carrier(long local, long shared) {
             usage.local(CARRIER, local + shared);
@@ -587,6 +733,9 @@ public final class MemoryBudget implements SharedMemory {
             recordSize = plan.recordSize();
             priceTurnover(recordSize, 0);
             working = plan.working();
+            sendSpace = plan.send();
+            blocks = new Workspace(sendSpace.blocks());
+            history = new Workspace(sendSpace.history());
             loanFloor = plan.loanFloor();
             initialUniCost = plan.uniCost();
             receiveStreams = grant.slots();
@@ -595,6 +744,14 @@ public final class MemoryBudget implements SharedMemory {
         }
 
         @Override public Admission.Grant initial() { return initial; }
+
+        @Override public void identified() {
+            synchronized (lock) {
+                awaitCut();
+                offers -= offerHold;
+                offerHold = 0;
+            }
+        }
 
         @Override public boolean raiseSlots(long bidi, long bidiCost, long uni, long uniCost) {
             BigInteger price = BigInteger.valueOf(bidi).multiply(BigInteger.valueOf(bidiCost))
@@ -611,6 +768,7 @@ public final class MemoryBudget implements SharedMemory {
                     addUsed(price.longValue());
                 } else {
                     raisedSlots = raisedSlots == null ? price : raisedSlots.add(price);
+                    updateFixed();
                     usage.addWide(METADATA, price);
                     usage.addWide(WIDE_REFUND, price);
                     addWide(price);
@@ -714,45 +872,45 @@ public final class MemoryBudget implements SharedMemory {
             return granted;
         }
 
-        @Override public long reserveStreams(Object request, long wanted, long receive, long send) {
+        @Override public long reserveStreams(Object request, long wanted, long metadata, long preamble) {
             long granted;
             boolean changed;
             synchronized (lock) {
                 awaitCut();
                 if (closed) return 0;
                 long previous = charged();
-                long unit = receive + send;
+                long unit = metadata + preamble;
                 Ticket ticket = offer(request);
                 if (ticket != null) {
                     if (!ticket.funded || ticket.amount != unit || wanted != 1) return 0;
                     discard(pending.remove(request));
                 }
-                var interest = receive == initialUniCost ? Interest.RECEIVE : Interest.REPLY;
-                if (send == 0) cancelInterest(interest);
+                var interest = metadata == initialUniCost ? Interest.RECEIVE : Interest.REPLY;
+                if (preamble == 0) cancelInterest(interest);
                 granted = ticket == null ? payable(wanted, unit, 0) : 1;
-                if (granted > 0 && ticket == null && send != 0) bypass();
-                receiveStreams += granted * receive;
-                if (send != 0) localMetadata += granted * receive;
-                sendPromised += granted * send;
+                if (granted > 0 && ticket == null && preamble != 0) bypass();
+                receiveStreams += granted * metadata;
+                if (preamble != 0) localMetadata += granted * metadata;
+                preamblesPromised += granted * preamble;
                 changed = book(previous);
                 // Automatic incoming credit remains a target across live limit
                 // increases. A refused local open has no such ongoing interest.
-                if (granted < wanted && send == 0) seek(interest, unit, unit);
+                if (granted < wanted && preamble == 0) seek(interest, unit, unit);
             }
             signal(changed);
             return granted;
         }
 
-        @Override public void releaseStreams(long count, long receive, long send) {
+        @Override public void releaseStreams(long count, long metadata, long preamble) {
             boolean changed;
             synchronized (lock) {
                 awaitCut();
                 if (closed) return;
                 long previous = charged();
-                if (raisedSlots != null && send == 0) {
+                if (raisedSlots != null && preamble == 0) {
                     // The price of a GOAWAY retirement can exceed the public
                     // byte range too. Narrow only the ordinary funded residue.
-                    BigInteger refund = BigInteger.valueOf(count).multiply(BigInteger.valueOf(receive));
+                    BigInteger refund = BigInteger.valueOf(count).multiply(BigInteger.valueOf(metadata));
                     BigInteger wide = raisedSlots.min(refund);
                     raisedSlots = raisedSlots.subtract(wide);
                     if (raisedSlots.signum() == 0) raisedSlots = null;
@@ -761,34 +919,34 @@ public final class MemoryBudget implements SharedMemory {
                     addWide(wide.negate());
                     receiveStreams -= refund.subtract(wide).longValue();
                 } else {
-                    receiveStreams -= Math.multiplyExact(count, receive);
+                    receiveStreams -= Math.multiplyExact(count, metadata);
                 }
-                if (send != 0) localMetadata -= count * receive;
-                sendPromised -= Math.multiplyExact(count, send);
+                if (preamble != 0) localMetadata -= count * metadata;
+                preamblesPromised -= Math.multiplyExact(count, preamble);
                 changed = book(previous);
             }
             signal(changed);
         }
 
-        @Override public void claimSendFloor(long bytes) {
+        @Override public void claimPreamble(long bytes) {
             boolean changed;
             synchronized (lock) {
                 awaitCut();
                 if (closed) throw new IllegalStateException("send direction without an account");
-                if (bytes > sendPromised - sendLive) throw new IllegalStateException("missing send floor");
+                if (bytes > preamblesPromised - preamblesLive) throw new IllegalStateException("missing preamble backing");
                 long previous = charged();
-                sendLive += bytes;
+                preamblesLive += bytes;
                 changed = book(previous);
             }
             signal(changed);
         }
 
-        @Override public void returnSendFloor(long bytes) {
+        @Override public void returnPreamble(long bytes) {
             boolean changed;
             synchronized (lock) {
                 awaitCut();
                 long previous = charged();
-                sendLive -= bytes;
+                preamblesLive -= bytes;
                 changed = book(previous);
             }
             signal(changed);
@@ -878,12 +1036,12 @@ public final class MemoryBudget implements SharedMemory {
             signal(changed);
         }
 
-        private void hold(Ticket ticket) {
-            long amount = ticket.amount;
+        private void hold(Ticket ticket, long amount, long drawn) {
+            ticket.amount = amount;
             ticket.funded = true;
             grants += amount;
             offeredBytes += amount;
-            addUsed(amount);
+            addUsed(amount - drawn);
             reconcile();
         }
 
@@ -894,7 +1052,7 @@ public final class MemoryBudget implements SharedMemory {
             if (!ticket.funded) return;
             grants -= ticket.amount;
             offeredBytes -= ticket.amount;
-            addUsed(-ticket.amount);
+            refund(ticket.space, ticket.amount);
             reconcile();
         }
 
@@ -971,13 +1129,16 @@ public final class MemoryBudget implements SharedMemory {
             return true;
         }
 
-        private boolean charge(long bytes, Attribution.Field kind) {
-            if (bytes > 0) bypass();
+        private boolean charge(long bytes, Attribution.Field kind) { return charge(bytes, 0, kind); }
+
+        /** Charges bytes, of which the send space already gave drawn. */
+        private boolean charge(long bytes, long drawn, Attribution.Field kind) {
+            if (bytes > drawn) bypass();
             optionalPaid += bytes;
             if (kind != null) usage.add(kind, bytes);
             if (kind == CONTINUING || kind == NATIVE || kind == FOREIGN) continuing += bytes;
             reconcile();
-            addUsed(bytes);
+            addUsed(bytes - drawn);
             return updatePressure();
         }
 
@@ -988,7 +1149,7 @@ public final class MemoryBudget implements SharedMemory {
         }
 
         private long subtotal() {
-            long base = charged() + grants;
+            long base = charged() + grants - drawn();
             if (usage.get(CARRIER) > Long.MAX_VALUE - base) return Long.MAX_VALUE;
             base += usage.get(CARRIER);
             if (optionalPaid > Long.MAX_VALUE - base) return Long.MAX_VALUE;
@@ -999,6 +1160,16 @@ public final class MemoryBudget implements SharedMemory {
             return base + raisedSlots.longValue();
         }
 
+        /** What is left of the limit beside the commitments that last as long as this endpoint. */
+        private long attainable() {
+            long committed = Math.max(initialCredit, usage.get(OUTSTANDING));
+            long positions = Math.min(credit, committed);
+            long floor = working + sendSpace.blocks() + sendSpace.history() + positions * cost + (receiveStreams - localMetadata);
+            long available = beside(beside(limit, floor), usage.get(CARRIER));
+            if (raisedSlots == null) return available;
+            return raisedSlots.bitLength() > 63 ? 0 : beside(available, raisedSlots.longValue());
+        }
+
         @Override public Decision decide(long wanted, long minimum, long dependent) {
             synchronized (lock) {
                 awaitCut();
@@ -1007,15 +1178,9 @@ public final class MemoryBudget implements SharedMemory {
                 if (minimum <= room()) return Decision.DIVISIBLE;
                 // Only commitments that cannot retire while this endpoint is
                 // alive establish impossibility. Independent endpoints may close.
-                long committed = Math.max(initialCredit, usage.get(OUTSTANDING));
-                long positions = Math.min(credit, committed);
-                long floor = working + positions * cost + (receiveStreams - localMetadata);
-                long available = limit - floor - usage.get(CARRIER);
-                if (raisedSlots != null && (raisedSlots.bitLength() > 63 || raisedSlots.longValue() > available))
-                    return Decision.IMPOSSIBLE;
-                if (raisedSlots != null) available -= raisedSlots.longValue();
-                return dependent > available || minimum > available - dependent
-                        ? Decision.IMPOSSIBLE : Decision.TEMPORARY;
+                // An owner prices its minimum beyond the workspace it already
+                // holds. One that fits there is zero and was divisible above.
+                return fits(minimum, dependent, attainable()) ? Decision.TEMPORARY : Decision.IMPOSSIBLE;
             }
         }
 
@@ -1186,7 +1351,7 @@ public final class MemoryBudget implements SharedMemory {
             long receive = chargedReceive() - retained;
             long metadata = Math.min(receive, receiveStreams);
             long creditReserve = Math.max(0, credit * cost - Math.max(0, retained - loaned));
-            long workspace = receive - metadata - creditReserve + Math.max(sendLive, sendPromised);
+            long workspace = receive - metadata - creditReserve + spaces() + Math.max(preamblesLive, preamblesPromised);
             usage.set(CREDIT, creditReserve);
             long reserve = Math.max(0, metadata - allocatedMetadata) + grants;
             usage.add(METADATA, reserve - ordinaryMetadata);
@@ -1196,7 +1361,7 @@ public final class MemoryBudget implements SharedMemory {
             // Close returns unresolved credit, metadata, unclaimed grants and
             // all unpinned storage. Continuing owners and external roots each
             // retain their exact commitment until their final release.
-            long refund = closed ? 0 : charged() + grants + optionalPaid - loaned - continuing - pins;
+            long refund = closed ? 0 : charged() + grants + optionalPaid - drawn() - loaned - continuing - pins;
             usage.set(RELEASABLE, Math.max(0, refund));
         }
 
@@ -1270,7 +1435,7 @@ public final class MemoryBudget implements SharedMemory {
 
         @Override public boolean reserveForeign(long bytes) { return reserve(bytes, false, FOREIGN); }
         @Override public void releaseForeign(long bytes) { releaseOptional(bytes, FOREIGN); }
-        @Override public long sendBlocks(Object request, long max, long min, int unit, boolean quote) {
+        @Override public long sendBlocks(Object request, long max, long min, int unit, boolean own, boolean quote) {
             boolean changed;
             long blocks;
             synchronized (lock) {
@@ -1278,7 +1443,9 @@ public final class MemoryBudget implements SharedMemory {
                 if (closed) return 0;
                 Ticket t = offer(request);
                 long paid = t != null && t.funded && t.amount % unit == 0 ? t.amount / unit : 0;
-                long extra = room() / unit;
+                if (!own && t != null && t.space != null) paid = 0; // Not for bytes beyond the credit.
+                long prepaid = own ? this.blocks.room() / unit : 0;
+                long extra = prepaid + (prepaid < max ? room() / unit : 0);
                 blocks = Math.min(max, paid + Math.min(extra, Long.MAX_VALUE - paid));
                 if (blocks < min || blocks == 0) return 0;
                 if (quote) return blocks;
@@ -1286,7 +1453,9 @@ public final class MemoryBudget implements SharedMemory {
                     discard(pending.remove(request));
                     paid = 0;
                 } else if (paid > 0) claim(request, paid * unit, Use.VIEW);
-                changed = charge((blocks - paid) * unit, null);
+                long drawn = Math.min(blocks - paid, prepaid) * unit;
+                if (drawn != 0) draw(this.blocks, drawn);
+                changed = charge((blocks - paid) * unit, drawn, null);
             }
             if (changed || deliveries != null) signal(changed);
             return blocks;
@@ -1294,23 +1463,26 @@ public final class MemoryBudget implements SharedMemory {
 
         @Override public boolean reserveView(long bytes) { return reserve(bytes, false, null); }
         @Override public void releaseView(long bytes) { releaseOptional(bytes, null); }
+        @Override public void releaseSend(long bytes) { releaseOptional(blocks, bytes, null); }
 
-        private void releaseOptional(long bytes, Attribution.Field kind) {
+        private void releaseOptional(long bytes, Attribution.Field kind) { releaseOptional(null, bytes, kind); }
+
+        private void releaseOptional(Workspace space, long bytes, Attribution.Field kind) {
             boolean changed;
             synchronized (lock) {
                 awaitCut();
                 if (kind != null) usage.add(kind, -bytes);
                 if (kind == CONTINUING || kind == NATIVE || kind == FOREIGN) continuing -= bytes;
                 optionalPaid -= bytes;
+                refund(space, bytes);
                 reconcile();
-                addUsed(-bytes);
                 changed = updatePressure();
             }
             signal(changed);
         }
 
         @Override public boolean reserveLoan(long bytes, long descriptor) {
-            var result = borrow(bytes, descriptor, null, null);
+            var result = borrow(bytes, descriptor);
             publishLoan(result);
             return result.granted();
         }
@@ -1319,14 +1491,13 @@ public final class MemoryBudget implements SharedMemory {
             signal(result == Loan.GRANTED_CHANGED || result == Loan.REFUSED_CHANGED);
         }
 
-        @Override public Loan borrow(long bytes, long descriptor, Object request, Runnable wake) {
+        @Override public Loan borrow(long bytes, long descriptor) {
             boolean changed;
             boolean granted;
             synchronized (lock) {
                 awaitCut();
                 if (closed) return Loan.REFUSED;
                 long previous = charged();
-                if (request != null && pending != null) discard(pending.remove(request));
                 long requested = bytes + descriptor;
                 long needed = Math.max(0, loaned + requested - loanFloor) - Math.max(0, loaned - loanFloor);
                 long chargedReceive = chargedReceive();
@@ -1338,12 +1509,6 @@ public final class MemoryBudget implements SharedMemory {
                     retained += descriptor;
                     changed = book(previous);
                 } else {
-                    if (request != null && decide(extra, extra) != Decision.IMPOSSIBLE) {
-                        if (pending == null) pending = new IdentityHashMap<>();
-                        var ticket = new Ticket(this, request, extra, wake);
-                        pending.put(request, ticket);
-                        insertTicket(ticket);
-                    }
                     changed = updatePressure();
                 }
             }
@@ -1371,15 +1536,17 @@ public final class MemoryBudget implements SharedMemory {
         private long fixed;
 
         private void updateFixed() {
-            long next = closed ? 0 : working + Math.min(credit, initialCredit) * cost
-                    + receiveStreams - localMetadata;
+            long next = closed ? 0 : working + spaces() + Math.min(credit, initialCredit) * cost
+                    + receiveStreams - localMetadata + (raisedSlots == null ? 0 : raisedSlots.longValue());
             fixedBytes += next - fixed;
             fixed = next;
         }
 
         private long chargedReceive() { return Math.max(receiveCommitted(), retained); }
 
-        private long charged() { return chargedReceive() + Math.max(sendPromised, sendLive); }
+        private long spaces() { return closed ? 0 : sendSpace.blocks() + sendSpace.history(); }
+
+        private long charged() { return chargedReceive() + spaces() + Math.max(preamblesPromised, preamblesLive); }
 
         private long payable(long wanted, long unit, long reserve) {
             if (wanted == 0) return 0;
@@ -1442,6 +1609,9 @@ public final class MemoryBudget implements SharedMemory {
             synchronized (lock) {
                 awaitCut();
                 if (closed) return;
+                identified();
+                // Blocks still pinned outlive the send space.
+                disown();
                 long previous = charged();
                 closed = true;
                 priceTurnover(0, 0);
@@ -1460,7 +1630,7 @@ public final class MemoryBudget implements SharedMemory {
                     addWide(raisedSlots.negate());
                     raisedSlots = null;
                 }
-                credit = receiveStreams = sendPromised = working = allocatedMetadata = 0;
+                credit = receiveStreams = preamblesPromised = working = allocatedMetadata = 0;
                 changed = book(previous);
             }
             signal(changed, true);
@@ -1470,6 +1640,10 @@ public final class MemoryBudget implements SharedMemory {
     private boolean updatePressure() {
         if (settlementDepth != 0) return false;
         if (hasConsumers() || observerCount != 0) assign();
+        return updateOver();
+    }
+
+    private boolean updateOver() {
         boolean previous = over;
         over = limit != UNLIMITED && (freeBytes() == 0 || (previous && used.get() >= limit - limit / 4));
         if (previous == over) return false;
@@ -1587,7 +1761,8 @@ public final class MemoryBudget implements SharedMemory {
             }
             if (oldest == null) break;
             removeTicket(oldest);
-            oldest.account.hold(oldest);
+            oldest.space = null;
+            oldest.account.hold(oldest, oldest.amount, 0);
             enqueue(oldest);
         }
         notifyObservers();
@@ -1607,10 +1782,19 @@ public final class MemoryBudget implements SharedMemory {
         if (settlementDepth == 0 && hasConsumers()) accumulating = requests.first();
     }
 
+    /** What a limit leaves beside commitments that may exceed it. */
+    private static long beside(long limit, long committed) { return limit - Math.min(limit, committed); }
+
+    private static boolean fits(long amount, long dependent, long available) {
+        return dependent <= available && amount <= available - dependent;
+    }
+
     private long protectedRoom() {
-        if (accumulating == null || accumulating.amount > limit - fixedBytes
-                || accumulating.dependent > limit - fixedBytes - accumulating.amount) return 0;
-        return Math.min(freeBytes(), accumulating.amount);
+        long free = freeBytes();
+        if (accumulating == null || free == 0) return 0;
+        // The workspace of a minimum of zero always returns: such a head never waits for another session.
+        if (accumulating.minimum != 0 && !fits(accumulating.amount, accumulating.dependent, beside(limit, fixedBytes))) return 0;
+        return Math.min(free, accumulating.amount);
     }
 
     private void insertTicket(Ticket ticket) {
@@ -1632,6 +1816,7 @@ public final class MemoryBudget implements SharedMemory {
         if (ticket == null || !ticket.indexed) return;
         if (ticket == accumulating) accumulating = null;
         ticket.indexed = false;
+        if (ticket.space != null) ticket.space.remove(ticket);
         if (ticket.observer || ticket.key instanceof Interest) {
             var bucket = observers.get(ticket.threshold);
             bucket.remove(ticket);
@@ -1671,6 +1856,12 @@ public final class MemoryBudget implements SharedMemory {
             private boolean closed;
             private volatile int outstanding;
             private volatile long limit;
+            /** Bytes in the queue so far, and how far the peer lets the stream go. */
+            private long end;
+            private volatile long credit;
+
+            /** The loop publishes the limit of the stream's credit. */
+            public final void credit(long limit) { credit = limit; }
 
             public final void limit(long n) { limit = n; }
             public final long limit() { return limit; }
@@ -1909,6 +2100,14 @@ public final class MemoryBudget implements SharedMemory {
             return n;
         }
 
+        /** The stream credit that nothing written or granted has claimed. */
+        public final long creditLeft(Direction d) {
+            synchronized (monitor()) {
+                awaitCut();
+                return ended || d.closed ? 0 : Math.max(0, d.credit - d.end - d.lane);
+            }
+        }
+
         /** A negative queue size publishes to the ring. A direct commit supplies the new queue length. */
         public final void settle(Direction d, int accepted, int refund, long queue) {
             synchronized (monitor()) {
@@ -1923,10 +2122,12 @@ public final class MemoryBudget implements SharedMemory {
             }
         }
 
-        public final void refresh(Direction d, long queue, boolean waiting, int drained, boolean close) {
+        /** Follows the queue: its unsent bytes, and the stream offset it ends at. */
+        public final void refresh(Direction d, long queue, long end, boolean waiting, int drained, boolean close) {
             synchronized (monitor()) {
                 awaitCut();
                 if (ended) return;
+                d.end = end;
                 if (close) {
                     d.closed = true;
                     reserved -= d.reserved;

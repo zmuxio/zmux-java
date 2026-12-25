@@ -101,7 +101,7 @@ public final class QuotaRolesTest {
                                 choice == SessionController.Choice.D160,
                                 (x, y) -> SessionController.upgradeGate(choice, ratio, scored.apply(x), scored.apply(y)),
                                 c -> retry.contains(c.id()), degraded::contains);
-                        primaries = PrimaryRoles.primaries(percent, ranking, inputs);
+                        primaries = PrimaryRoles.primaries(percent, ranking, inputs, new HashSet<>());
                         // A flip: a known member's role changed, or a member new to a ratio quota became primary.
                         changed = false;
                         var next = new HashMap<MemberId, Boolean>();

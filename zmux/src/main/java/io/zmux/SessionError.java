@@ -6,8 +6,8 @@ import static io.zmux.internal.core.SessionError.*;
  * Why a session ended; the first cause wins.
  *
  * <p>Inspect {@link SessionClosedException#error()} to distinguish a remote application close
- * from a transport failure or timeout. For {@link ResumeTimeout} and {@link PipesLost},
- * the exception cause can report the last pipe's failure. Handle a
+ * from a transport failure or timeout. For {@link HandshakeFailed}, {@link ResumeTimeout} and
+ * {@link PipesLost}, the exception cause can report the carrier's failure. Handle a
  * {@link StreamResetException} independently when only a stream was reset.
  */
 public sealed interface SessionError {
@@ -52,8 +52,8 @@ public sealed interface SessionError {
         @Override public String message() { return HANDSHAKE_TIMEOUT_MESSAGE; }
     }
 
-    /** A carrier handshake of pipe pair 0 failed before it completed; nothing was sent in reply. */
-    record HandshakeFailed() implements SessionError {
+    /** A carrier handshake of pipe pair 0 failed before it completed; nothing was sent in reply. carrierError is the error of that handshake, or null. */
+    record HandshakeFailed(Throwable carrierError) implements SessionError {
         @Override public boolean remote() { return false; }
         @Override public String message() { return HANDSHAKE_FAILED_MESSAGE; }
     }

@@ -65,6 +65,7 @@ public final class WebTransportSession implements AutoCloseable {
     private final CompletableFuture<Void> outputFinished = new CompletableFuture<>();
     private boolean upgraded;
     private boolean ended;
+    private Throwable writeFailure;
     private WebTransportBinding binding;
 
     WebTransportSession(WebTransportConnection connection, QuicStreamChannel connect,
@@ -79,8 +80,11 @@ public final class WebTransportSession implements AutoCloseable {
     void install() {
         connect.config().setAllowHalfClosure(true);
 
-        connect.closeFuture().addListener(done -> failed(new ClosedChannelException()));
+        connect.closeFuture().addListener(done -> failed(writeFailure != null ? writeFailure : new ClosedChannelException()));
     }
+
+    /** The CONNECT's request was not written whole; the response may still arrive, else the stream's end reports it. */
+    void writeFailed(Throwable cause) { writeFailure = cause; }
 
     void committed() {
         connection.requireLoop();

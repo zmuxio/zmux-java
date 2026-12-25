@@ -218,7 +218,7 @@ public final class Joins {
 
     /** The RFC 9002 initial estimate, or the test hook's. */
     void initialRtt(Attach a, long pipe) {
-        long d = 333 * Time.MILLISECOND;
+        long d = RttEstimator.INITIAL;
         if (cfg.test().rtt() > 0) d = cfg.test().rtt();
         Long v = cfg.test().pipeRtt().get(pipe);
         if (v != null) d = v;

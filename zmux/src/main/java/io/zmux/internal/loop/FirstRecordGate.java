@@ -114,7 +114,7 @@ final class FirstRecordGate implements Inbound {
                     new java.io.IOException("the carrier cannot start a session")), lim - pos);
         }
         boot.recognize();
-        boot.candidate.identified(c.carrierPeer());
+        boot.identified(c);
         if (boot.refusalReason() == null && waiting()) {
             // A refusal can queue behind the write without waiting for its receipt.
             if (waitingForOffer == null) waitingForOffer = hub.shutdown.onCancel(() ->

@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ReceiveCreditReservationTest {
-    @Test void peerReplyPaysForBackingOnDemandEvenWhenMultipathIsOffered() throws Exception {
+    @Test void aPeerStreamPaysForItsSlotAndRepliesFromTheSendSpace() throws Exception {
         for (boolean multipath : new boolean[] {false, true}) {
             var builder = CoreConfig.builder().role(CoreConfig.Role.RESPONDER);
             builder.local().maxStreamsBidi = 1;
@@ -20,7 +20,7 @@ class ReceiveCreditReservationTest {
             builder.local().initialMaxData = ConnFlow.MIN_INITIAL_WINDOW;
             if (multipath) builder.local().present |= TransportParams.MULTIPATH;
             long minimum = builder.build().minimumReceiveAdmission();
-            assertEquals(ReceiveLayout.WORKING + 2 * ConnFlow.MIN_INITIAL_WINDOW + 3_072 + (multipath ? SendHistory.PAGE_CHARGE : 0), minimum);
+            assertEquals(ConnFlow.working(multipath) + 2 * ConnFlow.MIN_INITIAL_WINDOW + 3_072 + (multipath ? SendHistory.PAGE_CHARGE : 0), minimum);
             var budget = new MemoryBudget(minimum - 1, null);
             var config = builder.budget(budget).build();
             assertThrows(SharedMemory.Unavailable.class, () -> new Session(config, 0));
@@ -31,8 +31,14 @@ class ReceiveCreditReservationTest {
                 var stream = session.streams().lookup(0, true);
                 var reply = session.send.backing(stream);
                 assertEquals(minimum, budget.used());
-                assertNull(reply.block());
+                assertNull(reply.block(), "the peer gave no credit");
                 assertEquals(0, reply.writableBytes(0));
+                StreamSend.raiseCredit(stream, 1);
+                assertEquals(1, reply.writableBytes(0));
+                var own = reply.block();
+                assertNotNull(own);
+                assertEquals(minimum, budget.used());
+                own.unref();
                 budget.limit(minimum + SendBacking.BLOCK_CHARGE);
                 var block = reply.block();
                 assertNotNull(block);
@@ -58,9 +64,9 @@ class ReceiveCreditReservationTest {
 
     @Test void partialHandoffsCannotPinMovableStorageAtTheHardCap() {
         long initial = ConnFlow.MIN_INITIAL_WINDOW;
-        long cap = ReceiveLayout.WORKING + initial * ReceiveLayout.CREDIT_COST + ReceiveLayout.STREAM_CHARGE;
+        long cap = ConnFlow.working(false) + initial * ReceiveLayout.CREDIT_COST + ReceiveLayout.STREAM_CHARGE;
         var budget = new MemoryBudget(cap, null);
-        var reservation = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535);
+        var reservation = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535, false);
         assertEquals(1, reservation.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, 0));
         var storage = new RecvBuffer.Storage(reservation);
         var stream = new RecvBuffer();
@@ -91,7 +97,7 @@ class ReceiveCreditReservationTest {
 
     @Test void initialParametersCarryTheWindowTheListenerReserved() throws Exception {
         long granted = ConnFlow.MIN_INITIAL_WINDOW + 64;
-        var budget = new MemoryBudget(ReceiveLayout.WORKING + granted * ConnFlow.RECEIVE_COST, null);
+        var budget = new MemoryBudget(ConnFlow.working(false) + granted * ConnFlow.RECEIVE_COST, null);
         var builder = CoreConfig.builder().budget(budget);
         builder.local().maxStreamsBidi = 0;
         builder.local().maxStreamsUni = 0;
@@ -207,7 +213,7 @@ class ReceiveCreditReservationTest {
         long batch = StreamTable.batch(256, CoreConfig.DEFAULT_STREAM_WINDOW, true);
         long slot = ConnFlow.receiveSlots(1, 0, false);
         long uni = session.localParams().maxStreamsUni;
-        long idle = ReceiveLayout.WORKING + CoreConfig.DEFAULT_CONNECTION_WINDOW * ConnFlow.RECEIVE_COST
+        long idle = ConnFlow.working(false) + CoreConfig.DEFAULT_CONNECTION_WINDOW * ConnFlow.RECEIVE_COST
                 + batch * slot + uni * ReceiveLayout.STREAM_CHARGE;
         try {
             assertEquals(batch, session.streams().remoteLimit(0));
@@ -239,7 +245,7 @@ class ReceiveCreditReservationTest {
             long batch = 64;
             assertEquals(batch, session.localParams().maxStreamsBidi);
             assertEquals(batch, session.localParams().maxStreamsUni);
-            assertEquals(ReceiveLayout.WORKING + session.localParams().initialMaxData * ConnFlow.RECEIVE_COST
+            assertEquals(ConnFlow.working(false) + session.localParams().initialMaxData * ConnFlow.RECEIVE_COST
                     + batch * (slot + ReceiveLayout.STREAM_CHARGE), idle);
             assertTrue(session.raiseIncomingStreams(128, 128));
             assertEquals(128, session.streams().remoteLimit(0));
@@ -300,15 +306,16 @@ class ReceiveCreditReservationTest {
 
     @Test void unlimitedUsesTheSamePrepaidStorageAsFinite() {
         var ledger = new MemoryBudget(SharedMemory.UNLIMITED, null);
-        var account = ConnFlow.reserveInitial(ledger, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(ledger, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
         long initial = ledger.used();
-        assertFalse(account.tryRetainReceive(initial + 1));
-        assertTrue(account.tryRetainReceive(initial));
+        long receive = initial - SendBacking.SPACE;
+        assertFalse(account.tryRetainReceive(receive + 1));
+        assertTrue(account.tryRetainReceive(receive));
         ledger.limit(initial);
         assertFalse(account.tryRetainReceive(1));
         account.close();
-        assertEquals(initial, ledger.used());
-        account.releaseRetainedReceive(initial);
+        assertEquals(receive, ledger.used());
+        account.releaseRetainedReceive(receive);
         assertEquals(0, ledger.used());
     }
 
@@ -322,8 +329,9 @@ class ReceiveCreditReservationTest {
             assertEquals(128, session.localParams().maxStreamsBidi);
             assertEquals(256, session.localParams().maxStreamsUni);
             long committed = ledger.used();
-            assertThrows(IllegalArgumentException.class, () -> ledger.limit(committed - 1));
-            assertEquals(SharedMemory.UNLIMITED, ledger.limit());
+            ledger.limit(committed - 1);
+            assertEquals(committed, ledger.used(), "issued slots stay");
+            assertFalse(ledger.tryCharge(1));
             ledger.limit(committed);
             assertNotNull(session.streams().lookup(0, true));
             assertEquals(committed, ledger.used());
@@ -334,7 +342,7 @@ class ReceiveCreditReservationTest {
 
     @Test void retiringWideSlotBatchesReturnsTheExactOrdinaryBalance() {
         var ledger = new MemoryBudget(SharedMemory.UNLIMITED, null);
-        var account = ConnFlow.reserveInitial(ledger, 16384, 1, 1, false, 65535);
+        var account = ConnFlow.reserveInitial(ledger, 16384, 1, 1, false, 65535, false);
         long slot = ConnFlow.receiveSlots(1, 0, false);
         long initial = ledger.used();
         long max = io.zmux.internal.wire.VarInt.MAX_STREAM_COUNT;
@@ -360,7 +368,9 @@ class ReceiveCreditReservationTest {
             assertEquals(max, session.streams().remoteLimit(0));
             assertEquals(max, session.streams().remoteLimit(1));
             assertEquals(Long.MAX_VALUE, ledger.used());
-            assertThrows(IllegalArgumentException.class, () -> ledger.limit(Long.MAX_VALUE - 1));
+            ledger.limit(Long.MAX_VALUE - 1);
+            assertTrue(ledger.pressure());
+            assertFalse(ledger.tryCharge(1), "a total beyond the counter leaves nothing free");
         } finally { session.finishClose(); }
         assertEquals(0, ledger.used());
     }
@@ -428,7 +438,7 @@ class ReceiveCreditReservationTest {
 
     @Test void growthLimitUsesPhysicalBytesAndTheLiveBudgetWithoutRevokingCredit() {
         var budget = new MemoryBudget(1000, null).register(0);
-        var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(25, 25, 4, 0, 0, 0, 0, 1, 1, 16));
+        var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(25, 25, 4, 0, 0, 0, 0, 1, 1, 16, io.zmux.internal.memory.SharedMemory.SendSpace.NONE), false);
         assertNotNull(account);
         var wakes = new AtomicInteger();
         account.onRoom(wakes::incrementAndGet);
@@ -441,8 +451,11 @@ class ReceiveCreditReservationTest {
             assertEquals(87, account.renew(87, 250, Long.MAX_VALUE, 0), "existing wire credit stays backed");
             assertEquals(40, account.renew(40, 40, Long.MAX_VALUE, 0));
             assertEquals(50, account.renew(40, 250, Long.MAX_VALUE, 0), "growth still uses the bootstrap reservation as its base");
-            assertThrows(IllegalArgumentException.class, () -> budget.ledger().limit(199));
-            assertEquals(50, account.windowAllowance(), "a refused update leaves the growth cap in force");
+            budget.ledger().limit(199);
+            assertEquals(200, budget.used());
+            assertEquals(50, account.renew(50, 250, Long.MAX_VALUE, 0), "issued credit survives a limit below it");
+            budget.ledger().limit(1000);
+            assertEquals(50, account.windowAllowance(), "the growth cap stays in force");
 
             budget.growth(200);
             assertEquals(1, wakes.get());
@@ -463,7 +476,7 @@ class ReceiveCreditReservationTest {
 
     @Test void theDefaultGrowthLimitIsUnlimitedWithAnUnlimitedBudget() {
         var budget = new MemoryBudget(SharedMemory.UNLIMITED, null).register(0);
-        var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(25, 25, 4, 0, 0, 0, 0, 1, 1, 16));
+        var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(25, 25, 4, 0, 0, 0, 0, 1, 1, 16, io.zmux.internal.memory.SharedMemory.SendSpace.NONE), false);
         assertNotNull(account);
         try {
             assertEquals(4096, account.renew(25, 4096, Long.MAX_VALUE, 0));
@@ -477,8 +490,8 @@ class ReceiveCreditReservationTest {
 
     @Test void pressureFreezesAllOptionalWindowGrowth() {
         var budget = new MemoryBudget(1000, null).register(-1);
-        var larger = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(400, 400, 1, 0, 0, 0, 0, 1, 1, 16));
-        var smaller = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(250, 250, 1, 0, 0, 0, 0, 1, 1, 16));
+        var larger = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(400, 400, 1, 0, 0, 0, 0, 1, 1, 16, io.zmux.internal.memory.SharedMemory.SendSpace.NONE), false);
+        var smaller = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(250, 250, 1, 0, 0, 0, 0, 1, 1, 16, io.zmux.internal.memory.SharedMemory.SendSpace.NONE), false);
         assertNotNull(larger);
         assertNotNull(smaller);
         try {
@@ -531,11 +544,11 @@ class ReceiveCreditReservationTest {
     }
 
     @Test void aBlockedAccountWakesOnTheExactRefundAndCanCancelItsOwnWait() {
-        long receive = ReceiveLayout.WORKING + ConnFlow.MIN_INITIAL_WINDOW * ConnFlow.RECEIVE_COST;
+        long receive = ConnFlow.working(false) + ConnFlow.MIN_INITIAL_WINDOW * ConnFlow.RECEIVE_COST;
         long limit = 2 * receive + (2L << 20);
         var budget = new MemoryBudget(limit, null);
-        var first = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
-        var second = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
+        var first = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
+        var second = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
         long block = SendBacking.BLOCK_CHARGE;
         assertTrue(first.reserveView(block));
         long otherPressure = limit - budget.used();
@@ -563,7 +576,7 @@ class ReceiveCreditReservationTest {
 
     @Test void cancelledGrantDoesNotReappearOnALimitIncrease() {
         var budget = new MemoryBudget(1 << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, 16384, 0, 0, false, 65535, false);
         var calls = new AtomicInteger();
         Object key = new Object();
         assertTrue(budget.tryCharge(1024));
@@ -578,9 +591,9 @@ class ReceiveCreditReservationTest {
 
     @Test void consumptionClearsUnfundedGrowthWithoutHostPressure() {
         long initial = ConnFlow.MIN_INITIAL_WINDOW;
-        long total = ReceiveLayout.WORKING + initial * ConnFlow.RECEIVE_COST;
+        long total = ConnFlow.working(false) + initial * ConnFlow.RECEIVE_COST;
         var budget = new MemoryBudget(total + 1, null);
-        var account = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535, false);
         var calls = new AtomicInteger();
         account.onRoom(calls::incrementAndGet);
         var conn = new ConnFlow(initial, () -> {}, account, false, () -> {});
@@ -597,16 +610,17 @@ class ReceiveCreditReservationTest {
     }
 
     @Test void loweringTheBudgetKeepsExactlyLiveViews() {
-        long receive = ReceiveLayout.WORKING + ConnFlow.MIN_INITIAL_WINDOW * ConnFlow.RECEIVE_COST;
+        long receive = ConnFlow.working(false) + ConnFlow.MIN_INITIAL_WINDOW * ConnFlow.RECEIVE_COST;
         var budget = new MemoryBudget(4L << 20, null);
-        var session = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
+        var session = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
         long live = SendBacking.BLOCK_CHARGE;
         assertTrue(session.reserveView(live));
         assertEquals(receive + live, budget.used());
-        assertThrows(IllegalArgumentException.class, () -> budget.ledger().limit(receive + live - 1));
-        budget.ledger().limit(receive + live);
+        budget.ledger().limit(receive + live - 1);
         assertEquals(receive + live, budget.used());
+        assertFalse(session.reserveView(1));
         session.releaseView(live);
+        assertEquals(receive, budget.used());
         session.close();
         assertEquals(0, budget.used());
     }
@@ -616,8 +630,8 @@ class ReceiveCreditReservationTest {
         // Window growth leaves one local direction's funding unused.
         long keep = 2L * io.zmux.internal.buffer.ReceiveSizes.MAX_BLOCK;
         long turn = (initial - 4) * ConnFlow.RECEIVE_COST;
-        var budget = new MemoryBudget(ReceiveLayout.WORKING + (initial + 64) * ConnFlow.RECEIVE_COST + keep + turn + 1, null);
-        var reservation = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535);
+        var budget = new MemoryBudget(ConnFlow.working(false) + (initial + 64) * ConnFlow.RECEIVE_COST + keep + turn + 1, null);
+        var reservation = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535, false);
         reservation.keepFree(keep);
         var conn = new ConnFlow(initial, () -> {}, reservation, false, () -> {});
         assertTrue(conn.received(initial)); // The peer can fill all but the four arrived bytes later.
@@ -627,7 +641,10 @@ class ReceiveCreditReservationTest {
         assertEquals(initial + 60, conn.window());
         assertEquals(budget.limit() - keep - turn - 1, budget.used());
         assertEquals(initial + 64, conn.maxDataValue());
-        assertThrows(IllegalArgumentException.class, () -> budget.ledger().limit(budget.used() - 1));
+        long committed = budget.used();
+        budget.ledger().limit(committed - 1);
+        assertEquals(committed, budget.used());
+        assertEquals(initial + 64, conn.maxDataValue());
         conn.releaseReservation();
         assertEquals(0, budget.used());
     }
@@ -635,10 +652,10 @@ class ReceiveCreditReservationTest {
     @Test void aPartialMaxDataGrantIsRetriedAfterReleaseEvenBelowTheUpdateThreshold() {
         long initial = ConnFlow.MIN_INITIAL_WINDOW;
         long cost = ConnFlow.RECEIVE_COST;
-        long ingress = ReceiveLayout.WORKING + initial * cost;
-        long keep = ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
+        long ingress = ConnFlow.working(false) + initial * cost;
+        long keep = ReceiveLayout.STREAM_CHARGE + SendBacking.PREAMBLE_CHARGE;
         var budget = new MemoryBudget(ingress + keep + 8 * cost, null).register(-1);
-        var account = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535);
+        var account = ConnFlow.reserveInitial(budget, initial, 0, 0, false, 65535, false);
         assertTrue(budget.tryCharge(4 * cost));
         var updates = new AtomicInteger();
         var conn = new ConnFlow(initial, updates::incrementAndGet, account, false, () -> {});
@@ -664,21 +681,22 @@ class ReceiveCreditReservationTest {
 
     @Test void closingTheReservationKeepsAnOutstandingLoanCharged() throws Exception {
         long credit = ConnFlow.MIN_INITIAL_WINDOW;
-        var budget = new MemoryBudget(ReceiveLayout.WORKING + credit * ConnFlow.RECEIVE_COST, null);
-        var reservation = ConnFlow.reserveInitial(budget, credit, 0, 0, false, 65535);
+        var budget = new MemoryBudget(ConnFlow.working(false) + credit * ConnFlow.RECEIVE_COST, null);
+        var reservation = ConnFlow.reserveInitial(budget, credit, 0, 0, false, 65535, false);
         var storage = new RecvBuffer.Storage(reservation);
         var received = new RecvBuffer();
         var data = ByteBuffer.allocate(4096);
         var root = new ReadBuf(data, null);
         try { received.insert(storage, 0, data, 0, 1, root); } finally { root.unref(); }
-        var loan = received.borrow(0, 1, new ReceiveLoans(data.capacity(), 1, reservation, null));
+        var loan = received.borrow(0, 1, new ReceiveLoans(data.capacity(), 1, reservation));
         try {
             received.clear();
             reservation.close();
             assertEquals(1, loan.buf().capacity());
             long charge = loan.buf().capacity() + ReceiveLoans.DESCRIPTOR;
             assertEquals(charge, budget.used());
-            assertThrows(IllegalArgumentException.class, () -> budget.ledger().limit(charge - 1));
+            budget.ledger().limit(charge - 1);
+            assertEquals(charge, budget.used());
         } finally {
             loan.buf().unref();
         }

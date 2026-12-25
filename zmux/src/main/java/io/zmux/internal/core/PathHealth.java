@@ -15,6 +15,9 @@ import java.util.OptionalLong;
 final class PathHealth {
     /** What PathHealth asks of the rest of the path layer and the session. */
     interface Port {
+        /** See {@link Retention}. */
+        void checkLeaving();
+
         /** See {@link Joins}. */
         void backoffCleared();
 
@@ -108,7 +111,7 @@ final class PathHealth {
     private final TimerHeap outboundRtt = new TimerHeap();
     private final ArrayList<Pipe> activeStallOrder = new ArrayList<>();
     private final ArrayList<Pipe> references = new ArrayList<>();
-    private final Comparator<Pipe> referenceOrder = Comparator.comparingLong(this::stallCost)
+    private final Comparator<Pipe> referenceOrder = Comparator.comparingLong(this::provenCost)
             .thenComparingLong(p -> p.id);
     private final LinkedHashSet<SilenceDeadline> silenceMembers = new LinkedHashSet<>();
     private int liveInbound;
@@ -198,16 +201,14 @@ final class PathHealth {
     long tSuspect(Pipe p) {
         Attach a = p.mp();
         long f = kept(a) && a.keptHeld() ? a.keptFloor() : floorOf(a);
-        return Math.max(f, Time.mul(stallCost(p), 2));
+        return Math.max(f, Time.mul(metrics.stallCost(p), 2));
     }
 
     long tFail(Pipe p) {
-        return Math.max(tSuspect(p), Math.max(2 * Time.SECOND, Time.mul(stallCost(p), 8)));
+        return Math.max(tSuspect(p), Math.max(2 * Time.SECOND, Time.mul(metrics.stallCost(p), 8)));
     }
 
-    private long stallCost(Pipe p) {
-        return Time.add(metrics.pto(p), queueDelay(p));
-    }
+    private long provenCost(Pipe p) { return metrics.provenCost(p); }
 
     /** Records delivery after applying the ACK to both the estimator and the stall clock. */
     void ackDelivered(Pipe p, long elicitingEnd, long rttSampleEnd, long now) {
@@ -215,7 +216,7 @@ final class PathHealth {
         if (!slot.currentSend(elicitingEnd) || !slot.currentSend(rttSampleEnd)) return;
         p.mp().health.deliveryGeneration = slot.sendGeneration();
         p.mp().health.deliveredAt = now;
-        p.mp().health.deliveredCost = stallCost(p);
+        p.mp().health.deliveredCost = provenCost(p);
     }
 
     private long deliveryExpiry(Pipe p, boolean liveIn) {
@@ -225,11 +226,10 @@ final class PathHealth {
         if (!liveIn || !metrics.pipeUsable(p, false) || snapshot == null || !snapshot.peerAttached()
                 || !snapshot.send().settled() || h.deliveryGeneration != a.projection.sendGeneration()
                 || !a.rtt().has()) return NO_STALL;
-        long cost = stallCost(p);
+        long cost = provenCost(p);
         long expiry = Time.add(h.deliveredAt, Time.mul(Math.min(h.deliveredCost, cost), 2));
         if (a.link.unacked()) expiry = Math.min(expiry, Time.add(a.tref(), cost));
-        long ws = writeStall(p);
-        return ws == NO_STALL ? expiry : Math.min(expiry, Time.add(ws, tSuspect(p)));
+        return Math.min(expiry, writeDue(p));
     }
 
     boolean liveReturn() {
@@ -264,20 +264,21 @@ final class PathHealth {
             activeStallOrder.clear();
             return;
         }
-        // Withdrawal only propagates from smaller to larger stall cost.
+        // Withdrawal only propagates from smaller to larger cost.
         activeStallOrder.sort(referenceOrder);
         for (Pipe p : activeStallOrder) {
             Attach a = p.mp();
             if (a.health.out != Attach.OUT_ACTIVE) continue;
             long base = tSuspect(p);
-            long ws = writeStall(p);
-            long writeDue = ws == NO_STALL ? Time.NEVER : Time.add(ws, base);
+            long writeDue = writeDue(p);
             long ackDue = Time.NEVER;
             if (liveIn && a.link.unacked()) {
                 long anchor = a.tref();
                 ackDue = Time.add(anchor, base);
+                // However fast the reference is, p's bytes take their time.
+                long least = Math.max(floorOf(a), Time.mul(PathMetrics.provenTransmit(p), 2));
                 for (Pipe q : references) {
-                    long relative = Math.max(floorOf(a), Time.mul(stallCost(q), 3));
+                    long relative = Math.max(least, Time.mul(provenCost(q), 3));
                     if (relative >= base) break;
                     if (q.mp().health.deliveredAt <= anchor) continue;
                     long expiry = deliveryExpiry(q, true);
@@ -300,21 +301,6 @@ final class PathHealth {
         }
         references.clear();
         activeStallOrder.clear();
-    }
-
-    /**
-     * queue_p = min(1 s, unsent_ahead_p / R_p), both snapshotted when the oldest unacknowledged
-     * ack-eliciting batch was handed over; 0 while nothing is unacknowledged.
-     */
-    long queueDelay(Pipe p) {
-        Attach a = p.mp();
-        return a.link.unacked() ? a.link.oldestQueue() : 0;
-    }
-
-    static long queueDelay(long ahead, double rate) {
-        if (ahead <= 0) return 0;
-        if (!(rate > 0)) return Time.SECOND;
-        return (long) Math.min(Time.SECOND, ahead / rate * Time.SECOND);
     }
 
     /** The protocol's probe interval for an attachment without an outbound direction at the peer. */
@@ -424,18 +410,33 @@ final class PathHealth {
     /**
      * The start of the oldest write stall on p, or NO_STALL: a lane whose carrier takes no bytes while records or
      * stream data wait for it (waitsFor). A lane refused only because nothing could be written, for lack of data or
-     * of the peer's credit or under the limiter, has no stall.
+     * of the peer's credit or under the limiter, has no stall. The lanes share one connection: while one of them
+     * takes bytes, what blocks another is the peer's flow control, so the stall starts no earlier than that.
      */
     long writeStall(Pipe p) {
         if (p.out() == null) return NO_STALL;
-        long t = NO_STALL;
+        Pipe.OutLane oldest = stalledLane(p);
+        if (oldest == null) return NO_STALL;
+        long t = Math.max(oldest.tx.stallAt(), p.out().tookAt());
+        return p.mp() == null ? t : Math.max(t, p.mp().link.liveAt());
+    }
+
+    /** When a write stall makes p suspect, NEVER without one: the bytes of the write in progress may take their time. */
+    long writeDue(Pipe p) {
+        long start = writeStall(p);
+        if (start == NO_STALL) return Time.NEVER;
+        long mayTake = metrics.transmit(p, stalledLane(p).tx.inCall());
+        return Time.add(start, Math.max(tSuspect(p), Time.mul(Time.add(metrics.pto(p), mayTake), 2)));
+    }
+
+    private Pipe.OutLane stalledLane(Pipe p) {
+        Pipe.OutLane oldest = null;
         for (Pipe.OutLane ol : p.out().lanes) {
             if (!(ol.tx.writing() || ol.tx.notWritable()) || ol.st.shut()) continue;
             if (!ol.tx.writing() && !port.waitsFor(p, ol)) continue;
-            if (t == NO_STALL || ol.tx.stallAt() < t) t = ol.tx.stallAt();
+            if (oldest == null || ol.tx.stallAt() < oldest.tx.stallAt()) oldest = ol;
         }
-        if (t != NO_STALL && p.mp() != null && p.mp().link.liveAt() > t) t = p.mp().link.liveAt();
-        return t;
+        return oldest;
     }
 
     boolean otherActive(Pipe p) {
@@ -488,17 +489,14 @@ final class PathHealth {
                 // No stall clock runs until the attachment is ACTIVE. The join deadline runs
                 // from JOINING, a join the cap or the backoff holds included.
                 if (a.joining() && a.verified() == null && at(Time.add(a.joining.attachedAt(), cfg.joinDeadline())) && apply) {
-                    a.health.aborted = true;
                     failPipe(p, TransportError.PIPE_FAILED, new io.zmux.JoinTimeoutException());
                 }
                 continue;
             }
             if (a.health.out == Attach.OUT_DRAINING) {
                 if (runsOutboundStall(p) && !a.health.drainSuspect) {
-                    long stall = liveIn && a.link.unacked() ? a.tref() : Time.NEVER;
-                    long ws = writeStall(p);
-                    if (ws != NO_STALL) stall = Math.min(stall, ws);
-                    if (at(Time.add(stall, tSuspect(p))) && apply) {
+                    long ackDue = liveIn && a.link.unacked() ? Time.add(a.tref(), tSuspect(p)) : Time.NEVER;
+                    if (at(Math.min(ackDue, writeDue(p))) && apply) {
                         a.health.drainSuspect = true;
                         port.reinjectPipe(p);
                     }
@@ -542,13 +540,26 @@ final class PathHealth {
             Pipe p = pipes.all().get(i);
             Attach a = p.mp();
             if (!runsOutboundStall(p) || a.health.out != Attach.OUT_SUSPECT || stallDeathOff(p)) continue;
-            long stall = liveIn && a.link.unacked() ? a.tref() : Time.NEVER;
-            long ws = writeStall(p);
-            if (ws != NO_STALL) stall = Math.min(stall, ws);
-            long limit = otherActive(p) ? tFail(p) : tDead(p);
-            if (at(Time.add(stall, limit)) && apply) failPipe(p, TransportError.PIPE_FAILED, null);
+            if (at(suspectFailure(p, liveIn)) && apply) failPipe(p, TransportError.PIPE_FAILED, null);
         }
         return Math.min(nextT, silence.earliest());
+    }
+
+    /**
+     * When the stall of suspect pipe p fails it, by the stall that started first, the ack stall on a tie. The peer's
+     * acknowledgements can wait behind the data it sends, so data that arrives defers the failure of an ack stall; with
+     * another active pipe not beyond the limit of the last one.
+     */
+    long suspectFailure(Pipe p, boolean liveIn) {
+        Attach a = p.mp();
+        boolean other = otherActive(p);
+        long limit = other ? tFail(p) : tDead(p);
+        long ws = writeStall(p);
+        if (liveIn && a.link.unacked() && (ws == NO_STALL || a.tref() <= ws)) {
+            long due = Time.add(Math.max(a.tref(), a.link.dataAt()), limit);
+            return other ? Math.min(due, Time.add(a.tref(), Math.max(tDead(p), limit))) : due;
+        }
+        return ws == NO_STALL ? Time.NEVER : Time.add(ws, limit);
     }
 
     /**
@@ -646,7 +657,7 @@ final class PathHealth {
     long maxPto() {
         long m = 0;
         for (Pipe p : pipes.all()) if (p.mp() != null && p.out() != null && p.mp().liveOut()) m = Math.max(m, metrics.pto(p));
-        return m == 0 ? 333 * Time.MILLISECOND + 4 * 166 * Time.MILLISECOND + 25 * Time.MILLISECOND : m;
+        return m == 0 ? metrics.initialPto() : m;
     }
 
     /** The largest smoothed RTT of the live outbound pipes. */
@@ -664,12 +675,13 @@ final class PathHealth {
         Attach a = p.mp();
         if (a == null || a.health.retired) return;
         if (a.joining()) port.joinFailed();
+        p.receipt.fail(cause);
         boolean wasDraining = a.health.out == Attach.OUT_DRAINING || a.health.draining;
         if (p.out() != null && a.health.out != Attach.OUT_FAILED && a.health.out != Attach.OUT_CLOSED) {
             a.health.out = Attach.OUT_FAILED;
             a.health.failures++;
             a.health.failCode = code;
-            p.endFirstRtt(cause != null ? cause : a.health.aborted ? CoreException.pipeAborted(p.id) : null);
+            p.endFirstRtt(cause);
             p.out().lost();
             stats.pipeFailed();
             p.out().fail();
@@ -683,7 +695,6 @@ final class PathHealth {
             a.health.in = Attach.IN_ENDED;
             p.in().end();
         }
-        if (a.health.failCause == null) a.health.failCause = cause;
         if (reason != null) a.projection.fault(reason);
         port.holdEnded(p);
         ka.pipeFailed(p.id);
@@ -748,7 +759,11 @@ final class PathHealth {
         // A graceful removal needs the carrier.
         if (!graceful || p.mp().handshaking()) {
             p.mp().projection.fault(io.zmux.DirectionHealth.Reason.CANCELLED);
-            p.mp().health.aborted = !graceful; // a graceful removal of a pipe still joining is the application's close, not an abort
+            // Removing a pipe that already failed is no abort of it, nor is a graceful removal of one still joining.
+            if (p.receipt.failure() == null && p.mp().health.failCode < 0) {
+                if (graceful) p.receipt.remove();
+                else p.receipt.abort();
+            }
             failPipe(p, TransportError.PIPE_FAILED, null);
         } else startDrain(p);
         return true;
@@ -770,6 +785,7 @@ final class PathHealth {
         port.emitPipeState(p);
         checkDrain(p);
         checkLastPipe(null);
+        port.checkLeaving();
         pipes.wakeWriters();
     }
 
@@ -1010,7 +1026,7 @@ final class PathHealth {
     /** Fails the pipe without owing a PIPE_ABANDON for it (displacement while suspended). */
     void failWithoutAbandon(Pipe p, long code) {
         p.mp().health.abandonSent = true;
-        p.mp().health.aborted = true;
+        p.receipt.abort();
         failPipe(p, code, null);
     }
 
@@ -1032,12 +1048,9 @@ final class PathHealth {
         private long deliveryGeneration = -1;
         private long deliveredAt;
         private long deliveredCost;
-        private Throwable failCause;
         private boolean noSample;
         private long noSampleAt;
         private boolean resLimited;
-        /** This endpoint aborted the pipe: by the application, at the join's bound, or to make room. */
-        private boolean aborted;
         private boolean abandonSent;
         private boolean abandonQueued;
         private long abandonCode;
@@ -1104,10 +1117,6 @@ final class PathHealth {
             return suspectAt;
         }
 
-        Throwable failCause() {
-            return failCause;
-        }
-
         boolean noSample() {
             return noSample;
         }
@@ -1118,10 +1127,6 @@ final class PathHealth {
 
         boolean resLimited() {
             return resLimited;
-        }
-
-        boolean aborted() {
-            return aborted;
         }
 
         boolean abandonSent() {

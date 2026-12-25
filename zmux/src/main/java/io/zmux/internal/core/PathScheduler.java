@@ -28,6 +28,15 @@ public final class PathScheduler {
         /** See {@link Tiers}. */
         boolean gateUsable(Tiers.Gate g, Pipe p);
 
+        /** An affinity direction moved to another pipe. */
+        void moved(Stream st);
+
+        /** The pipe that the copies of st were meant for can no longer take them. */
+        void endLeaving(Stream st);
+
+        /** Visits the directions with data to acknowledge and none for the stream scheduler. */
+        void eachAwaitingAck(java.util.function.Consumer<Stream> visitor);
+
         /** The session clock. */
         long now();
 
@@ -40,9 +49,18 @@ public final class PathScheduler {
     }
 
     static final double ECF_BETA = 0.25;
-    static final long SMALL_STREAM = 256 << 10;
     static final int PLACEMENT_ROUNDS = 4;
     static final long PICK_WAIT = Time.MILLISECOND;
+    /** How often every affinity binding is judged again at most. */
+    static final long JUDGE_EVERY = 20 * Time.MILLISECOND;
+    /** The first rate samples come from a window that still grows: a rate is known after so many round trips. */
+    static final int SETTLE_ROUNDS = 4;
+    /**
+     * While another rate is known, an unknown one counts as so many times the highest known, or a pipe that never
+     * carried a load would never get any. The first try costs a few round trips if the pipe is slow, so only a direction
+     * with at least TRY_ROUNDS round trips of data to send makes it.
+     */
+    static final int UNTRIED_GAIN = 4, TRY_ROUNDS = 10;
 
     private final Port port;
     private final CoreConfig cfg;
@@ -54,11 +72,10 @@ public final class PathScheduler {
     private final PathMetrics metrics;
     private final Decision dec = new Decision();
     private final Decision probeDecision = new Decision();
-    // Affinity re-evaluation.
-    private ArrayList<Long> affSeen;
-    private long affEpoch;
-    private boolean affProvisional;
-    private boolean affStale;
+    /** When the affinity bindings are judged next. */
+    private long judgeAt = Long.MIN_VALUE;
+    /** The pipes' prices are those of the current write opportunity. */
+    private boolean priced;
     // Custom policy.
     private long pickGen;
     private boolean pickWanted;
@@ -84,6 +101,7 @@ public final class PathScheduler {
 
     /** Probes placement without consuming a turn or requesting a custom pick. A null lane checks all of p. */
     boolean anyStreamOn(Pipe p, Pipe.OutLane ol, Tiers.Gate gate) {
+        opportunity();
         newDecision(probeDecision, p, gate);
         return tx.dataPendingOn(p, ol, probeDecision);
     }
@@ -190,7 +208,13 @@ public final class PathScheduler {
         StreamSend.SendPart sp = st.snd;
         if (d.g == null) return d.joiningTakes;
         PathStreamState m = sp.mps();
-        if (m != null && (m.ret.history.resendBytes() != 0 || m.ret.finResend())) return d.takes && d.fastest == p && port.reinjectRoom(p);
+        if (m != null && m.ret.lossPending()) return d.takes && d.fastest == p && port.reinjectRoom(p);
+        if (m != null && m.ret.leaving() != null) {
+            // Another pipe may carry the originals, so the copies keep the one they were chosen for.
+            Pipe to = m.ret.leaving().to();
+            if (port.gateUsable(d.g, to)) return p == to;
+            if (d != probeDecision) port.endLeaving(st);
+        }
         if (d.takes && redundant(st)) {
             long l = Num.clamp(metrics.readyBytes(st), 1, cfg.spreadChunk());
             Pipe[] two = earliestTwo(d, d.g, d.tier, l, null);
@@ -209,7 +233,7 @@ public final class PathScheduler {
     void chunkSent(Decision d, RecordWriter w, Stream st, long off, long n, boolean fin) {
         Pipe p = d.p;
         switch (policyOf(st)) {
-            case AFFINITY -> bindOnSend(d, st);
+            case AFFINITY -> bindOnSend(p, st, n);
             case SPREAD_ROUND_ROBIN, SPREAD_RATE_WEIGHTED -> {
                 if (d.g != null) rrSent(d.g, d.tier, p, st, n, off + n, st.snd.sendEnd());
             }
@@ -529,30 +553,17 @@ public final class PathScheduler {
         return metrics.demand(st);
     }
 
-    /** A_p: the expected bytes of the other directions bound to p. */
-    long affinityLoad(Pipe p, Stream except) {
-        long a = 0;
-        StreamScheduler.Iter it = new StreamScheduler.Iter().reset(sched);
-        for (Stream st = it.next(); st != null; st = it.next()) {
-            if (st == except || st.snd.mps() == null) continue;
-            PathStreamState m = st.snd.mps();
-            long target = m.sched.moving ? m.sched.moveTo : m.sched.bindPipe;
-            if (m.sched.bindSet && target == p.id) a += expectedBytes(st);
-        }
-        return a;
-    }
-
-    /** The pipe an affinity direction is bound to (the one it is moving to), or -1 while it is not bound. */
-    long boundPipe(Stream st) {
+    /** The pipe an affinity direction is bound to, or null. */
+    Pipe boundPipe(Stream st) {
         PathStreamState m = st.snd.mps();
-        if (m == null || !m.sched.bindSet) return -1;
-        return m.sched.moving ? m.sched.moveTo : m.sched.bindPipe;
+        Pipe p = m == null || !m.sched.bindSet ? null : pipes.get(m.sched.bindPipe);
+        return p == null || p.mp() == null || p.out() == null ? null : p;
     }
 
     /** Where st counts while it awaits credit: on the pipe an affinity direction is bound to, else on every pipe. */
     CreditHold creditHold(Stream st) {
-        Pipe p = policyOf(st) == CoreConfig.Policy.AFFINITY ? pipes.get(boundPipe(st)) : null;
-        return p == null || p.out() == null ? pipes.creditHold : p.out().creditHold;
+        Pipe p = policyOf(st) == CoreConfig.Policy.AFFINITY ? boundPipe(st) : null;
+        return p == null ? pipes.creditHold : p.out().creditHold;
     }
 
     /** Moves st's count after its binding or policy changed. */
@@ -560,134 +571,201 @@ public final class PathScheduler {
         if (st.snd.creditHeld()) st.snd.holdCredit(creditHold(st));
     }
 
-    /** Whether the direction is bound to p and not moving away from it. */
-    boolean boundSteadily(Stream st, Pipe p) {
-        PathStreamState m = st.snd.mps();
-        return m != null && m.sched.bindSet && !m.sched.moving && m.sched.bindPipe == p.id;
-    }
-
-    boolean affinityIdle(Stream st) {
-        PathStreamState m = st.snd.mps();
-        return m == null || (m.ret.history.prefix() >= st.snd.sent() && m.ret.history.resendBytes() == 0);
-    }
-
     /** The pipe an affinity direction sends on now. */
     Pipe affinityTarget(Decision d, Stream st) {
-        Tiers.Gate g = d.g;
-        PathStreamState m = st.snd.mps();
-        boolean set = m != null && m.sched.bindSet;
-        boolean idle = affinityIdle(st);
-        if (set && !idle) {
-            Pipe q = pipes.get(m.sched.bindPipe);
-            if (q != null && port.gateUsable(g, q)) return m.sched.moving ? null : q;
+        Pipe p = boundPipe(st);
+        if (p != null && port.gateUsable(d.g, p)) return p;
+        if (!priced) {
+            pricePipes(d.g, false);
+            priced = true;
         }
-        if (set && m.sched.moving) {
-            Pipe q = pipes.get(m.sched.moveTo);
-            if (q != null && port.gateUsable(g, q)) return q;
-        }
-        return bindingChoice(g, st);
+        return bindingChoice(d.g, st);
     }
 
-    /** The most-preferred tier whose binding wait is at most D. */
-    int passingTier(Tiers.Gate g, Stream st) {
+    /** A write opportunity begins: what the pipes show, and what waits for them, is read again when it is needed. */
+    void opportunity() { priced = false; }
+
+    /**
+     * The most-preferred tier that would send all it has to, st included, within the overflow delay; -1 when none has
+     * the room.
+     */
+    private int passingTier(Tiers.Gate g, Stream st) {
         double d = cfg.overflowDelay() / 1e9;
         for (int i = 0; i < g.tiers.size(); i++) {
-            double wait = 0, rate = 0;
+            double wait = expectedBytes(st), rate = 0;
             for (Pipe q : g.tierPipes(i)) {
-                wait += metrics.queued(q) + affinityLoad(q, st);
-                rate += Math.max(metrics.rateOf(q), 1);
+                Slot price = q.mp().sched;
+                wait += price.backlog + otherLoad(q, st);
+                rate += price.rate;
             }
             if (wait / rate <= d) return i;
         }
         return -1;
     }
 
-    /** The pipe an affinity direction binds to. */
-    Pipe bindingChoice(Tiers.Gate g, Stream st) {
-        long e = expectedBytes(st);
-        boolean small = e < SMALL_STREAM || st.urgency <= 2;
+    /**
+     * The pipe an affinity direction binds to: of the first tier with room, or of all when none has any, the one that
+     * delivers what the direction has to send first. The pipes are priced.
+     */
+    private Pipe bindingChoice(Tiers.Gate g, Stream st) {
         int ti = passingTier(g, st);
-        List<Pipe> within = ti >= 0 ? g.tierPipes(ti) : small ? g.tierPipes(0) : g.pipes;
         Pipe best = null;
-        double bs = 0;
-        for (Pipe q : within) {
-            double score = metrics.owd(q) / 1e9;
-            if (!small) score += (metrics.queued(q) + affinityLoad(q, st) + e) / Math.max(metrics.rateOf(q), 1);
-            int order = Double.compare(score, bs);
-            if (best == null || order < 0 || (order == 0 && q.id < best.id)) {
+        double least = 0;
+        for (Pipe q : ti >= 0 ? g.tierPipes(ti) : g.pipes) {
+            double cost = bindingCost(q, st);
+            if (best == null || cost < least || (cost == least && q.id < best.id)) {
                 best = q;
-                bs = score;
+                least = cost;
             }
         }
         return best;
     }
 
-    boolean allSampled(Tiers.Gate g) {
-        for (Pipe q : g.pipes) if (!q.mp().rtt().has()) return false;
-        return true;
+    /**
+     * The pipe that takes the copies of a direction which leaves slow pipes: the one it is bound to, the fastest under a
+     * policy that spreads; null while there is none usable.
+     */
+    Pipe leavingTarget(Tiers.Gate g, Stream st) {
+        if (policyOf(st) == CoreConfig.Policy.AFFINITY) {
+            Pipe bound = boundPipe(st);
+            return bound != null && port.gateUsable(g, bound) ? bound : null;
+        }
+        Pipe best = null;
+        double most = 0;
+        for (Pipe q : g.pipes) {
+            if (g.tierOf(q) > g.last()) continue;
+            double rate = bindingRate(q);
+            if (best == null || rate > most || (rate == most && q.id < best.id)) {
+                best = q;
+                most = rate;
+            }
+        }
+        return best;
     }
 
-    void bindOnSend(Decision d, Stream st) {
-        PathStreamState m = st.snd.mp();
-        Pipe p = d.p;
-        if (m.sched.bindSet && m.sched.bindPipe == p.id && !m.sched.moving) return;
-        boolean sampled = d.g != null && allSampled(d.g);
-        m.sched.clearBinding();
-        m.sched.bindPipe = p.id;
-        m.sched.bindSet = true;
-        m.sched.provisional = !sampled;
-        m.sched.bindEpoch = affEpoch;
-        if (!sampled) affProvisional = true;
+    /** When p would have delivered all that st has to send, in seconds. */
+    private double bindingCost(Pipe p, Stream st) {
+        Slot price = p.mp().sched;
+        return metrics.owd(p) / 1e9 + (price.backlog + otherLoad(p, st) + expectedBytes(st)) / price.rate;
+    }
+
+    /** What the other directions bound to p have to send. */
+    private long otherLoad(Pipe p, Stream except) {
+        long load = p.mp().sched.load;
+        return boundPipe(except) == p ? load - Math.min(load, expectedBytes(except)) : load;
+    }
+
+    /** What lies ahead of the next byte handed to p: what waits in its carrier, or the bytes in flight beyond a round trip's. */
+    double backlog(Pipe p, double rate) {
+        AckEngine.Send ps = p.out().snd;
+        return Math.max(metrics.queued(p), ps.so() - ps.cum() - rate * p.mp().rtt().min() / 1e9);
+    }
+
+    /**
+     * The rate a binding counts on: R_p, but no more than p can have delivered lately. R_p is a maximum: it hides a drop
+     * for ten round trips, and for good once p carries nothing.
+     */
+    double bindingRate(Pipe p) { return provenRate(p, metrics.rateOf(p)); }
+
+    /**
+     * Limits the rate assumed for p to what p has shown: its pace, and its oldest unacknowledged batch, as neither that
+     * nor all that was ahead of it has arrived.
+     */
+    private double provenRate(Pipe p, double rate) {
+        rate = Math.min(rate, p.mp().service.rate());
+        var samples = p.out().snd.samples();
+        if (!samples.isEmpty()) {
+            Pipe.Sample x = Seq.first(samples);
+            long late = Time.sub(Time.sub(port.now(), x.sent()), metrics.pto(p));
+            if (late > 0) rate = Math.min(rate, (x.backlog() + x.lead()) * 1e9 / late);
+        }
+        return Math.max(rate, 1);
+    }
+
+    private boolean rateKnown(Pipe p) {
+        RateEstimator e = p.out().snd.re();
+        return e.recent(port.now()) && Time.sub(port.now(), e.measuredAt()) >= SETTLE_ROUNDS * p.mp().rtt().smoothed();
+    }
+
+    /**
+     * Takes the price of every pipe, for as many directions as there are: its rate and backlog, and what is bound to it.
+     * With tryUnknown, pipes whose rate is not known count as worth a try.
+     */
+    private void pricePipes(Tiers.Gate g, boolean tryUnknown) {
+        double known = 0;
+        if (tryUnknown) for (Pipe p : g.pipes) if (rateKnown(p)) known = Math.max(known, bindingRate(p));
+        for (Pipe p : pipes.all()) {
+            if (p.mp() == null || p.out() == null) continue;
+            Slot price = p.mp().sched;
+            double rate = metrics.rateOf(p);
+            price.guess = rate < UNTRIED_GAIN * known && !rateKnown(p);
+            price.rate = provenRate(p, price.guess ? UNTRIED_GAIN * known : rate);
+            price.backlog = backlog(p, price.rate);
+            price.load = 0;
+        }
+        StreamScheduler.Iter it = judged.reset(sched);
+        for (Stream st = it.next(); st != null; st = it.next()) {
+            Pipe p = boundPipe(st);
+            if (p != null) p.mp().sched.load += expectedBytes(st);
+        }
+    }
+
+    private final StreamScheduler.Iter judged = new StreamScheduler.Iter();
+
+    /** An affinity direction sent n bytes of new data on p. */
+    void bindOnSend(Pipe p, Stream st, long n) {
+        if (boundPipe(st) != p) bind(st, p);
+        Slot price = p.mp().sched;
+        price.load -= Math.min(price.load, n);
+    }
+
+    /** Binds st to p, and counts there what it has to send. */
+    private void bind(Stream st, Pipe p) {
+        long e = expectedBytes(st);
+        Pipe old = boundPipe(st);
+        if (old != null) old.mp().sched.load -= Math.min(old.mp().sched.load, e);
+        p.mp().sched.load += e;
+        StreamSlot slot = st.snd.mp().sched;
+        slot.bindPipe = p.id;
+        slot.bindSet = true;
         rebindCredit(st);
     }
 
-    /** Re-evaluates affinity bindings once per batch. */
+    /**
+     * Judges every affinity binding again, at most once every JUDGE_EVERY: what pipes show, what waits for them and what
+     * directions have to send all change. The new data of a direction that moves goes to the other pipe at once.
+     */
     void refreshBindings(Tiers.Gate g) {
-        if (g == null) return;
-        boolean sampled = allSampled(g);
-        boolean prov = affProvisional && sampled;
-        if (prov) affProvisional = false;
-        boolean grew = false;
-        if (affSeen == null) affSeen = new ArrayList<>(g.pipes.size());
-        for (Pipe q : g.pipes) if (!affSeen.contains(q.id)) { grew = true; break; }
-        affSeen.clear();
-        for (Pipe q : g.pipes) affSeen.add(q.id);
-        if (grew) {
-            affEpoch++;
-            affStale = true;
-        }
-        boolean staleNow = sampled && affStale;
-        boolean topOnly = true;
-        for (Pipe q : pipes.all()) {
-            if (q.mp() != null && q.out() != null && Long.compareUnsigned(q.mp().effPrio(), Seq.first(g.tiers).prio()) > 0) topOnly = false;
-        }
-        if (!prov && !staleNow && topOnly) return;
-        if (sampled) affStale = false;
-        StreamScheduler.Iter it = new StreamScheduler.Iter().reset(sched);
-        for (Stream st = it.next(); st != null; st = it.next()) {
-            if (policyOf(st) != CoreConfig.Policy.AFFINITY || st.snd.mps() == null) continue;
-            PathStreamState b = st.snd.mps();
-            if (!b.sched.bindSet || b.sched.moving) continue;
-            Pipe target = null;
-            boolean old = b.sched.bindEpoch < affEpoch && sampled;
-            if ((prov && b.sched.provisional) || old) {
-                target = bindingChoice(g, st);
-            } else {
-                Pipe q = pipes.get(b.sched.bindPipe);
-                if (q == null || q.mp() == null) continue;
-                int ti = g.tierOf(q);
-                if (ti == 0) continue;
-                int pt = passingTier(g, st);
-                if (pt >= 0 && (ti < 0 || pt < ti)) target = bindingChoice(g, st);
-            }
-            b.sched.provisional = false;
-            if (old) b.sched.bindEpoch = affEpoch;
-            if (target != null && target.id != b.sched.bindPipe) {
-                b.sched.moving = true;
-                b.sched.moveTo = target.id;
-                rebindCredit(st);
-            }
-        }
+        if (g == null || pipes.all().size() < 2 || port.now() < judgeAt) return;
+        judgeAt = Time.add(port.now(), JUDGE_EVERY);
+        pricePipes(g, true);
+        StreamScheduler.Iter it = judged.reset(sched);
+        for (Stream st = it.next(); st != null; st = it.next()) judge(g, st);
+        port.eachAwaitingAck(st -> judge(g, st));
+        priced = false;
+    }
+
+    private void judge(Tiers.Gate g, Stream st) {
+        Pipe p = boundPipe(st);
+        if (p == null || policyOf(st) != CoreConfig.Policy.AFFINITY) return;
+        Pipe q = betterPipe(g, st, p);
+        if (q == p) return;
+        bind(st, q);
+        port.moved(st);
+    }
+
+    /**
+     * The pipe a direction bound to p should be bound to, p if it may stay. The receiver holds what arrives on the new
+     * pipe until p has delivered the rest, so the gain must exceed a round trip of p, unless p is not usable or the
+     * direction moves to a more-preferred tier.
+     */
+    private Pipe betterPipe(Tiers.Gate g, Stream st, Pipe p) {
+        Pipe q = bindingChoice(g, st);
+        if (q == p || !port.gateUsable(g, p) || g.tierOf(q) < g.tierOf(p)) return q;
+        double stay = bindingCost(p, st);
+        long srtt = p.mp().rtt().smoothed();
+        if (bindingCost(q, st) + srtt / 1e9 >= stay) return p;
+        return q.mp().sched.guess && stay < TRY_ROUNDS * (srtt + q.mp().rtt().smoothed()) / 1e9 ? p : q;
     }
 
     boolean customOk(Decision d, Stream st) {
@@ -895,6 +973,11 @@ public final class PathScheduler {
         private double rrCur;
         private boolean placedSet;
         private long placedFrom;
+        /** The price of the pipe for bindings: what is bound to it, its rate and its backlog. */
+        private long load;
+        private double rate, backlog;
+        /** The rate is a guess for a pipe that never showed one. */
+        private boolean guess;
 
         Slot() {
         }
@@ -944,11 +1027,7 @@ public final class PathScheduler {
         private CoreConfig.Policy policy;
         private int redundant;
         private long bindPipe;
-        private long bindEpoch;
-        private long moveTo;
         private boolean bindSet;
-        private boolean provisional;
-        private boolean moving;
         private final ArrayList<long[]> rrPipes = new ArrayList<>(0);
         private final ArrayList<double[]> rrVals = new ArrayList<>(0);
         private long pickPipe;
@@ -976,24 +1055,8 @@ public final class PathScheduler {
             return bindPipe;
         }
 
-        long bindEpoch() {
-            return bindEpoch;
-        }
-
-        long moveTo() {
-            return moveTo;
-        }
-
         boolean bindSet() {
             return bindSet;
-        }
-
-        boolean provisional() {
-            return provisional;
-        }
-
-        boolean moving() {
-            return moving;
         }
 
         ArrayList<long[]> rrPipes() {
@@ -1041,8 +1104,8 @@ public final class PathScheduler {
         }
 
         void clearBinding() {
-            bindSet = provisional = moving = false;
-            bindPipe = bindEpoch = moveTo = 0;
+            bindSet = false;
+            bindPipe = 0;
         }
 
         void clearPick() {

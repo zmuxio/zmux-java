@@ -769,9 +769,9 @@ class JoinAttackTest {
                     try (var peer = owned.join()) {
                         assertEquals(2048, peer.firstBatchBytes());
                         assertEquals(initial + charge, budget.used());
-                        assertThrows(IllegalArgumentException.class, () -> budget.limit(initial));
+                        budget.limit(initial);
+                        assertEquals(initial + charge, budget.used(), "a lower limit takes nothing back");
                     }
-                    budget.limit(initial);
                     assertEquals(initial, budget.used());
                     return null;
                 });

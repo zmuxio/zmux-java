@@ -15,6 +15,23 @@ class RateEstimatorTest {
         return e.sample(rate, false, e.blockEpoch(), true, now);
     }
 
+    /** A few bytes acknowledged late lower the estimate, but not to a rate that would hold the next chunk for seconds. */
+    @Test void aTinyRangeUnderInflatedDelayStillPacesAChunkPerDelay() {
+        var rtt = new RttEstimator();
+        for (long sample : new long[] {1, 40, 40, 40, 40, 40, 40}) rtt.update(sample * Time.MILLISECOND, 0, 0, 0, false);
+        assertTrue(rtt.inflated());
+        var rate = new RateEstimator();
+        proven(rate, 50e6, 0);
+        long delay = 40 * Time.MILLISECOND;
+        var tiny = new Pipe.Sample(28, 0, 0, 0, 0, rate.blockEpoch(), true, 0, false, 28, 0, 0, 0, 0, true, 0, 0, false);
+        assertEquals(0, rate.acknowledge(700, tiny, false, rtt, delay, true, delay));
+        assertEquals(CoreConfig.DEFAULT_SPREAD_CHUNK * 1e9 / delay, rate.value());
+        assertEquals(0, rate.acknowledge(1000, tiny, false, rtt, 2 * delay, true, delay));
+        assertEquals(CoreConfig.DEFAULT_SPREAD_CHUNK * 1e9 / (2 * delay), rate.value(), "a longer delay lowers it further");
+        assertEquals(1e6, rate.acknowledge(1e6, tiny, true, rtt, delay, true, delay));
+        assertEquals(1e6, rate.value(), "a bottleneck sample raises it again");
+    }
+
     @Test void idleLaneDoesNotSuppressTheBusyPipesBottleneckSample() throws Exception {
         Session s = HeldControlTest.session(CoreConfig.Role.INITIATOR);
         Session peer = HeldControlTest.session(CoreConfig.Role.RESPONDER);

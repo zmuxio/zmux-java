@@ -142,8 +142,10 @@ public final class ListenerConfig {
          * The configuration of the session that request's carrier starts; null keeps the offered one, else
          * {@link ListenerConfig#session()}.
          *
-         * @throws io.zmux.seal.RefusalException refuses the session with an application close
-         * @throws Exception refuses the session; an unchecked one is a failure of the callback
+         * @throws io.zmux.seal.RefusalException refuses the session with an application close, whether or not the
+         *         session parameters were sent before
+         * @throws Exception refuses the session; an unchecked one is a failure of the callback. The peer is told only
+         *         behind parameters sent before
          */
         ZmuxConfig select(SessionRequest request) throws Exception;
     }

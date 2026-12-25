@@ -55,8 +55,6 @@ public final class StreamRecv {
     private final RecvBuffer.Storage storage;
     private final ReceiveLoans loans;
     private final SharedMemory.Receive budget;
-    private java.util.LinkedHashSet<Runnable> loanW;
-    private volatile boolean loanWaiting;
 
     StreamRecv(CoreConfig cfg, SessionStats stats, Outbox outbox, ConnFlow conn, WindowTuner tuner, ControlQueue ctl,
                StreamTable table, Port port, RecvBuffer.Storage storage, SharedMemory.Receive budget) {
@@ -70,42 +68,7 @@ public final class StreamRecv {
         this.port = port;
         this.storage = storage;
         this.budget = budget;
-        loans = new ReceiveLoans(ReceiveLoans.DEFAULT_BYTES, ReceiveLoans.DEFAULT_SLOTS, budget, this::loanReleased);
-    }
-
-    private void loanReleased() {
-        if (loanWaiting) port.memoryCommand(this::loanRoom);
-    }
-
-    public void waitLoan(Runnable waiter) {
-        loanWaiting = true;
-        if (loanW == null) loanW = new java.util.LinkedHashSet<>();
-        loanW.add(waiter);
-    }
-
-    public ReadBuf hostLoan(ReadBuf root, boolean whole, Runnable reader) {
-        return loans.take(root, whole, reader, () -> port.memoryCommand(reader));
-    }
-
-    public void cancelLoanWait(Runnable waiter) {
-        if (budget != null && waiter != null) budget.withdraw(waiter);
-        if (loanW == null) return;
-        loanW.remove(waiter);
-        loanWaiting = !loanW.isEmpty();
-    }
-
-    void loanRoom() {
-        if (loanW == null || loanW.isEmpty()) return;
-        var ready = java.util.List.copyOf(loanW);
-        loanW.clear();
-        loanWaiting = false;
-        ready.forEach(Runnable::run);
-    }
-
-    void closeLoanWaits() {
-        loanWaiting = false;
-        loanW = null;
-        loans.stopNotifications();
+        loans = new ReceiveLoans(ReceiveLoans.DEFAULT_BYTES, ReceiveLoans.DEFAULT_SLOTS, budget);
     }
 
     public ReceiveLoans loans() {

@@ -48,7 +48,7 @@ class AckTailSampleTest {
     private long send(Pipe.OutLane ol, WriteHandoff w, long now) {
         long start = ol.tx.pos();
         Poke.set(ol.tx, "pos", start + w.position());
-        engine.onSent(pipe, ol, start, w, now, 0);
+        engine.onSent(pipe, ol, start, w, now);
         return ol.tx.pos();
     }
 

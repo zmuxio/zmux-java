@@ -79,7 +79,7 @@ class CoreStructureTest {
 
     // Existing qualified dependencies outside the shared protocol value imports.
     private static final java.util.Set<String> QUALIFIED_CORE_VALUES = java.util.Set.of(
-            "CarrierKind", "DatagramCopyPolicy", "Liveness", "PipeGoneException", "PipeState", "PipeStats",
+            "CarrierKind", "DatagramCopyPolicy", "Liveness", "PipeAbortedException", "PipeGoneException", "PipeState", "PipeStats",
             "StreamStats", "ZmuxConfig");
     private static final Pattern PUBLIC_TYPE = Pattern.compile("\\bio\\.zmux\\.((?:control\\.)?[A-Z](?:[A-Za-z0-9_]|\\.[A-Z])*+)");
     private static final Pattern FORBIDDEN = Pattern.compile(

@@ -28,8 +28,9 @@ public interface Gate {
      * after a successful handshake is committed here; a one-time token is consumed idempotently for one client key.
      * {@link Peer#staticKeyId()} names the server key of the handshake. The result is the session's host value
      * ({@link Peer#value()}); an exception refuses the carrier.
-     * If message 2 carried the session parameters, the peer receives CONNECTION_REFUSED, or an
-     * application close carrying the code and reason of a {@link RefusalException}.
+     * A {@link RefusalException} reaches the peer as an application close with its code and reason. For any other
+     * exception the peer receives CONNECTION_REFUSED if message 2 carried the session parameters, and nothing
+     * otherwise.
      *
      * <p>The handshake deadline is checked before the call and does not bound it: once it starts, the listener waits
      * for its result however long it takes. An implementation that may block (a database or a remote service) must bound

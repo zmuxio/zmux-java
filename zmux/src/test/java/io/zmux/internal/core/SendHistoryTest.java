@@ -17,8 +17,8 @@ import static org.junit.jupiter.api.Assertions.*;
 class SendHistoryTest {
     @Test void standaloneSendBlockReturnsToItsBudgetCacheOnlyAfterTheLastPin() {
         var budget = new MemoryBudget(16L << 20, null);
-        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535);
-        var backing = new SendBacking(null, account, 0);
+        var account = ConnFlow.reserveInitial(budget, 65536, 0, 0, true, 65535, false);
+        var backing = new SendBacking(null, account, null, false);
         long initial = budget.used();
         try {
             var block = backing.block();
@@ -101,7 +101,7 @@ class SendHistoryTest {
         try {
             var a = s.streams.lookup(1, true);
             var b = s.streams.lookup(5, true);
-            long cap = budget.used() + 2 * SendBacking.BLOCK_CHARGE;
+            long cap = budget.used();
             budget.limit(cap);
             assertEquals(SIZE, s.send.write(a, ByteBuffer.allocate(SIZE), false));
             assertEquals(SIZE, s.send.write(b, ByteBuffer.allocate(SIZE), false));
@@ -179,24 +179,19 @@ class SendHistoryTest {
         assertEquals(0, h.pageCount());
     }
 
-    @Test void partialRepairsExtendOnlyTheOutstandingPrefixAcrossPages() {
+    @Test void unacknowledgedRangesStopAtTheNextAcknowledgement() {
         var h = new SendHistory(null);
         h.reserve(0, 3 * SIZE);
-        h.repaired(0, SIZE - 1);
         h.acknowledge(0, SIZE / 2, 0);
-        assertEquals(SIZE - 1, h.nextRepair());
-        h.repaired(SIZE - 1, SIZE + 1);
-        assertEquals(0, h.markedPages());
         h.acknowledge(SIZE + 2, 2 * SIZE, 0);
-        assertEquals(SIZE + 2, h.repairableEnd(h.nextRepair(), 3 * SIZE));
-        h.repaired(SIZE + 1, SIZE + 2);
-        assertEquals(SIZE + 2, h.repairableEnd(h.nextRepair(), 3 * SIZE));
+        assertEquals(SIZE / 2, h.nextUnacknowledged(0, 3 * SIZE));
+        assertEquals(SIZE + 2, h.unacknowledgedEnd(SIZE / 2, 3 * SIZE));
+        assertEquals(SIZE, h.unacknowledgedEnd(SIZE / 2, SIZE));
+        assertEquals(2 * SIZE, h.nextUnacknowledged(SIZE + 2, 3 * SIZE));
+        assertEquals(3 * SIZE, h.unacknowledgedEnd(2 * SIZE, 3 * SIZE));
         h.acknowledge(SIZE / 2, SIZE + 2, 0);
-        assertEquals(2 * SIZE, h.nextRepair());
-        assertThrows(IllegalStateException.class, () -> h.repaired(2 * SIZE + 1, 3 * SIZE));
-        h.repaired(2 * SIZE, 3 * SIZE);
-        assertEquals(3 * SIZE, h.nextRepair());
-        assertEquals(0, h.markedPages());
+        assertEquals(2 * SIZE, h.nextUnacknowledged(0, 3 * SIZE));
+        assertEquals(SIZE, h.nextUnacknowledged(0, SIZE));
     }
 
     @Test void overlappingReportsMatchAnOffsetReferenceModel() {
@@ -279,17 +274,19 @@ class SendHistoryTest {
 
     @Test void aFullAccountStillTracksAndRetransmitsThenReusesItsPrepaidPages() {
         long credit = ConnFlow.MIN_INITIAL_WINDOW;
-        long cap = ReceiveLayout.WORKING + credit * ConnFlow.RECEIVE_COST
-                + ReceiveLayout.STREAM_CHARGE + ConnFlow.sendFloor(true);
+        long metadata = ReceiveLayout.STREAM_CHARGE + SendHistory.PAGE_CHARGE;
+        long cap = ConnFlow.working(true) + credit * ConnFlow.RECEIVE_COST + metadata + SendBacking.PREAMBLE_CHARGE;
         var budget = new MemoryBudget(cap, null);
-        var account = ConnFlow.reserveInitial(budget, credit, 0, 0, true, 65535);
-        assertEquals(1, account.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, ConnFlow.sendFloor(true)));
+        var account = ConnFlow.reserveInitial(budget, credit, 0, 0, true, 65535, false);
+        assertEquals(1, account.reserveStreams(1, metadata, SendBacking.PREAMBLE_CHARGE));
         var notifications = new AtomicInteger();
         var conn = new ConnFlow(credit, () -> {}, account, true, notifications::incrementAndGet);
-        var backing = conn.newBacking();
+        var backing = conn.newBacking(new Stream(true, true).snd, true);
         var h = backing.newHistory();
-        long floorEnd = (long) SIZE * SendHistory.FLOOR_PAGES;
+        long floorEnd = (long) SIZE * (1 + SendHistory.SPACE_PAGES);
         try {
+            var room = new AtomicInteger();
+            conn.onRoom(room::incrementAndGet);
             assertEquals(floorEnd, h.reserve(0, floorEnd + SIZE));
             assertEquals(0, h.allowed(floorEnd, 1));
             h.lost(0, SIZE);
@@ -299,12 +296,12 @@ class SendHistoryTest {
             assertEquals(0, notifications.get());
 
             h.acknowledge(0, SIZE, 0);
-            assertEquals(1, notifications.get(), "one prepaid page became available under full pressure");
-            assertEquals(SIZE, h.reserve(floorEnd, SIZE));
+            assertEquals(1, room.getAndSet(0));
+            conn.backingRoom();
+            assertEquals(1, notifications.get());
+            assertEquals(SIZE, h.reserve(floorEnd, SIZE), "one prepaid page became available under full pressure");
             assertEquals(cap, budget.used());
 
-            var room = new AtomicInteger();
-            conn.onRoom(room::incrementAndGet);
             assertEquals(0, h.reserve(floorEnd + SIZE, SIZE));
             budget.limit(cap + SendHistory.PAGE_CHARGE);
             assertEquals(1, room.get());
@@ -312,11 +309,13 @@ class SendHistoryTest {
             assertEquals(2, notifications.get(), "optional space woke the owner");
             assertEquals(SIZE, h.reserve(floorEnd + SIZE, SIZE));
             assertEquals(cap + SendHistory.PAGE_CHARGE, budget.used());
-            assertThrows(IllegalArgumentException.class, () -> budget.limit(cap));
+            budget.limit(cap);
+            assertEquals(cap + SendHistory.PAGE_CHARGE, budget.used());
 
-            h.finish(floorEnd + SIZE);
-            budget.limit(cap); // Speculative page after a short record was not committed.
-            assertEquals(cap, budget.used());
+            h.finish(floorEnd + SIZE); // Speculative page after a short record was not committed.
+            assertEquals(cap + SendHistory.PAGE_CHARGE, budget.used(), "a returned page refills the send space first");
+            h.acknowledge(SIZE, 2 * SIZE, 0);
+            assertEquals(cap + SendHistory.PAGE_CHARGE, budget.used());
         } finally {
             h.close();
             backing.close(() -> {});
@@ -347,12 +346,13 @@ class SendHistoryTest {
             assertTrue(ret.queueCopy(st, 0, n, false, target));
             assertEquals(n, ret.copiesOutstanding());
             assertFalse(ret.queueCopy(st, 0, n, false, target), "a second pending copy has no physical backing");
-            assertThrows(IllegalArgumentException.class, () -> budget.limit(committed));
+            budget.limit(committed);
+            assertEquals(committed + Retention.COPY_CHARGE, budget.used());
 
             ret.acked(FrameDesc.stream(st.id, 0, n, false));
             assertTrue(target.isEmpty(), "the stream ACK removes the target's pending reference");
             assertEquals(0, ret.copiesOutstanding());
-            budget.limit(committed);
+            committed -= SendBacking.BLOCK_CHARGE; // The acknowledged data's block.
             assertEquals(committed, budget.used());
 
             budget.limit(committed + Retention.COPY_CHARGE);

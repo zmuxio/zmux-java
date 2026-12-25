@@ -376,7 +376,7 @@ public final class Tiers {
         StreamScheduler.Iter it = iter.reset(sched);
         for (Stream st = it.next(); st != null; st = it.next()) {
             StreamSend.SendPart sp = st.snd;
-            long resend = sp.mps() == null ? 0 : sp.mps().ret.history.resendBytes();
+            long resend = sp.mps() == null ? 0 : sp.mps().ret.waitingBytes();
             lost += resend;
             long r = metrics.readyBytes(st);
             if (r == 0 && resend == 0) continue;

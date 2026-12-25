@@ -9,6 +9,13 @@ public final class CoreProbe {
         return s.streams().localLimit(bidi ? 0 : 1);
     }
 
+    /** A stream of the peer's whose reply may take this many bytes. */
+    public static Stream peerStream(Session s, long credit) throws Exception {
+        var stream = s.streams().lookup(0, true);
+        stream.snd.credit(credit);
+        return stream;
+    }
+
     /** Sends a PIPE_ACK at the next write, as a PIPE_PING answered or a pipe ending would. */
     public static void ackNow(Session s) {
         ack(s).ackNow();

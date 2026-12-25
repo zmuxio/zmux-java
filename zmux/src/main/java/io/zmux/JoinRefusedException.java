@@ -15,9 +15,8 @@ public final class JoinRefusedException extends PipeException {
 
     /** The local activation hook failed for an attached pipe; {@code cause} is the host's error. */
     public JoinRefusedException(PipeId pipeId, Throwable cause) {
-        super("join retired by the activation hook");
+        super("join retired by the activation hook", cause);
         this.pipeId = pipeId.value();
-        initCause(cause);
     }
 
     public PipeId pipeId() { return PipeId.of(pipeId); }

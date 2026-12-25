@@ -89,6 +89,16 @@ public final class HttpTransport {
         if (stream != null) stream.abort();
         else ch.close();
     }
+
+    /**
+     * Ends the request on ch whose write failed with cause. A server that refuses a request may answer it before it has
+     * read it whole, so after a transport failure the response still counts: end runs once ch closed without one.
+     */
+    public static void writeFailed(Channel ch, Throwable cause, Runnable end) {
+        if (cause instanceof IOException && ch.isActive()) ch.closeFuture().addListener(closed -> end.run());
+        else end.run();
+    }
+
     public static void protocol(Channel ch, String value) { ch.attr(PROTOCOL).set(value); }
     public static String protocol(Channel ch) {
         String value = ch.attr(PROTOCOL).get();

@@ -737,8 +737,9 @@ public final class ZmuxSession implements AutoCloseable {
      * the whole call, from its start. A pipe still unattached then is aborted and
      * {@link SocketTimeoutException} thrown; interruption aborts it as well
      * ({@link InterruptedIOException}); a pipe that fails or is removed first gives
-     * {@link PipeGoneException}, a refused join {@link JoinRefusedException}, the session's end the
-     * session's exception. A failed call leaves no pipe: its abort waits for the event loop at most one
+     * {@link PipeGoneException} with the carrier's error as its cause, a refused join {@link JoinRefusedException}, a
+     * memory budget without room for the carrier {@link MemoryBudgetException}, the session's end
+     * the session's exception. A failed call leaves no pipe: its abort waits for the event loop at most one
      * second, as a close does, and a loop that does not answer by then gets the abort queued (it runs when the
      * loop does, or the session's end releases the pipe) while the call throws its failure. A send-only pipe is attached by a PIPE_ACK
      * that arrives on another pipe: without one that receives, the wait lasts until the deadline.
@@ -845,7 +846,7 @@ public final class ZmuxSession implements AutoCloseable {
             }
             return switch (core.joinProgress(id)) {
                 case CONFIRMED -> { driver.refreshPipes(); yield id; }
-                case GONE -> new PipeGoneException(PipeId.of(id));
+                case GONE -> attempt.receipt().gone();
                 case PENDING -> {
                     if (core.error() != null) throw CoreException.session(core.error());
                     driver.waitPipe(op);
@@ -859,7 +860,7 @@ public final class ZmuxSession implements AutoCloseable {
             abandonJoinSetup(attempt, cause);
             throw Errors.failure(cause);
         }
-        return new ZmuxPipe(this, (long) result, attempt.confirmation(), attempt.firstRtt());
+        return new ZmuxPipe(this, (long) result, attempt.confirmation(), attempt.receipt());
     }
 
     /**
@@ -910,7 +911,7 @@ public final class ZmuxSession implements AutoCloseable {
 
     /** The current handle for an attachment, including bootstrap pipe 0. Null if absent. */
     public ZmuxPipe pipe(long id) {
-        var receipt = driver.firstRtt(id);
+        var receipt = driver.receipt(id);
         return receipt == null ? null : new ZmuxPipe(this, id, driver.confirmation(id), receipt);
     }
 

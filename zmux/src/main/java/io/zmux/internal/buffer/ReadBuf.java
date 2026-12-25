@@ -23,25 +23,6 @@ public final class ReadBuf {
         ReadBuf sendBlock(int size, SharedMemory.Receive account, Runnable released);
     }
 
-    /** All prepaid blocks of one direction share the same pin count and reservation. */
-    public static final class Managed implements Account {
-        private final SharedMemory.Receive account;
-        private final long floor;
-        private int pins;
-
-        public Managed(SharedMemory.Receive account, long floor) {
-            this.account = account;
-            this.floor = floor;
-        }
-
-        @Override public synchronized void pinned(long delta) {
-            if (delta > 0 ? pins++ == 0 : --pins == 0) account.pinned(delta > 0 ? floor : -floor);
-        }
-        @Override public Object domain() { return account.domain(); }
-        @Override public boolean reserve(long bytes) { throw new AssertionError("managed backing was prepaid"); }
-        @Override public void release(long bytes) {} // Its allocation callback returns the direction's slot.
-    }
-
     /** Whether buffers record their reference history; read once, tests only. */
     public static final boolean TRACKING = Boolean.getBoolean("zmux.bufferTracking");
 
@@ -142,7 +123,6 @@ public final class ReadBuf {
         public void complete() {
             lender.detach(ReadBuf.this);
             publish();
-            lender.returned();
         }
 
         @Override public synchronized void close() {

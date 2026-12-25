@@ -25,8 +25,17 @@ class RelativeStallTest {
     static void execute(Map<String, Object> vector) throws Exception {
         var setup = map(vector.get("setup"));
         assertEquals("relative-stall-replay", setup.get("profile"));
+        only(setup, "profile", "peer_max_ack_delay_us", "watch", "pipes", "resume", "idle_timeout_us", "controller", "hold_openers");
+        assertEquals(25_000, getU(setup, "peer_max_ack_delay_us"));
         var replay = new Replay(setup);
         for (Object step : list(vector.get("steps"))) replay.step(map(step));
+    }
+
+    /** An input this driver does not read must not pass for one it honours. */
+    private static void only(Map<String, Object> input, String... known) {
+        var unknown = new java.util.TreeSet<>(input.keySet());
+        unknown.removeAll(java.util.Set.of(known));
+        assertEquals(java.util.Set.of(), unknown, "unknown fields");
     }
 
     @org.junit.jupiter.api.RepeatedTest(200)
@@ -267,6 +276,77 @@ class RelativeStallTest {
         r.session.writeDone(stalledWrite, null, r.session.now());
     }
 
+    /**
+     * The lanes of a pipe share one connection. What blocks one of them while another moves is the peer's flow
+     * control; a carrier that takes nothing on any lane is stalled since it last took something.
+     */
+    @Test void aBlockedLaneIsNoStallWhileAnotherMoves() throws Exception {
+        Replay r = new Replay(true, 30 * Time.SECOND, false);
+        r.add("p", 0, 50_000, 5000, 40_000);
+        r.prepare();
+        Pipe p = r.pipes.get("p");
+        for (long lane = 1; lane <= 2; lane++) p.out().lanes.add(new Pipe.OutLane(lane, Replay.CARRIER, true));
+        Session s = r.session;
+        long limit = r.path.health.tSuspect(p), now = s.now();
+        var blocked = p.out().lanes.get(1).tx;
+        Poke.set(blocked, "active", new Batch());
+        Poke.set(blocked, "stallAt", now);
+        for (int i = 0; i < 10; i++) {
+            s.setNow(now += limit / 2);
+            s.setWritable(p.id, 2, false, now);
+            s.setWritable(p.id, 2, true, now);
+            assertEquals(now, r.path.health.writeStall(p));
+        }
+        long took = now;
+        s.setNow(now + limit / 2);
+        assertEquals(took, r.path.health.writeStall(p), "no lane moved");
+        Poke.set(blocked, "active", null);
+        assertEquals(PathHealth.NO_STALL, r.path.health.writeStall(p));
+    }
+
+    /** A write may take as long as its own bytes do at the shown pace. */
+    @Test void aWriteStallCoversTheBytesOfTheWrite() throws Exception {
+        Replay r = new Replay(true, 30 * Time.SECOND, false);
+        r.add("p", 0, 6_000_000, 118_750, 3_100_000);
+        r.prepare();
+        Pipe p = r.pipes.get("p");
+        Poke.set(p.mp().service, "bytes", 16L << 10);
+        Poke.set(p.mp().service, "time", 250 * Time.MILLISECOND);
+        var tx = p.out().lanes.getFirst().tx;
+        long now = r.session.now();
+        Poke.set(tx, "active", new Batch());
+        Poke.set(tx, "stallAt", now);
+        Poke.set(tx, "inCall", 32L << 10);
+        assertEquals(now + 2 * (r.path.metrics.pto(p) + 500 * Time.MILLISECOND), r.path.health.writeDue(p));
+        Poke.set(tx, "inCall", 0L);
+        assertEquals(now + r.path.health.tSuspect(p), r.path.health.writeDue(p));
+    }
+
+    /** Arriving data postpones the failure of a suspect pipe, never its suspicion, and not beyond the dead limit. */
+    @Test void dataThatArrivesDefersTheFailureOnly() throws Exception {
+        Replay r = new Replay(false, 30 * Time.SECOND, false);
+        r.add("p", 0, 50_000, 5000, 40_000);
+        r.add("q", 1, 50_000, 5000, 40_000);
+        r.prepare();
+        r.record("p", "p1");
+        Pipe p = r.pipes.get("p");
+        var health = r.path.health;
+        long from = p.mp().tref(), fail = health.tFail(p), dead = health.tDead(p);
+        assertTrue(fail < dead);
+        Poke.set(p.mp().link, "dataAt", from + Time.SECOND);
+        r.at((from - Replay.ORIGIN + health.tSuspect(p)) / Time.MICROSECOND);
+        assertEquals(Attach.OUT_ACTIVE, p.mp().out());
+        r.barrier();
+        assertEquals(Attach.OUT_SUSPECT, p.mp().out(), "data moved the suspicion");
+        long[][] cases = {{0, fail}, {Time.SECOND, Time.SECOND + fail}, {dead, dead}};
+        for (long[] c : cases) {
+            Poke.set(p.mp().link, "dataAt", from + c[0]);
+            assertEquals(from + c[1], health.suspectFailure(p, true));
+        }
+        Poke.set(r.pipes.get("q").mp().health, "out", Attach.OUT_SUSPECT);
+        assertEquals(from + 2 * dead, health.suspectFailure(p, true), "the last pipe");
+    }
+
     @Test void theCheapestStallReferenceAndFastestPrefixDestinationCanDiffer() throws Exception {
         Replay r = new Replay(true, 30 * Time.SECOND, false);
         r.add("p", 0, 6_000_000, 118_750, 3_100_000);
@@ -295,9 +375,10 @@ class RelativeStallTest {
         r.at(280_000);
         r.ack("q", "q2");
         r.ackPosition(lowerEta, r.copies.get("s"));
-        r.session.unsentReported(lowerEta.id, 0, (long) (r.path.metrics.rateOf(lowerEta) / 10));
         r.record("r", "r3");
-        r.session.unsentReported(lowerEta.id, 0, -1);
+        // The nearer pipe has shown that these bytes take it longer: it is the costlier reference.
+        Poke.set(lowerEta.mp().service, "bytes", PathMetrics.nextAckBytes(lowerEta));
+        Poke.set(lowerEta.mp().service, "time", 100 * Time.MILLISECOND);
         r.barrier();
         r.at(285_000);
         r.barrier();
@@ -539,6 +620,7 @@ class RelativeStallTest {
                     setup.containsKey("controller"));
             for (Object item : list(setup.get("pipes"))) {
                 var input = map(item);
+                only(input, "id", "pipe_id", "srtt_us", "rttvar_us", "eta_us", "deviation_us");
                 String name = (String) input.get("id");
                 add(name, getU(input, "pipe_id"), getU(input, "srtt_us"), getU(input, "rttvar_us"), getU(input, "eta_us"));
                 Pipe p = pipes.get(name);
@@ -613,6 +695,7 @@ class RelativeStallTest {
         void step(Map<String, Object> step) throws Exception {
             String target = (String) step.get("target");
             String action = (String) step.get("action");
+            only(step, "op", "target", "action", "at_us", "args", "values");
             switch ((String) step.get("op")) {
                 case "advance" -> at(getU(step, "at_us"));
                 case "barrier" -> barrier();
@@ -620,8 +703,9 @@ class RelativeStallTest {
                 case "call" -> {
                     assertEquals("open_stream_with_prefix", action);
                     var args = map(step.get("args"));
+                    only(args, "stream", "source", "prefix_bytes", "proven_transmit_us");
                     open((String) args.get("stream"), (String) args.get("source"),
-                            getU(args, "prefix_bytes"), micros(args, "queue_delay_us"));
+                            getU(args, "prefix_bytes"), micros(args, "proven_transmit_us"));
                 }
                 case "carrier" -> carrier(target, action, map(step.get("args")));
                 default -> fail("unsupported step " + step);
@@ -631,6 +715,13 @@ class RelativeStallTest {
         private void carrier(String target, String action, Map<String, Object> args) throws Exception {
             Pipe p = pipes.get(target);
             String record = (String) args.get("record");
+            switch (action) {
+                case "path_estimator_inputs" -> only(args, "srtt_us", "rttvar_us", "eta_us");
+                case "ack_prefix_copy" -> only(args, "stream");
+                case "set_writer_ready" -> only(args, "ready");
+                case "unexpected_eof" -> only(args);
+                default -> only(args, "record");
+            }
             switch (action) {
                 case "path_estimator_inputs" -> measures(p, getU(args, "srtt_us"), getU(args, "rttvar_us"), getU(args, "eta_us"));
                 case "handoff_ack_eliciting" -> record(target, record);
@@ -649,8 +740,11 @@ class RelativeStallTest {
         void at(long atUs) {
             long goal = ORIGIN + atUs * Time.MICROSECOND;
             session.refreshDeadlines();
+            int turns = 0;
             for (long next; (next = session.nextTimeout()) < goal; ) {
-                assertTrue(next > session.now(), "deadline did not settle at " + next);
+                // What a turn wrote may need another look at the same time.
+                turns = next > session.now() ? 0 : turns + 1;
+                assertTrue(turns < 8, "deadline did not settle at " + next);
                 session.setNow(next);
                 barrier();
                 session.refreshDeadlines();
@@ -670,20 +764,18 @@ class RelativeStallTest {
             session.refreshDeadlines();
         }
 
-        void open(String label, String source, long prefix, long queue) throws Exception {
+        void open(String label, String source, long prefix, long provenTransmit) throws Exception {
             Pipe p = pipes.get(source);
             // The script selects the original path. A blocked writer still participates in ETA comparisons.
             for (Pipe q : pipes.values()) if (p != q) {
                 assertEquals(0, q.mp().topologyExcluded());
                 q.mp().topologyExcluded(Action.DIR_OUT);
             }
-            long ahead = Math.round(path.metrics.rateOf(p) * queue / Time.SECOND);
             Stream s = session.streams().openStream(true);
             int app = Math.toIntExact(prefix) - s.preSize();
             assertEquals(app, session.sending().write(s, ByteBuffer.allocate(app), false));
             Batch batch = new Batch();
-            // The normal handoff snapshots the reported bytes ahead after selecting the writer.
-            assertTrue(session.pollReady(p.id, 0, batch, Session.DEFAULT_BATCH, 0, session.now(), () -> ahead));
+            assertTrue(session.pollTransmit(p.id, 0, batch, Session.DEFAULT_BATCH, session.now()));
             session.writeDone(batch, null, session.now());
             assertEquals(prefix, s.snd.sent());
             Retained retained = null;
@@ -693,11 +785,15 @@ class RelativeStallTest {
             assertNotNull(retained);
             assertEquals(prefix, retained.d.n());
             assertEquals(s.id, retained.d.id());
-            assertTrue(Math.abs(queue - p.mp().link.oldestQueue()) <= 1000, "reported oldest queue");
+            // The source has shown that its bytes take this long.
+            if (provenTransmit != 0) {
+                Poke.set(p.mp().service, "bytes", PathMetrics.nextAckBytes(p));
+                Poke.set(p.mp().service, "time", provenTransmit);
+            }
+            assertEquals(provenTransmit, PathMetrics.provenTransmit(p));
             records.put(label, retained.end);
             streams.put(label, s);
             for (Pipe q : pipes.values()) if (p != q) q.mp().topologyExcluded(0);
-            session.unsentReported(p.id, 0, -1);
         }
 
         void record(String route, String label) {

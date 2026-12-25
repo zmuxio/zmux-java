@@ -22,7 +22,7 @@ class ListenerLimitsTest {
                      .session(ZmuxConfig.builder().runtime(RuntimeConfig.builder().eventLoops(loops).build()).build()).limits(initial).build())) {
             assertEquals(16, listener.limits().sessionReceiveGrowthLimit());
             var budget = listener.hub.prepare(CoreConfig.defaults()).budget();
-            var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(32, 32, 2, 0, 0, 0, 0, 1, 1, 1));
+            var account = budget.reserveReceive(new io.zmux.internal.memory.SharedMemory.Admission(32, 32, 2, 0, 0, 0, 0, 1, 1, 1, io.zmux.internal.memory.SharedMemory.SendSpace.NONE), false);
             assertNotNull(account);
             try {
                 assertEquals(39, account.growWindow(account.windowAllowance()));
@@ -69,7 +69,7 @@ class ListenerLimitsTest {
         }
     }
 
-    @Test void loweringMemoryBelowCommitmentsLeavesListenerLimitsIntact() throws Exception {
+    @Test void loweringMemoryBelowCommitmentsKeepsTheSessionAndTheListenerLimits() throws Exception {
         var events = new LinkedBlockingQueue<long[]>();
         try (EventLoops loops = EventLoops.create(2); var ex = Executors.newVirtualThreadPerTaskExecutor()) {
             var cfg = ListenerResourcesTest.config(loops);
@@ -81,12 +81,17 @@ class ListenerLimitsTest {
                 var c = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, cfg); var s = accepted.get();
                 var valid = original.toBuilder().maxPending(5).maxSuspended(0)
                         .firstRecordTimeout(Duration.ofSeconds(1)).build();
-                assertThrows(IllegalArgumentException.class, () -> lc.memoryBudget().setLimit(0));
-                assertEquals(original, listener.limits());
-                assertEquals(original.firstRecordTimeout(), listener.adapter().firstRecordTimeout());
                 assertTrue(events.isEmpty());
+                long committed = lc.memoryBudget().used();
                 var w = c.openBi(Preamble.EMPTY); w.write(new byte[] {42});
                 var held = s.acceptBi();
+                lc.memoryBudget().setLimit(0);
+                assertTrue(lc.memoryBudget().used() >= committed);
+                long[] entered = events.poll(5, TimeUnit.SECONDS);
+                assertNotNull(entered);
+                assertTrue(entered[0] > entered[1]);
+                assertEquals(original, listener.limits());
+                assertEquals(original.firstRecordTimeout(), listener.adapter().firstRecordTimeout());
                 byte[] value = new byte[1];
                 assertEquals(1, held.read(value, 0, 1));
                 assertEquals(42, value[0]);

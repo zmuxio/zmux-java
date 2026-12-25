@@ -426,7 +426,8 @@ final class Transaction implements io.zmux.internal.control.TransactionState {
                 ACCESS.binding(session).beforeConfirmedReport.run();
                 finish(attempt, member, Attempt.Disposition.CONFIRMED, null);
             } catch (IOException | RuntimeException | Error failure) {
-                if (failure instanceof JoinRefusedException || failure instanceof PipeRefusedException) disposition = Attempt.Disposition.JOIN_REFUSED;
+                if (failure instanceof JoinRefusedException || failure instanceof PipeRefusedException
+                        || failure instanceof io.zmux.MemoryBudgetException) disposition = Attempt.Disposition.JOIN_REFUSED;
                 if (failure instanceof SessionRuntime.ObsoleteJoin) disposition = Attempt.Disposition.NO_LONGER_NEEDED;
                 if (failure instanceof SessionClosedException) disposition = Attempt.Disposition.SESSION_CLOSED;
                 for (var join : joins) ACCESS.driver(session).cancelJoinSetup(join, failure);

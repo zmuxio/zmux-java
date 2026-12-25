@@ -7,7 +7,7 @@ import org.junit.jupiter.api.Test;
 
 /** Receive-window growth never starves a required stream open. */
 class StreamOpenBudgetTest {
-    private static final long LOCAL_BIDI = ReceiveLayout.STREAM_CHARGE + SendBacking.FLOOR;
+    private static final long LOCAL_BIDI = ReceiveLayout.STREAM_CHARGE + SendBacking.PREAMBLE_CHARGE;
 
     @Test void acceptedFootprintCohortCrossesInitialCredit() throws Exception {
         var budget = new MemoryBudget(128L << 20, null);
@@ -36,7 +36,7 @@ class StreamOpenBudgetTest {
 
     @Test void windowGrowthLeavesTheNextLocalStreamFunded() {
         var budget = new MemoryBudget(64L << 20, null);
-        var credit = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535);
+        var credit = ConnFlow.reserveInitial(budget, ConnFlow.MIN_INITIAL_WINDOW, 0, 0, false, 65535, false);
         try {
             long advertised = credit.window();
             long granted = credit.growWindow(credit.windowAllowance());
@@ -44,12 +44,12 @@ class StreamOpenBudgetTest {
             long room = budget.limit() - budget.used();
             long keep = LOCAL_BIDI + 65535 * ConnFlow.RECEIVE_COST + 1;
             assertTrue(room >= keep && room < keep + ConnFlow.RECEIVE_COST, "room " + room);
-            assertEquals(1, credit.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.FLOOR),
+            assertEquals(1, credit.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.PREAMBLE_CHARGE),
                     "the window took the stream's funding");
             // A released direction stays out of the window's reach.
-            credit.releaseStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.FLOOR);
+            credit.releaseStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.PREAMBLE_CHARGE);
             assertEquals(granted, credit.growWindow(Long.MAX_VALUE >> 8));
-            assertEquals(1, credit.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.FLOOR));
+            assertEquals(1, credit.reserveStreams(1, ReceiveLayout.STREAM_CHARGE, SendBacking.PREAMBLE_CHARGE));
         } finally {
             credit.close();
         }

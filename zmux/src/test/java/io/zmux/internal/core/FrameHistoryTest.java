@@ -8,13 +8,13 @@ import static org.junit.jupiter.api.Assertions.*;
 class FrameHistoryTest {
     @Test void exhaustedBudgetStillEncodesOneMaximumRecordAndExpansionFollowsTheLastPin() {
         var ledger = new io.zmux.internal.memory.MemoryBudget(16L << 20, null);
-        var account = ConnFlow.reserveInitial(ledger, 16384, 1, 1, false, 65535);
+        var account = ConnFlow.reserveInitial(ledger, 16384, 1, 1, false, 65535, false);
         var conn = new ConnFlow(16384, () -> {}, account, false, () -> {});
         var batch = new Batch();
         batch.workspace(new WriteWorkspace());
         long initial = ledger.used();
         ledger.limit(initial);
-        conn.refresh(new Stream(true, true).snd, Session.DEFAULT_BATCH, false, 0, false);
+        conn.refresh(new Stream(true, true).snd, Session.DEFAULT_BATCH, Session.DEFAULT_BATCH, false, 0, false);
         for (boolean expanded : new boolean[] {false, true}) {
             if (expanded) ledger.limit(16L << 20);
             assertTrue(batch.beginEncoding(0, 0));

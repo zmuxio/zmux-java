@@ -87,6 +87,8 @@ final class Limiter {
 
     private double tokens;
     private boolean hasTokens;
+    /** Paced data went out: only from then on can a wake-up be late, for which a second quantum accrues. */
+    private boolean started;
     private long refilled;
     private long inFlight;
     private boolean held;
@@ -196,7 +198,7 @@ final class Limiter {
     double bucket(long now, double rate, long srtt, Params p) {
         double q = quantum(paceRate(now, rate, srtt, p), p);
         if (!hasTokens) return q;
-        return Math.min(tokens + Math.max(rate, 1) * gainTime(refilled, now, rate, srtt, p), BUCKET_QUANTA * q);
+        return Math.min(tokens + Math.max(rate, 1) * gainTime(refilled, now, rate, srtt, p), started ? BUCKET_QUANTA * q : q);
     }
 
     void settle(long now, long bytes, long paced, double rate, long srtt, Params p) {
@@ -205,6 +207,7 @@ final class Limiter {
         double floor = Math.min(1, available - paced);
         tokens = Math.max(available - bytes, floor); // the surplus after control may exceed one token
         hasTokens = true;
+        started |= paced > 0;
         refilled = now;
     }
 
@@ -377,6 +380,15 @@ final class Limiter {
             }
         }
         if (e.bound() > 0 && sampled > e.bound() && standing(srtt) <= p.budget() + aTime) e.bound(sampled);
+    }
+
+    /**
+     * Leaves a time d until now with nothing in flight out of the spans of maybeProbe. It took no sample, so it does
+     * not show that the base rose, and a probe would hold the first data after it to a fraction of the rate.
+     */
+    void idle(long now, long d) {
+        nearAt = Math.min(now, Time.add(nearAt, d));
+        explainedAt = Math.min(now, Time.add(explainedAt, d));
     }
 
     void maybeProbe(long now, Ack ev, long srtt) {
