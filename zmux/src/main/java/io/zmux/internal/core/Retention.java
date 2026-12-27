@@ -37,9 +37,11 @@ final class Retention {
 
         /** See {@link PathScheduler}. */
         void refreshBindings(Tiers.Gate g);
-        Pipe leavingTarget(Tiers.Gate g, Stream st);
-        double bindingRate(Pipe p);
-        double backlog(Pipe p, double rate);
+        Pipe leavingTarget(Tiers.Gate g, Stream st, Pipe source);
+        boolean canJudgeBindings(long now);
+        boolean mayLeaveSlowPipe();
+        long leaveAt(Pipe source, Pipe target, long ahead);
+        long bindingDeadline();
 
         /** Whether the policy of st uses several pipes for one direction. */
         boolean spreads(Stream st);
@@ -120,6 +122,8 @@ final class Retention {
     private boolean checkLeaving;
     /** When the first unacknowledged byte of another direction is overdue on its pipe: a reason to look as well. */
     private long nextOverdue = Time.NEVER;
+    /** Next crossing of the rate and arrival bounds if a prefix misses its confirmation deadline. */
+    private long leavingAt = Time.NEVER;
     /** One is, and no pipe takes a copy of it: every acknowledgement may change what the pipes have shown. */
     private boolean overdue;
     // A copy and three intrusive links, including object headers and alignment.
@@ -801,7 +805,7 @@ final class Retention {
 
     /** A pipe's data was acknowledged further. */
     void acknowledged() {
-        if (overdue) checkLeaving();
+        if (overdue || leavingAt != Time.NEVER) checkLeaving();
     }
 
     /** An affinity direction is bound to another pipe now, which may have no other reason to write. */
@@ -827,20 +831,9 @@ final class Retention {
         if (end >= run.end) endLeaving(st);
     }
 
-    /** Whether some pipe with data in flight is so much slower than another that directions may leave it. */
-    private boolean unevenPipes() {
-        double most = 0, least = Double.POSITIVE_INFINITY;
-        for (Pipe p : pipes.all()) {
-            if (p.mp() == null || p.out() == null || !p.mp().liveOut()) continue;
-            double rate = port.bindingRate(p);
-            most = Math.max(most, rate);
-            if (p.out().snd.so() > p.out().snd.cum()) least = Math.min(least, rate);
-        }
-        return most > MUCH_FASTER * least;
-    }
-
     private void leaveSlowPipes(Tiers.Gate gate) {
         checkLeaving = false;
+        leavingAt = Time.NEVER;
         for (var link = prefixWatch.first(); link != null; link = link.next()) leaveSlow(gate, link.value());
     }
 
@@ -853,28 +846,33 @@ final class Retention {
         StreamSend.SendPart sp = st.snd;
         StreamSlot slot = sp.mp().ret;
         if (st.discarded || sp.cancelled() || sp.reset() || slot.leaving != null || slot.history.resendBytes() != 0) return;
-        if (port.spreads(st) && sendsUsefulPiece(st)) return;
-        Pipe target = port.leavingTarget(gate, st);
-        if (target == null) return;
-        double fast = port.bindingRate(target);
-        double first = port.backlog(target, fast) / fast + target.mp().rtt().min() / 2e9;
+        boolean creditStalled = st.unsent() != 0 && !sendsUsefulPiece(st);
+        if (port.spreads(st) && st.unsent() != 0 && !creditStalled) return;
+        Pipe target = null, destination = null;
+        long now = port.now();
         long start = 0, end = 0; // one contiguous run of what was not sent twice yet
         long pos = 0; // everything below is looked at
         long once = 0; // nothing from pos to here was sent twice
         Pipe source = null;
-        double slow = 0;
+
         for (var link = slot.originals.first(); link != null; link = link.next()) {
             Retained e = link.value();
             long from = Math.max(pos, e.d.off()), to = e.d.off() + e.d.n();
             if (end != 0 && from != end) break;
             if (e.source() != source) {
                 source = e.source();
-                slow = port.bindingRate(source);
+                target = port.leavingTarget(gate, st, source);
             }
             int state = source.mp().out();
-            if ((state != Attach.OUT_ACTIVE && state != Attach.OUT_DRAINING) || fast <= MUCH_FASTER * slow
-                    || (e.order() - Math.min(e.order(), source.out().snd.cum())) / slow <= first + source.mp().rtt().min() / 2e9
-                    || overlapsCopy(st, e.d.off(), to)) continue;
+            if (target == null || (state != Attach.OUT_ACTIVE && state != Attach.OUT_DRAINING)
+                    || slot.resentEnd(from) >= to || overlapsCopy(st, e.d.off(), to)) continue;
+            long due = port.leaveAt(source, target, e.order() - Math.min(e.order(), source.out().snd.cum()));
+            if (due > now) {
+                if (creditStalled) leavingAt = Math.min(leavingAt, due);
+                continue;
+            }
+            if (end != 0 && destination != target) break;
+            destination = target;
             while ((from = slot.history.nextUnacknowledged(from, to)) < to) {
                 if (from >= once) {
                     long twice = slot.resentEnd(from);
@@ -891,7 +889,7 @@ final class Retention {
             pos = from;
         }
         if (end == 0) return;
-        slot.leaving = new Leaving(st, target, start, end);
+        slot.leaving = new Leaving(st, destination, start, end);
         leaving.add(slot.leaving.link);
         sched.ensure(st);
         pipes.wakeWriters();
@@ -908,7 +906,12 @@ final class Retention {
         prefixReady.clear();
         if (!hasPrefixWork() || gate == null) return Time.NEVER;
         long now = port.now();
-        checkLeaving = (checkLeaving || now >= nextOverdue) && unevenPipes();
+        checkLeaving |= now >= nextOverdue || (overdue && now >= leavingAt);
+        if (!apply && checkLeaving && port.canJudgeBindings(now)) return now;
+        if (checkLeaving && !port.mayLeaveSlowPipe()) {
+            checkLeaving = false;
+            leavingAt = Time.NEVER;
+        }
         if (apply) {
             port.refreshBindings(gate);
             if (checkLeaving) leaveSlowPipes(gate);
@@ -942,7 +945,7 @@ final class Retention {
             }
         }
         nextOverdue = next;
-        return next;
+        return Math.min(next, Math.min(overdue ? leavingAt : Time.NEVER, port.bindingDeadline()));
     }
 
     void opportunistic(Tiers.Gate gate, RecordWriter w, Pipe dest) {

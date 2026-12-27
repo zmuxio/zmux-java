@@ -119,7 +119,9 @@ class MemberKeepTest {
     @Test void rotationSparesAKeptMemberUntilItIsManagedAgain() throws Exception {
         try (var rig = new Rig()) {
             try (var control = rig.controller(rig.dialing(ROUTE)).manage(rig.session, aging(1), claims(keep(ROUTE, PipeId.BOOTSTRAP)))) {
-                rig.clock.advance(AGE.multipliedBy(2));
+                // Deliver bootstrap records and their ACKs at their own deadlines as the member ages.
+                SessionTestSupport.quiesce(rig.fixture, rig.clock);
+                rig.clock.advanceInSteps(AGE.multipliedBy(2), () -> SessionTestSupport.quiesce(rig.fixture, rig.clock));
                 settle(control, aging(2));
                 assertEquals(0, rig.opens.get());
                 control.claim(claim(ROUTE, PipeId.BOOTSTRAP));

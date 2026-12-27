@@ -92,7 +92,7 @@ final class PathSession implements PathLayer {
     final Resume resume;
     final HoldSettle holdSettle;
     private long redundantAt = Time.NEVER;
-    private boolean ackChanged;
+    private long copyFrom = -1;
     private final Outbox outbox;
     /** Operations waiting for the peer to attach a pipe ({@link #peerAttached}). */
     private final WaitList attachW = new WaitList();
@@ -454,13 +454,12 @@ final class PathSession implements PathLayer {
     }
 
     Pipe primary() {
-        List<Pipe> o = controlOrder();
-        return o.isEmpty() ? null : Seq.first(o);
+        return controlPipeExcept(-1);
     }
 
-    Pipe second() {
-        List<Pipe> o = controlOrder();
-        return o.size() > 1 ? o.get(1) : null;
+    Pipe controlPipeExcept(long excluded) {
+        for (Pipe p : controlOrder()) if (p.id != excluded) return p;
+        return null;
     }
 
     private boolean routeBuilt;
@@ -546,7 +545,7 @@ final class PathSession implements PathLayer {
         boolean first = a.link.firstRecord;
         // A delayed first record is delayed whole: its snapshot and PIPE_PING wait with it.
         if (first && w.room() <= 0) return;
-        Pipe prim = primary(), second = second();
+        Pipe prim = primary();
         boolean snapped = true;
         if (ack != null) {
             long now = port.now();
@@ -555,18 +554,18 @@ final class PathSession implements PathLayer {
                 // The primary acknowledgement; in a busy session with return-pipe liveness.
                 if ((!quiet() || a.link.ackPair) && idleForReturnPing(p, now)) health.requestPing(p, now);
                 snapped = ack.snapshot(w, now);
-                ackChanged = true;
-                redundantAt = Time.add(now, 50 * Time.MILLISECOND);
+                if (snapped) primaryAckSent(p, now);
+            } else if (redundantAckReady(p)) {
+                if ((!quiet() || a.link.ackPair) && idleForReturnPing(p, now)) health.requestPing(p, now);
+                if (!ack.snapshot(w, now)) return;
+                redundantAt = Time.NEVER;
+                copyFrom = -1;
+                retention.writeCreditCopies(w);
             } else if ((first || a.link.ackPair) && FrameClass.maySend(p, FrameKind.PIPE_ACK, -1)) {
                 // The first record's snapshot, or the answer to a PIPE_PING on its pipe pair; the answer carries a
                 // PIPE_PING of its own once the pipe has been idle for R_p.
                 if (a.link.ackPair && idleForReturnPing(p, now)) health.requestPing(p, now);
                 snapped = ack.snapshot(w, now, false);
-            } else if (redundantAckReady() && p == second) {
-                if (!quiet() && idleForReturnPing(p, now)) health.requestPing(p, now);
-                ack.snapshot(w, now);
-                ackChanged = false;
-                retention.writeCreditCopies(w);
             }
             // A snapshot the record refused (a planned delay holds it, or it did not fit) stays owed: the answer to a
             // PIPE_PING on the pipe pair goes with the record that takes it.
@@ -574,7 +573,7 @@ final class PathSession implements PathLayer {
             a.link.ackPair = false;
         }
         a.link.firstRecord = false;
-        if (a.health.needPing() && FrameClass.maySend(p, FrameKind.PIPE_PING, -1) && a.health.out() != Attach.OUT_FAILED && health.pingAllowed(port.now()) && health.oldestPingWaiter(p)) {
+        if (health.pingAllowed(p, port.now())) {
             if (w.pathFrame(FrameKind.PIPE_PING, VarInt.length(FrameType.PIPE_PING), true, false, FrameEncoder::pipePing)) {
                 w.pingWritten(health.pingWritten(p, port.now()));
                 if (a.prob.revalPing()) w.revalPingWritten();
@@ -607,11 +606,10 @@ final class PathSession implements PathLayer {
         Attach a = p.mp();
         if (((a.link.firstRecord && ack != null && hasEntries()) || a.link.ackPair)
                 && FrameClass.maySend(p, FrameKind.PIPE_ACK, -1)) return true;
-        if (a.health.needPing() && FrameClass.maySend(p, FrameKind.PIPE_PING, -1)
-                && health.pingAllowed(port.now()) && health.oldestPingWaiter(p)) return true;
+        if (health.pingAllowed(p, port.now())) return true;
         Pipe primary = primary();
         if (FrameClass.CONTROL.maySend(p) && ack != null && ack.due(port.now()) && (p == primary || primary == null)) return true;
-        if (redundantAckReady() && p == second()) return true;
+        if (redundantAckReady(p)) return true;
         if (ol.log.room() != 0) {
             for (Pipe q : pipes.all()) {
                 if (q.mp() == null || q.mp().health.retired()) continue;
@@ -716,7 +714,7 @@ final class PathSession implements PathLayer {
                     : retention.prefixTimers(tiers.buildGate(), false);
             case JOIN_BACKOFF -> joins.backoffTimer(now, false);
             case EPOCH -> joins.epochTimers(now, false);
-            case ACK_COPY -> ackChanged ? redundantAt : Time.NEVER;
+            case ACK_COPY -> redundantAt;
             case PING -> health.pingTimer(now, false);
             case CUSTOM_PICK -> scheduler.pickDeadline();
             case PROBATION -> probation.probationTimers(now, false);
@@ -732,7 +730,7 @@ final class PathSession implements PathLayer {
         health.pipeTimers(now, true);
         joins.backoffTimer(now, true);
         joins.epochTimers(now, true);
-        if (ackChanged && redundantAt != Time.NEVER && now >= redundantAt) {
+        if (redundantAt != Time.NEVER && now >= redundantAt) {
             redundantAt = Time.NEVER;
             pipes.wakeWriters();
         }
@@ -741,13 +739,27 @@ final class PathSession implements PathLayer {
         if (tiers.onTimeout(now)) pipes.wakeWriters();
     }
 
-    private boolean redundantAckReady() {
-        return ackChanged && (redundantAt == Time.NEVER || port.now() >= redundantAt);
+    private void primaryAckSent(Pipe p, long now) {
+        if (controlPipeExcept(p.id) == null) {
+            copyFrom = -1;
+            redundantAt = Time.NEVER;
+            return;
+        }
+        if (copyFrom < 0) redundantAt = Time.add(now, 50 * Time.MILLISECOND);
+        else if (copyFrom != p.id && (redundantAt == Time.NEVER || now >= redundantAt)) pipes.wakeWriters();
+        copyFrom = p.id;
     }
 
-    /** A pipe became SUSPECT: a changed acknowledgement waiting for its redundant copy goes now. */
-    void suspectedRedundantAck() {
-        if (primary() != null && ackChanged) redundantAt = port.now();
+    private boolean redundantAckReady(Pipe p) {
+        return copyFrom >= 0 && (redundantAt == Time.NEVER || port.now() >= redundantAt)
+                && p == controlPipeExcept(copyFrom);
+    }
+
+    private void suspectedRedundantAck(Pipe p) {
+        if (copyFrom == p.id) {
+            redundantAt = Time.NEVER;
+            pipes.wakeWriters();
+        }
     }
 
     // ---- PathLayer ----
@@ -947,9 +959,11 @@ final class PathSession implements PathLayer {
         @Override public void endLeaving(Stream st) { retention.endLeaving(st); }
         @Override public void checkLeaving() { retention.checkLeaving(); }
         @Override public void eachAwaitingAck(java.util.function.Consumer<Stream> visitor) { retention.eachAwaitingAck(visitor); }
-        @Override public Pipe leavingTarget(Tiers.Gate g, Stream st) { return scheduler.leavingTarget(g, st); }
-        @Override public double bindingRate(Pipe p) { return scheduler.bindingRate(p); }
-        @Override public double backlog(Pipe p, double rate) { return scheduler.backlog(p, rate); }
+        @Override public Pipe leavingTarget(Tiers.Gate g, Stream st, Pipe source) { return scheduler.leavingTarget(g, st, source); }
+        @Override public boolean canJudgeBindings(long now) { return scheduler.canJudgeBindings(now); }
+        @Override public boolean mayLeaveSlowPipe() { return scheduler.mayLeaveSlowPipe(); }
+        @Override public long leaveAt(Pipe source, Pipe target, long ahead) { return scheduler.leaveAt(source, target, ahead); }
+        @Override public long bindingDeadline() { return scheduler.bindingDeadline(); }
         @Override public boolean spreads(Stream st) { return scheduler.policyOf(st) != CoreConfig.Policy.AFFINITY; }
         @Override public void prefixResent(Pipe p, long bytes) { resume.resent(p, bytes); }
         @Override public void resumed() {
@@ -962,7 +976,7 @@ final class PathSession implements PathLayer {
         @Override public void startReinjectHold(Pipe p) { resume.startReinjectHold(p); }
         @Override public SessionState state() { return port.state(); }
         @Override public void statusLost(Pipe p, long seq) { tiers.statusLost(p, seq); }
-        @Override public void suspectedRedundantAck() { PathSession.this.suspectedRedundantAck(); }
+        @Override public void suspectedRedundantAck(Pipe p) { PathSession.this.suspectedRedundantAck(p); }
         @Override public void suspend(Throwable cause) { resume.suspend(cause); }
         @Override public void suspended(long graceDeadline) { port.suspended(graceDeadline); }
         @Override public long tSuspect(Pipe p) { return health.tSuspect(p); }

@@ -80,7 +80,7 @@ final class PathHealth {
         SessionState state();
 
         /** See {@link PathSession}. */
-        void suspectedRedundantAck();
+        void suspectedRedundantAck(Pipe p);
 
         /** See {@link Resume}. */
         void suspend(Throwable cause);
@@ -120,7 +120,6 @@ final class PathHealth {
     private final long[] pingTimes = new long[8];
     private int pingIdx;
     private int pingCount;
-    private long pingWakeAt = Time.NEVER;
 
     PathHealth(CoreConfig cfg, SessionStats stats, Features feat, PipeTable pipes, AckEngine ack, KeepAlive ka, Outbox outbox, PathMetrics metrics,
                Port port) {
@@ -135,30 +134,38 @@ final class PathHealth {
         this.metrics = metrics;
     }
 
-    boolean pingAllowed(long now) {
-        return pingCount < 8 || now >= Time.add(pingTimes[pingIdx], Time.SECOND);
+    private int pingSlots(long now) {
+        int slots = pingTimes.length - pingCount;
+        while (slots < pingTimes.length && now >= pingExpiry(slots)) slots++;
+        return slots;
     }
 
-    void pingSent(long now) {
-        pingTimes[pingIdx] = now;
-        pingIdx = (pingIdx + 1) % pingTimes.length;
-        if (pingCount < 8) pingCount++;
-    }
-
-    long pingNext() {
-        return pingCount < 8 ? 0 : Time.add(pingTimes[pingIdx], Time.SECOND);
+    private long pingExpiry(int slots) {
+        return Time.add(pingTimes[(pingIdx + slots) % pingTimes.length], Time.SECOND);
     }
 
     private static boolean pingWaiter(Pipe p) {
-        return p.liveOut() && !p.out().failed() && !p.mp().handshaking() && p.mp().health.needPing
+        return p.liveOut() && p.mp().health.needPing && !p.out().failed() && !p.mp().handshaking()
                 && FrameClass.maySend(p, FrameKind.PIPE_PING, p.id);
     }
 
-    boolean oldestPingWaiter(Pipe p) {
+    static boolean pingCanCompete(Pipe p, long now) {
+        if (!pingWaiter(p) || !p.holdState().mayWrite(HoldState.Kind.OTHER)) return false;
+        var lane = p.out().lane(0);
+        return lane != null && !lane.st.shut() && !lane.tx.writing() && !lane.tx.notWritable()
+                && !lane.tx.hasParked() && !Shaping.delaying(p, now);
+    }
+
+    boolean pingAllowed(Pipe p, long now) {
+        if (!pingWaiter(p)) return false;
+        int slots = pingSlots(now);
+        if (slots == 0) return false;
+        if (slots >= pipes.all().size()) return true;
+        long since = p.mp().health.pingSince;
         for (Pipe q : pipes.all()) {
-            if (q != p && pingWaiter(q) && q.mp().health.pingSince < p.mp().health.pingSince) {
-                return false;
-            }
+            if (q == p || !pingCanCompete(q, now)) continue;
+            long other = q.mp().health.pingSince;
+            if ((other < since || (other == since && q.id < p.id)) && --slots == 0) return false;
         }
         return true;
     }
@@ -641,12 +648,14 @@ final class PathHealth {
 
     /** The PIPE_PING rate limit deadline while a pipe waits to ping; Time.NEVER when none. */
     long pingTimer(long now, boolean apply) {
+        int slots = pingTimes.length - pingCount;
+        if (pingCount == 0 || slots >= pipes.all().size()) return Time.NEVER;
+        int waiters = 0;
         for (Pipe p : pipes.all()) {
-            if (pingWaiter(p)) {
-                long t = pingNext();
-                if (t == 0 || t == pingWakeAt) return Time.NEVER;
-                if (!apply || t > now) return t;
-                pingWakeAt = t;
+            if (pingCanCompete(p, now) && ++waiters > slots) {
+                long due = pingExpiry(slots);
+                if (!apply || due > now) return due;
+                pingCount = pingTimes.length - pingSlots(now);
                 pipes.wakeWriters();
                 break;
             }
@@ -723,8 +732,7 @@ final class PathHealth {
                 if (qa.link.unacked()) {
                     makeSuspect(q);
                 } else {
-                    qa.health.needPing = true;
-                    qa.health.pingSince = port.now();
+                    requestPing(q, port.now());
                 }
             }
         }
@@ -745,11 +753,10 @@ final class PathHealth {
         port.unsettle(p);
         port.checkTakeover();
         port.reinjectPipe(p);
-        a.health.needPing = true;
+        requestPing(p, port.now());
         a.health.suspPing = true;
-        a.health.pingSince = port.now();
         port.emitPipeState(p);
-        port.suspectedRedundantAck();
+        port.suspectedRedundantAck(p);
     }
 
     /** Removes an attachment gracefully (drain) or abruptly; false when unknown. */
@@ -941,6 +948,7 @@ final class PathHealth {
     /** A PIPE_PING is owed on the pipe from now on. */
     void requestPing(Pipe p, long now) {
         Slot h = p.mp().health;
+        if (h.needPing) return;
         h.needPing = true;
         h.pingSince = now;
     }
@@ -982,6 +990,16 @@ final class PathHealth {
         if (ol.lane == 0) p.mp().health.pingsAnswered += ol.drainAcknowledgedPings();
     }
 
+    /** A probe was sent or its writer can no longer take a slot. */
+    void wakeOtherPingWaiters(Pipe source, long now) {
+        for (Pipe p : pipes.all()) {
+            if (p != source && pingCanCompete(p, now)) {
+                pipes.wakeWriters();
+                return;
+            }
+        }
+    }
+
     /** The owed PIPE_PING went out on the pipe; returns whether it is that of a suspicion. */
     boolean pingWritten(Pipe p, long now) {
         Slot h = p.mp().health;
@@ -992,7 +1010,10 @@ final class PathHealth {
         h.lastPing = now;
         h.probeDraw = Double.NaN; // the next wait is drawn anew
         h.probeHold = -1;
-        pingSent(now);
+        pingCount = pingTimes.length - pingSlots(now) + 1;
+        pingTimes[pingIdx] = now;
+        pingIdx = (pingIdx + 1) % pingTimes.length;
+        wakeOtherPingWaiters(p, now);
         return susp;
     }
 

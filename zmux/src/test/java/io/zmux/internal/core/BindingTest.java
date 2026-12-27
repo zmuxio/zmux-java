@@ -1,6 +1,7 @@
 package io.zmux.internal.core;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -185,6 +186,124 @@ class BindingTest {
         // Once the slow pipe is lost, its data must go out again whatever becomes of the copies.
         s.mp().retention.reinjectPipe(near);
         assertEquals(end, slot.history.resendBytes());
+    }
+
+    @Test void exhaustedCreditRechecksTheRateAtTheFirstEligibleNanosecond() throws Exception {
+        start(CoreConfig.DEFAULT_OVERFLOW_DELAY);
+        Stream st = bound(near, 8 * KIB);
+        transmit();
+        s.setPolicy(CoreConfig.Policy.SPREAD_ROUND_ROBIN);
+        s.sending().write(st, ByteBuffer.allocate(100), false);
+        Poke.set(st.snd, "maxData", st.snd.sent());
+
+        var paths = s.mp();
+        var oldest = near.out().snd.samples().getFirst();
+        double limit = paths.scheduler.bindingRate(far) / 2;
+        long at = oldest.sent() + paths.metrics.pto(near) + (long) ((oldest.backlog() + oldest.lead()) * 1e9 / limit) + 1;
+        s.setNow(at - 1);
+        var gate = paths.tiers.buildGate();
+        paths.retention.checkLeaving();
+        paths.retention.prefixTimers(gate, true);
+        assertNull(st.snd.mp().ret.leaving());
+        assertEquals(at, paths.retention.prefixTimers(gate, false));
+        s.setNow(at);
+        paths.retention.prefixTimers(gate, true);
+        assertSame(far, st.snd.mp().ret.leaving().to());
+        assertTrue(paths.retention.prefixTimers(gate, false) > at);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"32, 5, false", "96, 5, true", "32, 350, true"})
+    void equalRatesCanSeparateAsTheOldestSamplesAge(int farKiB, int farRttVarMs, boolean canLeave) throws Exception {
+        start(CoreConfig.DEFAULT_OVERFLOW_DELAY);
+        for (Pipe p : s.pipes().all()) {
+            measured(p, 1e6, 0, 0);
+            rtt(p, "smoothed", 20 * MS);
+            rtt(p, "rttvar", (p == near ? 5 : farRttVarMs) * MS);
+            var send = p.out().snd;
+            Poke.set(send, "so", send.cum() + 256 * KIB);
+            int volume = (p == near ? 32 : farKiB) * KIB;
+            send.samples().clear();
+            send.samples().add(new Pipe.Sample(send.cum() + volume, now, 0, now, now, 0, false, volume, false));
+        }
+        var scheduler = s.mp().scheduler;
+        assertEquals(scheduler.bindingRate(near), scheduler.bindingRate(far));
+        assertEquals(canLeave, scheduler.mayLeaveSlowPipe());
+        assertEquals(canLeave, scheduler.leaveAt(near, far, 256 * KIB) != Time.NEVER);
+    }
+
+    @Test void cancellingAnUnopenedDirectionConsumesItsBindingProjection() throws Exception {
+        start(CoreConfig.DEFAULT_OVERFLOW_DELAY);
+        bound(near, 8 * KIB);
+        transmit();
+        Stream waiting = bound(near, 8 * KIB);
+        s.setNow(now += PathScheduler.JUDGE_EVERY);
+        var paths = s.mp();
+        paths.retention.prefixTimers(paths.tiers.buildGate(), true);
+        long at = paths.scheduler.bindingDeadline();
+        assertTrue(at > now && at < Time.NEVER);
+        assertFalse(waiting.idSet);
+        s.sending().reset(waiting, 0);
+        assertTrue(waiting.snd.cancelled());
+        s.setNow(at);
+        paths.retention.prefixTimers(paths.tiers.buildGate(), true);
+        assertTrue(paths.protocolDeadline(ProtocolTimeline.Reason.PREFIX_REPAIR, at) > at);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "AFFINITY, remove", "AFFINITY, suspect", "AFFINITY, failure", "AFFINITY, reset",
+            "AFFINITY, policy", "AFFINITY, close", "AFFINITY, no gate",
+            "SPREAD_ROUND_ROBIN, remove", "SPREAD_ROUND_ROBIN, suspect", "SPREAD_ROUND_ROBIN, failure",
+            "SPREAD_ROUND_ROBIN, reset", "SPREAD_ROUND_ROBIN, policy", "SPREAD_ROUND_ROBIN, close",
+            "SPREAD_ROUND_ROBIN, no gate"})
+    void anObsoleteProjectionDoesNotKeepThePrefixTimerDue(CoreConfig.Policy policy, String transition) throws Exception {
+        start(CoreConfig.DEFAULT_OVERFLOW_DELAY);
+        Stream st = bound(near, 8 * KIB);
+        transmit();
+        s.sending().write(st, ByteBuffer.allocate(8 * KIB), false);
+        var paths = s.mp();
+        if (policy == CoreConfig.Policy.AFFINITY) {
+            now += PathScheduler.JUDGE_EVERY;
+        } else {
+            s.setPolicy(policy);
+            Poke.set(st.snd, "maxData", st.snd.sent());
+            now = near.out().snd.samples().getFirst().sent() + paths.metrics.pto(near);
+        }
+        s.setNow(now);
+        var gate = paths.tiers.buildGate();
+        paths.retention.checkLeaving();
+        paths.retention.prefixTimers(gate, true);
+        long due = policy == CoreConfig.Policy.AFFINITY ? paths.scheduler.bindingDeadline()
+                : paths.retention.prefixTimers(gate, false);
+        assertTrue(due > now && due < Time.NEVER, "armed a future comparison");
+        if (policy != CoreConfig.Policy.AFFINITY) assertEquals(due, Poke.get(paths.retention, "leavingAt"));
+
+        switch (transition) {
+            case "remove" -> paths.health.retire(far);
+            case "suspect" -> paths.health.makeSuspect(far);
+            case "failure" -> s.removePipe(far.id, false);
+            case "reset" -> s.sending().reset(st, 0);
+            case "policy" -> s.setPolicy(policy == CoreConfig.Policy.AFFINITY
+                    ? CoreConfig.Policy.SPREAD_ROUND_ROBIN : CoreConfig.Policy.AFFINITY);
+            case "close" -> s.close(0, new byte[0]);
+            case "no gate" -> {
+                near.mp().topologyExcluded(Action.DIR_OUT);
+                far.mp().topologyExcluded(Action.DIR_OUT);
+                assertNull(paths.tiers.buildGate());
+            }
+            default -> throw new AssertionError(transition);
+        }
+        s.setNow(due);
+        paths.onTimeout(due);
+        assertTrue(paths.protocolDeadline(ProtocolTimeline.Reason.PREFIX_REPAIR, due) > due,
+                "expired comparison was consumed");
+        if (transition.equals("no gate")) {
+            near.mp().topologyExcluded(0);
+            far.mp().topologyExcluded(0);
+            paths.retention.prefixTimers(paths.tiers.buildGate(), true);
+            assertTrue(paths.protocolDeadline(ProtocolTimeline.Reason.PREFIX_REPAIR, due) > due);
+        }
     }
 
     private void transmit() {

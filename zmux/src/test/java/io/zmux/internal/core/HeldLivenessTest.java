@@ -68,13 +68,18 @@ class HeldLivenessTest {
         var primary = s.pipes().get(0);
         var health = s.mp().health;
         hold(s, backup.id);
-        health.requestPing(backup, 0);
-        health.requestPing(primary, Time.SECOND);
-        assertFalse(health.oldestPingWaiter(primary));
+        s.setNow(2 * Time.SECOND);
+        for (int i = 0; i < 7; i++) {
+            CoreProbe.ping(s, primary.id);
+            assertTrue(HeldFixture.drain(s, primary.id).contains(Map.of("type", "PIPE_PING")));
+        }
+        health.requestPing(backup, s.now());
+        health.requestPing(primary, s.now() + 1);
+        assertFalse(health.pingAllowed(primary, s.now() + 1));
         Poke.set(backup.mp().health, "out", Attach.OUT_DRAINING);
         Poke.set(backup.mp().health, "abandonSent", true);
         Poke.set(backup.mp().health, "abandonRecv", true);
-        assertTrue(health.oldestPingWaiter(primary));
+        assertTrue(health.pingAllowed(primary, s.now() + 1));
     }
 
     @Test void aFullSuspendedJoinerCanDisplaceALiveHeldAttachment() throws Exception {

@@ -22,16 +22,16 @@ class ControlOrderTest {
         Pipe slow = pipe(s, Attach.OUT_ACTIVE, 3, 20);
         Pipe fast = pipe(s, Attach.OUT_ACTIVE, 3, 10);
         Pipe tie = pipe(s, Attach.OUT_ACTIVE, 3, 10);
-        assertSame(fast, s.mp().primary()); assertSame(tie, s.mp().second());
+        assertSame(fast, s.mp().primary()); assertSame(tie, s.mp().controlPipeExcept(s.mp().primary().id));
         Poke.set(fast.out(), "failed", true); Poke.set(tie.mp().health, "retired", true);
-        assertSame(slow, s.mp().primary()); assertSame(highNumber, s.mp().second());
+        assertSame(slow, s.mp().primary()); assertSame(highNumber, s.mp().controlPipeExcept(s.mp().primary().id));
         Poke.set(slow.mp().health, "out", Attach.OUT_DRAINING);
-        assertSame(highNumber, s.mp().primary()); assertSame(standby, s.mp().second());
+        assertSame(highNumber, s.mp().primary()); assertSame(standby, s.mp().controlPipeExcept(s.mp().primary().id));
         Poke.set(highNumber.mp().health, "out", Attach.OUT_FAILED); Poke.set(standby.mp().health, "out", Attach.OUT_CLOSED);
-        assertSame(joining, s.mp().primary()); assertSame(slow, s.mp().second());
+        assertSame(joining, s.mp().primary()); assertSame(slow, s.mp().controlPipeExcept(s.mp().primary().id));
         Poke.set(slow.mp().health, "abandonSent", true); Poke.set(slow.mp().health, "abandonRecv", true);
-        assertSame(joining, s.mp().primary()); assertNull(s.mp().second());
-        Poke.set(joining, "out", null); assertNull(s.mp().primary()); assertNull(s.mp().second());
+        assertSame(joining, s.mp().primary()); assertNull(s.mp().controlPipeExcept(s.mp().primary().id));
+        Poke.set(joining, "out", null); assertNull(s.mp().primary());
     }
     @Test void onlyLiveOutboundSamplesSetTheDelayBaseline() {
         Session s = session();
@@ -94,7 +94,7 @@ class ControlOrderTest {
                 }
                 var expected = oldOrder(s);
                 assertSame(expected.isEmpty() ? null : expected.getFirst(), s.mp().primary());
-                assertSame(expected.size() < 2 ? null : expected.get(1), s.mp().second());
+                if (!expected.isEmpty()) assertSame(expected.size() < 2 ? null : expected.get(1), s.mp().controlPipeExcept(expected.getFirst().id));
                 for (Pipe p : s.pipes.all()) assertEquals(oldOwd(s,p), s.mp().metrics.owd(p));
                 assertEquals(original, s.pipes.all(), "query must not reorder the authoritative pipe list");
             }

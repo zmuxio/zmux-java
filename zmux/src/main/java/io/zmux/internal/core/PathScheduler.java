@@ -72,8 +72,12 @@ public final class PathScheduler {
     private final PathMetrics metrics;
     private final Decision dec = new Decision();
     private final Decision probeDecision = new Decision();
-    /** When the affinity bindings are judged next. */
+    /** Earliest projected change of binding cost. */
+    private long bindingDeadline = Time.NEVER;
+    /** Earliest time a new judgement is allowed. */
     private long judgeAt = Long.MIN_VALUE;
+    /** Even an idle direction can resume using an earlier affinity binding. */
+    private boolean hasUsedBindings;
     /** The pipes' prices are those of the current write opportunity. */
     private boolean priced;
     // Custom policy.
@@ -625,15 +629,15 @@ public final class PathScheduler {
      * The pipe that takes the copies of a direction which leaves slow pipes: the one it is bound to, the fastest under a
      * policy that spreads; null while there is none usable.
      */
-    Pipe leavingTarget(Tiers.Gate g, Stream st) {
+    Pipe leavingTarget(Tiers.Gate g, Stream st, Pipe source) {
         if (policyOf(st) == CoreConfig.Policy.AFFINITY) {
             Pipe bound = boundPipe(st);
-            return bound != null && port.gateUsable(g, bound) ? bound : null;
+            return bound != null && bound != source && port.gateUsable(g, bound) ? bound : null;
         }
         Pipe best = null;
         double most = 0;
         for (Pipe q : g.pipes) {
-            if (g.tierOf(q) > g.last()) continue;
+            if (q == source || g.tierOf(q) > g.last()) continue;
             double rate = bindingRate(q);
             if (best == null || rate > most || (rate == most && q.id < best.id)) {
                 best = q;
@@ -682,6 +686,92 @@ public final class PathScheduler {
         return Math.max(rate, 1);
     }
 
+    /**
+     * First instant when the source needs longer for its bytes than the alternative needs for its bytes plus margin.
+     * After one PTO the oldest unacknowledged sample bounds the time per byte by a rising straight line. If the
+     * alternative starts slowing before the crossing, use the difference of the two slopes.
+     */
+    private long laterAt(Pipe source, double rate, double bytes, Pipe other, double otherRate, double otherBytes,
+                         double margin) {
+        double reference = otherBytes / otherRate + margin;
+        if (bytes / rate > reference) return port.now();
+        var samples = source.out().snd.samples();
+        if (bytes <= 0 || bytes <= reference || samples.isEmpty()) return Time.NEVER;
+        var sample = Seq.first(samples);
+        double volume = sample.backlog() + sample.lead();
+        long anchor = Time.add(sample.sent(), metrics.pto(source));
+        double elapsed = volume * (reference / bytes) * Time.SECOND;
+        var others = other.out().snd.samples();
+        if (otherBytes > 0 && !others.isEmpty()) {
+            var peer = Seq.first(others);
+            double peerVolume = peer.backlog() + peer.lead();
+            double starts = Time.sub(Time.add(peer.sent(), metrics.pto(other)), anchor)
+                    + peerVolume * Time.SECOND / otherRate;
+            if (elapsed >= starts) {
+                double slope = (otherBytes / bytes) * (volume / peerVolume);
+                double atFloor = otherBytes + margin;
+                double floorCrossing = bytes > atFloor ? volume * (atFloor / bytes) * Time.SECOND : Double.POSITIVE_INFINITY;
+                elapsed = Math.min(floorCrossing, slope < 1 ? starts + (elapsed - starts) / (1 - slope)
+                        : Double.POSITIVE_INFINITY);
+                if (elapsed >= volume * Time.SECOND) return Time.NEVER;
+            }
+        }
+        // A strict comparison still false at this cut cannot become true within the same nanosecond.
+        return Time.add(Math.max(port.now(), Time.add(anchor, (long) Math.floor(elapsed))), 1);
+    }
+
+    /**
+     * Can two outbound rates differ enough to move data, now or as their oldest samples age?
+     * Bound the fastest possible rate by the latest PTO and largest batch, and the slowest by
+     * the earliest PTO and smallest batch. Until the fast bound starts falling its rate is
+     * constant. Afterwards the ratio of the two ages decreases towards one.
+     */
+    boolean mayLeaveSlowPipe() {
+        if (pipes.all().size() < 2) return false;
+        double fast = 0, slow = Double.POSITIVE_INFINITY;
+        double largest = 0, smallest = Double.POSITIVE_INFINITY;
+        long earliest = Time.NEVER, latest = Long.MIN_VALUE;
+        for (Pipe p : pipes.all()) {
+            if (p.mp() == null || p.out() == null || !p.mp().liveOut()) continue;
+            double rate = bindingRate(p);
+            fast = Math.max(fast, rate);
+            var send = p.out().snd;
+            if (send.so() > send.cum()) slow = Math.min(slow, rate);
+            if (send.samples().isEmpty()) {
+                largest = Double.POSITIVE_INFINITY; // this pipe's rate can stay constant
+                continue;
+            }
+            var first = Seq.first(send.samples());
+            long anchor = Time.add(first.sent(), metrics.pto(p));
+            double volume = first.backlog() + first.lead();
+            latest = Math.max(latest, anchor);
+            earliest = Math.min(earliest, anchor);
+            largest = Math.max(largest, volume);
+            smallest = Math.min(smallest, volume);
+        }
+        if (fast > Retention.MUCH_FASTER * slow) return true;
+        if (smallest == Double.POSITIVE_INFINITY || fast <= Retention.MUCH_FASTER) return false;
+        double headStart = Time.sub(latest, earliest) * (fast / Time.SECOND);
+        return largest + headStart >= Retention.MUCH_FASTER * smallest;
+    }
+
+    /** Both the rate and the arrival advantage must hold for the same outstanding bytes. */
+    long leaveAt(Pipe p, Pipe q, long ahead) {
+        if (ahead == 0) return Time.NEVER;
+        double slow = bindingRate(p), fast = bindingRate(q);
+        long rateAt = laterAt(p, slow, 1, q, fast, Retention.MUCH_FASTER, 0);
+        double trips = (p.mp().rtt().min() + (double) q.mp().rtt().min()) / 2e9;
+        return Math.max(rateAt, laterThanBacklog(p, slow, (double) ahead, q, fast, 0, trips));
+    }
+
+    /** The backlog is the larger of the carrier queue and the flight beyond one round trip. */
+    private long laterThanBacklog(Pipe p, double rate, double bytes, Pipe q, double fast, double load, double margin) {
+        long queue = laterAt(p, rate, bytes, q, fast, load + metrics.queued(q), margin);
+        long flight = laterAt(p, rate, bytes, q, fast, load + (q.out().snd.so() - q.out().snd.cum()),
+                margin - q.mp().rtt().min() / 1e9);
+        return Math.max(queue, flight);
+    }
+
     private boolean rateKnown(Pipe p) {
         RateEstimator e = p.out().snd.re();
         return e.recent(port.now()) && Time.sub(port.now(), e.measuredAt()) >= SETTLE_ROUNDS * p.mp().rtt().smoothed();
@@ -728,6 +818,7 @@ public final class PathScheduler {
         StreamSlot slot = st.snd.mp().sched;
         slot.bindPipe = p.id;
         slot.bindSet = true;
+        hasUsedBindings = true;
         rebindCredit(st);
     }
 
@@ -736,8 +827,13 @@ public final class PathScheduler {
      * directions have to send all change. The new data of a direction that moves goes to the other pipe at once.
      */
     void refreshBindings(Tiers.Gate g) {
-        if (g == null || pipes.all().size() < 2 || port.now() < judgeAt) return;
+        if (g == null || pipes.all().size() < 2) {
+            bindingDeadline = Time.NEVER;
+            return;
+        }
+        if (port.now() < judgeAt) return;
         judgeAt = Time.add(port.now(), JUDGE_EVERY);
+        bindingDeadline = Time.NEVER;
         pricePipes(g, true);
         StreamScheduler.Iter it = judged.reset(sched);
         for (Stream st = it.next(); st != null; st = it.next()) judge(g, st);
@@ -749,9 +845,40 @@ public final class PathScheduler {
         Pipe p = boundPipe(st);
         if (p == null || policyOf(st) != CoreConfig.Policy.AFFINITY) return;
         Pipe q = betterPipe(g, st, p);
-        if (q == p) return;
+        if (q == p) {
+            if (st.unsent() != 0 && !p.out().snd.samples().isEmpty()) reconsiderBinding(g, st, p);
+            return;
+        }
         bind(st, q);
         port.moved(st);
+    }
+
+    boolean canJudgeBindings(long now) { return hasUsedBindings && now >= judgeAt && pipes.all().size() >= 2; }
+
+    /** When the bindings are judged next without another delivery, never before a judgement is allowed. */
+    long bindingDeadline() { return Math.max(judgeAt, bindingDeadline); }
+
+    /** The next cost comparison that can move this direction even in the absence of another delivery. */
+    private void reconsiderBinding(Tiers.Gate gate, Stream st, Pipe p) {
+        double load = otherLoad(p, st) + expectedBytes(st);
+        int tier = passingTier(gate, st);
+        for (Pipe q : tier < 0 ? gate.pipes : gate.tierPipes(tier)) {
+            if (q == p) continue;
+            double rate = p.mp().sched.rate, fast = q.mp().sched.rate;
+            double otherDemand = otherLoad(q, st) + expectedBytes(st);
+            double margin = (metrics.owd(q) - metrics.owd(p) + (double) p.mp().rtt().smoothed()) / 1e9;
+            double trial = q.mp().sched.guess
+                    ? Math.nextDown(trialCost(p, q)) - metrics.owd(p) / 1e9 : 0;
+            double queue = load + metrics.queued(p);
+            double flight = load + (p.out().snd.so() - p.out().snd.cum());
+            double trip = p.mp().rtt().min() / 1e9;
+            long byQueue = Math.max(laterThanBacklog(p, rate, queue, q, fast, otherDemand, margin),
+                    laterAt(p, rate, queue, q, fast, 0, trial));
+            long byFlight = Math.max(laterThanBacklog(p, rate, flight, q, fast, otherDemand, margin + trip),
+                    laterAt(p, rate, flight, q, fast, 0, trial + trip));
+            long crossing = Math.min(byQueue, byFlight);
+            if (crossing > port.now()) bindingDeadline = Math.min(bindingDeadline, crossing);
+        }
     }
 
     /**
@@ -765,7 +892,11 @@ public final class PathScheduler {
         double stay = bindingCost(p, st);
         long srtt = p.mp().rtt().smoothed();
         if (bindingCost(q, st) + srtt / 1e9 >= stay) return p;
-        return q.mp().sched.guess && stay < TRY_ROUNDS * (srtt + q.mp().rtt().smoothed()) / 1e9 ? p : q;
+        return q.mp().sched.guess && stay < trialCost(p, q) ? p : q;
+    }
+
+    private static double trialCost(Pipe p, Pipe q) {
+        return TRY_ROUNDS * (p.mp().rtt().smoothed() + (double) q.mp().rtt().smoothed()) / 1e9;
     }
 
     boolean customOk(Decision d, Stream st) {

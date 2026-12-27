@@ -449,6 +449,7 @@ public final class Transmitter {
         Pipe.OutLane ol = p.out().lane(lane);
         if (ol == null || ol.st.shut() || ol.tx.writing() || ol.tx.notWritable()) return false;
         if (!b.beginEncoding(pipeId, lane)) return false;
+        boolean pingContender = PathHealth.pingCanCompete(p, t);
         try {
             if (ol.tx.hasParked() && life.closePending() && !ol.tx.closeSent && !life.waitingLanes()) ol.tx.discardParked();
             if (ol.tx.hasParked()) {
@@ -467,6 +468,9 @@ public final class Transmitter {
             throw failure;
         } finally {
             writer.detach();
+            if (pingContender && p.mp().health.needPing() && !PathHealth.pingCanCompete(p, t)) {
+                mp().health.wakeOtherPingWaiters(p, t);
+            }
         }
         b.discard();
         if (p.mp() != null) ol.log.trim(ol, ol.lane == 0 ? p.out().snd.historySize() : 0);
@@ -685,6 +689,9 @@ public final class Transmitter {
             RateEstimator e = p.out().snd.re();
             e.blockedNow(!writable);
             if (!writable && dataForPipe(p)) e.blocked();
+        }
+        if (!writable && lane == 0 && p.mp() != null && p.mp().health.needPing()) {
+            mp().health.wakeOtherPingWaiters(p, t);
         }
         if (writable) {
             p.out().took(t);
@@ -1110,10 +1117,11 @@ public final class Transmitter {
 
     /** Queues STREAM_DATA_BLOCKED / DATA_BLOCKED once per limit. */
     private void blockedOn(Stream st, boolean stream, boolean connBlocked) {
-        if (stream && send.markBlocked(st)) ctl.stream(st, ControlQueue.BLOCKED);
-        if (connBlocked && conn.markBlocked()) {
-            ctl.wantDataBlocked();
-        }
+        boolean streamStopped = stream && send.markBlocked(st);
+        boolean connectionStopped = connBlocked && conn.markBlocked();
+        if (streamStopped) ctl.stream(st, ControlQueue.BLOCKED);
+        if (connectionStopped) ctl.wantDataBlocked();
+        if ((streamStopped || connectionStopped) && port.path() instanceof PathSession paths) paths.retention.checkLeaving();
     }
 
     /** The writer's state of one outbound lane. */
