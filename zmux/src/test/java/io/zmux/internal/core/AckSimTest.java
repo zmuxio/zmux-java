@@ -267,6 +267,40 @@ class AckSimTest {
         return s;
     }
 
+    @Test void dataLaneWritesWhileLaneZeroAcknowledges() throws Exception {
+        var info = new CarrierInfo(Framing.BYTES, false, true, true, true);
+        Session client = session(CoreConfig.Role.INITIATOR, info, 0, MP_BIDI);
+        Session peer = session(CoreConfig.Role.RESPONDER, info, 0, MP_BIDI);
+        HeldControlTest.pump(client, peer);
+        CloseWaitSimTest.lane(client, peer);
+        Pipe pipe = client.pipes.get(0);
+        long now = 50 * MS;
+        client.setNow(now);
+        Poke.set(pipe.mp().link, "ackPair", true);
+        Stream stream = client.streams.openStream(true);
+        client.send.write(stream, ByteBuffer.wrap(new byte[]{7}), false);
+        int[] grants = {0};
+        boolean[] shared = {false};
+        client.pipes.writer(0, 1, () -> grants[0]++, null);
+        client.pipes.sharedWriter(() -> shared[0] = true);
+        Batch ack = new Batch();
+        assertTrue(client.pollTransmit(0, 0, ack, Session.DEFAULT_BATCH, now));
+        var frames = new ArrayList<HeldControlTest.Sent>();
+        HeldControlTest.decode(BatchFixture.flat(ack), frames, client.features().ackTime());
+        assertEquals(List.of(FrameKind.PIPE_ACK), frames.stream().map(HeldControlTest.Sent::kind).toList());
+
+        assertTrue(shared[0], "the ACK handoff must publish the pending stream");
+        client.routeOutput();
+        Batch data = new Batch();
+        assertEquals(1, grants[0], "lane 1 must receive the stream grant");
+        assertTrue(client.pollTransmit(0, 1, data, Session.DEFAULT_BATCH, now));
+        assertSame(pipe.out().lane(1), pipe.out().boundLane(stream));
+        client.writeDone(data, null, now);
+        client.writeDone(ack, null, now);
+        client.finishClose();
+        peer.finishClose();
+    }
+
     /** Sends one stream from client to server over c and reports the client's estimates. */
     static Result run(Cfg c) throws Exception {
         return run(c, new End[2]);

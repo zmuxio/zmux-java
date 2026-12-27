@@ -155,23 +155,32 @@ final class PathMetrics {
     double queued(Pipe p) {
         double q = queueBytes(p);
         // Pacing is local, and a write in progress is already in queueBytes.
-        if (p.out() != null && openAs != p && Seq.first(p.out().lanes).tx.refused()) {
+        if (p.out() != null && openAs != p && !Lanes.anyStreamLane(p, tx -> !tx.refused())) {
             q = Math.max(q, NOTSENT_LOWAT);
         }
         return q;
     }
 
-    /** Whether a pipe's carrier takes bytes now (its lane 0). */
+    /** Whether any stream lane can start a write. */
+    static boolean streamOpen(Pipe p) {
+        return p.out() != null && !p.out().failed() && !Pacer.held(p)
+                && Lanes.anyStreamLane(p, Transmitter.LaneTx::open);
+    }
+
     boolean open(Pipe p) {
-        if (p.out() == null || p.out().failed()) return false;
-        return unpaced == p || laneOpen(p, Seq.first(p.out().lanes));
+        if (unpaced == p || openAs == p) return laneZeroOpen(p);
+        return streamOpen(p);
+    }
+
+    boolean laneZeroOpen(Pipe p) {
+        return p.out() != null && laneOpen(p, p.out().lanes.getFirst());
     }
 
     /** Rate observation assumes room on this pipe only, preserving every carrier's actual queue. */
     void unpaced(Pipe p) { unpaced = p; }
 
-    /** An accepting lane whose current write owns its next write opportunity. */
-    boolean writingOnAcceptingLane(Pipe p) {
+    /** Lane zero is accepting bytes and already writing. */
+    boolean writingOnLaneZero(Pipe p) {
         if (p.out() == null || p.out().failed() || Pacer.held(p)) return false;
         var tx = Seq.first(p.out().lanes).tx;
         return tx.writing() && !tx.notWritable();
@@ -182,9 +191,8 @@ final class PathMetrics {
      * stall check evaluates p (openAs), its carrier counts as accepting them.
      */
     boolean laneOpen(Pipe p, Pipe.OutLane ol) {
-        if (Pacer.held(p)) return false;
-        if (openAs == p) return true;
-        return !ol.tx.notWritable() && !ol.tx.writing();
+        if (p.out() == null || p.out().failed()) return false;
+        return unpaced == p || (!Pacer.held(p) && (openAs == p || ol.tx.open()));
     }
 
     /** The pipe evaluated as if its carrier took bytes, or null; set by the write stall check only. */

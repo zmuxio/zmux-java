@@ -2280,8 +2280,7 @@ public final class Session {
             recordsOut = p.out().records();
             inflight = p.out().snd.so() - Math.min(p.out().snd.so(), acked);
             rate = p.out().snd.re().value();
-            Pipe.OutLane l = p.out().lane(0);
-            writable = l != null && !l.tx.notWritable() && !l.tx.writing() && !Pacer.held(p);
+            writable = PathMetrics.streamOpen(p);
         }
         if (p.in() != null) {
             for (Pipe.InLane l : p.in().lanes) { received += l.rx.pos(); recordsIn += l.rx.recs(); }
@@ -3337,7 +3336,7 @@ public final class Session {
         private double arrival(PathSession mp, Pipe candidate, boolean nativePath, int bytes, long deadline,
                                io.zmux.DatagramSendOptions.Carriage carriage, boolean planCopy) {
             if (!nativePath && (carriage == io.zmux.DatagramSendOptions.Carriage.REQUIRE_NATIVE
-                    || !(mp.metrics.open(candidate) || (planCopy && mp.metrics.writingOnAcceptingLane(candidate)))
+                    || !(mp.metrics.laneZeroOpen(candidate) || (planCopy && mp.metrics.writingOnLaneZero(candidate)))
                     || !dg.fitsRecord(tx.recordRoom(candidate), bytes))) return Double.POSITIVE_INFINITY;
             var shape = candidate.shape();
             long wait = nativePath && shape != null ? Math.max(0, Time.sub(shape.nativeReady(), now)) : 0;

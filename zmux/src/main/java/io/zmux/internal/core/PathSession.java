@@ -483,7 +483,7 @@ final class PathSession implements PathLayer {
             routeBuilt = true;
         }
         var decision = scheduler.decision();
-        scheduler.newDecision(decision, pipe, routeGate);
+        scheduler.newDecision(decision, pipe, lane, routeGate);
         if (!scheduler.onPipe(decision, stream)) return false;
         routeLane = lane;
         routeStream = stream;
@@ -522,7 +522,7 @@ final class PathSession implements PathLayer {
         }
         PathScheduler.Decision d = scheduler.decision();
         scheduler.opportunity();
-        scheduler.newDecision(d, p, gate);
+        scheduler.newDecision(d, p, ol, gate);
         if (ol.lane == 0) {
             retention.writeCopies(d, w, a.ret.copyQ());
             if (retention.prefixReady(p) && health.pipeTimers(port.now(), false) > port.now()) {
@@ -635,7 +635,7 @@ final class PathSession implements PathLayer {
             if ((p == primary || primary == null) && tx.controlPending(ol.log.room() != 0)) return true;
         }
         if (!FrameClass.DATA.maySend(p) || ol.log.room() == 0) return false;
-        if (ol.lane == 0 && (!a.ret.copyQ().isEmpty() || (checkPrefix && retention.prefixReady(p))) && metrics.open(p)) return true;
+        if (ol.lane == 0 && (!a.ret.copyQ().isEmpty() || (checkPrefix && retention.prefixReady(p))) && metrics.laneZeroOpen(p)) return true;
         return ol == a.ret.copyLane() && !a.ret.selfCopyQ().isEmpty() && metrics.laneOpen(p, ol);
     }
 

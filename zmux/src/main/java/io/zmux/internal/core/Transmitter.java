@@ -262,8 +262,9 @@ public final class Transmitter {
     }
 
     private boolean outputRemains(Pipe p, Pipe.OutLane lane) {
+        if (!sched.isEmpty()) return true;
         if (lane.tx.hasParked()) return parkedReady(p, lane);
-        if (!sched.isEmpty() || ctl.pending() || dg.queued() || ka.wants() || life.closePending()) return true;
+        if (ctl.pending() || dg.queued() || ka.wants() || life.closePending()) return true;
         Attach a = p.mp();
         return (a != null && (lane.lane == 0 ? !a.ret.copyQ().isEmpty() : !a.ret.selfCopyQ().isEmpty()))
                 || (pipes.shaping() != null && pipes.shaping().wants(p, lane.lane))
@@ -697,6 +698,8 @@ public final class Transmitter {
             p.out().took(t);
             if (p.mp() != null) mp().tryRecover(p);
             pipes.wake(p);
+        } else if (p.mp() != null && pipes.count() > 1 && !sched.isEmpty()) {
+            pipes.wakeWriters();
         }
     }
 
@@ -1229,6 +1232,8 @@ public final class Transmitter {
             if (parked != null) for (Batch part : parked) if (part.reliableWritePending()) return true;
             return false;
         }
+
+        boolean open() { return !writing() && !notWritable(); }
 
         boolean notWritable() {
             return readiness != WriteReadiness.READY;

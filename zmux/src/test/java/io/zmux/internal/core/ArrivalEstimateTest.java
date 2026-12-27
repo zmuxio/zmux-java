@@ -97,6 +97,60 @@ class ArrivalEstimateTest {
         s.finishClose();
     }
 
+    @Test void onlyStreamLanesCountTowardCarrierAvailability() {
+        var s = PipeTargetTest.session();
+        var pipe = s.pipes.get(0);
+        var metrics = s.mp().metrics;
+        s.setWritable(0, 0, false, 0);
+        var data = new Pipe.OutLane(1, INFO, false);
+        pipe.out().add(data);
+        assertFalse(metrics.open(pipe));
+        assertEquals(PathMetrics.NOTSENT_LOWAT, metrics.queued(pipe));
+        Poke.set(data.st, "confirmed", true);
+        assertTrue(metrics.open(pipe));
+        assertFalse(metrics.laneZeroOpen(pipe));
+        assertEquals(0, metrics.queued(pipe));
+        Poke.set(data.tx, "active", new Batch());
+        assertFalse(metrics.open(pipe));
+        assertEquals(0, metrics.queued(pipe));
+        Poke.set(data.tx, "active", null);
+        Poke.set(pipe.mp().ret, "copyLane", data);
+        assertFalse(metrics.open(pipe));
+        assertEquals(PathMetrics.NOTSENT_LOWAT, metrics.queued(pipe));
+        Poke.set(pipe.mp().ret, "copyLane", null);
+        Lanes.shut(data);
+        assertFalse(metrics.open(pipe));
+        assertEquals(PathMetrics.NOTSENT_LOWAT, metrics.queued(pipe));
+        s.finishClose();
+    }
+
+    @Test void agedTierWaitsUntilThePreferredDataLaneIsBusy() {
+        var s = PipeTargetTest.session(CoreConfig.builder().probation(0));
+        var high = s.pipes.get(0);
+        var low = add(s, true, 0, true);
+        Poke.set(low.mp().tier, "peerPrio", 1L);
+        var data = new Pipe.OutLane(1, INFO, true);
+        high.out().add(data);
+        seed(high, 10, 10, 1e6);
+        ready(s, 100, 100);
+        s.conn.sendLimit(1000);
+        s.setNow(s.cfg.overflowDelay() + 1);
+        s.setWritable(high.id, 0, false, s.now());
+        var tiers = s.mp().tiers;
+        var gate = tiers.buildGate();
+        assertTrue(tiers.admits(gate, low));
+        assertFalse(tiers.takes(gate, low), "the preferred data lane is idle");
+        Poke.set(data.tx, "active", new Batch());
+        assertTrue(tiers.takes(gate, low), "the preferred data lane is writing");
+        Poke.set(data.tx, "active", null);
+        int[] wakes = {0};
+        s.pipes.sharedWriter(() -> wakes[0]++);
+        s.setWritable(high.id, 1, false, s.now());
+        assertTrue(wakes[0] > 0, "a refusal must wake the waiting tier");
+        assertTrue(tiers.takes(tiers.buildGate(), low));
+        s.finishClose();
+    }
+
     private static Stream ready(Session s, long bytes, long credit) {
         var st = new Stream(true, true);
         st.urgency = 3;
@@ -182,7 +236,7 @@ class ArrivalEstimateTest {
         Poke.set(slow.mp().rtt(), "smoothed", 7500 * Time.MICROSECOND);
         assertFalse(allowed(s, slow, st, false), "only the common part cancels");
         assertEquals(.0025, d.commonResidual(), 1e-12);
-        scheduler.newDecision(d, slow, null);
+        scheduler.newDecision(d, slow, null, null);
         assertEquals(s.cfg.spreadChunk(), scheduler.reorderBudget(d));
         assertEquals(0, d.commonResidual());
         s.finishClose();

@@ -133,11 +133,11 @@ class QuicServerNameTest {
         client.getOutputStream().flush();
     }
 
-    /** The file's content once it holds the text. */
+    /** The file's content once it holds the text; the client also prints the bytes the server sends. */
     private static String await(Path file, String text) throws Exception {
         long end = System.nanoTime() + 20_000_000_000L;
         for (;;) {
-            var content = Files.readString(file);
+            var content = Files.readString(file, java.nio.charset.StandardCharsets.ISO_8859_1);
             if (content.contains(text)) return content;
             assertTrue(System.nanoTime() - end < 0, () -> "missing " + text);
             Thread.sleep(10);

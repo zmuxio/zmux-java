@@ -106,13 +106,14 @@ public final class PathScheduler {
     /** Probes placement without consuming a turn or requesting a custom pick. A null lane checks all of p. */
     boolean anyStreamOn(Pipe p, Pipe.OutLane ol, Tiers.Gate gate) {
         opportunity();
-        newDecision(probeDecision, p, gate);
+        newDecision(probeDecision, p, ol, gate);
         return tx.dataPendingOn(p, ol, probeDecision);
     }
 
     /** What every stream's choice at one write opportunity of a pipe shares. */
     static final class Decision {
         private Pipe p;
+        private Pipe.OutLane lane;
         Pipe p() { return p; }
         private Tiers.Gate g;
         Tiers.Gate g() { return g; }
@@ -169,12 +170,13 @@ public final class PathScheduler {
 
     /** Prepares the decision for pipe p now. */
     void newDecision(Decision d, Pipe p) {
-        newDecision(d, p, port.buildGate());
+        newDecision(d, p, null, port.buildGate());
     }
 
-    void newDecision(Decision d, Pipe p, Tiers.Gate gate) {
+    void newDecision(Decision d, Pipe p, Pipe.OutLane lane, Tiers.Gate gate) {
         LevelStats lv = d.lv;
         d.p = p;
+        d.lane = lane;
         d.now = port.now();
         if (d.arrivals == null) d.arrivals = new java.util.IdentityHashMap<>(pipes.all().size());
         else d.arrivals.clear();
@@ -183,7 +185,7 @@ public final class PathScheduler {
         d.reorderLimit = -1;
         d.tier = -1;
         d.multiTier = d.usable = d.takes = false;
-        d.open = metrics.open(p);
+        d.open = lane == null ? metrics.open(p) : metrics.laneOpen(p, lane);
         d.g = gate;
         d.joiningTakes = false;
         if (d.g == null) return;
@@ -197,7 +199,7 @@ public final class PathScheduler {
     /** Updates the decision after a chunk: only a multi-tier gate depends on the data the chunk took. */
     void renewDecision(Decision d) {
         if (d.lv != null) d.lv.valid = false;
-        if (d.multiTier) newDecision(d, d.p);
+        if (d.multiTier) newDecision(d, d.p, d.lane, port.buildGate());
     }
 
     CoreConfig.Policy policyOf(Stream st) {

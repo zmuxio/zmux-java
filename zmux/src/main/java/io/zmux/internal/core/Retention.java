@@ -1057,7 +1057,7 @@ final class Retention {
         Pipe best = null;
         long bestEta = Time.NEVER, bestMargin = 0;
         for (Pipe q : pipes.all()) {
-            if (q == source || q.mp() == null || q.out() == null || !port.takes(gate, q) || !metrics.open(q)
+            if (q == source || q.mp() == null || q.out() == null || !port.takes(gate, q) || !metrics.laneZeroOpen(q)
                     || bytes > port.reinjectAllowance(q) || !Seq.first(q.out().lanes).st.confirmed()
                     || Seq.first(q.out().lanes).st.shut() || ack.historyHeld(q) || Seq.first(q.out().lanes).log.room() == 0
                     || Shaping.delaying(q, now) || !health.deliveringAfter(q, e.sent, now, liveIn)) continue;

@@ -70,6 +70,17 @@ public final class Lanes {
         return x.lane != 0 && x.st.confirmed && !x.st.refused && !x.st.shut && x != copyLaneOf(p);
     }
 
+    /** Tests lane zero and the lanes eligible for new stream data. */
+    static boolean anyStreamLane(Pipe p, java.util.function.Predicate<Transmitter.LaneTx> accepts) {
+        var lanes = p.out().lanes;
+        if (accepts.test(lanes.getFirst().tx)) return true;
+        for (int i = 1; i < lanes.size(); i++) {
+            var lane = lanes.get(i);
+            if (dataLane(p, lane) && accepts.test(lane.tx)) return true;
+        }
+        return false;
+    }
+
     /**
      * The lane st is bound to, or the lane of the batch being assembled that already carries it; null when
      * neither.
