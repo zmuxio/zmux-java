@@ -18,12 +18,14 @@ final class MemberFeedback {
 
     private static final class Member {
         final Candidate candidate;
+        final long windowLength;
         boolean stable, failedRound;
         long window, exposure = UNSET;
 
-        Member(Candidate candidate, long window, boolean stable) {
+        Member(Candidate candidate, long window, long windowLength, boolean stable) {
             this.candidate = candidate;
             this.window = window;
+            this.windowLength = windowLength;
             this.stable = stable;
         }
     }
@@ -90,7 +92,7 @@ final class MemberFeedback {
             previous.closeExposure(member, at);
             previous.health(member, null);
             if (candidate != null) {
-                var next = new Member(member.candidate, member.window, member.stable);
+                var next = new Member(member.candidate, member.window, member.windowLength, member.stable);
                 next.failedRound = member.failedRound;
                 if (member.stable) {
                     if (next.window == UNSET) next.exposure = at;
@@ -118,7 +120,8 @@ final class MemberFeedback {
         var candidate = controller.candidate(edge.candidate());
         if (candidate == null) return null;
         boolean stable = stable(edge);
-        var member = new Member(candidate, Time.add(edge.at(), Time.nanos(controller.cache.config().dropWindow())), stable);
+        long window = Time.nanos(controller.cache.config().dropWindow());
+        var member = new Member(candidate, Time.add(edge.at(), window), window, stable);
         known.put(edge.id(), member);
         if (stable) health(member, edge.at());
         return member;
@@ -173,7 +176,7 @@ final class MemberFeedback {
     private void advance(Member member, long at) {
         if (member.window != UNSET && at >= member.window) {
             if (member.stable) {
-                controller.report(member.candidate, CarrierCache.Outcome.SURVIVED, member.window, 0);
+                controller.report(member.candidate, CarrierCache.Outcome.SURVIVED, member.window, member.windowLength);
                 member.exposure = member.window;
             }
             member.window = UNSET;

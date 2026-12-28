@@ -47,6 +47,14 @@ public final class CarrierCache {
      * decayed outcome weight is below it without fresh performance evidence, when a report or import applies
      * retention. Pinned, cooling and peer-retry entries are always kept. {@link Duration#ZERO} and {@code 0}
      * disable the rules.
+     *
+     * @param halfLife scoring history half-life, default 6 h
+     * @param dropWindow initial observation window, default 60 s
+     * @param performanceWindow default lifetime of performance samples, 60 s
+     * @param healthReset continuous full-direction health needed to clear cooldown, default 10 min
+     * @param backoff retry delay, doubling from 1 s to 6 h with up to 20% downward jitter by default
+     * @param shortDropResilient off by default. Uses 30 s to 30 min with ±20% jitter and a 10 min
+     *                           floor after three short drops in 10 min
      */
     public record Config(Duration halfLife, Duration dropWindow, Duration performanceWindow, Duration healthReset,
                          Backoff backoff, int maxImportBytes, int maxImportEntries, boolean shortDropResilient,
@@ -57,7 +65,7 @@ public final class CarrierCache {
         private static final Backoff SHORT_DROP_BACKOFF = new Backoff(Duration.ofSeconds(30), Duration.ofMinutes(30),
                 Backoff.DEFAULT_JITTER, Backoff.DEFAULT_JITTER);
         public static final Config DEFAULT = new Config(Duration.ofHours(6), Duration.ofSeconds(60),
-                Duration.ofSeconds(60), Duration.ofMinutes(10), Backoff.defaults().withRange(Duration.ofMinutes(1), Duration.ofHours(6)),
+                Duration.ofSeconds(60), Duration.ofMinutes(10), Backoff.defaults().withRange(Backoff.DEFAULT_MIN, Duration.ofHours(6)),
                 16 << 20, 65536, false, DEFAULT_MAX_ENTRIES, Duration.ZERO, 0, null);
 
         /** Replaces the scoring and retry backoff. */
@@ -200,7 +208,10 @@ public final class CarrierCache {
     public record CooldownStarted(Key key, long episode, long level, CooldownReason reason, long startedAt,
                                   Duration nominalWait, Duration sampledWait, long retryAt) implements CooldownEvent {}
 
-    /** Continuous health cleared the sequence. A zero episode indicates imported cooldown state. */
+    /**
+     * Cooldown cleared by a host reset, continuous full-direction health or survival of a member
+     * that joined at or after the latest fault. A zero episode indicates imported state.
+     */
     public record CooldownReset(Key key, long episode, long resetAt) implements CooldownEvent {}
 
     /**
@@ -625,9 +636,9 @@ public final class CarrierCache {
                     null, cooldown && outcome == Outcome.FAILED, true, outage, peerRetry);
         }
 
-        void cooldownOnly(long at, Outage outage, Duration peerRetry) {
+        void cooldownOnly(Outage outage, Duration peerRetry) {
             synchronized (CarrierCache.this) {
-                var anchor = new Anchor(ACCESS.wallTime(domain, at), at, 0);
+                var anchor = new Anchor(now(), clock.getAsLong(), 0);
                 Entry entry = entry(candidate);
                 use(candidate, entry);
                 cool(candidate, entry, anchor, Outcome.FAILED, null, outage);
@@ -1258,8 +1269,18 @@ public final class CarrierCache {
         report(key, kind, variant, outcome, Observation.NOW);
     }
 
+    /**
+     * For SURVIVED the observation time (now by default) ends the window.
+     * The member joined one configured drop window earlier.
+     */
     public void report(String key, CarrierKind kind, String variant, Outcome outcome, Observation observation) {
+        if (outcome == Outcome.SURVIVED) observation = observation.withDuration(config.dropWindow());
         update(key(key, kind, variant), outcome, observation, null, true);
+    }
+
+    // A takeover preserves the original window even across caches.
+    void reportMember(Key key, Outcome outcome, Observation observation) {
+        update(key, outcome, observation, null, true);
     }
 
     /** Scoring evidence without a cooldown round, for host-contract drivers. */
@@ -1360,13 +1381,18 @@ public final class CarrierCache {
             case FAILED, REJECTED -> {
                 if (e.history.attempts < Long.MAX_VALUE) e.history.attempts++;
                 e.history.add(Metric.FAILURE, w);
-                if (startCooldown) cool(key, e, new Anchor(at, Time.sub(nano, observationAge), 0), outcome, draw, outage);
+                if (startCooldown) cool(key, e, now, outcome, draw, outage);
                 e.url = "";
             }
-            case SURVIVED -> e.history.add(Metric.SURVIVED, w);
+            case SURVIVED -> {
+                e.history.add(Metric.SURVIVED, w);
+                if (Time.add(observationAge, observation.duration.toNanos()) <= e.cooling.anchor.age(nano)) {
+                    resetCooldown(key, e, now);
+                }
+            }
             case SHORT_DROP, LATE_DROP -> {
                 e.history.add(outcome == Outcome.SHORT_DROP ? Metric.SHORT : Metric.LATE, w);
-                if (startCooldown) cool(key, e, new Anchor(at, Time.sub(nano, observationAge), 0), outcome, draw, outage);
+                if (startCooldown) cool(key, e, now, outcome, draw, outage);
             }
             case LIFETIME -> {
                 double decayRate = Math.log(2) / seconds(config.halfLife());
@@ -1423,7 +1449,7 @@ public final class CarrierCache {
 
     /**
      * Clears the key's ordinary cooldown (level, backoff, retry time and short-drop marks) and its recovery cadence
-     * at once, as a health reset does. Scoring history, the peer retry deadline and an in-flight attempt are kept.
+     * at once. Scoring history, the peer retry deadline and an in-flight attempt are kept.
      * Hosts call it when the network changes.
      *
      * @return whether any state was cleared
@@ -1450,9 +1476,11 @@ public final class CarrierCache {
     }
 
     private boolean clearCooldown(Key key, Entry entry) {
-        boolean cleared = false;
-        if (entry.cooling.level != 0 || entry.cooling.nominal != 0) {
-            resetCooldown(key, entry, new Anchor(now(), clock.getAsLong(), 0));
+        var now = new Anchor(now(), clock.getAsLong(), 0);
+        boolean cleared = resetCooldown(key, entry, now);
+        if (!entry.cooling.shortDrops.isEmpty()) {
+            entry.cooling.shortDrops.clear();
+            entry.cooling.anchor = now;
             cleared = true;
         }
         if (entry.recoveryNominal != 0 || entry.recoveryAt != 0) {
@@ -1462,14 +1490,17 @@ public final class CarrierCache {
         return cleared;
     }
 
-    private void resetCooldown(Key key, Entry entry, Anchor now) {
+    private boolean resetCooldown(Key key, Entry entry, Anchor now) {
         var previous = entry.cooling;
+        if (previous.level == 0 && previous.nominal == 0) return false;
         entry.cooling = new Cooling();
         entry.cooling.anchor = now;
+        entry.cooling.shortDrops.addAll(previous.shortDrops);
         long since = since(previous);
         entry.cooling.faultAt = since == Long.MIN_VALUE ? Time.NEVER : since;
         armHealth(key, entry);
-        if (previous.level != 0 || previous.nominal != 0) publish(new CooldownReset(key, previous.episode, now.nano));
+        publish(new CooldownReset(key, previous.episode, now.nano));
+        return true;
     }
 
     private void journal(Undo u, Outcome outcome, double weight, long nano) {
@@ -1499,7 +1530,11 @@ public final class CarrierCache {
             return;
         }
         if (undo != null) {
-            if (undo.cooling == null) undo.cooling = entry.cooling.copy();
+            // A reset or another commit supersedes the earlier provisional rounds.
+            if (undo.cooling == null || undo.episode != entry.cooling.episode) {
+                undo.cooling = entry.cooling.copy();
+                undo.rounds.clear();
+            }
             undo.rounds.add(outcome);
         }
         var c = entry.cooling;

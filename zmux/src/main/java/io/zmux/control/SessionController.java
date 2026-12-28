@@ -728,7 +728,7 @@ public final class SessionController implements AutoCloseable {
     }
 
     void report(Candidate c, CarrierCache.Outcome outcome, long at, long duration) {
-        cache.report(c.cacheKey(), c.kind(), c.variant(), outcome,
+        cache.reportMember(key(c), outcome,
                 CarrierCache.Observation.NOW.withAt(ACCESS.wallTime(clock(), at)).withDuration(Duration.ofNanos(duration)));
     }
 
@@ -1077,7 +1077,7 @@ public final class SessionController implements AutoCloseable {
             // gate without the failure behind it.
             boolean retryCommitted = false;
             if (failed && replied && !faultReported) {
-                token.cooldownOnly(at, outage, retry);
+                token.cooldownOnly(outage, retry);
                 retryCommitted = true;
             } else if (failed && !replied && handshake.compareAndSet(false, true)) {
                 token.report(CarrierCache.Outcome.FAILED, at, !faultReported, outage, retry);

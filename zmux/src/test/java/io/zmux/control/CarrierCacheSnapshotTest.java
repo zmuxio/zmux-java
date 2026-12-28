@@ -150,11 +150,11 @@ class CarrierCacheSnapshotTest {
         try {
             cache.reportFault(KEY, QUIC, VARIANT, SHORT_DROP, time.now(), null, null);
             assertTrue(draw.entered.await(30, java.util.concurrent.TimeUnit.SECONDS));
-            time.advance(Duration.ofSeconds(5));
+            time.advance(Duration.ofMillis(250));
             var imported = time.open();
             imported.importSnapshot(cache.export());
             assertEquals(1, imported.score(KEY, QUIC, VARIANT).cooldownLevel());
-            assertEquals(Duration.ofSeconds(55), imported.score(KEY, QUIC, VARIANT).cooling().orElseThrow());
+            assertEquals(Duration.ofMillis(750), imported.score(KEY, QUIC, VARIANT).cooling().orElseThrow());
         } finally {
             draw.release.countDown();
         }

@@ -122,6 +122,21 @@ class CarrierCacheOutageTest {
         }
     }
 
+    @Test void outageRetractionAfterSurvival() {
+        var outage = new CarrierCache.Outage(cache);
+        Runnable drop = () -> cache.reportFault("a", KIND, "", CarrierCache.Outcome.SHORT_DROP,
+                Ports.ACCESS.wallTime(clock.domain(), clock.now()), null, outage);
+        cache.report("a", KIND, "", CarrierCache.Outcome.FAILED);
+        drop.run();
+        clock.advance(Duration.ofMinutes(1));
+        cache.report("a", KIND, "", CarrierCache.Outcome.SURVIVED);
+        assertEquals(0, score("a").cooldownLevel());
+        drop.run();
+        outage.observe(false);
+        outage.connected();
+        assertEquals(0, score("a").cooldownLevel());
+    }
+
     @Test void outageOnsetDropIsRetracted() {
         var outage = new CarrierCache.Outage(cache);
         cache.reportFault("a", KIND, "", CarrierCache.Outcome.SHORT_DROP, io.zmux.control.Ports.ACCESS.wallTime(clock.domain(), clock.now()), null, outage);
