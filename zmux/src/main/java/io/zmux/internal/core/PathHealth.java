@@ -911,8 +911,7 @@ final class PathHealth {
     void inboundEnded(Pipe p, boolean graceful, Throwable cause) {
         Attach a = p.mp();
         if (a == null || a.health.retired) return;
-        boolean expected = graceful && (a.health.abandonRecv || (a.health.abandonSent && a.health.abandonCode == TransportError.NO_ERROR) || a.health.draining
-                || port.isClosing());
+        boolean expected = graceful && (a.health.abandonRecv || (a.health.abandonSent && a.health.abandonCode == TransportError.NO_ERROR) || a.health.draining);
         ack.ackNow();
         if (expected) {
             a.health.in = Attach.IN_ENDED;

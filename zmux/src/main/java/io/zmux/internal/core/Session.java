@@ -1870,7 +1870,7 @@ public final class Session {
         boolean failed = (!graceful || partial) && !earlyEnd;
         if (isClosing()) {
             // During the close wait a failed pipe is a failure as before: what it carried is reinjected.
-            if (failed && life.closeWait() && feat.multipath()) path.inboundEnded(p, true, allEnded, cause);
+            if (life.closeWait() && feat.multipath()) path.inboundEnded(p, failed, allEnded, cause);
             checkLingerDone();
             return;
         }

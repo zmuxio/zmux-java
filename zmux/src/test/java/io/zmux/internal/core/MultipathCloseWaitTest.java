@@ -2,6 +2,8 @@ package io.zmux.internal.core;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -85,5 +87,49 @@ class MultipathCloseWaitTest {
         s.pipes.get(0).out().fail();
         s.checkLingerDone();
         assertFalse(s.life.waitingLanes(), "the wait outlives the only pipe it waits for");
+    }
+
+    @Test void unexpectedEofDuringTheAckWaitEndsTheLastPipeWithoutLinger() throws Exception {
+        Session s = HeldFixture.session(false, 0);
+        Stream stream = s.streams().openStream(true);
+        s.sending().write(stream, ByteBuffer.allocate(32), false);
+        HeldFixture.drain(s, 0);
+        long now = s.now();
+        s.close(0, null);
+        assertTrue(s.life.waitingLanes());
+
+        s.pipeEnded(0, 0, true, false, null, now);
+        // No close or graceful removal preceded the EOF, so the paired output failed too.
+        assertEquals(SessionState.CLOSED, s.state());
+    }
+
+    @Test void failedReplyWithoutHalfClose() throws Exception {
+        failedReply(false);
+    }
+
+    @Test void failedReplyBeforePeerFin() throws Exception {
+        failedReply(true);
+    }
+
+    private static void failedReply(boolean halfClose) throws Exception {
+        Session[] pair = HeldFixture.pair(false, 0);
+        Session closer = pair[0], s = pair[1];
+        closer.close(0, null);
+        HeldFixture.transfer(closer, 0, s);
+        // On a half-closeable carrier the FIN may arrive after the write result.
+        if (halfClose) closer.outputShut(0, 0, closer.now());
+        assertTrue(s.pipes.get(0).in().closeRead());
+        assertFalse(s.pipes.get(0).in().ended());
+        Batch reply = new Batch();
+        assertTrue(s.pollTransmit(0, 0, reply, Session.DEFAULT_BATCH, s.now()));
+        assertFalse(s.life.closePending());
+        assertFalse(s.closeHandedOff());
+
+        s.writeDone(reply, new IOException("broken pipe"), s.now());
+        assertEquals(SessionState.CLOSED, s.state());
+        if (halfClose) {
+            s.pipeEnded(0, 0, true, false, null, s.now());
+            assertEquals(SessionState.CLOSED, s.state());
+        }
     }
 }
