@@ -33,6 +33,8 @@ public final class StreamRecv {
         /** n stream bytes received again in a multipath session, on the pipe being read. */
         void duplicateReceived(long n);
 
+        void readAdvanced();
+
         void memoryCommand(Runnable command);
     }
 
@@ -331,12 +333,14 @@ public final class StreamRecv {
         if (r.reset && r.readOff >= r.resetRel && r.contiguous() == r.pushOff) {
             if (n > 0) return false;
             r.state = Stream.RECV_RESET_READ;
+            if (st.drainUnread) port.readAdvanced();
             table.maybeDiscard(st);
             table.drainUpdate(st);
             throw CoreException.stream(r.errState);
         }
         if (r.finKnown && r.readOff == r.finalSize && !r.reset) {
             r.state = Stream.RECV_DATA_READ;
+            if (st.drainUnread) port.readAdvanced();
             table.maybeDiscard(st);
             table.drainUpdate(st);
             return true;
@@ -351,6 +355,7 @@ public final class StreamRecv {
         st.rcv.retireThrough(conn, st.rcv.readOff, n);
         stats.appRead(n);
         st.read(n);
+        if (st.drainUnread) port.readAdvanced();
         creditChanged(st);
         table.drainUpdate(st);
     }
@@ -443,6 +448,7 @@ public final class StreamRecv {
         if (counted > 0) {
             stats.appRead(counted);
             st.read(counted);
+            if (st.drainUnread) port.readAdvanced();
         }
         r.readOff += n;
         r.retireThrough(conn, r.readOff, n);
@@ -457,6 +463,7 @@ public final class StreamRecv {
         if (r.reset && r.readOff >= r.resetRel && r.state == Stream.RECV_RESET_RECVD) r.state = Stream.RECV_RESET_READ;
         else if (r.finKnown && r.readOff == r.finalSize && !r.reset && r.state != Stream.RECV_DATA_READ) r.state = Stream.RECV_DATA_READ;
         else return;
+        if (st.drainUnread) port.readAdvanced();
         table.maybeDiscard(st);
         table.drainUpdate(st); // an end the application saw no longer holds the read drain
     }

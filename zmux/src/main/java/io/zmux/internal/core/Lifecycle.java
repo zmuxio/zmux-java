@@ -1,5 +1,6 @@
 package io.zmux.internal.core;
 
+import io.zmux.internal.util.Num;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameEncoder;
 import io.zmux.internal.wire.VarInt;
@@ -22,14 +23,32 @@ final class Lifecycle {
     // timers
     private long handshake;
     private long linger = Time.NEVER;
-    private long laneWait = Time.NEVER;
+    private ProgressWait laneWait;
+    private ProgressWait readWait;
+
+    /** A progress interval can move, the overall limit cannot. */
+    private static final class ProgressWait {
+        private long deadline = Time.NEVER;
+        private long limit;
+        /** The caller's bound on the wait and the hand-off after it. */
+        private long callerDeadline = Time.NEVER;
+
+        ProgressWait(long now, long idle) {
+            long max = Time.millis(CoreConfig.DEFAULT_IDLE_TIMEOUT_MILLIS);
+            limit = Time.add(now, idle == 0 ? max : Num.clamp(idle, Session.MAX_LINGER, max));
+            advance(now);
+        }
+
+        void advance(long now) {
+            if (now < deadline) deadline = Math.min(limit, Time.add(now, Session.MAX_LINGER));
+        }
+    }
     /** The bound of a close's hand-off of CONNECTION_CLOSE to the carriers. */
     private long handOff = Time.NEVER;
 
     // CONNECTION_CLOSE
     private CloseFrame close;
     private boolean closePending;
-    private boolean waitLanes;
     private boolean closedEmitted;
 
     // GOAWAY
@@ -79,19 +98,22 @@ final class Lifecycle {
         return true;
     }
 
-    /** True once when the wait for lanes to drain before CONNECTION_CLOSE expired at t. */
-    boolean laneWaitDue(long t) {
-        if (!waitLanes || t < laneWait) return false;
-        lanesDone(t);
-        return true;
+    boolean inactivityDue(long now) {
+        return laneWait != null && now >= laneWait.deadline && now < laneWait.limit;
     }
 
-    /** Bounds the hand-off at until; a later bound never extends an earlier one. */
-    void handOffBy(long until) {
-        if (until < handOff) {
-            handOff = until;
-            deadlineChanged.run();
-        }
+    void awaitRecovery() {
+        // Reinjection or an acknowledgement resumes the inactivity clock.
+        laneWait.deadline = laneWait.limit;
+        holdHandOff();
+        deadlineChanged.run();
+    }
+
+    /** True once when the wait for lanes to drain before CONNECTION_CLOSE expired at t. */
+    boolean laneWaitDue(long t) {
+        if (laneWait == null || t < laneWait.deadline) return false;
+        lanesDone(t);
+        return true;
     }
 
     /** True once when the hand-off bound passed at t. */
@@ -125,33 +147,81 @@ final class Lifecycle {
     }
 
     boolean inputDue(long now) {
-        return handshake <= now || linger <= now || (waitLanes && laneWait <= now);
+        return handshake <= now || linger <= now || (laneWait != null && laneWait.deadline <= now);
     }
 
     long deadline() {
         long t = Math.min(Math.min(Math.min(handshake, linger), handOff), readsCheck);
-        if (waitLanes) t = Math.min(t, laneWait);
+        if (laneWait != null) t = Math.min(t, laneWait.deadline);
+        if (readWait != null) t = Math.min(t, readWait.deadline);
         return t;
     }
 
     /** CLOSED: no deadline remains. */
     void clearTimers() {
-        handshake = linger = laneWait = handOff = readsCheck = Time.NEVER;
+        handshake = linger = handOff = readsCheck = Time.NEVER;
+        laneWait = readWait = null;
         deadlineChanged.run();
     }
 
     // ---- CONNECTION_CLOSE ----
 
-    /** Queues fr; laneWaitUntil, unless NEVER, holds it until the lanes drained. */
-    void closeQueued(CloseFrame fr, long laneWaitUntil) {
+    void closeQueued(CloseFrame fr, boolean hold, long now, long idle) {
         close = fr;
         closePending = true;
         linger = Time.NEVER;
-        if (laneWaitUntil != Time.NEVER) {
-            waitLanes = true;
-            laneWait = laneWaitUntil;
+        if (hold) {
+            laneWait = new ProgressWait(now, idle);
+            holdHandOff();
+        } else {
+            handOff = Time.add(now, Session.closeLimit);
         }
         deadlineChanged.run();
+    }
+
+    void boundClose(long now, long remaining) {
+        long until = Time.add(now, remaining);
+        if (laneWait == null) {
+            handOff = Math.min(until, Time.add(now, Session.closeLimit));
+            deadlineChanged.run();
+            return;
+        }
+        laneWait.callerDeadline = until;
+        // Reserve the last tenth of the original budget for hand-off.
+        laneWait.limit = Math.min(laneWait.limit, Time.add(now, Math.max(0, remaining - Session.closeLimit / 10)));
+        laneWait.advance(now);
+        if (laneWait.deadline <= now) {
+            lanesDone(now);
+            return;
+        }
+        holdHandOff();
+        deadlineChanged.run();
+    }
+
+    void laneAdvanced(long now) {
+        if (laneWait == null) return;
+        laneWait.advance(now);
+        holdHandOff();
+        deadlineChanged.run();
+    }
+
+    void startReads(long now, long idle) {
+        if (readWait == null) readWait = new ProgressWait(now, idle);
+        deadlineChanged.run();
+    }
+
+    void readAdvanced(long now) {
+        if (readWait == null) return;
+        readWait.advance(now);
+        deadlineChanged.run();
+    }
+
+    boolean drainingReads(long now) {
+        return readWait != null && now < readWait.deadline;
+    }
+
+    boolean readsExpired(long now) {
+        return readWait != null && now >= readWait.deadline;
     }
 
     /** Whether a CONNECTION_CLOSE was queued, pending or already sent. */
@@ -165,12 +235,12 @@ final class Lifecycle {
 
     /** A CONNECTION_CLOSE that goes before any further output: pending, and not waiting for the lanes. */
     boolean closeNow() {
-        return closePending && !waitLanes;
+        return closePending && laneWait == null;
     }
 
     /** CONNECTION_CLOSE is held until the lanes drained. */
     boolean waitingLanes() {
-        return waitLanes;
+        return laneWait != null;
     }
 
     /**
@@ -178,25 +248,28 @@ final class Lifecycle {
      * transport work meanwhile (acknowledgements, control, reinjection), only new data is refused.
      */
     boolean closeWait() {
-        return closePending && waitLanes;
+        return closePending && laneWait != null;
     }
 
     /**
      * The wait ended at t (covered, the peer's CONNECTION_CLOSE, or its bound): stop holding.
      * CONNECTION_CLOSE then gets its own hand-off bound, {@link Session#closeLimit} from t:
-     * the wait comes before the hand-off, it does not consume it.
+     * a shorter caller deadline still applies.
      */
     void lanesDone(long t) {
-        if (!waitLanes) return;
-        waitLanes = false;
-        handOff = Time.add(t, Session.closeLimit);
+        if (laneWait == null) return;
+        handOff = Math.min(laneWait.callerDeadline, Time.add(t, Session.closeLimit));
+        laneWait = null;
         deadlineChanged.run();
     }
 
-    /** Every live outbound pipe took CONNECTION_CLOSE; linger until lingerUntil. */
-    void closeSent(long lingerUntil) {
+    /** The hand-off comes after the wait, within the caller's bound. */
+    private void holdHandOff() {
+        handOff = Math.min(laneWait.callerDeadline, Time.add(laneWait.deadline, Session.closeLimit));
+    }
+
+    void closeSent() {
         closePending = false;
-        linger = lingerUntil;
         deadlineChanged.run();
     }
 

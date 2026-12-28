@@ -1027,10 +1027,9 @@ public final class ZmuxSession implements AutoCloseable {
      * ahead of the code; then CONNECTION_CLOSE is handed to the carrier of every usable outbound
      * pipe (written to it; for a socket, taken into its send buffer). Open streams are not waited
      * for: they fail locally with the session's error. Returns once CONNECTION_CLOSE has been
-     * handed over, at once when no pipe can carry it. Flush and hand-off take at most one second
-     * together; in a session where CONNECTION_CLOSE waits for the peer's acknowledgement of earlier records, that
-     * wait takes at most the linger timeout (at most two seconds), and the hand-off then takes at
-     * most one second from the wait's end: what has not been handed over by then is discarded. Each
+     * handed over, at once when no pipe can carry it. The one-second close budget includes
+     * flushing, waiting for acknowledgement of earlier records across lanes or pipes and handing
+     * over CONNECTION_CLOSE. Output left at the deadline is discarded. Each
      * pipe's write side is then shut down and its inbound side read until the peer ends it or the
      * linger timeout passes, in the background. The process may exit once it returned;
      * {@link #closed()} completes at the session's whole end.
@@ -1115,8 +1114,7 @@ public final class ZmuxSession implements AutoCloseable {
             return core.waitCloseHandedOff(o) ? true : Operation.PENDING;
         }, core::cancelCloseHandOffWait);
         op.submit();
-        // The core bounds the coverage wait and then the hand-off (each from its own start); this
-        // ceiling only covers a loop that lags behind those bounds.
+        // The core bounds the coverage wait and hand-off. This covers a lagging loop.
         if (!op.awaitUninterruptibly(System.nanoTime() + io.zmux.internal.core.Session.closeCeiling())) {
             // The loop's own bound ends the close as well; this covers a loop that lags behind it.
             driver.post(endNow);

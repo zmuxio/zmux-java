@@ -11,10 +11,15 @@ import org.junit.jupiter.api.Test;
 class MultipathCloseWaitTest {
     /** A multipath session whose bootstrap pipe has written 10 unacknowledged bytes on the given lane. */
     private static Session unacked(long lane) {
-        Session s = PipeTargetTest.session();
+        return unacked(lane, 10);
+    }
+
+    private static Session unacked(long lane, long idle) {
+        Session s = PipeTargetTest.session(CoreConfig.builder().localIdleTimeout(idle * Time.SECOND)
+                .test(new CoreConfig.TestHooks(true, null, 0, 10 * Time.MILLISECOND, java.util.Collections.emptyMap(), 0, null)));
         Poke.set(s, "feat", new Features(false, false, false, false, false, true, true, false, true, true, false, false, false, false, false));
         Pipe p = s.pipes.get(0);
-        Pipe.OutLane ol = lane == 0 ? p.out().lanes.getFirst() : new Pipe.OutLane(lane, new CarrierInfo(Framing.BYTES, false, false, false, false), true);
+        Pipe.OutLane ol = lane == 0 ? p.out().lanes.get(0) : new Pipe.OutLane(lane, new CarrierInfo(Framing.BYTES, false, false, false, false), true);
         if (lane != 0) p.out().lanes.add(ol);
         Poke.set(ol.tx, "pos", 10L);
         Poke.set(ol.tx, "elicitPos", 10L);
@@ -33,33 +38,40 @@ class MultipathCloseWaitTest {
         assertTrue(s.life.waitingLanes(), "CONNECTION_CLOSE does not wait for 10 unacknowledged bytes on lane 0");
     }
 
-    /**
-     * The wait is bounded by the linger timeout from the close, and CONNECTION_CLOSE's hand-off gets its own bound
-     * from the wait's end, whether the wait ends early (covered) or at its bound; a caller's hand-off bound does not
-     * cut the wait short.
-     */
-    @Test void theHandOffBoundStartsWhenTheWaitEnds() {
-        long ms = Time.MILLISECOND;
-        Session s = unacked(1);
-        s.closeBounded(0x10, null, 100 * ms, 0);
-        assertTrue(s.life.closeWait());
-        long linger = s.lingerTimeout();
-        assertEquals(linger, (long) Poke.get(s.life, "laneWait"), "the wait is bounded by the linger timeout");
-        assertEquals(linger + Session.closeLimit, handOff(s), "nor is the hand-off cut to the caller's 100 ms");
-        s.setNow(300 * ms);
-        Poke.set(s.pipes.get(0).out().lanes.get(1).ack, "acked", 10L);
-        s.recheckCloseWait();
-        assertFalse(s.life.closeWait(), "covered");
-        assertEquals(300 * ms + Session.closeLimit, handOff(s), "the hand-off is bounded from the wait's end");
+    @Test void lateAck() { checkWait(10, 0, 600, true, 600); }
 
-        Session t = unacked(1);
-        t.closeBounded(0x10, null, 100 * ms, 0);
-        long end = t.lingerTimeout();
-        t.handleTimeout(100 * ms);
-        assertTrue(t.life.closeWait(), "the caller's 100 ms do not end the wait");
-        t.handleTimeout(end);
-        assertFalse(t.life.closeWait(), "the wait ends at the linger timeout");
-        assertEquals(end + Session.closeLimit, handOff(t));
+    @Test void progressingAck() { checkWait(10, 0, 6000, true, 1500, 3000, 4500, 6000); }
+
+    @Test void stalledAck() { checkWait(10, 0, 2000, false); }
+
+    @Test void partialThenStalled() { checkWait(10, 0, 3200, false, 1200); }
+
+    @Test void slowAckHitsIdleLimit() { checkWait(5, 0, 5000, false, 1500, 3000, 4500); }
+
+    @Test void callerLimit() { checkWait(10, 1000, 900, false, 600); }
+
+    private static void checkWait(long idle, long limit, long end, boolean covered, int... advances) {
+        long ms = Time.MILLISECOND;
+        Session s = unacked(1, idle);
+        if (limit == 0) s.close(16, null);
+        else s.closeBounded(16, null, limit * ms, 0);
+        Pipe p = s.pipes.get(0);
+        Pipe.OutLane l = p.out().lane(1);
+        for (int at : advances) {
+            s.handleTimeout(at * ms);
+            assertEquals(SessionState.CLOSING, s.state());
+            assertTrue(s.life.closeWait(), "premature close at " + at);
+            Poke.set(l.ack, "acked", covered && at == end ? 10L : l.ack.acked() + 1);
+            s.lanes.acked(p, l);
+        }
+        if (!covered) {
+            s.handleTimeout(end * ms - 1);
+            assertEquals(SessionState.CLOSING, s.state());
+            assertTrue(s.life.closeWait());
+        }
+        s.handleTimeout(end * ms);
+        assertTrue(s.life.closeNow());
+        assertEquals(limit == 0 ? end * ms + Session.closeLimit : limit * ms, handOff(s));
     }
 
     private static long handOff(Session s) {

@@ -107,6 +107,48 @@ class RetainedRecoveryTest {
         assertEquals(wire.length, to.receive(pipe, 0, new ReadBuf(buf, null), buf, 0, wire.length, to.now()));
     }
 
+    @Test void closeWaitsForSuspicionAndAckOfTheNewCopy() throws Exception {
+        var ends = CounterSemanticsTest.establishedPair(c -> {
+            c.local().locator = new byte[] {1};
+            c.suspectFloor(3 * Time.SECOND);
+        });
+        var a = ends[0];
+        var b = ends[1];
+        try {
+            var st = a.streams().openStream(true);
+            byte[] data = new byte[4096];
+            new Random(1).nextBytes(data);
+            assertEquals(data.length, a.sending().write(st, ByteBuffer.wrap(data), true));
+            assertTrue(transmit(a, 0, Session.DEFAULT_BATCH).length > 0);
+            long alt = join(a, b);
+            long start = a.now();
+            a.close(16, null);
+            var got = ByteBuffer.allocate(data.length);
+            Stream recv = null;
+            boolean fin = false;
+            for (long ms = 1; ms < 5000 && a.life.closeWait(); ms++) {
+                long now = start + ms * MILLISECOND;
+                for (var end : ends) {
+                    end.setNow(now);
+                    if (DeadlineFixture.next(end) <= now) end.handleTimeout(now);
+                }
+                transmit(a, 0, Session.DEFAULT_BATCH); // Silent, with no write error.
+                deliver(b, alt, transmit(a, alt, Session.DEFAULT_BATCH));
+                if (recv == null) recv = b.streams().acceptStream(true);
+                if (recv != null && !fin) fin = b.receiving().read(recv, got).fin();
+                deliver(a, alt, transmit(b, alt, Session.DEFAULT_BATCH));
+                deliver(a, 0, transmit(b, 0, Session.DEFAULT_BATCH));
+            }
+            assertTrue(a.now() - start >= 3 * Time.SECOND);
+            assertTrue(a.life.closeNow());
+            assertTrue(fin);
+            assertArrayEquals(data, got.array());
+            assertEquals(0, a.mp().retention.retained());
+        } finally {
+            for (var end : ends) end.finishClose();
+        }
+    }
+
     @Test void acknowledgedResetStillNeedsItsReliablePrefix() throws Exception {
         var ends = CounterSemanticsTest.establishedPair(c -> {});
         var a = ends[0];

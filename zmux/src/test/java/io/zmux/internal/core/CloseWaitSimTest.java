@@ -96,7 +96,7 @@ class CloseWaitSimTest {
         a.s.close(0, new byte[0]);
         b.s.close(0, new byte[0]);
         assertTrue(a.s.life.waitingLanes() && b.s.life.waitingLanes(), "both closes wait for lane 1");
-        long bound = t0 + a.s.lingerTimeout();
+        long bound = t0 + Session.MAX_LINGER;
         long now = t0;
         while ((a.closeAt == Time.NEVER || b.closeAt == Time.NEVER) && now <= bound + 100 * MS) {
             for (End e : new End[] {a, b}) {
@@ -116,5 +116,43 @@ class CloseWaitSimTest {
                 + (bound - t0) / MS + " ms");
         assertTrue(b.closeAt - t0 <= 5 * rtt, "b's CONNECTION_CLOSE after " + (b.closeAt - t0) / MS + " ms; bound "
                 + (bound - t0) / MS + " ms");
+    }
+
+    @Test void slowLaneDeliversEveryBatchBeforeClose() throws Exception {
+        End a = new End(HeldControlTest.session(CoreConfig.Role.INITIATOR));
+        End b = new End(HeldControlTest.session(CoreConfig.Role.RESPONDER));
+        HeldControlTest.pump(a.s, b.s);
+        lane(a.s, b.s);
+        lane(b.s, a.s);
+        long start = Time.SECOND;
+        a.s.setNow(start);
+        Stream st = a.s.streams().openStream(true);
+        a.s.streams.setPriority(st, 3, true);
+        byte[] data = new byte[4096];
+        for (int i = 0; i < data.length; i++) data[i] = (byte) (i / 1024);
+        for (int i = 0; i < 4; i++) {
+            a.s.sending().write(st, ByteBuffer.wrap(data, i * 1024, 1024), false);
+            a.flush(start);
+            assertEquals(i + 1, a.out[1].at.size());
+            a.out[1].at.getLast()[0] = start + (600 + 1500L * i) * MS;
+        }
+        a.s.close(16, null);
+        Stream in = null;
+        ByteBuffer got = ByteBuffer.allocate(data.length);
+        for (long now = start; now < start + 6 * Time.SECOND && a.closeAt == Time.NEVER; now += MS) {
+            for (End e : new End[] {a, b}) {
+                e.s.setNow(now);
+                if (DeadlineFixture.next(e.s) <= now) e.s.handleTimeout(now);
+            }
+            a.deliver(now, b);
+            b.deliver(now, a);
+            if (in == null) in = b.s.streams().acceptStream(true);
+            if (in != null && got.hasRemaining()) b.s.receiving().read(in, got);
+            a.flush(now);
+            b.flush(now);
+        }
+        assertTrue(a.closeAt != Time.NEVER && a.closeAt >= start + 5100 * MS);
+        assertEquals(data.length, got.position());
+        assertArrayEquals(data, got.array());
     }
 }

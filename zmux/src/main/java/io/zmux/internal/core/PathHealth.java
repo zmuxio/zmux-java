@@ -817,6 +817,21 @@ final class PathHealth {
         maybeRetire(p);
     }
 
+    /** Only the existing stall detector can trigger the repair. It needs a
+     * return path and another carrier for the retained data. */
+    boolean closeRecoveryPending() {
+        if (!liveReturn()) return false;
+        for (Pipe p : pipes.all()) {
+            if (!runsOutboundStall(p) || !p.mp().link.unacked() || !unackedStream(p)) continue;
+            int state = p.mp().out();
+            if (state != Attach.OUT_ACTIVE && !(state == Attach.OUT_DRAINING && !p.mp().health.drainSuspect)) continue;
+            for (Pipe other : pipes.all()) {
+                if (other != p && Retention.active(other) && !other.held()) return true;
+            }
+        }
+        return false;
+    }
+
     static boolean unackedStream(Pipe p) {
         if (p.out() == null) return false;
         for (Pipe.OutLane l : p.out().lanes) {

@@ -1285,8 +1285,7 @@ public final class Session {
         setNow(t);
         boolean first = !isClosing();
         close(code, reason);
-        // The caller's bound is the hand-off's; a coverage wait comes first and the hand-off bound starts at its end.
-        if (first && state == SessionState.CLOSING && !closeHandedOff() && !life.closeWait()) life.handOffBy(Time.add(now, limit));
+        if (first && state == SessionState.CLOSING && !closeHandedOff()) life.boundClose(now, limit);
     }
 
     /**
@@ -1314,7 +1313,7 @@ public final class Session {
         if (state == SessionState.CLOSING) recordHandoff();
         if (lingerOnHandOff && (state == SessionState.CLOSED || pipes.closeShut())) {
             lingerOnHandOff = false;
-            life.linger(Time.add(now, lingerTimeout()));
+            startLinger();
         }
         if (!handOffW.isEmpty() && closeHandedOff()) handOffW.wakeAll(outbox);
     }
@@ -1323,9 +1322,7 @@ public final class Session {
     public static volatile long closeLimit = java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
 
     /**
-     * The longest a public close can take after its flush: the coverage wait (at most the linger
-     * timeout, 2 s or the test value) and then the hand-off. The core enforces it; the facade waits
-     * this long only to cover a loop that lags.
+     * Backstop for a loop that lags behind the protocol clock during close.
      */
     public static long closeCeiling() {
         return Math.max(MAX_LINGER, lingerForTests) + closeLimit;
@@ -1348,12 +1345,11 @@ public final class Session {
             return;
         }
         // CONNECTION_CLOSE went out but a write side never reported its shutdown (its carrier went
-        // away with the write, or it is slow): the hand-off is over, and the linger of step 3 bounds
-        // what remains, the read drain included.
+        // away with the write, or it is slow): the hand-off is over, and carrier linger and the read drain start now.
         decideDrain(DrainOutcome.UNKNOWN);
         handOffOver = true;
         lingerOnHandOff = false;
-        life.linger(Time.add(now, lingerTimeout()));
+        startLinger();
         wakeHandOff();
         checkLingerDone();
     }
@@ -1460,7 +1456,7 @@ public final class Session {
             if (closeReceived) {
                 // No pipe takes this side's close, but the peer's was read: the linger runs from
                 // here, for the inbound ends and the application's reads of what came before it.
-                life.linger(Time.add(now, lingerTimeout()));
+                startLinger();
                 emitClosedEvent();
                 checkLingerDone();
                 return;
@@ -1469,11 +1465,7 @@ public final class Session {
             return;
         }
         boolean holdForLanes = !e.remote() && (fr.app() || fr.code() == TransportError.NO_ERROR) && !closeCovered();
-        long laneWait = holdForLanes ? Time.add(now, lingerTimeout()) : Time.NEVER;
-        life.closeQueued(fr, laneWait);
-        // Every close is bounded: a carrier whose write side is stuck (a peer that does not read)
-        // never takes CONNECTION_CLOSE, and without this bound nothing would end the session.
-        life.handOffBy(Time.add(laneWait == Time.NEVER ? now : laneWait, closeLimit));
+        life.closeQueued(fr, holdForLanes, now, idleTimeout());
         pipes.wakeWriters();
     }
 
@@ -1506,7 +1498,7 @@ public final class Session {
      */
     boolean closeCovered() {
         // Without a live inbound lane no acknowledgement can arrive: nothing more becomes covered.
-        return pipes.inboundEnded() || (lanes.covered() && (!pipes.hasLiveOutbound() || recoveryCovered()));
+        return pipes.inboundEnded() || (lanes.covered(path instanceof PathSession mp ? mp.retention : null) && (!pipes.hasLiveOutbound() || recoveryCovered()));
     }
 
     private boolean recoveryCovered() {
@@ -2031,20 +2023,32 @@ public final class Session {
         return q.bitLength() < 64 ? q.longValue() : Long.MAX_VALUE;
     }
 
+    private void startLinger() {
+        life.linger(Time.add(now, lingerTimeout()));
+        if (closeReceived && streams.unreadHeld()) life.startReads(now, idleTimeout());
+    }
+
     /** Starts the linger timer once CONNECTION_CLOSE was handed to every live outbound pipe. */
     void closeSentOn() {
         if (!pipes.closeSentEverywhere()) return;
         pipes.shutdownOut();
         // The linger runs from the hand-off of CONNECTION_CLOSE (written, write side shut), not from its queueing.
         lingerOnHandOff = !pipes.closeShut();
-        life.closeSent(lingerOnHandOff ? Time.NEVER : Time.add(now, lingerTimeout()));
+        life.closeSent();
+        if (!lingerOnHandOff) startLinger();
         emitClosedEvent();
         checkLingerDone();
     }
 
+    private boolean carriersDone;
+
     /** Advances the physical linger and enters CLOSED once the application drain also ends. */
     void checkLingerDone() {
         if (state != SessionState.CLOSING) return;
+        if (carriersDone) {
+            if (!streams.unreadHeld()) finishClose();
+            return;
+        }
         // The physical carrier can close while the accepted streams retain their unread data.
         pipes.endLingeringPipes();
         if (life.closePending()) {
@@ -2057,7 +2061,7 @@ public final class Session {
         // shut (FIN or close_notify out, not only requested); the linger timer bounds the wait.
         if (!pipes.inboundEnded()) return;
         // After the peer's close, what arrived before it stays readable while the application
-        // reads it, within the same linger bound: the peer's close follows its data.
+        // reads it, within the read drain: the peer's close follows its data.
         if (closeReceived && streams.unreadHeld()) return;
         // A write side whose shutdown is slow, or never reported (its carrier went away with the
         // write), is bounded by the hand-off bound, which then ends the session.
@@ -2467,10 +2471,22 @@ public final class Session {
                 return;
             }
         }
+        if (life.inactivityDue(t) && path instanceof PathSession mp && mp.health.closeRecoveryPending()) {
+            life.awaitRecovery();
+        }
         if (life.handOffDue(t)) endClose();
         if (life.readsCheckDue(t)) checkLingerDone();
         if (state == SessionState.CLOSED) return;
+        if (life.readsExpired(t)) {
+            finishClose();
+            return;
+        }
         if (life.lingerDue(t)) {
+            if (life.drainingReads(t) && streams.unreadHeld()) {
+                pipes.abortAll();
+                carriersDone = true;
+                return;
+            }
             finishClose();
             return;
         }
@@ -3925,6 +3941,7 @@ public final class Session {
         @Override public void reset(Stream st, long code) { send.reset(st, code); }
         @Override public void rejectSend(Stream st) { send.reject(st); }
         @Override public void stopRecv(Stream st, long code) { recv.stop(st, code); }
+        @Override public void readAdvanced() { life.readAdvanced(now); }
         @Override public void unreadDrained() {
             if (state == SessionState.CLOSING) life.checkReads(now);
         }
@@ -3989,7 +4006,12 @@ public final class Session {
         @Override public TransportParams peer() { return peer; }
         @Override public boolean urgentLane(Stream st) { return path.urgentLane(st); }
         @Override public void failLocal(WireException e) { Session.this.failLocal(e); }
-        @Override public void recheckCloseWait() { Session.this.recheckCloseWait(); }
+        @Override public void laneAdvanced() {
+            if (life.closeWait()) {
+                life.laneAdvanced(now);
+                recheckCloseWait();
+            }
+        }
 
         @Override public Gates gates() { return gates; }
         @Override public void peerParams(TransportParams tp) throws WireException { processPeerParams(tp); }

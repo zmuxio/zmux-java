@@ -33,7 +33,7 @@ public final class Lanes {
         void failLocal(WireException e);
 
         /** An acknowledgement advanced: the close wait may be over. */
-        void recheckCloseWait();
+        void laneAdvanced();
     }
 
     private final CoreConfig cfg;
@@ -294,7 +294,7 @@ public final class Lanes {
             p.out().unbind(b.st);
             return true;
         });
-        port.recheckCloseWait();
+        if (!p.out().failed() && (port.features().multipath() || ol.lane != 0)) port.laneAdvanced();
         pipes.wakeWriters();
     }
 
@@ -304,10 +304,11 @@ public final class Lanes {
      * on every lane of every outbound pipe that has not failed. Records that elicit no
      * acknowledgement (a PIPE_ACK alone) are not waited for: no peer acknowledges them.
      */
-    boolean covered() {
+    boolean covered(Retention retention) {
         int first = port.features().multipath() ? 0 : 1;
         for (Pipe p : pipes.all()) {
             if (p.out() == null || p.out().failed()) continue;
+            if (retention != null && retention.replacedStreamCopies(p)) continue;
             for (int i = first; i < p.out().lanes.size(); i++) {
                 Pipe.OutLane l = p.out().lanes.get(i);
                 if (!l.st.refused && l.ack.acked() < l.tx.elicitPos()) return false;

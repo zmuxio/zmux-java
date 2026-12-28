@@ -238,6 +238,7 @@ final class Retention {
     void reinjectPipe(Pipe p) {
         if (p.out() == null) return;
         boolean any = false;
+        boolean repair = life.closeWait() && PathHealth.unackedStream(p);
         for (Pipe.OutLane ol : p.out().lanes) {
             for (Retained e : ol.log) {
                 if (!e.reinject()) continue;
@@ -248,9 +249,30 @@ final class Retention {
         if (any) {
             subtractLive(p);
             stats.reinjection();
+            if (repair) life.laneAdvanced(port.now());
             checkLeaving();
         }
         pipes.wakeWriters();
+    }
+
+    /** A late ACK can restore a suspect pipe after its stream data went
+     * to another pipe. Check delivery independently of pipe state. */
+    boolean replacedStreamCopies(Pipe p) {
+        boolean replaced = false;
+        for (var lane : p.out().lanes) {
+            for (Retained entry : lane.log) {
+                FrameDesc d = entry.d;
+                if (d.kind() != FrameDesc.Kind.STREAM && d.kind() != FrameDesc.Kind.RESET) continue;
+                replaced = true;
+                Stream st = streams.get(d.id());
+                if (st == null || !st.hasSend || st.snd.state() == Stream.SEND_DATA_RECVD
+                        || st.snd.state() == Stream.SEND_RESET_RECVD) continue;
+                PathStreamState m = st.snd.mps();
+                if (m == null || d.kind() == FrameDesc.Kind.RESET || (d.fin() && !m.ret.finAcked)
+                        || m.ret.history.unacknowledged(d.off(), d.off() + d.n()) != 0) return false;
+            }
+        }
+        return replaced;
     }
 
     static boolean active(Pipe p) {

@@ -149,7 +149,7 @@ class CloseDrainTest {
         b.pipeEnded(0, 0, true, false, null, 0);
         assertTrue(takeActions(b).isEmpty(), "a later EOF has no second close to issue");
 
-        b.handleTimeout(b.lingerTimeout());
+        b.handleTimeout(2 * Time.SECOND);
         assertEquals(SessionState.CLOSED, b.state());
         assertTrue(takeActions(b).isEmpty(), "the drain timeout has no carrier left to abort");
     }
@@ -164,7 +164,7 @@ class CloseDrainTest {
      * The hand-off bound ends the wait for a write side that never reports its shutdown, not the read drain: the
      * linger timeout bounds that (SPEC.md 6.5 step 3).
      */
-    @Test void theHandOffBoundLeavesTheReadDrainToTheLinger() throws Exception {
+    @Test void theHandOffBoundStartsTheReadDrain() throws Exception {
         Session a = a(), b = b();
         Stream in = setUp(a, b, 100, true)[1];
         a.close(0x2a, "bye".getBytes(UTF_8));
@@ -175,7 +175,7 @@ class CloseDrainTest {
         b.handleTimeout(bound);
         assertTrue(b.closeHandedOff(), "the hand-off is over at its bound");
         assertEquals(SessionState.CLOSING, b.state(), "the unread data still holds the session");
-        assertEquals(bound + b.lingerTimeout(), DeadlineFixture.next(b), "the linger bounds the drain from there");
+        assertEquals(bound + b.lingerTimeout(), DeadlineFixture.next(b), "carrier linger starts at the hand-off bound");
         assertEquals(100, b.receiving().read(in, ByteBuffer.allocate(200)).n());
         b.handleTimeout(DeadlineFixture.next(b));
         assertEquals(SessionState.CLOSED, b.state());
@@ -259,6 +259,21 @@ class CloseDrainTest {
         a.close(0x2a, "bye".getBytes(UTF_8));
         HeldControlTest.pump(a, b);
         assertEquals(SessionState.CLOSING, b.state(), "the close was read; the drain runs");
-        assertTrue(DeadlineFixture.next(b) <= 1_000 + b.lingerTimeout(), "bounded by a linger from the close");
+        assertTrue(DeadlineFixture.next(b) <= 1_000 + b.lingerTimeout(), "carrier linger starts at the peer close");
+    }
+
+    @Test void readProgressSurvivesCarrierLinger() throws Exception {
+        Session a = a(), b = b();
+        Stream in = setUp(a, b, 6, true)[1];
+        a.close(16, new byte[0]);
+        HeldControlTest.pump(a, b);
+        b.outputShut(0, 0, 0);
+        for (int i = 1; i <= 6; i++) {
+            b.handleTimeout(i * 1100L * Time.MILLISECOND);
+            assertEquals(SessionState.CLOSING, b.state());
+            assertEquals(1, b.receiving().read(in, ByteBuffer.allocate(1)).n());
+        }
+        b.handleTimeout(DeadlineFixture.next(b));
+        assertEquals(SessionState.CLOSED, b.state());
     }
 }
