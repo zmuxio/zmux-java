@@ -173,7 +173,7 @@ final class PathMetrics {
     }
 
     boolean laneZeroOpen(Pipe p) {
-        return p.out() != null && laneOpen(p, p.out().lanes.getFirst());
+        return p.out() != null && laneOpen(p, Seq.first(p.out().lanes));
     }
 
     /** Rate observation assumes room on this pipe only, preserving every carrier's actual queue. */

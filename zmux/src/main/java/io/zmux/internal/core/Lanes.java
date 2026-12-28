@@ -73,7 +73,7 @@ public final class Lanes {
     /** Tests lane zero and the lanes eligible for new stream data. */
     static boolean anyStreamLane(Pipe p, java.util.function.Predicate<Transmitter.LaneTx> accepts) {
         var lanes = p.out().lanes;
-        if (accepts.test(lanes.getFirst().tx)) return true;
+        if (accepts.test(Seq.first(lanes).tx)) return true;
         for (int i = 1; i < lanes.size(); i++) {
             var lane = lanes.get(i);
             if (dataLane(p, lane) && accepts.test(lane.tx)) return true;
