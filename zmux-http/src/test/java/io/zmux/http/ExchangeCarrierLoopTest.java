@@ -9,6 +9,23 @@ import org.junit.jupiter.api.Timeout;
 
 @Timeout(60)
 class ExchangeCarrierLoopTest {
+    @Test void exchangeOwnsItsQueueAndReportsBothLifetimes() throws Exception {
+        var config = ExchangeTest.cfg().build();
+        try (var f = Fixture.plain(b -> b.exchange(config)); var client = f.client(b -> b)) {
+            var pipe = client.dial(f.base.toString(), config);
+            try {
+                assertEquals(0L, pipe.writer().unsent().orElse(-1));
+                assertTrue(assertInstanceOf(io.zmux.internal.spi.AdapterPorts.BoundedSender.class, pipe.writer()).boundsUnsent());
+                assertFalse(io.zmux.internal.spi.AdapterPorts.releasedHalf(pipe.reader()).isDone());
+                assertFalse(io.zmux.internal.spi.AdapterPorts.releasedHalf(pipe.writer()).isDone());
+            } finally {
+                pipe.reader().close();
+                pipe.writer().abort(new java.io.IOException("end"));
+            }
+            io.zmux.internal.spi.AdapterPorts.released(pipe).get(5, TimeUnit.SECONDS);
+        }
+    }
+
     /**
      * A carrier that lost its creation is dropped unregistered: its loop's termination neither ends it
      * nor makes the server remember a carrier that never existed.

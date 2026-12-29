@@ -2,6 +2,7 @@ package io.zmux.http;
 
 import io.zmux.http.internal.HttpTransport;
 
+import io.zmux.internal.spi.AttachmentRelease;
 import io.zmux.internal.spi.Loops;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -74,6 +75,9 @@ final class ExchangeClient {
     private Throwable err;
     /** No more requests: the carrier completed or failed. */
     private boolean ended;
+    private final java.util.concurrent.atomic.AtomicLong queued = new java.util.concurrent.atomic.AtomicLong();
+    private final AttachmentRelease outputDone = new AttachmentRelease();
+    private final java.util.concurrent.CompletableFuture<Void> inputDone = new java.util.concurrent.CompletableFuture<>();
     private boolean sentAny, gone, stepping, stepQueued;
     private ScheduledFuture<?> timer;
     private long timerAt;
@@ -82,6 +86,8 @@ final class ExchangeClient {
     // Uplink.
     /** The piece being filled, in write mode; null: none. */
     private ByteBuffer open;
+    private final PieceSizing sizing = new PieceSizing();
+    private int openLimit;
     private long openAt;
     private long upSeq;
     /** Sealed pieces not yet processed, by number. */
@@ -209,6 +215,7 @@ final class ExchangeClient {
         /** Null for an empty piece. */
         final ByteBuffer data;
         final boolean fin;
+        boolean handed;
 
         Up(long seq, ByteBuffer data, boolean fin) { this.seq = seq; this.data = data; this.fin = fin; }
     }
@@ -261,6 +268,10 @@ final class ExchangeClient {
                 if (u.inflight) continue;
                 if (u.retryAt - now > 0) { next = Math.min(next, u.retryAt); continue; }
                 upFlight++;
+                if (!u.handed) {
+                    u.handed = true;
+                    if (u.data != null) queued.addAndGet(-u.data.remaining());
+                }
                 launch(Exchange.KIND_UP, u.seq, u, u.data, u.fin, now);
             }
             if (!rclosed) next = Math.min(next, downlink(now));
@@ -324,7 +335,7 @@ final class ExchangeClient {
     private void seal(long now) {
         if (ups.size() >= upLimit || finSeal) return;
         int len = open == null ? 0 : open.position();
-        boolean due = wclosed || len == cfg.upPieceSize() || (len > 0 && now - (openAt + cfg.coalesce().toNanos()) >= 0);
+        boolean due = wclosed || (len > 0 && ((upLimit > 1 && ups.isEmpty()) || len == openLimit || now - (openAt + cfg.coalesce().toNanos()) >= 0));
         if (!due) return;
         Up u = new Up(upSeq++, len > 0 ? open.flip() : null, wclosed);
         open = null;
@@ -338,28 +349,30 @@ final class ExchangeClient {
         OutboundBatch b = wBatch;
         if (b == null) return;
         if (err != null || ended) { finishWrite(err != null ? err : new ClosedChannelException()); return; }
-        int piece = cfg.upPieceSize();
         while (wSeg < b.segmentCount()) {
             ByteBuffer seg = b.segment(wSeg);
             int rem = seg.remaining() - wOff;
             if (rem <= 0) { wSeg++; wOff = 0; continue; }
-            if (open != null && open.position() == piece) {
+            if (open != null && open.position() == openLimit) {
                 if (ups.size() >= upLimit) return; // every slot is taken: the write waits
                 seal(System.nanoTime());
                 continue;
             }
+            if (ups.size() >= upLimit) return;
             if (open == null) {
                 // Start at the pending bytes (at least 4 KiB), but never above a piece, which may be smaller.
                 int initial = Math.max(rem, 4096);
-                open = ByteBuffer.allocate(Math.min(initial, piece));
                 openAt = System.nanoTime();
+                openLimit = sizing.size(cfg.upPieceSize(), openAt);
+                open = ByteBuffer.allocate(Math.min(initial, openLimit));
                 poke(); // the coalescing timer
             }
-            int n = Math.min(rem, piece - open.position());
-            open = Exchange.append(open, seg.slice(seg.position() + wOff, n), piece);
+            int n = Math.min(rem, openLimit - open.position());
+            open = Exchange.append(open, seg.slice(seg.position() + wOff, n), openLimit);
+            queued.addAndGet(n);
             wOff += n;
         }
-        if (open != null && open.position() == piece) seal(System.nanoTime());
+        if (open != null) seal(System.nanoTime());
         finishWrite(null);
         poke();
     }
@@ -389,9 +402,11 @@ final class ExchangeClient {
         inflight.clear();
         ups.clear();
         open = null;
+        queued.set(0);
         finishWrite(err != null ? err : new ClosedChannelException());
         if (sentAny && !gone) launch(Exchange.KIND_CLOSE, 0, new State(), null, false, System.nanoTime());
         deliver();
+        outputDone.close();
     }
 
     private void dropHeld() {
@@ -483,8 +498,12 @@ final class ExchangeClient {
             if (finished || body == null) { ch.close(); return; }
             ByteBuffer[] parts = new ByteBuffer[body.length];
             for (int i = 0; i < parts.length; i++) parts[i] = body[i].duplicate();
-            ByteBuf b = Unpooled.wrappedBuffer(parts); // heap views: a refused send leaves nothing to release
-            Loops.run(ch.eventLoop(), () -> send(ch, b), () -> {
+            ByteBuf b = Unpooled.wrappedBuffer(parts);
+            // The best-effort CLOSE runs independently and owns no piece.
+            var write = kind == Exchange.KIND_CLOSE ? AttachmentRelease.inactive() : outputDone.fork();
+            Loops.run(ch.eventLoop(), () -> send(ch, b, write), () -> {
+                b.release();
+                write.close();
                 ch.close();
                 finish(Result.NONE);
             });
@@ -515,7 +534,7 @@ final class ExchangeClient {
             connect();
         }
 
-        private void send(Channel ch, ByteBuf b) {
+        private void send(Channel ch, ByteBuf b, AttachmentRelease write) {
             FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, HttpCarrierClient.target(uri), b);
             req.headers().set(HttpHeaderNames.HOST, HttpCarrierClient.authority(uri));
             cfg.headers().forEach((k, vs) -> { for (String v : vs) req.headers().add(k, v); });
@@ -523,7 +542,10 @@ final class ExchangeClient {
                     .set(HttpHeaderNames.PRAGMA, "no-cache");
             HttpUtil.setContentLength(req, b.readableBytes());
             ch.pipeline().addLast(new Collector(this, ch));
-            ch.writeAndFlush(req).addListener(f -> { if (!f.isSuccess()) HttpTransport.writeFailed(ch, f.cause(), ch::close); });
+            ch.writeAndFlush(req).addListener(f -> {
+                write.close();
+                if (!f.isSuccess()) HttpTransport.writeFailed(ch, f.cause(), ch::close);
+            });
         }
 
         /** Ends the attempt without taking its result (the carrier ended or the downlink closed). */
@@ -663,6 +685,9 @@ final class ExchangeClient {
         if (!r.ok) { retry(st, now); return; }
         if (r.bad) { fail(new io.zmux.CarrierFailedException(PROTOCOL)); return; }
         if (r.flags == Exchange.FLAG_GONE) { gone = true; fail(new io.zmux.CarrierFailedException(GONE)); return; }
+        if (st instanceof Up u && u.data != null && st.retryAt == 0 && r.flags != Exchange.FLAG_BUSY) {
+            sizing.delivered(u.data.remaining(), upLimit, cfg.upPieceSize(), st.since, now);
+        }
         st.since = 0;
         if (r.flags == Exchange.FLAG_BUSY) {
             retry(st, now);
@@ -741,14 +766,22 @@ final class ExchangeClient {
         ended = true;
         if (err == null) err = new ClosedChannelException();
         http.exchanges.remove(this);
+        for (Attempt a : inflight) a.cancel();
+        inflight.clear();
         dropHeld();
         input.fail(err);
         finishWrite(err);
+        queued.set(0);
+        ups.clear();
+        open = null;
+        outputDone.close();
     }
 
     // ---- zmux's halves ----
 
-    private final class Reader implements PipeReader, Exchange.Half {
+    private final class Reader implements PipeReader, Exchange.Half, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {
+        @Override public java.util.concurrent.CompletionStage<Void> released() { return inputDone.minimalCompletionStage(); }
+
         @Override public void start(Sink s) {
             submit(() -> {
                 if (rclosed) return;
@@ -769,14 +802,23 @@ final class ExchangeClient {
                 }
                 downs.clear();
                 poke();
-            }, NOTHING);
+                inputDone.complete(null);
+            }, () -> loop.terminationFuture().addListener(ignored -> {
+                input.close();
+                dropHeld();
+                inputDone.complete(null);
+            }));
         }
     }
 
-    private final class Writer implements PipeWriter, Exchange.Half {
+    private final class Writer implements Exchange.Writer, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {
+        @Override public java.util.OptionalLong unsent() { return java.util.OptionalLong.of(queued.get()); }
+        @Override public java.util.concurrent.CompletionStage<Void> released() { return outputDone.completion(); }
+
         @Override public void write(OutboundBatch batch, Completion done) {
             submit(() -> {
                 if (err != null || wclosed || ended) { done.failed(err != null ? err : new ClosedChannelException()); return; }
+                sizing.offered(batch.bytes());
                 wBatch = batch;
                 wDone = done;
                 wSeg = 0;

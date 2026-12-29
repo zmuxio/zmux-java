@@ -116,6 +116,10 @@ public record CoreConfig(
     public int joinEarlyHello() { return settings.joinEarlyHello; }
 
     public static final long DEFAULT_HANDSHAKE_TIMEOUT = 10 * Time.SECOND;
+    public static final int RATE_ROUNDS = 10;
+    public static final long RATE_WINDOW = 10 * Time.SECOND;
+    public static final long MIN_RTT_WINDOW = 300 * Time.SECOND;
+
     public static final long DEFAULT_IDLE_TIMEOUT_MILLIS = 30000;
     public static final long DEFAULT_STREAM_WINDOW = 256 << 10;
     public static final long DEFAULT_CONNECTION_WINDOW = 1 << 20;

@@ -26,6 +26,7 @@ class CloseFormsTest {
                     client.abort(7, "second");
                     return null;
                 });
+                incoming.stop(0);
                 assertEquals(new SessionError.ApplicationClosed(0x2a, "first", true), server.closed().get(20, TimeUnit.SECONDS));
                 assertEquals(new SessionError.ApplicationClosed(0x2a, "first", false), client.closed().get(20, TimeUnit.SECONDS));
                 assertEquals(NonBlockingCallsTest.WINDOW, incoming.stats().bytesReceived());
@@ -52,6 +53,7 @@ class CloseFormsTest {
             assertNotNull(in);
             assertEquals(true, p.client().run(op -> p.client().core.flushable()));
             p.client().close(0x2a, "bye");
+            in.stop(0);
             assertEquals(new SessionError.ApplicationClosed(0x2a, "bye", true), p.server().closed().get(5, TimeUnit.SECONDS));
             assertTrue(p.server().stats().bytesReceived() < 4 << 20, "the data behind the window was given up");
         }

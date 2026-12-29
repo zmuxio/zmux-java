@@ -457,7 +457,6 @@ class ListenerBudgetTest {
                     SessionTestSupport.quiesce(-1L, 20, () -> {
                         SessionTestSupport.afterRound(c);
                         SessionTestSupport.afterRound(s);
-                        Thread.sleep(5);
                         boolean full = true;
                         for (var stream : stuck) full &= stream.stats().bytesAcknowledged() == 64 << 10;
                         return new SessionTestSupport.Pass<>(taken.get(), full);
@@ -487,6 +486,15 @@ class ListenerBudgetTest {
                 held.forEach(Chunk::close);
                 c.abort(0, "");
                 s.abort(0, "");
+                SessionTestSupport.discardInput(c);
+                SessionTestSupport.discardInput(s);
+                // Both owners must have processed the abort before their close timers can fire.
+                SessionTestSupport.afterRound(c);
+                SessionTestSupport.afterRound(s);
+                for (var session : List.of(c, s)) {
+                    session.driver.loop().advanceTimersForTests(io.zmux.internal.core.Session.MAX_LINGER)
+                            .get(30, TimeUnit.SECONDS);
+                }
                 for (var writer : writers) assertThrows(java.util.concurrent.ExecutionException.class, () -> writer.get(30, TimeUnit.SECONDS));
             }
             // The last storage returns after the aborted carriers linger, outside any round of the loops.

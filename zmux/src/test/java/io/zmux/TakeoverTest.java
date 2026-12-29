@@ -80,6 +80,10 @@ class TakeoverTest {
 
     /** What the peer end of a carrier reads: each chunk as text, then "end" or "error". */
     static BlockingQueue<String> reading(PipeIo peer) {
+        return reading(peer, () -> {});
+    }
+
+    static BlockingQueue<String> reading(PipeIo peer, Runnable onEnd) {
         var got = new LinkedBlockingQueue<String>();
         peer.reader().start(new PipeReader.Sink() {
             @Override public void onChunk(Chunk chunk, Runnable consumed) {
@@ -88,7 +92,7 @@ class TakeoverTest {
                 consumed.run();
                 got.add(new String(m, US_ASCII));
             }
-            @Override public void onEnd() { got.add("end"); }
+            @Override public void onEnd() { got.add("end"); onEnd.run(); }
             @Override public void onError(Throwable cause) { got.add("error"); }
         });
         return got;

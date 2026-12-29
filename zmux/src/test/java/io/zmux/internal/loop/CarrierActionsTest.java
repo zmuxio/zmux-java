@@ -251,6 +251,45 @@ public class CarrierActionsTest {
         return written.get(5, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    @Test void replacingTheWriterReplacesTheQueueBound() {
+        class Bounded implements io.zmux.carrier.PipeWriter, io.zmux.internal.spi.AdapterPorts.BoundedSender {
+            @Override public boolean boundsUnsent() { return true; }
+            @Override public void write(io.zmux.carrier.OutboundBatch batch, Completion done) { fail(); }
+            @Override public void close() { }
+        }
+        var pair = io.zmux.carrier.MemoryPipe.pair(io.zmux.carrier.Framing.BYTE_STREAM);
+        var bounded = pair[0].withHalves(pair[0].reader(), new Bounded());
+        assertTrue(TransportInfo.of(bounded).carrier().lowWater());
+        var replaced = bounded.withHalves(pair[1].reader(), pair[1].writer());
+        assertFalse(TransportInfo.of(replaced).carrier().lowWater());
+    }
+
+    @Test void forwardedHalvesWaitForPhysicalCloseAndTheLastWrite() throws Exception {
+        var loop = new EventLoop("forwarded-release", true, BufferPool.DEFAULT_IDLE_BYTES);
+        try {
+            ExternalTransportTest.run(loop, () -> {
+                var close = new java.util.concurrent.CompletableFuture<Void>();
+                var write = new java.util.concurrent.CompletableFuture<Void>();
+                var raw = new CarrierSetup().own(() -> new Carrier(loop, Action.DIR_BIDI, null, 0) {
+                    @Override public java.util.concurrent.CompletionStage<Void> whenClosed() { return close; }
+                    @Override public java.util.concurrent.CompletionStage<Void> writesReleased() { return write; }
+                });
+                var view = new Forwarded(raw, null, false, false);
+                var halves = view.pipe(null, "", "", false, io.zmux.Admission.OuterSecurity.CLEAR, null);
+                var reader = io.zmux.internal.spi.AdapterPorts.releasedHalf(halves.reader());
+                var writer = io.zmux.internal.spi.AdapterPorts.releasedHalf(halves.writer());
+                view.closeBoth();
+                assertFalse(reader.isDone());
+                assertFalse(writer.isDone());
+                close.complete(null);
+                assertFalse(writer.isDone());
+                write.complete(null);
+                assertTrue(reader.isDone());
+                assertTrue(writer.isDone());
+            });
+        } finally { loop.close(); }
+    }
+
     @Test void setupFailureAndTheForwardingViewConsumeOnePhysicalCloseRight() throws Exception {
         var loop = new EventLoop("forwarded-owner", true, BufferPool.DEFAULT_IDLE_BYTES);
         try {

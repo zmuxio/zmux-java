@@ -80,6 +80,7 @@ class PendingLocatorTest {
                     var join = workers.submit(() -> client.addPipe(second[0], PipeOptions.defaults()));
                     SessionTestSupport.await(loops, () -> l.hub.joinsAwaitingLocator() == 1);
                     scenario.run(l, loops, clock, held, join);
+                    client.abort(0, "");
                 }
             }
         }
@@ -92,6 +93,7 @@ class PendingLocatorTest {
             pipe.awaitAttached(Duration.ofSeconds(10));
             try (var s = l.accept(Duration.ofSeconds(10))) {
                 SessionTestSupport.await(loops, () -> s.pipes().size() == 2);
+                s.abort(0, "");
             }
         });
     }

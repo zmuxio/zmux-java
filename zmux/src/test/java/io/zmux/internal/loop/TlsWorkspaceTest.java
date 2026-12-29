@@ -63,25 +63,22 @@ class TlsWorkspaceTest {
                     assertEquals(RECORDS, origin.used());
 
                     upper.reject(null);
-                    // The upper view's attachment returns off this loop once its halves are
-                    // released: exact admission entered pressure, and the records being less than
-                    // a quarter of the attachment, the release clears it. The forwarding halves post
-                    // the actual socket close back to this loop, which this task occupies, so the
-                    // records stay charged in both ledgers.
-                    pressureTransitions.await();
+                    // The forwarding halves post the socket close back to
+                    // this occupied loop. Both ledgers still own the records.
+                    closed[0] = upper.whenClosed();
+                    assertFalse(closed[0].toCompletableFuture().isDone());
                     assertTrue(channel.isOpen());
-                    assertEquals(RECORDS, target.used());
+                    assertEquals(attachment + RECORDS, target.used());
                     assertEquals(RECORDS, origin.used());
-                } catch (InterruptedException interrupted) {
-                    throw new AssertionError(interrupted);
                 } finally {
+                    // This test owns an unconnected, pre-handshake engine.
                     carrier.reject(null);
                     upper.reject(null);
                 }
-                closed[0] = carrier.whenClosed();
             });
-            // The socket's release returns the records before it completes the carrier's close.
             closed[0].toCompletableFuture().get();
+            pressureTransitions.await();
+            assertFalse(channel.isOpen());
             assertEquals(0, origin.used());
             assertEquals(0, target.used());
         } finally {

@@ -93,6 +93,8 @@ class BindingMismatchTest {
                     PipeIo near = pair[0].withCapabilities(caps -> caps.exporter((a, b, n) -> filled(n, 1)).carrierSecure(true));
                     assertThrows(Exception.class, () -> c.addPipe(near, PipeOptions.builder().recordMode(RecordMode.BOUND).build()));
                     assertFalse(c.isClosed(), "the session goes on");
+                    c.abort(0, "");
+                    s.abort(0, "");
                 }
             }
         }

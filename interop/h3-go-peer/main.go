@@ -34,6 +34,9 @@ func main() {
 	}
 }
 
+// Cleanup can race a reset or a close already observed by the test.
+func closeAfterTest(c io.Closer) { _ = c.Close() }
+
 func run(args []string) error {
 	if len(args) != 5 || (args[1] != "h3" && args[1] != "wt") {
 		return errors.New("usage: h3-go-peer server|client h3|wt PORT CERT KEY")
@@ -82,21 +85,21 @@ func serve(ctx context.Context, addr string, config *tls.Config, wt bool) error 
 	if err != nil {
 		return err
 	}
-	defer packet.Close()
+	defer closeAfterTest(packet)
 	results := make(chan error, 1)
-	h3 := zmuxh3.NewServer(addr, config, nil, http.NotFoundHandler(), nil)
-	defer h3.Close()
+	h3 := zmuxh3.NewServer(addr, config, nil, http.NotFoundHandler())
+	defer closeAfterTest(h3)
 	serve := h3.Serve
 	if wt {
 		h3.TLSConfig = &tls.Config{Certificates: config.Certificates, NextProtos: []string{http3.NextProtoH3}}
 		server := &zmuxh3.Server{H3: h3}
-		defer server.Close()
+		defer closeAfterTest(server)
 		if ownedWebTransport() {
 			listener, err := zmux.NewListener(&zmux.ListenerConfig{Config: &zmux.Config{EnableDatagrams: true}})
 			if err != nil {
 				return err
 			}
-			defer listener.Close()
+			defer closeAfterTest(listener)
 			handler, err := zmuxh3.NewHandler(listener, nil, server)
 			if err != nil {
 				return err
@@ -252,7 +255,7 @@ func echoChunks(w http.ResponseWriter, body io.Reader) {
 
 func runHTTPClient(ctx context.Context, base string, config *tls.Config) error {
 	client, transport := zmuxh3.HTTPClient(config, nil)
-	defer transport.Close()
+	defer closeAfterTest(transport)
 	do := func(method, path string, body io.Reader) (*http.Response, error) {
 		request, err := http.NewRequestWithContext(ctx, method, base+path, body)
 		if err != nil {
@@ -266,7 +269,7 @@ func runHTTPClient(ctx context.Context, base string, config *tls.Config) error {
 			return nil, err
 		}
 		if response.StatusCode != http.StatusOK || response.ProtoMajor != 3 {
-			response.Body.Close()
+			_ = response.Body.Close()
 			return nil, fmt.Errorf("%s %s: %s over %s", method, path, response.Status, response.Proto)
 		}
 		return response, nil
@@ -276,7 +279,7 @@ func runHTTPClient(ctx context.Context, base string, config *tls.Config) error {
 		if err != nil {
 			return err
 		}
-		defer response.Body.Close()
+		defer closeAfterTest(response.Body)
 		return expectEOF(response.Body, expected)
 	}
 
@@ -303,8 +306,8 @@ func runHTTPClient(ctx context.Context, base string, config *tls.Config) error {
 
 func checkStreaming(do func(string, string, io.Reader) (*http.Response, error)) error {
 	body, writer := io.Pipe()
-	defer body.Close()
-	defer writer.Close()
+	defer closeAfterTest(body)
+	defer closeAfterTest(writer)
 	written := make(chan error, 1)
 	go func() {
 		_, err := io.WriteString(writer, "str")
@@ -314,7 +317,7 @@ func checkStreaming(do func(string, string, io.Reader) (*http.Response, error)) 
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer closeAfterTest(response.Body)
 	var prefix [3]byte
 	if _, err := io.ReadFull(response.Body, prefix[:]); err != nil {
 		return err
@@ -408,13 +411,13 @@ func runWTClient(ctx context.Context, rawURL string, config *tls.Config) error {
 			return conn, err
 		},
 	}
-	defer transport.Close()
-	session, err := zmuxh3.DialSession(ctx, transport, rawURL, nil, nil)
+	defer closeAfterTest(transport)
+	session, err := zmuxh3.Dial(ctx, transport, rawURL, nil, nil)
 	if err != nil {
 		return fmt.Errorf("WT CONNECT: %w", err)
 	}
 	if ownedWebTransport() {
-		pipe, err := zmuxh3.SessionPipe(ctx, session)
+		pipe, err := zmuxh3.OpenPipe(ctx, session, zmux.OpenRequest{})
 		if err != nil {
 			return err
 		}
@@ -422,7 +425,7 @@ func runWTClient(ctx context.Context, rawURL string, config *tls.Config) error {
 		if err != nil {
 			return err
 		}
-		defer c.Close()
+		defer closeAfterTest(c)
 		stream, err := session.OpenStreamSync(ctx)
 		if err != nil {
 			return err
@@ -431,8 +434,8 @@ func runWTClient(ctx context.Context, rawURL string, config *tls.Config) error {
 		if err != nil {
 			return err
 		}
-		defer probe.Close()
-		ready, err := probe.OpenStreamSync(ctx)
+		defer closeAfterTest(probe)
+		ready, err := probe.OpenBi(ctx)
 		if err != nil {
 			return err
 		}
@@ -444,14 +447,14 @@ func runWTClient(ctx context.Context, rawURL string, config *tls.Config) error {
 		}
 		stream.CancelWrite(42)
 		stream.CancelRead(42)
-		if err := c.SendDatagramWait(ctx, []byte("owned-wt")); err != nil {
+		if err := c.SendDatagramWait(ctx, []byte("owned-wt"), zmux.DatagramSendOptions{}); err != nil {
 			return err
 		}
 		reply, err := c.ReceiveDatagram(ctx)
 		if err != nil {
 			return err
 		}
-		if string(reply) != "owned-wt" || c.ConnectionStats().DatagramsReceivedChannel != 1 {
+		if string(reply) != "owned-wt" || c.Stats().DatagramsReceivedChannel != 1 {
 			return errors.New("WT datagram mismatch")
 		}
 		if err := session.CloseWithError(42, "done"); err != nil {
@@ -518,13 +521,13 @@ func ownedServer(ctx context.Context, listener *zmux.Listener) error {
 	if err != nil {
 		return err
 	}
-	defer c.Close()
+	defer closeAfterTest(c)
 	probe, err := listener.Accept(ctx)
 	if err != nil {
 		return err
 	}
-	defer probe.Close()
-	ready, err := probe.AcceptStream(ctx)
+	defer closeAfterTest(probe)
+	ready, err := probe.AcceptBi(ctx)
 	if err != nil {
 		return err
 	}
@@ -547,10 +550,10 @@ func ownedServer(ctx context.Context, listener *zmux.Listener) error {
 	if err != nil {
 		return err
 	}
-	if string(first) != "owned-wt" || c.ConnectionStats().DatagramsReceivedChannel != 1 {
+	if string(first) != "owned-wt" || c.Stats().DatagramsReceivedChannel != 1 {
 		return errors.New("WT datagram mismatch")
 	}
-	if err = c.SendDatagramWait(ctx, first); err != nil {
+	if err = c.SendDatagramWait(ctx, first, zmux.DatagramSendOptions{}); err != nil {
 		return err
 	}
 	select {

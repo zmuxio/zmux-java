@@ -1,6 +1,7 @@
 package io.zmux.seal;
 
 import io.zmux.Chunk;
+import io.zmux.internal.spi.AdapterPorts;
 import io.zmux.carrier.Framing;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
@@ -99,50 +100,59 @@ final class HandshakeIo implements PipeReader.Sink {
         }
     }
 
-    /** The pipe input behind the handshake: first (or null), the unconsumed bytes, then the carrier's input. */
+    /** Replay a message separately, or join a stream prefix to the remaining handshake bytes. */
     PipeIo rest(byte[] first) {
-        if (first != null && messages) {
-            byte[] rest = buf;
-            buf = new byte[0];
-            PipeReader reader = new PipeReader() {
-                @Override public void start(Sink sink) {
-                    if (first.length > 0) sink.onChunk(Chunk.of(ByteBuffer.wrap(first)), () -> {});
-                    hand(rest, sink);
-                }
-                @Override public void close() { fail(); io.reader().close(); }
-            };
-            return io.withHalves(reader, io.writer());
-        }
-        byte[] held = buf;
-        if (first != null) {
-            held = java.util.Arrays.copyOf(first, first.length + buf.length);
-            System.arraycopy(buf, 0, held, first.length, buf.length);
-        }
+        byte[] remaining = buf;
         buf = new byte[0];
-        byte[] prefix = held;
-        PipeReader reader = new PipeReader() {
-            @Override public void start(Sink sink) { hand(prefix, sink); }
+        class Reader implements PipeReader, AdapterPorts.ReleasingHalf {
+            @Override public void start(Sink sink) {
+                if (first == null) hand(remaining, sink);
+                else if (messages) {
+                    if (first.length > 0) sink.onChunk(Chunk.of(ByteBuffer.wrap(first)), () -> {});
+                    hand(remaining, sink);
+                } else {
+                    byte[] prefix = java.util.Arrays.copyOf(first, first.length + remaining.length);
+                    System.arraycopy(remaining, 0, prefix, first.length, remaining.length);
+                    hand(prefix, sink);
+                }
+            }
             @Override public void close() { fail(); io.reader().close(); }
-        };
-        return io.withHalves(reader, io.writer());
+            @Override public java.util.concurrent.CompletionStage<Void> released() {
+                return AdapterPorts.releasedHalf(io.reader());
+            }
+        }
+        return io.withHalves(new Reader(), io.writer());
     }
 
     /**
-     * Under the lock, so that nothing of the carrier's passes what was held; a sink here only
-     * takes its deliveries. Later deliveries go to it without the lock (they do not overlap).
+     * What the carrier delivers meanwhile joins the queue, so nothing passes what was held. Once the queue
+     * is empty, deliveries go to the sink directly (they do not overlap).
      */
-    private synchronized void hand(byte[] prefix, PipeReader.Sink sink) {
+    private void hand(byte[] prefix, PipeReader.Sink sink) {
         if (prefix.length > 0) sink.onChunk(Chunk.of(ByteBuffer.wrap(prefix)), () -> {});
-        for (Object o; (o = queue.poll()) != null; ) forward(o, sink);
-        next = sink;
+        while (true) {
+            Object o;
+            synchronized (this) {
+                o = queue.poll();
+                if (o == null) { next = sink; return; }
+            }
+            forward(o, sink);
+        }
     }
 
     /** The handshake failed or its input was given up: what is held and what still arrives is closed. */
-    synchronized void fail() {
-        failed = true;
-        for (Object o; (o = queue.poll()) != null; ) {
-            if (o instanceof Item(Chunk chunk, Runnable consumed)) { chunk.close(); consumed.run(); }
+    void fail() {
+        Object[] held;
+        synchronized (this) {
+            failed = true;
+            held = queue.toArray();
+            queue.clear();
         }
+        for (Object o : held) drop(o);
+    }
+
+    private static void drop(Object o) {
+        if (o instanceof Item(Chunk chunk, Runnable consumed)) { chunk.close(); consumed.run(); }
     }
 
     private static void forward(Object o, PipeReader.Sink sink) {
@@ -158,15 +168,15 @@ final class HandshakeIo implements PipeReader.Sink {
         if (to == null) {
             synchronized (this) {
                 to = next;
-                if (to == null) {
-                    if (failed && o instanceof Item(Chunk chunk, Runnable consumed)) { chunk.close(); consumed.run(); return; }
+                if (to == null && !failed) {
                     queue.add(o);
                     notifyAll();
                     return;
                 }
             }
         }
-        forward(o, to);
+        if (to == null) drop(o);
+        else forward(o, to);
     }
 
     @Override public void onChunk(Chunk chunk, Runnable consumed) { offer(new Item(chunk, consumed)); }

@@ -217,14 +217,16 @@ class SplitBootstrapTest {
     @Test void refusalDrainKeepsBothSplitHandlesAndTheTokenUntilItsWriteCompletes() throws Exception {
         // HS-44.
         try (var loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var clock = new ManualClock();
+            var domain = clock.domain();
             var cfg = ZmuxConfig.builder()
-                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                     .multipath(MultipathConfig.builder().steadyAttachments(2)
                             .joinHeadroom(0)
                             .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
                     .timeouts(Timeouts.builder().joinTimeout(Duration.ofSeconds(15)).build()).build();
             try (var l = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
-                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ListenerEntryTest.config(loops)); var s = l.accept()) {
+                 var c = Zmux.start(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ListenerEntryTest.config(loops, domain)); var s = l.accept()) {
                 c.addPipe(Zmux.dial(l.localAddress(), DialOptions.DEFAULT), PipeOptions.defaults());
                 assertEquals(2, s.pipes().size());
                 var key = token(64);
@@ -238,6 +240,12 @@ class SplitBootstrapTest {
                 var joining = workers.submit(() -> c.addPipe(pair[0], PipeOptions.defaults()));
                 var pending = write.get(5, TimeUnit.SECONDS);
                 try {
+                    // The client's join deadline runs from here.
+                    SessionTestSupport.await(c, () -> c.pipes().size() == 3);
+                    SessionTestSupport.quiesce(c, s, clock);
+                    clock.advanceInSteps(ZmuxConfig.DEFAULT_JOIN_TIMEOUT.minusNanos(1), () -> SessionTestSupport.quiesce(c, s, clock));
+                    assertFalse(joining.isDone());
+                    clock.advance(Duration.ofNanos(1));
                     assertThrows(java.io.IOException.class, up::awaitSetup);
                     assertThrows(java.io.IOException.class, down::awaitSetup);
                     var retry = l.adapter().handle(PipeIo.of(PipeIo.NO_READER, MemoryPipe.pair(Framing.BYTE_STREAM)[1].writer()), JoinHint.pair(key, false, null));
@@ -254,8 +262,12 @@ class SplitBootstrapTest {
                 var u = l.adapter().handle(PipeIo.of(fresh[1].reader(), PipeIo.NO_WRITER), JoinHint.pair(key, true, null));
                 try (var dial = Zmux.start(fresh[0], Role.CLIENT, cfg); var server = l.accept(Duration.ofSeconds(3))) {
                     d.awaitSetup(); u.awaitSetup();
-                    SealTest.echo(dial, server);
+                    JoinReceiptTest.echo(dial, server, clock, workers);
+                    dial.abort(0, "");
+                    server.abort(0, "");
                 }
+                c.abort(0, "");
+                s.abort(0, "");
             }
         }
     }

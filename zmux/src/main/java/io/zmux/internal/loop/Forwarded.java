@@ -7,6 +7,8 @@ import io.zmux.carrier.PipeWriter;
 import io.zmux.internal.core.Batch;
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.util.Bufs;
+import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.spi.AttachmentRelease;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -29,6 +31,8 @@ final class Forwarded implements Inbound {
     static final long AHEAD = InputCharge.BATCH;
 
     private final CarrierSetup.Bound binding;
+    private final AttachmentRelease release = new AttachmentRelease();
+    private volatile java.util.function.Consumer<Throwable> escalate;
     private final javax.net.ssl.SSLSession tls;
 
     /** Expose the original session only for a whole, unmodified TLS transport. */
@@ -108,9 +112,13 @@ final class Forwarded implements Inbound {
         return List.copyOf(workspaces);
     }
 
-    private final class Reader implements PipeReader {
-        javax.net.ssl.SSLSession tls() { return tls; }
+    private abstract class Half implements AdapterPorts.ReleasingHalf {
+        @Override public java.util.concurrent.CompletionStage<Void> released() { return release.completion(); }
         Transport lower() { return binding.carrier; }
+    }
+
+    private final class Reader extends Half implements PipeReader {
+        javax.net.ssl.SSLSession tls() { return tls; }
 
         @Override public void start(Sink s) {
             if (!started.compareAndSet(false, true)) throw new IllegalStateException("reader already started");
@@ -120,8 +128,14 @@ final class Forwarded implements Inbound {
         @Override public void close() { readerCalled = true; binding.carrier.loop().tryExecute(Forwarded.this::closeReader); }
     }
 
-    private final class Writer implements PipeWriter, io.zmux.internal.spi.CarrierProvider {
-        Transport lower() { return binding.carrier; }
+    /** Only a session owns a linger deadline. A detached fallback has no timer to lift a flush bound. */
+    static void armClose(PipeWriter writer) {
+        if (writer instanceof Writer view) view.arm();
+    }
+
+    private final class Writer extends Half implements PipeWriter, io.zmux.internal.spi.CarrierProvider, AdapterPorts.BoundedSender {
+        void arm() { escalate = binding.carrier.closeEscalation(); }
+        @Override public boolean boundsUnsent() { return lower().info().carrier().lowWater(); }
 
         @Override public void write(io.zmux.carrier.OutboundBatch data, Completion done) {
             if (!binding.carrier.loop().tryExecute(() -> write0(data, done))) done.failed(new IOException("event loop closed"));
@@ -348,6 +362,7 @@ final class Forwarded implements Inbound {
         closed = true;
         replay = null;
         binding.carrier.loop().removeShutdownHook(shutdown);
+        release.close();
         return new io.zmux.Takeover.Socket(ch, ByteBuffer.wrap(r == null ? new byte[0] : r));
     }
 
@@ -364,13 +379,17 @@ final class Forwarded implements Inbound {
     /** On the loop, untouched: gives the carrier back without closing it; the caller rebinds it. */
     void release() {
         closed = true;
+        release.close();
         binding.carrier.loop().removeShutdownHook(shutdown);
     }
 
     /** Ends the carrier abortively; the sink, if reading, sees a failure. From any thread. */
     void abort(Throwable cause) {
         Runnable r = () -> {
-            if (closed) return;
+            if (closed) {
+                if (escalate != null) escalate.accept(cause);
+                return;
+            }
             if (sink != null && !endDelivered && !readerClosed) {
                 endDelivered = true;
                 try { sink.onError(cause); } catch (RuntimeException ignored) { /* Closing anyway. */ }
@@ -395,5 +414,6 @@ final class Forwarded implements Inbound {
         if (done != null) {
             try { done.failed(cause != null ? cause : new IOException("carrier closed")); } catch (RuntimeException ignored) { /* Closed. */ }
         }
+        release.untilClosed(binding.carrier);
     }
 }

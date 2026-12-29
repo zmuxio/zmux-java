@@ -51,8 +51,8 @@ func multipath(sc string) bool { return sc == "join" || sc == "epoch" }
 func sessionConfig(sc string) *zmux.Config {
 	c := &zmux.Config{}
 	if multipath(sc) {
-		c.SessionPolicy = zmux.SessionPolicy{Limits: zmux.CapacityLimits{SteadyAttachments: 4}}
-		c.AllowRecordMode = func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }
+		c.Multipath.SteadyAttachments = 4
+		c.Security.AllowRecordMode = func(zmux.RecordPolicyInput, zmux.RecordMode, any) bool { return true }
 	}
 	return c
 }
@@ -196,7 +196,7 @@ func matrixServer(sc string) {
 	}
 	switch sc {
 	case "close":
-		st, err := conn.AcceptStream(ctx)
+		st, err := conn.AcceptBi(ctx)
 		if err != nil {
 			failf("accept stream: %v", err)
 		}
@@ -219,9 +219,9 @@ func matrixServer(sc string) {
 	}
 	_ = conn.Wait()
 	if sc == "epoch" {
-		fmt.Printf("EPOCH %d\n", conn.Epoch())
-		if conn.Epoch() < 1 {
-			failf("epoch %d", conn.Epoch())
+		fmt.Printf("EPOCH %d\n", conn.Security().Epoch())
+		if conn.Security().Epoch() < 1 {
+			failf("epoch %d", conn.Security().Epoch())
 		}
 	}
 	_ = l.Close()
@@ -229,7 +229,7 @@ func matrixServer(sc string) {
 }
 
 func serverExchange(ctx context.Context, conn *zmux.Conn) {
-	a, err := conn.AcceptStream(ctx)
+	a, err := conn.AcceptBi(ctx)
 	if err != nil {
 		failf("accept A: %v", err)
 	}
@@ -241,7 +241,7 @@ func serverExchange(ctx context.Context, conn *zmux.Conn) {
 		failf("echo A: %v", err)
 	}
 	_ = a.Close()
-	s, err := conn.OpenStreamSync(ctx)
+	s, err := conn.OpenBi(ctx)
 	if err != nil {
 		failf("open B: %v", err)
 	}
@@ -257,7 +257,7 @@ func serverExchange(ctx context.Context, conn *zmux.Conn) {
 }
 
 func clientExchange(ctx context.Context, conn *zmux.Conn) {
-	a, err := conn.OpenStreamSync(ctx)
+	a, err := conn.OpenBi(ctx)
 	if err != nil {
 		failf("open A: %v", err)
 	}
@@ -270,7 +270,7 @@ func clientExchange(ctx context.Context, conn *zmux.Conn) {
 	if !bytes.Equal(got, want) {
 		failf("A echo mismatch (%d bytes)", len(got))
 	}
-	b, err := conn.AcceptStream(ctx)
+	b, err := conn.AcceptBi(ctx)
 	if err != nil {
 		failf("accept B: %v", err)
 	}
@@ -370,9 +370,9 @@ func matrixClient(sc string, args []string) {
 		if _, err := conn.AddPipe(ctx, zmux.SecureTLS(tc), zmux.PipeOptions{RecordMode: zmux.Set(bound)}); err != nil {
 			failf("bound join: %v", err)
 		}
-		fmt.Printf("PIPES %d\n", len(conn.PipeStats()))
+		fmt.Printf("PIPES %d\n", len(conn.Observation().PipeStats()))
 	case "epoch":
-		if err := conn.AdvanceEpoch(); err != nil {
+		if err := conn.Security().AdvanceEpoch(); err != nil {
 			failf("advance epoch: %v", err)
 		}
 		for {
@@ -392,7 +392,7 @@ func matrixClient(sc string, args []string) {
 			failf("join after epoch: %v", err)
 		}
 	case "close":
-		st, err := conn.OpenStreamSync(ctx)
+		st, err := conn.OpenBi(ctx)
 		if err != nil {
 			failf("open: %v", err)
 		}
@@ -412,9 +412,9 @@ func matrixClient(sc string, args []string) {
 		reportClose(conn)
 	}
 	if sc == "epoch" {
-		fmt.Printf("EPOCH %d\n", conn.Epoch())
-		if conn.Epoch() < 1 {
-			failf("epoch %d", conn.Epoch())
+		fmt.Printf("EPOCH %d\n", conn.Security().Epoch())
+		if conn.Security().Epoch() < 1 {
+			failf("epoch %d", conn.Security().Epoch())
 		}
 	}
 	sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)

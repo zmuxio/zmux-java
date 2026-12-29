@@ -40,8 +40,7 @@ public final class PipeChannel implements ByteChannel {
     private final AtomicBoolean started = new AtomicBoolean(), closed = new AtomicBoolean(), outputShut = new AtomicBoolean();
     /** Delivered and not yet read: buffers with their releases; an end or failure last. */
     private final ArrayDeque<Object> queue = new ArrayDeque<>();
-    private ByteBuffer current;
-    private Runnable currentRelease;
+    private Item current;
     private boolean ended;
     private Throwable failure;
 
@@ -73,10 +72,16 @@ public final class PipeChannel implements ByteChannel {
         });
     }
 
-    private synchronized void offer(Object o) {
-        if (closed.get() && o instanceof Item i) { i.release().run(); return; }
-        queue.add(o);
-        notifyAll();
+    /** Releases run without the lock: they are the carrier's, which may be delivering under a lock of its own. */
+    private void offer(Object o) {
+        synchronized (this) {
+            if (!closed.get()) {
+                queue.add(o);
+                notifyAll();
+                return;
+            }
+        }
+        if (o instanceof Item i) i.release().run();
     }
 
     /** Reads what arrived, blocking until a byte, the end (-1) or a failure. */
@@ -85,29 +90,43 @@ public final class PipeChannel implements ByteChannel {
         if (closed.get()) throw new ClosedChannelException();
         if (io.reader() == null) return -1;
         start();
-        synchronized (this) {
-            while (current == null) {
-                if (ended) return -1;
-                if (failure != null) throw failure instanceof IOException e ? e : new IOException(failure);
-                switch (queue.poll()) {
-                    case null -> {
-                        if (closed.get()) throw new ClosedChannelException();
-                        try { wait(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new InterruptedIOException(); }
-                    }
-                    case Item(ByteBuffer data, Runnable release) when !data.hasRemaining() -> release.run();
-                    case Item(ByteBuffer data, Runnable release) -> { current = data; currentRelease = release; }
-                    case Throwable t -> failure = t;
-                    default -> ended = true;
+        while (true) {
+            Runnable release;
+            int n = 0;
+            synchronized (this) {
+                Item item = next();
+                if (item == null) return -1;
+                if (item.data().hasRemaining()) {
+                    if (!dst.hasRemaining()) return 0;
+                    n = Math.min(dst.remaining(), item.data().remaining());
+                    dst.put(Bufs.slice(item.data(), item.data().position(), n));
+                    item.data().position(item.data().position() + n);
+                    if (item.data().hasRemaining()) return n;
                 }
+                current = null;
+                release = item.release();
             }
-            if (!dst.hasRemaining()) return 0;
-            int n = Math.min(dst.remaining(), current.remaining());
-            ByteBuffer part = Bufs.slice(current, current.position(), n);
-            dst.put(part);
-            current.position(current.position() + n);
-            if (!current.hasRemaining()) { current = null; Runnable r = currentRelease; currentRelease = null; r.run(); }
-            return n;
+            release.run();
+            if (n > 0) return n;
         }
+    }
+
+    /** The input being read, once there is one, or null at the end. */
+    private Item next() throws IOException {
+        while (current == null) {
+            if (ended) return null;
+            if (failure != null) throw failure instanceof IOException e ? e : new IOException(failure);
+            switch (queue.poll()) {
+                case null -> {
+                    if (closed.get()) throw new ClosedChannelException();
+                    try { wait(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new InterruptedIOException(); }
+                }
+                case Item item -> current = item;
+                case Throwable t -> failure = t;
+                default -> ended = true;
+            }
+        }
+        return current;
     }
 
     /**
@@ -152,11 +171,15 @@ public final class PipeChannel implements ByteChannel {
             if (io.reader() != null) io.reader().close();
         } finally {
             shutdownOutput();
+            ArrayDeque<Object> left = new ArrayDeque<>();
             synchronized (this) {
-                if (currentRelease != null) { currentRelease.run(); currentRelease = null; current = null; }
-                for (Object o; (o = queue.poll()) != null; ) if (o instanceof Item i) i.release().run();
+                if (current != null) left.add(current);
+                current = null;
+                left.addAll(queue);
+                queue.clear();
                 notifyAll();
             }
+            for (Object o : left) if (o instanceof Item i) i.release().run();
         }
     }
 

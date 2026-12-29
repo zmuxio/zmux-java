@@ -59,6 +59,7 @@ public final class StreamTable {
 
         /** The last stream that held unread data after the peer's close was read or dropped. */
         void unreadDrained();
+        void readAdvanced();
     }
 
     private static final class LocalCount {
@@ -225,24 +226,19 @@ public final class StreamTable {
 
     // ---- the read drain after the peer's close ----
 
-    /** Streams the application holds with unread data while the session drains them; -1: no drain. */
+    /** Streams still awaiting acceptance or reading. A negative count disables the drain. */
     private int drainUnread = -1;
 
-    /**
-     * Whether st, which the application holds (opened or accepted), has data or an end it has not
-     * read: readable in the buffer, pushed to its receive lane and not yet consumed there, or its
-     * finish or reset, received and not yet reported to the application (the read drain runs up to
-     * the end of stream, SPEC.md Section 6.5).
-     */
     private static boolean unread(Stream st) {
-        if (!st.hasRecv || st.rcv.stopped() || (!st.local && !st.accepted)) return false;
+        if (!st.local && !st.accepted) return st.offered;
+        if (!st.hasRecv || st.rcv.stopped()) return false;
         StreamRecv.RecvPart r = st.rcv;
         return r.pushOff() > r.readOff() || r.contiguous() > r.pushOff()
                 || r.state() == Stream.RECV_RESET_RECVD
                 || (r.finKnown() && !r.reset() && r.state() != Stream.RECV_DATA_READ && r.contiguous() >= r.finalSize());
     }
 
-    /** Starts the drain after the peer's close: counts the held streams with unread data, once. */
+    /** Starts the drain after the peer's close: counts each queued or unread stream once. */
     void startDrain() {
         if (drainUnread >= 0) return;
         drainUnread = 0;
@@ -273,7 +269,9 @@ public final class StreamTable {
         for (int t = 0; t < 2; t++) {
             ArrayDeque<Stream> q = acceptQ(t);
             for (Stream st; (st = q.poll()) != null; ) {
+                st.offered = false;
                 port.stopRecv(st, 0);
+                drainUpdate(st);
                 dg.dropStream(st);
             }
         }
@@ -483,6 +481,11 @@ public final class StreamTable {
     void wakeOpenWaiters() {
         if (memoryOpen != null) memoryOpen.wakeEvery(outbox);
         for (int t = 0; t < 2; t++) openW[t].wakeAll(outbox);
+    }
+
+    /** An application close rejects accepts even while the output is still flushing. */
+    public void wakeAcceptWaiters() {
+        for (WaitList waiters : acceptW) waiters.wakeAll(outbox);
     }
 
     /** Wakes every open and accept waiter (close). */
@@ -914,10 +917,15 @@ public final class StreamTable {
     /** Pops an offered peer stream, or null; the first call for unidirectional streams raises staged credit. */
     public Stream acceptStream(boolean bidi) {
         int t = Stream.typeIndex(bidi);
-        if (!bidi) unstageUni();
+        if (port.error() != null && drainUnread < 0) return null;
+        if (!bidi && port.error() == null) unstageUni();
         Stream st = acceptQ(t).poll();
         if (st == null) return null;
         st.accepted = true;
+        if (st.drainUnread) {
+            port.readAdvanced();
+            drainUpdate(st);
+        }
         if (!acceptW[t].isEmpty() && !acceptQ(t).isEmpty()) acceptW[t].wakeFirst(outbox);
         return st;
     }
@@ -925,8 +933,13 @@ public final class StreamTable {
     /** Returns an accepted stream that no application took (its accept was cancelled) to the front of the queue. */
     public void unaccept(Stream st) {
         int t = Stream.typeIndex(st.bidi);
+        if (port.error() != null && drainUnread < 0) {
+            release(st);
+            return;
+        }
         st.accepted = false;
         acceptQ(t).addFirst(st);
+        drainUpdate(st);
         acceptW[t].wakeFirst(outbox);
     }
 
@@ -1064,7 +1077,7 @@ public final class StreamTable {
         // A flow stops admitting datagrams when the application ends both parts, even while FIN awaits its ACK.
         if ((recvDone || st.rcv.stopped()) && (sendDone || st.snd.finWritten() || st.snd.reset())) st.endDatagrams();
         if (!st.idSet || !sendDone || !recvDone) return;
-        if (!st.local && !st.accepted && !st.stackReject && port.error() == null) return;
+        if (!st.local && !st.accepted && !st.stackReject && (st.offered || port.error() == null)) return;
         st.released(st.stats());
         st.discarded = true;
         drainUpdate(st);
@@ -1129,11 +1142,16 @@ public final class StreamTable {
 
     /** Drops every stream buffer (CLOSED). */
     void releaseBuffers() {
-        for (Stream st : streams.values()) releaseBuffers(st);
+        drainUnread = -1;
+        for (Stream st : streams.valuesSnapshot()) {
+            releaseBuffers(st);
+            if (!st.local && !st.accepted) streams.remove(st.id);
+        }
         for (Stream st : provisional) releaseBuffers(st);
     }
 
     private void releaseBuffers(Stream st) {
+        st.drainUnread = false;
         if (st.released() == null) st.released(st.stats());
         if (st.hasRecv) StreamRecv.releaseBuffer(st);
         if (st.hasSend) {

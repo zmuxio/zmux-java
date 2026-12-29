@@ -108,9 +108,20 @@ public final class SessionTestSupport {
                 .scheduling(Scheduling.builder().noProbation().build());
     }
 
+    static void discardInput(ZmuxSession session) {
+        session.driver.post(() -> io.zmux.internal.core.CoreProbe.discardInput(session.core, session.driver.lanes));
+    }
+
     /** A pair of connected sessions and its listener. */
     public static final class Fixture implements AutoCloseable {
         public final ZmuxListener listener; public final ZmuxSession client, server;
+        private ManualClock cleanupClock;
+
+        public Fixture(ManualClock clock, ZmuxConfig cfg) throws Exception {
+            this(cfg);
+            cleanupClock = clock;
+        }
+
         public Fixture(ZmuxConfig cfg) throws Exception {
             this(cfg, new MemoryBootstrap());
         }
@@ -138,11 +149,19 @@ public final class SessionTestSupport {
                 throw failure;
             }
         }
-        @Override public void close() throws IOException { close(null); }
+        @Override public void close() throws IOException { close(cleanupClock); }
 
         public void close(ManualClock clock) throws IOException {
-            client.close();
-            server.close();
+            if (clock == null) {
+                client.close();
+                server.close();
+            } else {
+                // A blocking graceful close cannot advance the script's clock.
+                client.abort(0, "");
+                server.abort(0, "");
+            }
+            discardInput(client);
+            discardInput(server);
             try {
                 if (clock != null) awaitLinger(clock);
                 client.awaitClosed();

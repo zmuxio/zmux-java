@@ -504,7 +504,7 @@ public final class Transmitter {
             w.peerQuality(port.peerQuality(), now, first, pipes.shaping());
         }
         if (established && port.pacer() != null) {
-            long room = port.pacer().room(p, now);
+            long room = port.pacer().turnRoom(p, now);
             w.limitData(room > 0 && !lanes.dataTurn(p, ol) ? 0 : room);
         }
         Shaping.PipeShape ps = null;

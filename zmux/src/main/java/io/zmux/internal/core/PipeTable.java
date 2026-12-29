@@ -201,13 +201,6 @@ public final class PipeTable {
         return writer;
     }
 
-    /** Transfers the prepaid history of an attached outbound lane to its core lifetime. */
-    public void attachHistory(long id, long lane, io.zmux.internal.buffer.WriteWorkspace backing) {
-        Pipe p = get(id);
-        Pipe.OutLane l = p == null || p.out() == null ? null : p.out().lane(lane);
-        if (l != null) l.log.attach(backing);
-    }
-
     /** Publishes session-wide work, coalesced by the host until a writer can claim it. */
     void wakeWriters() {
         if (sharedWriter != null) sharedWriter.run();
@@ -332,7 +325,7 @@ public final class PipeTable {
     /** Shuts down the write side of every outbound lane not shut yet. */
     void shutdownOut() {
         for (Pipe p : list) {
-            if (p.out() == null) continue;
+            if (p.out() == null || p.out().failed()) continue;
             for (Pipe.OutLane l : p.out().lanes) {
                 if (Lanes.shut(l)) {
                     outbox.action(new Action(Action.Kind.SHUTDOWN, p.id, l.lane, Action.DIR_OUT));
@@ -380,6 +373,24 @@ public final class PipeTable {
             if (l != null && !l.tx.closeSent()) return false;
         }
         return true;
+    }
+
+    /** Lane zero carries the close for the whole pipe. Retain only complete writes for linger. */
+    boolean expireHandoff() {
+        boolean accepted = false;
+        for (Pipe p : list) {
+            if (p.out() == null || p.out().failed()) continue;
+            var lane = p.out().lane(0);
+            if (lane == null) continue;
+            if (lane.tx.closeDone()) {
+                accepted = true;
+            } else if (lane.tx.closeSent() || canCarryClose(p)) {
+                p.out().fail();
+                if (p.in() != null) p.in().end();
+                closeCarrier(p, Action.Kind.ABORT);
+            }
+        }
+        return accepted;
     }
 
     /**

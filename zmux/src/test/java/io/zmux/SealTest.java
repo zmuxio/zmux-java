@@ -1217,13 +1217,17 @@ class SealTest {
             ZmuxConfig cfg = sessions(loops).build();
             try (var l = Zmux.listener(ListenerConfig.builder().session(cfg).inboundTransform(Seal.server(ServerConfig.builder(gate(null)).staticKey(NODE).build())).build()).serve(NetworkTest.any())) {
                 for (int round = 0; round < 200; round++) {
-                    var whole = new WholeChannel(SocketChannel.open(l.localAddress()));
+                    var whole = new WholeChannel(SocketChannel.open(l.localAddress())
+                            .setOption(java.net.StandardSocketOptions.TCP_NODELAY, true));
                     try (var c = Zmux.start(establish(PipeChannel.pipe(whole, whole, Framing.BYTE_STREAM, 1 << 16), client().build()), Role.CLIENT, cfg);
                          var s = l.accept(WAIT)) {
                         ZmuxStream st = c.openBi(Preamble.EMPTY);
                         st.write("ping".getBytes(UTF_8));
                         ZmuxStream in = s.acceptBi();
                         assertArrayEquals("ping".getBytes(UTF_8), in.inputStream().readNBytes(4));
+                        // Let the client acknowledge the handshake before the server hands off its close.
+                        SessionTestSupport.afterRound(c);
+                        c.driver.loop().advanceTimersForTests(ManualClock.ACK_DELAY_NANOS).get(10, TimeUnit.SECONDS);
                         s.close(7, "done");
                         try { st.inputStream().readAllBytes(); st.finish(); } catch (java.io.IOException expected) { /* The session ended. */ }
                         var why = assertInstanceOf(SessionError.ApplicationClosed.class, c.awaitClosed(WAIT), "round " + round);

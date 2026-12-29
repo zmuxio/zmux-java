@@ -17,6 +17,7 @@ import java.nio.channels.ByteChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
@@ -212,6 +213,37 @@ class CloseLingerTest {
                     } finally {
                         writer[0].discard();
                     }
+                }
+            }
+        }
+    }
+
+    @Test void acceptAfterCarrierRelease() throws Exception {
+        try (var loops = EventLoops.create(2)) {
+            var cfg = config(loops, new ManualClock());
+            for (String action : List.of("accept", "close", "abort")) {
+                try (var link = link(cfg, cfg, false, writer -> writer, null)) {
+                    var out = link.client.openBi(Preamble.EMPTY);
+                    out.write(new byte[] {7});
+                    out.finish();
+                    link.client.close(42, "bye");
+                    link.awaitCarrierRelease();
+                    assertFalse(link.server.closed().isDone());
+                    switch (action) {
+                        case "close" -> link.server.close();
+                        case "abort" -> link.server.abort(0, "");
+                        default -> {
+                            try (var in = await(link.server.acceptBiAsync())) {
+                                assertThrows(SessionClosedException.class, () -> in.write(new byte[] {8}));
+                                byte[] bytes = new byte[1];
+                                assertEquals(1, in.read(bytes, 0, 1));
+                                assertEquals(7, bytes[0]);
+                                assertEquals(-1, in.read(bytes, 0, 1));
+                            }
+                        }
+                    }
+                    assertThrows(SessionClosedException.class, () -> link.server.acceptBi(WATCHDOG));
+                    await(link.server.closed());
                 }
             }
         }

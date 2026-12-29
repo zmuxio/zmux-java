@@ -202,7 +202,7 @@ final class SendQueue {
     void gaps(ConnFlow conn, long from, long to) {
         for (int i = locate(from); i < size(); i++) {
             Segment s = at(i);
-            s.gapEnd = Math.clamp(to, s.gapEnd, s.end);
+            s.gapEnd = Num.clamp(to, s.gapEnd, s.end);
             s.gap(conn);
             if (s.end >= to) break;
         }

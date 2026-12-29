@@ -63,7 +63,7 @@ class SessionControllerTest {
     @Test void qualityDecisionRequiresTheObservedGeneration() throws Exception {
         var clock = new ManualClock();
         var domain = clock.domain();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4).runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build()).build());
              var controller = new SessionController(SessionController.Options.builder("quality-input", List.of()).clockDomain(domain).build());
              var control = controller.manage(fixture.client, SessionTarget.builder(0).build(), ManageOptions.DEFAULT)) {
@@ -109,7 +109,7 @@ class SessionControllerTest {
         String key = "stable";
         var kind = CarrierKind.STREAMING;
         var candidate = Candidate.builder(key, kind, request -> { throw new AssertionError("unexpected opener"); }).canStart(false).layout(List.of(DUPLEX)).build();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .timeouts(Timeouts.builder().noMaxIdleTimeout().build()).build());
@@ -167,7 +167,7 @@ class SessionControllerTest {
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var kind = CarrierKind.STREAMING;
         var candidate = Candidate.builder("route", kind, request -> { throw new AssertionError("unexpected opener"); }).cacheKey("old").canStart(false).layout(List.of(DUPLEX)).build();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .timeouts(Timeouts.builder().noMaxIdleTimeout().build()).build());
@@ -543,7 +543,7 @@ class SessionControllerTest {
         var quota = SessionTarget.Quota.builder("both").count(1).directions(Directions.BOTH).candidates(List.of("x", "y", "z")).build();
         var group = new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE, 1);
         long later = clock.now() + Duration.ofHours(1).toNanos();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .multipath(SessionTestSupport.paths(4).resumeTimeout(Duration.ofMinutes(2)).build()).build());
@@ -576,7 +576,7 @@ class SessionControllerTest {
         }
         var quota = SessionTarget.Quota.builder("both").count(1).directions(Directions.BOTH).candidates(List.of("p", "q")).build();
         var group = new SessionTarget.Group("repair", List.of(quota), SessionTarget.Rotation.NONE, 1);
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .multipath(SessionTestSupport.paths(4).resumeTimeout(Duration.ofMinutes(2)).build()).build());
@@ -635,7 +635,7 @@ class SessionControllerTest {
                     hold.join();
                     return new CarrierOpener.Opened(List.of());
                 }).standby(true).canStart(false).layout(List.of(DUPLEX)).build();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .multipath(SessionTestSupport.paths(4).resumeTimeout(Duration.ofMinutes(2)).build()).build());
@@ -850,10 +850,13 @@ class SessionControllerTest {
         var clock = new ManualClock();
         var domain = clock.domain();
         var limits = CapacityLimits.defaults().withSteadyAttachments(steady).withJoinHeadroom(headroom);
+        SessionController owner;
         try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
                 SessionTestSupport.configBuilder(loops, steady)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .multipath(SessionTestSupport.paths(steady).steadyAttachments(limits.steadyAttachments())
+                                // The clock stands still, so the first batch never settles and no second one follows.
+                                .stabilityHold(Duration.ofSeconds(1))
                                 .joinHeadroom(limits.joinHeadroom()).localCarriers(limits.localCarriers())
                                 .pendingPeerJoins(limits.pendingPeerJoins()).build()).build())) {
             var candidate = Candidate.builder("extra", CarrierKind.STREAMING, request -> {
@@ -865,8 +868,8 @@ class SessionControllerTest {
             var group = batch == 1 ? new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE, 1)
                     : new SessionTarget.Group("pool", List.of(quota), SessionTarget.Rotation.NONE, batch);
             var options = SessionController.Options.builder("batch-headroom", List.of(candidate)).clockDomain(domain).build();
-            try (var controller = new SessionController(options);
-                 var control = controller.manage(fixture.client, SessionTarget.builder(1).groups(List.of(group)).build(), ManageOptions.DEFAULT)) {
+            owner = new SessionController(options);
+            try (owner; var control = owner.manage(fixture.client, SessionTarget.builder(1).groups(List.of(group)).build(), ManageOptions.DEFAULT)) {
                 var current = control.snapshot();
                 while (current.blocked() != SessionControl.Blocking.NONE || !current.attempts().isEmpty()
                         || current.capacity().localAttachments() != 4) {
@@ -883,6 +886,8 @@ class SessionControllerTest {
                 assertEquals(4 + expected, current.capacity().localAttachments());
             }
         }
+        // The next case reuses the domain name.
+        owner.done().get(5, TimeUnit.SECONDS);
     }
 
     @Test void reconcilesARegisteredQuotaAndDrainsOnlyItsMembers() throws Exception {

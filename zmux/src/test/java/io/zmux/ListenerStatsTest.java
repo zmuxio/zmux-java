@@ -59,8 +59,8 @@ class ListenerStatsTest {
             @Override public void completed() {}
             @Override public void failed(Throwable cause) {}
         });
-        // A peer reads what the listener writes: its parameters on a new carrier (SPEC.md 13.2 rule 7).
-        TakeoverTest.reading(p[0]);
+        // Once the listener ends its output, there is no further input to drain.
+        TakeoverTest.reading(p[0], p[0].writer()::close);
         return p[1];
     }
 
@@ -176,7 +176,7 @@ class ListenerStatsTest {
                     };
                     for (int i = 0; i < records.length; i++) {
                         long before = l.stats().rejected();
-                        AdmissionTest.silentCarrier(l, "peer", records[i]).get(5, TimeUnit.SECONDS); // closed
+                        l.adapter().handle(bytes(records[i]), JoinHint.inBand(TestAddr.literal("peer"))).closed().get(5, TimeUnit.SECONDS); // closed
                         int n = i;
                         SessionTestSupport.await(loops, () -> l.stats().rejected() == before + 1);
                         assertEquals(0, l.stats().joins(), "record " + n);

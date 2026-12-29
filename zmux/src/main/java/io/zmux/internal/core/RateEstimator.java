@@ -8,8 +8,8 @@ package io.zmux.internal.core;
 final class RateEstimator {
     private static final long[] NO_TIMES = new long[0];
     private static final double[] NO_VALUES = new double[0];
-    static final int ROUNDS = 10;
-    static final long WINDOW = 10 * Time.SECOND;
+    static final int ROUNDS = CoreConfig.RATE_ROUNDS;
+    static final long WINDOW = CoreConfig.RATE_WINDOW;
     static final double INITIAL = 1e6;
 
     // One maximum per inclusive round, in three parallel arrays. A few hundred bytes of the pipe's own state: the

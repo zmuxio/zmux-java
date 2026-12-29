@@ -3,6 +3,8 @@ package io.zmux.http;
 import io.zmux.http.internal.HttpTransport;
 
 import io.zmux.internal.spi.Loops;
+import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.spi.AttachmentRelease;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -60,6 +62,7 @@ final class StreamingRequest {
     private URI url;
     private int hops;
     private BodyCarrier current;
+    private final AttachmentRelease cleanup = new AttachmentRelease();
     private ChannelFuture currentOpening;
     /** Installed only while a session tracks this outbound request as a carrier. */
     private List<Runnable> carrierWatchers;
@@ -203,6 +206,18 @@ final class StreamingRequest {
             ReferenceCountUtil.release(req);
             for (ByteBuf bytes : held) bytes.release();
             opening.tryFailure(new java.nio.channels.ClosedChannelException());
+        });
+        // Each generation owns its buffers through the final write. Detaching
+        // an old body during a redirect must not retire the replacement.
+        var generationRelease = cleanup.fork();
+        AdapterPorts.releasedHalf(writes ? writerOf(c) : readerOf(c)).whenComplete((v, error) -> {
+            synchronized (this) {
+                if (gen == generation && !redirecting) {
+                    dropKept();
+                    cleanup.close();
+                }
+            }
+            generationRelease.close();
         });
         return new Opened(c, head);
     }
@@ -403,7 +418,9 @@ final class StreamingRequest {
             deferred.clear();
         }
         carrierChanged();
-        if (c != null) writerOf(c).abort(cause);
+        if (c == null) cleanup.close();
+        else if (writes) writerOf(c).abort(cause);
+        else readerOf(c).close();
         for (PipeWriter.Completion d : done) d.failed(cause);
         if (s != null) s.onError(cause);
     }
@@ -473,7 +490,11 @@ final class StreamingRequest {
         }
     }
 
-    private final class Reader implements PipeReader, Requests.CarrierHalf {
+    private abstract class Half implements AdapterPorts.ReleasingHalf {
+        @Override public java.util.concurrent.CompletionStage<Void> released() { return cleanup.completion(); }
+    }
+
+    private final class Reader extends Half implements PipeReader, Requests.CarrierHalf {
         @Override public Runnable watchCarrier(Runnable watcher) { return StreamingRequest.this.watchCarrier(watcher); }
         @Override public Channel carrierRequest() { return StreamingRequest.this.carrierRequest(); }
         @Override public void start(PipeReader.Sink s) {
@@ -499,7 +520,14 @@ final class StreamingRequest {
         }
     }
 
-    private final class Writer implements Requests.CarrierWriter {
+    private final class Writer extends Half implements Requests.CarrierWriter {
+        @Override public java.util.OptionalLong unsent() {
+            synchronized (StreamingRequest.this) {
+                if (redirecting) return java.util.OptionalLong.of(keptBytes);
+                return current.unsent();
+            }
+        }
+
         @Override public Runnable watchCarrier(Runnable watcher) { return StreamingRequest.this.watchCarrier(watcher); }
 
         @Override public Channel carrierRequest() { return StreamingRequest.this.carrierRequest(); }
@@ -508,9 +536,10 @@ final class StreamingRequest {
             BodyCarrier c;
             int gen;
             boolean keep;
+            Throwable refused;
             synchronized (StreamingRequest.this) {
-                if (failure != null) { done.failed(failure); return; }
-                keep = kept != null && !settled;
+                refused = failure;
+                keep = refused == null && kept != null && !settled;
                 if (keep) {
                     long n = batch.bytes();
                     if (keptBytes + n > Redirects.MAX_REPLAY && !redirecting) {
@@ -523,7 +552,7 @@ final class StreamingRequest {
                         keptBytes += n;
                     }
                 }
-                if (redirecting) {
+                if (refused == null && redirecting) {
                     // Kept: the next request sends it first.
                     deferred.add(done);
                     return;
@@ -531,6 +560,7 @@ final class StreamingRequest {
                 c = current;
                 gen = generation;
             }
+            if (refused != null) { done.failed(refused); return; }
             boolean kept = keep;
             writerOf(c).write(batch, new Completion() {
                 @Override public void completed() { done.completed(); }

@@ -108,6 +108,11 @@ public final class AdapterPorts {
         boolean joinReady() throws java.io.IOException;
     }
 
+    /** A sending half that applies backpressure at the carrier's own dispatch boundary. */
+    public interface BoundedSender {
+        boolean boundsUnsent();
+    }
+
     /** A half whose close delegates cleanup to an adapter event loop. */
     public interface ReleasingHalf {
         CompletionStage<Void> released();

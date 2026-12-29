@@ -646,6 +646,7 @@ final class Retention {
     }
 
     void close() {
+        unretain(retained);
         destroyCopies(copies);
         copyMsd.clear();
         while (prefixWatch.first() != null) prefixWatch.first().value().snd.mp().ret.clearOriginals();

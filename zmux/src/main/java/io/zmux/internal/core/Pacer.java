@@ -146,6 +146,13 @@ final class Pacer {
         return p.out().pace.lim;
     }
 
+    /** An adapter with its own queue bound can gather several turns.
+     * Split the mark between one batch admitted across the slots and one pending turn. */
+    long turnRoom(Pipe p, long now) {
+        if (p.out().pace.backlog && Seq.first(p.out().lanes).st.info().lowWater()) return lowWaterMark(p) / 2;
+        return room(p, now);
+    }
+
     /** Stream data p may take now; -1 when p is neither paced nor backlog-bound. */
     long room(Pipe p, long now) {
         Limiter l = limiterOf(p, now);

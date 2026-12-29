@@ -8,6 +8,8 @@ import io.zmux.internal.core.CoreException;
 import io.zmux.internal.core.Session;
 import io.zmux.internal.core.StreamRecv;
 import io.zmux.internal.core.Waiter;
+import io.zmux.internal.spi.AdapterPorts;
+import io.zmux.internal.spi.AttachmentRelease;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -18,6 +20,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class StreamPipe {
     private final ZmuxStream stream;
     private final Runnable released;
+    private final AttachmentRelease inputRelease = new AttachmentRelease();
+    private final AttachmentRelease outputRelease = new AttachmentRelease();
     private final boolean sendOnlyLane;
     private boolean leaseReleased;
     private PipeReader.Sink sink;
@@ -73,18 +77,20 @@ final class StreamPipe {
             stream.session.driver.lanes.hostOwnSend(stream.st);
             input = stream.session.driver.lanes.hostOwnRecv(stream.st, this::read);
         });
-        PipeReader reader = new PipeReader() {
+        class Reader implements PipeReader, AdapterPorts.ReleasingHalf {
+            @Override public java.util.concurrent.CompletionStage<Void> released() { return inputRelease.completion(); }
             @Override public void start(Sink target) {
                 if (!started.compareAndSet(false, true)) throw new IllegalStateException("carrier already started");
                 if (!post(() -> { sink = target; read(); })) target.onError(new IOException("outer session closed"));
             }
-            @Override public void close() { post(() -> {
+            @Override public void close() { end(inputRelease, () -> {
                 if (inputClosed) return;
                 inputClosed = true; stream.session.driver.lanes.stopReceiving(stream.st, PipeIo.CARRIER_FAILED);
                 releaseIfClosed();
             }); }
-        };
-        PipeWriter writer = new PipeWriter() {
+        }
+        class Writer implements PipeWriter, AdapterPorts.ReleasingHalf {
+            @Override public java.util.concurrent.CompletionStage<Void> released() { return outputRelease.completion(); }
             @Override public void write(OutboundBatch batch, Completion done) {
                 // The outer stream queues the payload without copying: the batch is retained
                 // until the last piece is sent, and the write completes once it is queued.
@@ -100,13 +106,14 @@ final class StreamPipe {
                     pending = owned; index = 0; completion = done; StreamPipe.this.write();
                 })) { owned.forEach(chunk -> chunk.buf().unref()); done.failed(new IOException("outer session closed")); }
             }
-            @Override public void close() { post(() -> {
+            @Override public void close() { end(outputRelease, () -> {
                 if (outputClosed) return;
                 if (pending != null) { failWrite(new IOException("carrier closed with a pending write")); stream.session.core.sending().reset(stream.st, PipeIo.CARRIER_FAILED); }
-                else try { stream.session.core.sending().finish(stream.st); } catch (CoreException ignored) { /* Already ended. */ }
+                else try { stream.session.core.sending().finish(stream.st); }
+                catch (CoreException error) { outputRelease.failed(Errors.io(error)); }
                 outputClosed = true; releaseIfClosed();
             }); }
-            @Override public void abort(Throwable cause) { post(() -> {
+            @Override public void abort(Throwable cause) { end(outputRelease, () -> {
                 if (outputClosed) return;
                 outputClosed = true; failWrite(cause == null ? new IOException("carrier aborted") : cause);
                 stream.session.core.sending().reset(stream.st, PipeIo.CARRIER_FAILED);
@@ -115,10 +122,16 @@ final class StreamPipe {
                 }
                 releaseIfClosed();
             }); }
-        };
+        }
         // The stream fails (a reset, the outer session's end) when its path fails, so a stall behind the outer
         // session's queues or rate limits never fails the nested pipe.
-        return PipeIo.of(reader, writer).withCarrierConn(stream.session.driver).withCapabilities(caps -> caps.laneOpener(this::openLane).reportsFailure(true));
+        return PipeIo.of(new Reader(), new Writer()).withCarrierConn(stream.session.driver).withCapabilities(caps -> caps.laneOpener(this::openLane).reportsFailure(true));
+    }
+
+    private void end(AttachmentRelease guard, Runnable task) {
+        if (!post(() -> {
+            try { task.run(); } finally { guard.close(); }
+        })) guard.close();
     }
 
     private boolean post(Runnable task) { return stream.session.driver.executeCarrier(task); }
@@ -162,7 +175,10 @@ final class StreamPipe {
     }
 
     /** A read buffer that owns kept: releasing its last reference closes the retained batch. */
-    private static io.zmux.internal.buffer.ReadBuf releasing(OutboundBatch.Retained kept) {
-        return new io.zmux.internal.buffer.ReadBuf(EMPTY, ignored -> kept.close());
+    private io.zmux.internal.buffer.ReadBuf releasing(OutboundBatch.Retained kept) {
+        var share = outputRelease.fork();
+        return new io.zmux.internal.buffer.ReadBuf(EMPTY, ignored -> {
+            try { kept.close(); } finally { share.close(); }
+        });
     }
 }

@@ -194,7 +194,8 @@ public final class ExchangeConfig {
         public Builder deadline(Duration d) { deadline = positive(d, "deadline"); return this; }
         /** How long the server holds a DOWN request without data (20 s); zero: it answers at once. */
         public Builder holdTime(Duration d) { holdTime = time(d, "holdTime"); return this; }
-        /** How long a piece waits for more bytes after its first byte while a request can take it (2 ms unless set; 0: no wait). */
+        /** Maximum wait from the first byte for more writes (default 2 ms, zero disables waiting).
+         * With multiple slots the first write on an idle direction is sent immediately. */
         public Builder coalesce(Duration d) {
             coalesce = time(d, "coalesce");
             return this;

@@ -17,6 +17,7 @@ import java.math.BigInteger;
 import io.zmux.internal.loop.BufferPool;
 import io.zmux.internal.loop.SerialCallbacks;
 import io.zmux.internal.loop.SuspendedSessions;
+import io.zmux.internal.util.Num;
 
 /**
  * Physical commitments and grants shared by listeners and dials. No caller code runs under lock.
@@ -2020,7 +2021,7 @@ public final class MemoryBudget implements SharedMemory {
             if (remaining <= 0) return 0;
             long limit = d.limit;
             long direction = limit > 0 ? limit : session;
-            return Math.clamp(Math.min(direction, share) - d.held, 0, remaining);
+            return Num.clamp(Math.min(direction, share) - d.held, 0, remaining);
         }
 
         public final long quote(Direction d, long session, Backing backing, int tail) {

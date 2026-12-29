@@ -126,6 +126,8 @@ final class BodyCarrier {
         if (channelEnded && inClosed && !starting && !releasingPending) afterWrites(() -> release.complete(null));
     }
 
+    java.util.OptionalLong unsent() { return handed.report(); }
+
     PipeReader reader() { return inHalf ? new Reader() : null; }
 
     PipeWriter writer() { return outHalf ? new Writer() : null; }
@@ -153,7 +155,7 @@ final class BodyCarrier {
         input.close();
         List<ByteBuf> r = log == null ? List.of() : log;
         log = null;
-        release.complete(null); // Buffer ownership passed to the host.
+        afterWrites(() -> release.complete(null));
         return r;
     }
 

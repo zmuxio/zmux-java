@@ -2,6 +2,7 @@ package io.zmux.internal.exchange;
 
 import io.zmux.Admission;
 import io.zmux.JoinHint;
+import io.zmux.internal.core.CoreConfig;
 import io.zmux.adapter.Handled;
 import io.zmux.adapter.Slot;
 import io.zmux.adapter.Upgrade;
@@ -11,6 +12,10 @@ import java.util.function.UnaryOperator;
 /** The authenticated request handoff, qualified to the HTTP module. */
 public final class ExchangeAccess {
     private ExchangeAccess() {}
+
+    public static final int RATE_ROUNDS = CoreConfig.RATE_ROUNDS;
+    public static final long RATE_WINDOW = CoreConfig.RATE_WINDOW;
+    public static final long MIN_RTT_WINDOW = CoreConfig.MIN_RTT_WINDOW;
 
     /** An internal capability authorizing a paired exchange. */
     public static final class Proof {

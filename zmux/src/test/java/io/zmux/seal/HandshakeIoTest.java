@@ -1,13 +1,20 @@
 package io.zmux.seal;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.zmux.Chunk;
+import io.zmux.carrier.Framing;
+import io.zmux.carrier.MemoryPipe;
 import io.zmux.carrier.OutboundBatch;
 import io.zmux.carrier.PipeIo;
 import io.zmux.carrier.PipeReader;
 import io.zmux.carrier.PipeWriter;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -55,5 +62,37 @@ class HandshakeIoTest {
         assertEquals(2, released.get());
         assertEquals(2, consumed.get());
         assertEquals(1, carrierClosed.get());
+    }
+
+    /** The callbacks of a carrier and of a sink may meet a delivery on another thread. */
+    @Test void callbacksRunWhileTheCarrierDelivers() throws Exception {
+        for (boolean failed : new boolean[] {true, false}) {
+            var pair = MemoryPipe.pair(Framing.BYTE_STREAM);
+            var sink = new PipeReader.Sink[1];
+            var io = new HandshakeIo(PipeIo.of(new PipeReader() {
+                @Override public void start(Sink s) { sink[0] = s; }
+                @Override public void close() {}
+            }, pair[0].writer()));
+            Runnable delivery = () -> assertDoesNotThrow(() ->
+                    CompletableFuture.runAsync(sink[0]::onEnd, Thread::startVirtualThread).get(5, TimeUnit.SECONDS));
+            var events = new ArrayList<String>();
+            if (failed) {
+                sink[0].onChunk(Chunk.of(ByteBuffer.allocate(8)), () -> { delivery.run(); events.add("consumed"); });
+                io.fail();
+                assertEquals(List.of("consumed"), events);
+                continue;
+            }
+            sink[0].onChunk(Chunk.of(ByteBuffer.allocate(8)), () -> {});
+            io.rest(null).reader().start(new PipeReader.Sink() {
+                @Override public void onChunk(Chunk chunk, Runnable consumed) {
+                    delivery.run();
+                    chunk.close();
+                    events.add("chunk");
+                }
+                @Override public void onEnd() { events.add("end"); }
+                @Override public void onError(Throwable cause) { events.add("error"); }
+            });
+            assertEquals(List.of("chunk", "end"), events);
+        }
     }
 }

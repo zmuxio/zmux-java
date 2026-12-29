@@ -63,9 +63,9 @@ class ControllerSettlementTest {
                 holdOpener.join();
                 return new CarrierOpener.Opened(List.of(), new SocketException("late opener failure"));
             });
-            try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain);
-                 var oldDomain = controller("old-settlement", domain, cache, List.of(candidate));
-                 var newDomain = controller("new-settlement", domain, cache, List.of())) {
+            try (var loops = EventLoops.create(2); var fixture = fixture(loops, clock, domain);
+                 var oldDomain = controller("old-settlement-" + takeover, domain, cache, List.of(candidate));
+                 var newDomain = controller("new-settlement-" + takeover, domain, cache, List.of())) {
                 var session = fixture.client;
                 var old = oldDomain.manage(session, target(candidate.id()), ManageOptions.DEFAULT);
                 try {
@@ -255,7 +255,7 @@ class ControllerSettlementTest {
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var shaping = new CompletableFuture<Long>();
         var unblock = new CompletableFuture<Void>();
-        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(
+        try (var loops = EventLoops.create(2); var fixture = new SessionTestSupport.Fixture(clock,
                 SessionTestSupport.configBuilder(loops, 4)
                         .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                         .shaping(ShapingConfig.builder().handshakeShaper(view -> {
@@ -290,7 +290,7 @@ class ControllerSettlementTest {
         var domain = clock.domain();
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var socketFailure = new SocketException("Confirm write failed");
-        try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain)) {
+        try (var loops = EventLoops.create(2); var fixture = fixture(loops, clock, domain)) {
             var opener = SessionTestSupport.memoryOpener(fixture.listener, (attachment, io) -> {
                 AtomicInteger writes = new AtomicInteger();
                 return PipeIo.of(io.reader(), new PipeWriter() {
@@ -327,7 +327,7 @@ class ControllerSettlementTest {
         }));
         var failure = new AssertionError("host opener");
         var candidate = candidate("assertion", 0, request -> { throw failure; });
-        try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain);
+        try (var loops = EventLoops.create(2); var fixture = fixture(loops, clock, domain);
              var controller = controller("opener-error", domain, cache, List.of(candidate))) {
             fixture.client.pipes().getFirst().abort();
             SessionTestSupport.awaitCapacity(fixture.client, view -> view.covered() == Directions.NONE);
@@ -364,7 +364,7 @@ class ControllerSettlementTest {
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var opened = new CompletableFuture<Void>();
         var candidate = candidate("held", 0, request -> { opened.complete(null); throw new AssertionError("host opener"); });
-        try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain);
+        try (var loops = EventLoops.create(2); var fixture = fixture(loops, clock, domain);
              var controller = controller("grace-cap", domain, cache, List.of(candidate))) {
             fixture.client.pipes().getFirst().abort();
             SessionTestSupport.awaitCapacity(fixture.client, view -> view.covered() == Directions.NONE);
@@ -420,7 +420,7 @@ class ControllerSettlementTest {
         var cache = new CarrierCache(CarrierCache.Config.DEFAULT, domain);
         var split = Candidate.builder("split", KIND, request -> { throw new AssertionError("unexpected opener"); }).canStart(false).layout(List.of(new AttachmentSpec(Directions.SEND, PipeOptions.defaults()),
                         new AttachmentSpec(Directions.RECEIVE, PipeOptions.defaults()))).build();
-        try (var loops = EventLoops.create(2); var fixture = fixture(loops, domain);
+        try (var loops = EventLoops.create(2); var fixture = fixture(loops, clock, domain);
              var controller = controller("partial-fault", domain, cache, List.of(split))) {
             var carrier = new Object();
             var reused = new IOException("reused carrier cause");
@@ -538,8 +538,8 @@ class ControllerSettlementTest {
         return new SessionController(SessionController.Options.builder(name, list).cache(cache).clockDomain(domain).build());
     }
 
-    private static SessionTestSupport.Fixture fixture(EventLoops loops, ClockDomain domain) throws Exception {
-        return new SessionTestSupport.Fixture(SessionTestSupport.configBuilder(loops, 5)
+    private static SessionTestSupport.Fixture fixture(EventLoops loops, ManualClock clock, ClockDomain domain) throws Exception {
+        return new SessionTestSupport.Fixture(clock, SessionTestSupport.configBuilder(loops, 5)
                 .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                 .multipath(SessionTestSupport.paths(5).resumeTimeout(Duration.ofMinutes(2)).build()).build());
     }

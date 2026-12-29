@@ -48,7 +48,8 @@ class OpenerEntryOrderTest {
             CarrierOpener opener = request -> { throw new AssertionError("a refused start opens nothing"); };
             var candidate = Candidate.builder("later", CarrierKind.STREAMING, opener).canStart(false).layout(List.of(DUPLEX)).build();
             var options = SessionController.Options.builder("opener-entry-order", List.of(candidate)).clockDomain(domain).build();
-            try (var controller = new SessionController(options)) {
+            var controller = new SessionController(options);
+            try (controller) {
                 var session = fixture.client;
                 var snapshot = session.membership().capacity();
                 var request = ChangeRequest.builder(snapshot.policyRevision(), snapshot.observed(), TIMEOUT).add(List.of(candidate.member())).build();
@@ -80,6 +81,8 @@ class OpenerEntryOrderTest {
                 fixture.client.abort(0, "test complete");
                 fixture.server.abort(0, "test complete");
                 fixture.close(clock);
+                // The next case reuses the domain name.
+                controller.done().get(5, TimeUnit.SECONDS);
             }
         }
     }

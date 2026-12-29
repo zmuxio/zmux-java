@@ -160,22 +160,22 @@ class CloseDrainTest {
         return actions;
     }
 
-    /**
-     * The hand-off bound ends the wait for a write side that never reports its shutdown, not the read drain: the
-     * linger timeout bounds that (SPEC.md 6.5 step 3).
-     */
-    @Test void theHandOffBoundStartsTheReadDrain() throws Exception {
+    @Test void theLastWriteStartsLingerEvenWithShutdownPending() throws Exception {
         Session a = a(), b = b();
         Stream in = setUp(a, b, 100, true)[1];
         a.close(0x2a, "bye".getBytes(UTF_8));
         HeldControlTest.pump(a, b);
         b.pipeEnded(0, 0, true, false, null, 0); // b's write side never reports its shutdown
         assertFalse(b.closeHandedOff());
-        long bound = Session.closeLimit;
-        b.handleTimeout(bound);
-        assertTrue(b.closeHandedOff(), "the hand-off is over at its bound");
+        long linger = b.lingerTimeout();
+        assertEquals(linger, DeadlineFixture.next(b));
+        b.handleTimeout(linger - 1);
+        assertEquals(SessionState.CLOSING, b.state());
+        b.handleTimeout(linger);
         assertEquals(SessionState.CLOSING, b.state(), "the unread data still holds the session");
-        assertEquals(bound + b.lingerTimeout(), DeadlineFixture.next(b), "carrier linger starts at the hand-off bound");
+        b.handleTimeout(Session.closeLimit);
+        assertTrue(b.closeHandedOff());
+        assertEquals(2 * Time.SECOND, DeadlineFixture.next(b));
         assertEquals(100, b.receiving().read(in, ByteBuffer.allocate(200)).n());
         b.handleTimeout(DeadlineFixture.next(b));
         assertEquals(SessionState.CLOSED, b.state());
@@ -193,13 +193,107 @@ class CloseDrainTest {
         assertEquals(SessionState.CLOSED, b.state());
     }
 
-    /** An unaccepted stream is dropped at the close, holds nothing, and cannot be accepted. */
-    @Test void unacceptedStreamsAreDroppedAtTheClose() throws Exception {
+    @Test void stoppingAQueuedStreamKeepsItsOfferUntilAcceptanceOrDiscard() throws Exception {
+        for (boolean local : new boolean[]{false, true}) {
+            Session a = a(), b = b();
+            setUp(a, b, 100, false);
+            Stream queued = b.streams().get(0);
+            peerCloses(a, b);
+            b.receiving().stop(queued, 0);
+            b.receiving().stop(queued, 0);
+            assertTrue(b.streams().unreadHeld());
+            assertEquals(0, b.statsSnapshot().gauges().recvBuffered());
+            if (local) b.close(0, new byte[0]);
+            else assertSame(queued, b.streams().acceptStream(true));
+            assertFalse(b.streams().unreadHeld());
+            if (b.state() == SessionState.CLOSING) b.handleTimeout(DeadlineFixture.next(b));
+            assertEquals(SessionState.CLOSED, b.state());
+        }
+    }
+
+    @Test void queuedStreamsSurvivePeerClose() throws Exception {
         Session a = a(), b = b();
+        HeldControlTest.pump(a, b);
+        Waiter waiter = Waiter.inert();
+        b.streams().waitAccept(true, waiter);
+        for (int i = 1; i <= 3; i++) {
+            Stream out = a.streams().openStream(true);
+            if (i == 3) {
+                a.sending().write(out, ByteBuffer.allocate(1), false);
+                HeldControlTest.pump(a, b);
+                a.sending().reset(out, 7);
+            }
+            else a.sending().write(out, ByteBuffer.wrap(new byte[] {(byte) i}), true);
+            HeldControlTest.pump(a, b);
+        }
+        peerCloses(a, b);
+        b.streams().cancelAcceptWait(true, waiter);
+        for (int i = 1; i <= 2; i++) {
+            Stream in = b.streams().acceptStream(true);
+            assertNotNull(in);
+            assertEquals(b.error(), assertThrows(CoreException.class,
+                    () -> b.sending().write(in, ByteBuffer.allocate(1), false)).sessionError());
+            ByteBuffer buf = ByteBuffer.allocate(1);
+            assertTrue(b.receiving().read(in, buf).fin());
+            assertEquals(i, buf.get(0));
+        }
+        Stream reset = b.streams().acceptStream(true);
+        assertNotNull(reset);
+        assertEquals(7, assertThrows(CoreException.class,
+                () -> b.receiving().read(reset, ByteBuffer.allocate(1))).streamError().code());
+        assertNull(b.streams().acceptStream(true));
+        assertEquals(42, b.error().code());
+        b.handleTimeout(DeadlineFixture.next(b));
+        assertEquals(SessionState.CLOSED, b.state());
+    }
+
+    @Test void localCloseDropsOnlyQueuedStreamsDuringDrain() throws Exception {
+        Session a = a(), b = b();
+        Stream in = setUp(a, b, 100, true)[1];
         setUp(a, b, 100, false);
         peerCloses(a, b);
-        assertNull(b.streams().acceptStream(true), "a closing session offers no stream");
-        assertEquals(SessionState.CLOSED, b.state(), "nothing held");
+        b.close(0, new byte[0]);
+        assertNull(b.streams().acceptStream(true));
+        assertEquals(100, b.statsSnapshot().gauges().recvBuffered());
+        assertTrue(b.streams().unreadHeld());
+        assertEquals(100, b.receiving().read(in, ByteBuffer.allocate(100)).n());
+        b.handleTimeout(DeadlineFixture.next(b));
+        assertEquals(SessionState.CLOSED, b.state());
+    }
+
+    @Test void queuedDrainDeadlinesAndLocalClose() throws Exception {
+        for (int mode = 0; mode < 3; mode++) {
+            Session a = a();
+            var role = CoreConfig.Role.RESPONDER;
+            Session b = new Session(CoreConfig.builder().role(role).transportRole(role)
+                    .localIdleTimeout(3 * Time.SECOND).build(), 0);
+            CarrierInfo info = new CarrierInfo(Framing.BYTES, false, true, false, true);
+            b.attachBootstrap(info, info);
+            setUp(a, b, 100, false);
+            setUp(a, b, 100, false);
+            peerCloses(a, b);
+            assertEquals(2, b.statsSnapshot().gauges().streamsActive());
+            assertEquals(200, b.statsSnapshot().gauges().recvBuffered());
+            assertTrue(b.streams().unreadHeld());
+            if (mode == 0) {
+                b.handleTimeout(2 * Time.SECOND - 1);
+                assertEquals(SessionState.CLOSING, b.state());
+                assertEquals(2, b.statsSnapshot().gauges().streamsActive());
+                b.handleTimeout(2 * Time.SECOND);
+            } else if (mode == 1) {
+                b.handleTimeout(1500 * Time.MILLISECOND);
+                assertNotNull(b.streams().acceptStream(true));
+                b.handleTimeout(3 * Time.SECOND - 1);
+                assertEquals(SessionState.CLOSING, b.state());
+                b.handleTimeout(3 * Time.SECOND);
+            } else b.close(0, new byte[0]);
+            assertNull(b.streams().acceptStream(true));
+            assertEquals(SessionState.CLOSED, b.state());
+            assertFalse(b.streams().unreadHeld());
+            assertEquals(0, b.statsSnapshot().gauges().streamsActive());
+            assertTrue(b.streams().snapshot().stream().allMatch(st -> st.accepted));
+            assertEquals(0, b.statsSnapshot().gauges().recvBuffered());
+        }
     }
 
     /** A peer that ends its carrier without CONNECTION_CLOSE starts no drain. */

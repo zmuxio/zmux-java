@@ -48,6 +48,9 @@ class CloseDeliveryTest {
             SessionError.ApplicationClosed mine;
             try {
                 if (code == 0 && reason.isEmpty()) client.close(); else client.close(code, reason);
+                var tail = server.acceptBi(Duration.ofSeconds(5));
+                assertArrayEquals(new byte[] {1, 2, 3}, tail.inputStream().readNBytes(3));
+                tail.stop(0);
                 mine = assertInstanceOf(SessionError.ApplicationClosed.class, client.closed().get(30, TimeUnit.SECONDS));
                 assertEquals(new SessionError.ApplicationClosed(code, reason, true), server.closed().get(30, TimeUnit.SECONDS));
             } finally {

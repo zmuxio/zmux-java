@@ -13,6 +13,9 @@ final class Exchange {
     interface Half extends io.zmux.internal.spi.CarrierProvider {
         @Override default Object carrierIdentity() { return null; }
     }
+    interface Writer extends Half, io.zmux.carrier.PipeWriter, io.zmux.internal.spi.AdapterPorts.BoundedSender {
+        @Override default boolean boundsUnsent() { return true; }
+    }
     private Exchange() {}
 
     static final int KIND_UP = 0x01, KIND_DOWN = 0x02, KIND_CLOSE = 0x03;

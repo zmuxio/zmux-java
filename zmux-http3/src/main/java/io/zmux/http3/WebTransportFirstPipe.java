@@ -73,6 +73,11 @@ final class WebTransportFirstPipe implements CarrierChannel {
                     ? QuicCarrierStats.query(channel, identity) : null;
         }
 
+        @Override public java.util.OptionalLong unsent() {
+            var io = first.isCompletedExceptionally() ? null : first.getNow(null);
+            return io == null ? java.util.OptionalLong.empty() : io.writer().unsent();
+        }
+
         @Override public void write(OutboundBatch batch, Completion done) {
             first.whenComplete((io, error) -> {
                 if (error != null) done.failed(error);

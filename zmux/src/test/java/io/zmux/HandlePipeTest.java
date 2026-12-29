@@ -167,6 +167,7 @@ class HandlePipeTest {
                     sender.write(new byte[]{42});
                     sender.finish();
                     try (var receiver = server.acceptBi()) { assertArrayEquals(new byte[]{42}, receiver.readToEnd(2)); }
+                    sender.stop(0);
                     server.close(23, "handed off");
                     var end = assertInstanceOf(SessionError.ApplicationClosed.class, client.closed().get(5, TimeUnit.SECONDS));
                     assertTrue(end.remote());
@@ -365,14 +366,17 @@ class HandlePipeTest {
     @Test void refusedReplyWithAStalledWriterIsClosedAtTheJoinDeadline() throws Exception {
         // HS-04.
         try (EventLoops loops = EventLoops.create(2); var workers = Executors.newVirtualThreadPerTaskExecutor()) {
+            var clock = new ManualClock();
+            var domain = clock.domain();
+            var timeout = Duration.ofMillis(850);
             var cfg = ZmuxConfig.builder()
-                    .runtime(RuntimeConfig.builder().eventLoops(loops).build())
+                    .runtime(RuntimeConfig.builder().eventLoops(loops).clockDomain(domain).build())
                     .multipath(MultipathConfig.builder().steadyAttachments(2)
                             .joinHeadroom(0)
                             .pipeAuth(PipeAuth.builder().psk(new byte[32]).endToEnd(true).build()).build())
-                    .timeouts(Timeouts.builder().joinTimeout(java.time.Duration.ofMillis(850)).build()).build();
+                    .timeouts(Timeouts.builder().joinTimeout(timeout).build()).build();
             try (var listener = Zmux.listener(ListenerConfig.of(cfg)).serve(NetworkTest.any());
-                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ListenerEntryTest.config(loops)); var server = listener.accept()) {
+                 var client = Zmux.start(Zmux.dial(listener.localAddress(), DialOptions.DEFAULT), Role.CLIENT, ListenerEntryTest.config(loops, domain)); var server = listener.accept()) {
                 var accepted = MemoryPipe.pair(Framing.BYTE_STREAM);
                 var first = listener.adapter().handle(accepted[1], JoinHint.inBand(null));
                 client.addPipe(accepted[0], PipeOptions.defaults());
@@ -390,12 +394,22 @@ class HandlePipeTest {
                 var handled = listener.adapter().handle(counted.wrap(PipeIo.of(pair[1].reader(), writer)), JoinHint.inBand(null));
                 var adding = workers.submit(() -> client.addPipe(pair[0], PipeOptions.defaults()));
                 writing.get(5, TimeUnit.SECONDS);
+                // The client's join deadline runs from here.
+                SessionTestSupport.await(client, () -> client.pipes().size() == 3);
+                // The stalled first write can be the listener's initial parameter offer.
+                // Until it completes, the client still owns its original join deadline.
+                SessionTestSupport.quiesce(client, server, clock);
+                clock.advanceInSteps(ZmuxConfig.DEFAULT_JOIN_TIMEOUT.minusNanos(1), () -> SessionTestSupport.quiesce(client, server, clock));
+                assertFalse(handled.closed().isDone());
+                clock.advance(Duration.ofNanos(1));
                 assertThrows(IOException.class, handled::awaitSetup);
                 handled.closed().get(4, TimeUnit.SECONDS);
                 assertEquals(1, counted.readerCloses.get());
                 assertEquals(1, counted.writerCloses.get());
                 assertEquals(2, server.pipes().size());
                 assertThrows(java.util.concurrent.ExecutionException.class, () -> adding.get(5, TimeUnit.SECONDS));
+                client.abort(0, "");
+                server.abort(0, "");
             }
         }
     }
@@ -439,6 +453,8 @@ class HandlePipeTest {
                             assertTrue(server.driver.loop().tryExecute(() -> joins.complete(listener.stats().joins())));
                             assertEquals(1L, joins.get(5, TimeUnit.SECONDS));
                             assertNotNull(server.pipe(0));
+                            client.abort(0, "");
+                            server.abort(0, "");
                         }
                     } finally { release.complete(null); }
                 } finally { release.complete(null); }
@@ -525,6 +541,8 @@ class HandlePipeTest {
                     assertTrue(ended.await(5, TimeUnit.SECONDS), "process-wide lane survived the owning listener's stop");
                     assertEquals(0, lanes.stats().joins());
                     assertEquals(1, boot.stats().joins());
+                    client.abort(0, "");
+                    server.abort(0, "");
                 }
             }
         }

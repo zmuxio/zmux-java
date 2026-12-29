@@ -9,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.function.ToLongFunction;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -98,18 +97,49 @@ class PeerInterop {
             packets.close();
         }
     }
-    private static void spreadEcho(ZmuxSession session, int size, int seed, ToLongFunction<PipeStats> bytes) throws Exception {
-        var before = new HashMap<PipeId, Long>();
-        for (var pipe : session.observation().pipeStats()) before.put(pipe.pipe(), bytes.applyAsLong(pipe));
-        assertTrue(before.size() >= 2, before::toString);
-        echo(session, size, seed);
-        var after = session.observation().pipeStats();
-        assertEquals(before.size(), after.size(), after::toString);
-        for (var pipe : after) {
-            Long prior = before.get(pipe.pipe());
-            assertNotNull(prior, pipe::toString);
-            long delta = bytes.applyAsLong(pipe) - prior;
-            assertTrue(delta >= MIN_SPREAD_BYTES, () -> "pipe carried only " + delta + " bytes during " + size + "-byte echo: " + pipe);
+    private static void bothReady(ZmuxSession session) throws Exception {
+        SessionTestSupport.await(session, session.observation()::pipeStats, () -> {
+            var pipes = session.observation().pipeStats();
+            return pipes.size() == 2 && pipes.stream().allMatch(p -> p.eligible() && p.writable());
+        });
+    }
+
+    // Round-robin shares only among currently writable pipes. Give each pipe
+    // a confirmed turn on the same stream, then echo the rest with both open.
+    private static void spreadEcho(ZmuxSession session, int size, int seed) throws Exception {
+        byte[] bytes = new byte[size];
+        new Random(seed).nextBytes(bytes);
+        var pipes = session.pipes();
+        assertEquals(2, pipes.size());
+        try (var stream = session.openBi(Preamble.builder().openInfo("echo".getBytes(StandardCharsets.UTF_8)).build())) {
+            int offset = 0;
+            for (int i = 0; i < pipes.size(); i++) {
+                var active = pipes.get(i);
+                var other = pipes.get(1 - i);
+                other.update(PipeUpdate.builder().hold(true).build());
+                try {
+                    get(other.waitHeld());
+                    var before = active.stats().orElseThrow();
+                    var writing = stream.writeAsync(ByteBuffer.wrap(bytes, offset, MIN_SPREAD_BYTES));
+                    byte[] received = stream.inputStream().readNBytes(MIN_SPREAD_BYTES);
+                    get(writing);
+                    assertArrayEquals(Arrays.copyOfRange(bytes, offset, offset + MIN_SPREAD_BYTES), received);
+                    var after = active.stats().orElseThrow();
+                    assertTrue(after.bytesSent() - before.bytesSent() >= MIN_SPREAD_BYTES, after::toString);
+                    assertTrue(after.bytesReceived() - before.bytesReceived() >= MIN_SPREAD_BYTES, after::toString);
+                    offset += MIN_SPREAD_BYTES;
+                } finally {
+                    other.update(PipeUpdate.builder().hold(false).build());
+                }
+                // Do not hold the last serving pipe before the peer has seen the release.
+                assertEquals("unheld", command(session, "await-unheld", new byte[0]));
+                bothReady(session);
+            }
+            var writing = stream.writeAsync(ByteBuffer.wrap(bytes, offset, bytes.length - offset));
+            var fin = stream.finishAsync();
+            assertArrayEquals(Arrays.copyOfRange(bytes, offset, bytes.length), read(stream));
+            get(writing);
+            get(fin);
         }
     }
 
@@ -122,9 +152,7 @@ class PeerInterop {
                 builder
                         .multipath(builder.multipath().toBuilder().steadyAttachments(4).pipeAuth(PipeAuth.builder().psk(PSK).endToEnd(true).build()).build())
                         .security(SecurityConfig.builder().allowRecordMode((carrier, mode, peer) -> true).build());
-                // Round-robin skips pipes held by the pacer (SCHEDULER §6). Check one full turn
-                // per pipe so the initial pacing allowance (§9.1) suffices even at the initial rate.
-                // A redundant first chunk must not count as the other pipe's turn.
+                // Every measured byte must come from a scheduled turn, without redundant copies.
                 builder.scheduling(builder.scheduling().toBuilder().spreadChunk(MIN_SPREAD_BYTES).redundancy(false).build());
             }
             var config = builder.build();
@@ -137,14 +165,11 @@ class PeerInterop {
                     assertEquals(multipath, session.info().multipath());
                     if (multipath) {
                         if (initiating) session.addPipe(Zmux.dial(target, DialOptions.DEFAULT), PipeOptions.defaults());
-                        SessionTestSupport.await(session, session.observation()::pipeStats, () -> {
-                            var pipes = session.observation().pipeStats();
-                            return pipes.size() >= 2 && pipes.stream().allMatch(p -> p.eligible() && p.writable());
-                        });
+                        bothReady(session);
                         session.tuning().setScheduler(Direction.OUTBOUND, Scheduler.SPREAD_ROUND_ROBIN);
-                        spreadEcho(session, 16 << 20, 1, PipeStats::bytesSent);
+                        spreadEcho(session, 16 << 20, 1);
                         assertEquals("scheduled", command(session, "schedule:round-robin", new byte[0]));
-                        spreadEcho(session, 8 << 20, 2, PipeStats::bytesReceived);
+                        spreadEcho(session, 8 << 20, 2);
                         assertEquals("dropped", command(session, "drop-bootstrap", new byte[0]));
                         echo(session, 4 << 20, 3);
                         assertFalse(session.closed().toCompletableFuture().isDone());

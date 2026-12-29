@@ -254,14 +254,15 @@ class SessionTest {
         ZmuxStream b0 = p.client().openBi(Preamble.EMPTY);
         b0.write(new byte[1]);
         ZmuxStream pending = p.server().acceptBi();
+        assertEquals(1, pending.read(new byte[1], 0, 1));
         p.client().abort(42, "bye");
+        SessionClosedException x = assertThrows(SessionClosedException.class, () -> readAll(pending));
+        assertInstanceOf(SessionError.ApplicationClosed.class, x.error());
         SessionError e = p.server().awaitClosed();
         SessionError.ApplicationClosed ac = assertInstanceOf(SessionError.ApplicationClosed.class, e);
         assertEquals(42, ac.code());
         assertTrue(ac.remote());
         assertEquals("bye", ac.reason());
-        SessionClosedException x = assertThrows(SessionClosedException.class, () -> readAll(pending));
-        assertInstanceOf(SessionError.ApplicationClosed.class, x.error());
         p.client().awaitClosed();
         p.close();
     }

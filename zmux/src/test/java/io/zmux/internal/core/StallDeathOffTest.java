@@ -133,4 +133,49 @@ class StallDeathOffTest {
         assertTrue(c.withKind(null).withLabel("x").withVariant("v").withMaxRecord(0).withWriteOverhead(1).ownFailure());
         assertFalse(new CarrierInfo(Framing.BYTES, false, false, false, false).ownFailure());
     }
+
+    @Test void lastInboundSilence() throws Exception {
+        String what = "Java multi step=silence pipe=2 inbound one-way";
+        var s = PipeTargetTest.session(CoreConfig.builder().deadTimeout(20 * S));
+        var boot = s.pipes.get(0);
+        var health = s.mp().health;
+        Poke.set(boot.mp().health, "in", Attach.IN_ENDED);
+        boot.in().end();
+        health.refreshSilence(boot);
+        var in = new Pipe(2, new Pipe.InDir(new Pipe.InLane(0, false, false)), null,
+                new Attach(false, 1, 0, 0, 0, -1, Double.NaN, Attach.OUT_NONE, Attach.IN_OPEN, false, 0), null);
+        s.pipes.add(in);
+        s.mp().emitPipeState(in);
+        assertEquals(20 * S, health.inboundSilenceDeadline(), what);
+        s.setPipeLiveness(2, 0, -1, -1, Double.NaN);
+        assertEquals(Time.NEVER, health.inboundSilenceDeadline(), what);
+        s.setPipeLiveness(2, 0, 20 * S, -1, Double.NaN);
+        health.pipeTimers(20 * S - 1, true);
+        assertEquals(Attach.IN_OPEN, in.mp().in(), what);
+        health.pipeTimers(20 * S, true);
+        assertEquals(Attach.IN_ENDED, in.mp().in(), what);
+        assertEquals(SessionError.Kind.PIPES_LOST, s.error().kind(), what);
+    }
+
+    @Test void cutPathTimers() {
+        for (boolean spare : new boolean[]{false, true}) {
+            String what = "Java multi step=stall pipe=0 outbound one-way spare=" + spare;
+            var s = stalled(CoreConfig.builder().deadTimeout(20 * S), false, 0);
+            var p = s.pipes.get(0);
+            if (spare) PipeTargetTest.appendOut(s, false, Attach.OUT_ACTIVE, Attach.IN_NONE);
+            var health = s.mp().health;
+            assertEquals(spare, health.otherActive(p), what);
+            long start = p.mp().tref();
+            long suspect = start + health.tSuspect(p);
+            long fail = start + (spare ? health.tFail(p) : health.tDead(p));
+            health.pipeTimers(suspect - 1, true);
+            assertEquals(Attach.OUT_ACTIVE, p.mp().out(), what);
+            health.pipeTimers(suspect, true);
+            assertEquals(Attach.OUT_SUSPECT, p.mp().out(), what);
+            health.pipeTimers(fail - 1, true);
+            assertEquals(Attach.OUT_SUSPECT, p.mp().out(), what);
+            health.pipeTimers(fail, true);
+            assertEquals(Attach.OUT_FAILED, p.mp().out(), what);
+        }
+    }
 }

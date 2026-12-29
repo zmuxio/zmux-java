@@ -400,18 +400,24 @@ final class PathHealth {
 
     long tDead(Pipe p) {
         Attach a = p.mp();
-        long dt = deadInForce(a);
-        if (dt < 0) return Time.NEVER;
-        if (dt == 0) {
-            if (feat.resume()) {
-                dt = tFail(p);
-            } else {
-                long idle = ka.idleTimeout();
-                if (idle == 0) idle = 30 * Time.SECOND;
-                dt = Math.max(tFail(p), idle / 2);
-            }
-        }
-        return Math.max(tSuspect(p), dt);
+        return deadLimit(deadInForce(a), tSuspect(p), tFail(p));
+    }
+
+    private long deadLimit(long configured, long suspect, long fail) {
+        if (configured < 0) return Time.NEVER;
+        if (configured > 0) return Math.max(suspect, configured);
+        if (feat.resume()) return fail;
+        long idle = ka.idleTimeout();
+        return Math.max(fail, (idle == 0 ? 30 * Time.SECOND : idle) / 2);
+    }
+
+    private long lastInboundLimit(Attach a) {
+        long pto = 0;
+        for (Pipe p : pipes.all()) if (p.liveOut()) pto = Math.max(pto, metrics.pto(p));
+        if (pto == 0) pto = metrics.initialPto();
+        long suspect = Math.max(floorOf(a), Time.mul(pto, 2));
+        long fail = Math.max(suspect, Math.max(2 * Time.SECOND, Time.mul(pto, 8)));
+        return deadLimit(deadOf(a), suspect, fail);
     }
 
     /**
@@ -600,7 +606,11 @@ final class PathHealth {
         }
         boolean earlier = liveInbound < previousInbound || nextRttDelay < silenceRttDelay;
         silenceRttDelay = nextRttDelay;
-        if (earlier) {
+        // A change to or from the last inbound path also changes which
+        // timeout applies, even if the maximum smoothed RTT is unchanged.
+        if (liveInbound == 1 || previousInbound == 1) {
+            refreshLastSilence();
+        } else if (earlier) {
             for (SilenceDeadline timer : silenceMembers) {
                 long deadline = timer.actualDeadline();
                 if (deadline < timer.deadline()) silence.schedule(timer, deadline);
@@ -612,6 +622,10 @@ final class PathHealth {
             silenceMembers.add(check);
             silence.schedule(check, check.actualDeadline());
         }
+    }
+
+    void refreshLastSilence() {
+        for (SilenceDeadline timer : silenceMembers) silence.schedule(timer, timer.actualDeadline());
     }
 
     void closeTimers() {
@@ -631,6 +645,7 @@ final class PathHealth {
             PathSession.Link link = pipe.mp().link;
             long slack = Math.max(silenceRttDelay, link.maxGap() - SILENCE_BASE);
             long limit = Time.add(SILENCE_BASE + liveInbound * Time.SECOND / 8, slack);
+            if (liveInbound == 1) limit = Math.max(limit, lastInboundLimit(pipe.mp()));
             return Time.add(link.lastRecord(), limit);
         }
 

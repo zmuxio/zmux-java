@@ -43,6 +43,8 @@ public record Pair(ZmuxSession client, ZmuxSession server, ZmuxListener listener
     public void close() throws IOException {
         client.close();
         server.close();
+        SessionTestSupport.discardInput(client);
+        SessionTestSupport.discardInput(server);
         client.awaitClosed();
         server.awaitClosed();
         if (listener != null) listener.close();

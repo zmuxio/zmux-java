@@ -375,7 +375,12 @@ public final class ZmuxSession implements AutoCloseable {
                 raw -> view.apply(new ZmuxStream(this, (LaneTable.StreamLanes) raw, Preamble.EMPTY)));
     }
 
-    /** Waits for the next bidirectional stream the peer opens. */
+    /**
+     * Waits for the next bidirectional stream the peer opens. All accept methods
+     * deliver queued streams during the peer's read drain, then report the session
+     * error. Each acceptance counts as progress. Local close or abort discards
+     * queued streams.
+     */
     public ZmuxStream acceptBi() throws IOException {
         return accept(true, Long.MAX_VALUE);
     }
@@ -385,7 +390,8 @@ public final class ZmuxSession implements AutoCloseable {
         return accept(true, deadline(timeout));
     }
 
-    /** Waits for the next unidirectional stream; the first call grants the peer its full credit. */
+    /** Accepts a unidirectional stream as in {@link #acceptBi()}. The first call during
+     * an open session grants the peer its full credit. */
     public ZmuxReceiveStream acceptUni() throws IOException {
         return accept(false, Long.MAX_VALUE);
     }
@@ -403,10 +409,13 @@ public final class ZmuxSession implements AutoCloseable {
 
     private Operation.Step acceptAttempt(boolean bidi) {
         return op -> {
-            // A closing session offers nothing: its unaccepted streams were dropped.
+            Ending local = ending.get();
+            if (local == null) {
+                Stream s = core.streams().acceptStream(bidi);
+                if (s != null) return driver.lanes.of(s);
+            }
             if (core.error() != null) throw CoreException.session(core.error());
-            Stream s = core.streams().acceptStream(bidi);
-            if (s != null) return driver.lanes.of(s);
+            if (local != null) throw CoreException.session(local.error());
             core.streams().waitAccept(bidi, op);
             return Operation.PENDING;
         };
@@ -427,7 +436,11 @@ public final class ZmuxSession implements AutoCloseable {
 
     private <T> ZmuxFuture<T> acceptAsync(boolean bidi, Function<ZmuxStream,T> view) {
         return async(acceptAttempt(bidi), op -> core.streams().cancelAcceptWait(bidi, op),
-                lanes -> core.streams().unaccept(((LaneTable.StreamLanes) lanes).stream()), Long.MAX_VALUE, raw -> {
+                lanes -> {
+                    Stream stream = ((LaneTable.StreamLanes) lanes).stream();
+                    if (ending.get() == null) core.streams().unaccept(stream);
+                    else driver.lanes.releaseStream(stream);
+                }, Long.MAX_VALUE, raw -> {
             var lanes = (LaneTable.StreamLanes) raw;
             return view.apply(new ZmuxStream(this, lanes, ZmuxStream.preambleOf(lanes.stream())));
         });
@@ -1001,8 +1014,14 @@ public final class ZmuxSession implements AutoCloseable {
         };
     }
 
-    /** Completes when the first close or abort returned; null before either. */
-    private final java.util.concurrent.atomic.AtomicReference<CompletableFuture<Void>> ending = new java.util.concurrent.atomic.AtomicReference<>();
+    /** The first local close or abort supplies the error for accepts during the flush. */
+    private record Ending(io.zmux.internal.core.SessionError error, CompletableFuture<Void> done) {
+        Ending(long code, byte[] reason, CompletableFuture<Void> done) {
+            this(io.zmux.internal.core.SessionError.application(code,
+                    new String(reason, java.nio.charset.StandardCharsets.UTF_8), false), done);
+        }
+    }
+    private final java.util.concurrent.atomic.AtomicReference<Ending> ending = new java.util.concurrent.atomic.AtomicReference<>();
     /** An abort was called: a close still flushing stops. */
     private volatile boolean aborted;
 
@@ -1063,11 +1082,12 @@ public final class ZmuxSession implements AutoCloseable {
 
     private void closeWith(long code, byte[] reason) {
         CompletableFuture<Void> mine = new CompletableFuture<>();
-        CompletableFuture<Void> first = Atomics.setIfNull(ending, mine);
+        Ending first = Atomics.setIfNull(ending, new Ending(code, reason, mine));
         if (first != null) {
-            if (driver.mayBlock()) awaitUninterruptibly(first, io.zmux.internal.core.Session.closeLimit + io.zmux.internal.core.Session.closeCeiling());
+            if (driver.mayBlock()) awaitUninterruptibly(first.done(), io.zmux.internal.core.Session.closeLimit + io.zmux.internal.core.Session.closeCeiling());
             return;
         }
+        driver.post(core.streams()::wakeAcceptWaiters);
         if (!driver.mayBlock()) {
             // Never blocks the loop or the callbacks: the flush and the hand-off wait elsewhere.
             ZmuxThreads.start("zmux-close", () -> {
@@ -1141,7 +1161,7 @@ public final class ZmuxSession implements AutoCloseable {
         checkCode(code);
         byte[] r = reasonBytes(reason);
         aborted = true;
-        if (!ending.compareAndSet(null, CompletableFuture.completedFuture(null))) {
+        if (!ending.compareAndSet(null, new Ending(code, r, CompletableFuture.completedFuture(null)))) {
             // A close still flushing: it stops and closes; the first close's code stands.
             return;
         }

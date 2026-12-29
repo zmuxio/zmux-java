@@ -98,6 +98,10 @@ public final class Seal {
      * handshake timeout the client waits until the server ends the stall.
      */
     public static ZmuxFuture<PipeIo> establish(PipeIo carrier, ClientConfig cfg) {
+        return establish(carrier, cfg, ClockDomain.system());
+    }
+
+    static ZmuxFuture<PipeIo> establish(PipeIo carrier, ClientConfig cfg, ClockDomain clock) {
         Objects.requireNonNull(carrier, "carrier");
         Objects.requireNonNull(cfg, "cfg");
         CompletableFuture<PipeIo> f = new CompletableFuture<>();
@@ -115,7 +119,6 @@ public final class Seal {
         });
         cfg.handshakeTimeout().ifPresent(limit -> {
             // Standalone client Establish precedes any session configuration.
-            var clock = ClockDomain.system();
             var cancel = clock.schedule(Time.add(clock.now(), Time.nanos(limit)), () -> {
                 var timeout = new java.net.SocketTimeoutException("handshake timeout " + limit);
                 f.completeExceptionally(replied.get() ? timeout : new NoReplyException(timeout));

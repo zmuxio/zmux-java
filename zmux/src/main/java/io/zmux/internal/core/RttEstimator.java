@@ -54,7 +54,7 @@ final class RttEstimator {
             rttvar = sample / 2;
             return sample;
         }
-        if (!quiet && (sample <= min || Time.sub(now, minAt) > 300 * Time.SECOND)) {
+        if (!quiet && (sample <= min || Time.sub(now, minAt) > CoreConfig.MIN_RTT_WINDOW)) {
             min = sample;
             minAt = now;
         }

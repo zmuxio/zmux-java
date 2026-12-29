@@ -40,7 +40,10 @@ class LowWaterInvariantTest {
                 assertFalse(Pacer.paced(p), "paced: " + what);
                 assertFalse(Pacer.backlogBound(p), "backlog-bound: " + what);
                 assertFalse(Pacer.held(p), "held: " + what);
-                if (withPacer) assertEquals(-1, pacer.room(p, now), "room: " + what);
+                if (withPacer) {
+                    assertEquals(-1, pacer.room(p, now), "room: " + what);
+                    assertEquals(unsent < 0 ? -1 : Pacer.lowWaterMark(p) / 2, pacer.turnRoom(p, now), what);
+                }
             }
         }
     }

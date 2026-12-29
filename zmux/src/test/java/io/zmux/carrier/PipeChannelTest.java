@@ -118,4 +118,18 @@ class PipeChannelTest {
             peer.close();
         }
     }
+
+    /** A release belongs to the carrier, which may be delivering on another thread. */
+    @Test void aReleaseRunsWhileTheCarrierDelivers() throws Exception {
+        var peer = MemoryPipe.pair(Framing.BYTE_STREAM)[0];
+        try (var channel = PipeChannel.of(PipeIo.of(new PipeReader() {
+            @Override public void start(Sink sink) {
+                sink.onChunk(io.zmux.Chunk.of(ByteBuffer.allocate(1)), () -> MemoryPipeTest.elsewhere(sink::onEnd));
+            }
+            @Override public void close() {}
+        }, peer.writer()))) {
+            assertEquals(1, channel.read(ByteBuffer.allocate(2)));
+            assertEquals(-1, channel.read(ByteBuffer.allocate(2)));
+        }
+    }
 }

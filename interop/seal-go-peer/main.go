@@ -43,7 +43,7 @@ func fail(err error) {
 
 func main() {
 	if len(os.Args) < 3 {
-		fail(errors.New("server PROFILE | client PROFILE addr | matrix-server SCENARIO | matrix-client SCENARIO addr..."))
+		fail(errors.New("server PROFILE | client PROFILE addr | matrix-server SCENARIO | matrix-client SCENARIO addr [addr ...]"))
 	}
 	switch os.Args[1] {
 	case "matrix-server":
@@ -92,7 +92,7 @@ func main() {
 			fail(err)
 		}
 		fmt.Printf("ESTABLISHED %d\n", peer.Profile)
-		st, err := conn.AcceptStream(ctx)
+		st, err := conn.AcceptBi(ctx)
 		if err != nil {
 			fail(err)
 		}
@@ -125,7 +125,7 @@ func main() {
 			fail(err)
 		}
 		fmt.Printf("ESTABLISHED %d\n", peer.Profile)
-		st, err := conn.OpenStreamSync(ctx)
+		st, err := conn.OpenBi(ctx)
 		if err != nil {
 			fail(err)
 		}

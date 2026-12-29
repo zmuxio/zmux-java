@@ -122,7 +122,7 @@ class JoinReceiptTest {
     }
 
     /** After the proof verdict, let delayed ACKs flow for the full echo on the surviving pipes. */
-    private static void echo(ZmuxSession client, ZmuxSession server, ManualClock clock,
+    static void echo(ZmuxSession client, ZmuxSession server, ManualClock clock,
                              ExecutorService workers) throws Exception {
         var echoed = CompletableFuture.runAsync(() -> {
             try { SealTest.echo(client, server); }

@@ -464,7 +464,7 @@ public final class Session {
         }
         long retained = path.retained();
         var account = conn.receiveAccount();
-        var g = new io.zmux.internal.memory.SharedMemory.Gauges(account == null ? null : account.snapshot(), streams.count(), conn.payloadUnsent(), conn.buffered(),
+        var g = new io.zmux.internal.memory.SharedMemory.Gauges(account == null ? null : account.snapshot(), state == SessionState.CLOSED ? 0 : streams.count(), conn.payloadUnsent(), conn.buffered(),
                 conn.payloadRetained(retained),
                 active, rtt == null ? -1 : rtt[0], rtt == null ? -1 : rtt[1], rtt == null ? -1 : rtt[3], rtt == null ? -1 : rtt[2]);
         return stats.snapshot(ka.budgetTokens(), g);
@@ -588,6 +588,16 @@ public final class Session {
             paramsWritten();
         }
         stats.pipeAdded();
+    }
+
+    /** Transfers the prepaid history of an attached outbound lane to its core lifetime. */
+    public void attachHistory(long id, long lane, io.zmux.internal.buffer.WriteWorkspace backing) {
+        // An offer carried in the handshake can expire inside attachBootstrap.
+        // Terminal pipe snapshots no longer own history or its carrier lease.
+        if (state == SessionState.CLOSED) return;
+        Pipe p = pipes.get(id);
+        Pipe.OutLane l = p == null || p.out() == null ? null : p.out().lane(lane);
+        if (l != null) l.log.attach(backing);
     }
 
     // ---- establishment ----
@@ -1106,6 +1116,7 @@ public final class Session {
         deadlines.changed(ProtocolTimeline.ALL);
         for (Pipe p : pipes.all()) if (path instanceof PathSession mp) mp.health.keepSuspect(p);
         cfg.live().set(l);
+        if (path instanceof PathSession mp) mp.health.refreshLastSilence();
         ka.settings(l.keepAlive(), l.probeJitter());
         pipes.wakeWriters();
     }
@@ -1117,6 +1128,7 @@ public final class Session {
         if (p == null || p.mp() == null || p.mp().health.retired()) throw CoreException.of(CoreException.Reason.INVALID);
         mp().health.keepSuspect(p);
         p.mp().liveness(suspectFloor, deadTimeout, probeInterval, probeJitter);
+        mp().health.refreshLastSilence();
         pipes.wakeWriters();
     }
 
@@ -1311,7 +1323,7 @@ public final class Session {
 
     private void wakeHandOff() {
         if (state == SessionState.CLOSING) recordHandoff();
-        if (lingerOnHandOff && (state == SessionState.CLOSED || pipes.closeShut())) {
+        if (lingerOnHandOff && state == SessionState.CLOSING && pipes.closeWritten()) {
             lingerOnHandOff = false;
             startLinger();
         }
@@ -1328,24 +1340,33 @@ public final class Session {
         return Math.max(MAX_LINGER, lingerForTests) + closeLimit;
     }
 
-    /**
-     * CONNECTION_CLOSE was queued on every carrier, and the linger waits for the hand-off: its writes
-     * completed and the write sides shut. A linger running meanwhile could expire during a slow shutdown
-     * and end the session (aborting the carriers) before the hand-off, so the hand-off's own bound
-     * ({@link #closeLimit}) is the only one until then.
-     */
+    /** All close batches are queued. The last complete write starts linger, including shutdown. */
     private boolean lingerOnHandOff;
 
-    /** Ends a close whose carriers did not take CONNECTION_CLOSE in time: CLOSED, every carrier closed. */
+    /** Ends the wait for close writes without shortening the linger of successful pipes. */
     public void endClose() {
         deadlines.changed(ProtocolTimeline.ALL);
         if (state != SessionState.CLOSING || closeHandedOff()) return;
-        if (!life.closeQueued() || life.closePending() || !pipes.closeWritten()) {
+        if (!life.closePending() && !lingerOnHandOff) {
+            // Only shutdown remains. It already has a linger deadline.
+            handOffOver = true;
+            wakeHandOff();
+            return;
+        }
+        boolean accepted = pipes.expireHandoff();
+        if (!accepted && !streams.unreadHeld()) {
             finishClose();
             return;
         }
-        // CONNECTION_CLOSE went out but a write side never reported its shutdown (its carrier went
-        // away with the write, or it is slow): the hand-off is over, and carrier linger and the read drain start now.
+        if (life.closePending()) {
+            life.closeSent();
+            pipes.shutdownOut();
+            emitClosedEvent();
+        }
+        if (!accepted) {
+            pipes.abortAll();
+            carriersDone = true;
+        }
         decideDrain(DrainOutcome.UNKNOWN);
         handOffOver = true;
         lingerOnHandOff = false;
@@ -1517,8 +1538,16 @@ public final class Session {
         pipes.wakeWriters();
     }
 
+    private void cancelAccepts() {
+        if (closeReceived && state == SessionState.CLOSING) {
+            streams.dropUnaccepted();
+            checkLingerDone();
+        }
+    }
+
     /** Closes the session with an application error. */
     public void close(long code, byte[] reason) {
+        cancelAccepts();
         CloseFrame f = CloseFrame.of(true, code, 0, reason);
         closeWith(SessionError.application(code, new String(f.reason(), java.nio.charset.StandardCharsets.UTF_8), false), f);
     }
@@ -1576,6 +1605,7 @@ public final class Session {
         decideDrain(DrainOutcome.UNKNOWN);
         if (err != null && state != SessionState.CLOSING) failAllStreams();
         state = SessionState.CLOSED;
+        streams.dropUnaccepted();
         for (Pipe p : pipes.all()) {
             p.endFirstRtt(err == null ? null : CoreException.session(err));
             if (p.shape() != null) p.shape().cancelIntents();
@@ -1665,7 +1695,7 @@ public final class Session {
 
     void failAllStreams() {
         packets.closeAll(CoreException.session(err));
-        streams.dropUnaccepted();
+        if (!closeReceived) streams.dropUnaccepted();
         streams.wakeObservers();
         send.wakeCapacity();
     }
@@ -2032,8 +2062,7 @@ public final class Session {
     void closeSentOn() {
         if (!pipes.closeSentEverywhere()) return;
         pipes.shutdownOut();
-        // The linger runs from the hand-off of CONNECTION_CLOSE (written, write side shut), not from its queueing.
-        lingerOnHandOff = !pipes.closeShut();
+        lingerOnHandOff = !pipes.closeWritten();
         life.closeSent();
         if (!lingerOnHandOff) startLinger();
         emitClosedEvent();
@@ -2063,10 +2092,8 @@ public final class Session {
         // After the peer's close, what arrived before it stays readable while the application
         // reads it, within the read drain: the peer's close follows its data.
         if (closeReceived && streams.unreadHeld()) return;
-        // A write side whose shutdown is slow, or never reported (its carrier went away with the
-        // write), is bounded by the hand-off bound, which then ends the session.
+        // Shutdown of any remaining write lanes shares the carrier linger.
         if (pipes.closeShut()) finishClose(true);
-        else if (handOffOver) finishClose(); // nothing more to wait for: the write side's shutdown never came
     }
 
     // ---- pipes ----
@@ -2670,6 +2697,7 @@ public final class Session {
 
     /** A close that the listener decides: before the session was the host's, or on a carrier without one ({@link OfferWriter}). */
     public void closeSetup(boolean application, long code, String reason) {
+        cancelAccepts();
         byte[] phrase = io.zmux.internal.wire.Utf8.truncate(reason, io.zmux.internal.wire.Utf8.MAX_REASON);
         reason = new String(phrase, java.nio.charset.StandardCharsets.UTF_8);
         var error = application ? SessionError.application(code, reason, false) : SessionError.transport(code, 0, reason, "", false);

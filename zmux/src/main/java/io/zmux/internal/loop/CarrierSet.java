@@ -328,7 +328,7 @@ final class CarrierSet {
             var physical = (PhysicalTransport) t;
             var encoder = physical.encoder();
             a.batch.workspace(encoder);
-            rt.core.pipes().attachHistory(pipe, lane, physical.history());
+            rt.core.attachHistory(pipe, lane, physical.history());
             a.writer = rt.core.pipes().writer(pipe, lane, a::ready, a::nativeReady);
             encoder.onWritable(a::arenaReleased);
         }

@@ -591,6 +591,7 @@ final class ExternalTransport extends AbstractTransport {
             if (pio.writer() == null) return null;
             if (!(pio.writer() instanceof io.zmux.internal.spi.AdapterPorts.ReleasingHalf))
                 flushBound = new java.util.concurrent.CompletableFuture<>();
+            Forwarded.armClose(pio.writer());
             return this::escalate;
         }
 

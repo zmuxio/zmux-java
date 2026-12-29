@@ -17,33 +17,79 @@ public final class MemoryPipe {
         };
     }
 
-    /** The receiving end: buffers what arrives before start. */
-    private static final class End implements PipeReader {
+    /** The receiving end: buffers what arrives before start. Callbacks run without the lock: they may close either half. */
+    private static final class End implements PipeReader, io.zmux.internal.spi.AdapterPorts.ReleasingHalf {
+        private final java.util.concurrent.CompletableFuture<Void> released = new java.util.concurrent.CompletableFuture<>();
+        @Override public java.util.concurrent.CompletionStage<Void> released() { return Futures.minimal(released); }
+        private boolean drained;
+        private final ArrayDeque<Object> items = new ArrayDeque<>();
         private PipeReader.Sink sink;
-        private final ArrayDeque<Object> early = new ArrayDeque<>();
+        private boolean delivering;
         private boolean closed;
 
         @Override
-        public synchronized void start(Sink s) {
-            sink = s;
-            while (!early.isEmpty()) deliver(early.poll());
+        public void start(Sink s) {
+            synchronized (this) { sink = s; }
+            deliver();
         }
 
         @Override
-        public synchronized void close() {
-            closed = true;
-            for (Object item; (item = early.poll()) != null; ) if (item instanceof Data d) d.release().run();
+        public void close() {
+            Object[] left;
+            synchronized (this) {
+                if (closed) return;
+                closed = true;
+                left = items.toArray();
+                items.clear();
+            }
+            for (Object item : left) drop(item);
+            synchronized (this) {
+                drained = true;
+                if (delivering) return;
+            }
+            released.complete(null);
         }
 
-        synchronized void push(Object item) {
-            if (closed) { if (item instanceof Data d) d.release().run(); return; }
-            if (sink == null) early.add(item);
-            else deliver(item);
+        void push(Object item) {
+            boolean gone;
+            synchronized (this) {
+                gone = closed;
+                if (!gone) items.add(item);
+            }
+            if (gone) drop(item);
+            else deliver();
+        }
+
+        private static void drop(Object item) {
+            if (item instanceof Data d) d.release().run();
+        }
+
+        /** One thread delivers at a time, in order. What arrives meanwhile is left to it. */
+        private void deliver() {
+            while (true) {
+                Object item;
+                synchronized (this) {
+                    if (delivering || sink == null || items.isEmpty()) return;
+                    delivering = true;
+                    item = items.poll();
+                }
+                try {
+                    deliver(item);
+                } finally {
+                    boolean done;
+                    synchronized (this) { delivering = false; done = drained; }
+                    if (done) released.complete(null);
+                }
+            }
         }
 
         private void deliver(Object item) {
-            if (item instanceof Data(ByteBuffer bytes, Runnable release)) sink.onChunk(io.zmux.Chunk.of(bytes), release); // bytes is a fresh copy: no second one
-            else if (item instanceof Throwable t) sink.onError(t);
+            if (item instanceof Data(ByteBuffer bytes, Runnable release)) {
+                sink.onChunk(io.zmux.Chunk.of(bytes), release); // bytes is a fresh copy: no second one
+                return;
+            }
+            close(); // nothing follows the end
+            if (item instanceof Throwable t) sink.onError(t);
             else sink.onEnd();
         }
     }
@@ -73,12 +119,6 @@ public final class MemoryPipe {
 
         @Override
         public void write(OutboundBatch batch, Completion c) {
-            synchronized (this) {
-                if (done) {
-                    c.failed(new java.io.IOException("pipe closed"));
-                    return;
-                }
-            }
             ByteBuffer[] items;
             if (framing == Framing.MESSAGES) {
                 items = new ByteBuffer[batch.messageCount()];
@@ -90,7 +130,6 @@ public final class MemoryPipe {
             } else {
                 items = batch.bytes() == 0 ? new ByteBuffer[0] : new ByteBuffer[] {gather(batch, 0, batch.segmentCount())};
             }
-            if (items.length == 0) { c.completed(); return; }
             // The write completes when the reader released every part: the writer's backpressure.
             // An abort before that fails it, as a reset connection fails what it had not delivered.
             var left = new java.util.concurrent.atomic.AtomicInteger(items.length);
@@ -102,7 +141,13 @@ public final class MemoryPipe {
                     c.completed();
                 }
             };
-            synchronized (this) { pending.add(fail); }
+            boolean refused;
+            synchronized (this) {
+                refused = done;
+                if (!refused && items.length > 0) pending.add(fail);
+            }
+            if (refused) { c.failed(new java.io.IOException("pipe closed")); return; }
+            if (items.length == 0) { c.completed(); return; }
             for (ByteBuffer d : items) peer.push(new Data(d, once(release)));
         }
 
@@ -118,9 +163,11 @@ public final class MemoryPipe {
         }
 
         @Override
-        public synchronized void close() {
-            if (done) return;
-            done = true;
+        public void close() {
+            synchronized (this) {
+                if (done) return;
+                done = true;
+            }
             try { peer.push(EOF); } finally { released.complete(null); }
         }
 

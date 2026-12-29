@@ -4,6 +4,17 @@ package io.zmux.internal.core;
 public final class CoreProbe {
     private CoreProbe() {}
 
+    /** Stop accepted and queued input on the owner after the test has finished reading. */
+    public static void discardInput(Session session, io.zmux.internal.loop.LaneTable lanes) {
+        var streams = session.streams();
+        while (streams.acceptStream(true) != null) { /* include queued bidirectional streams */ }
+        while (streams.acceptStream(false) != null) { /* include queued unidirectional streams */ }
+        // Stopping the last receiving part can remove its stream from the live table.
+        var live = new java.util.ArrayList<Stream>();
+        streams.live().forEach(live::add);
+        for (var stream : live) lanes.stopReceiving(stream, 0);
+    }
+
     /** The stream credit the peer granted this session for its own streams of one type. */
     public static long peerStreamCredit(Session s, boolean bidi) {
         return s.streams().localLimit(bidi ? 0 : 1);

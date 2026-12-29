@@ -529,7 +529,12 @@ final class ExchangeServer {
     }
 
     /** An assigned downlink piece. */
-    private record Piece(ByteBuffer data, boolean fin) {}
+    private static final class Piece {
+        final ByteBuffer data;
+        final boolean fin;
+        long sent;
+        Piece(ByteBuffer data, boolean fin) { this.data = data; this.fin = fin; }
+    }
 
     /** A held DOWN request. */
     private static final class Held {
@@ -545,8 +550,6 @@ final class ExchangeServer {
     final class Carrier {
         private final AttachmentRelease cleanup = new AttachmentRelease();
         private final AttachmentRelease bufferedInput = cleanup.fork();
-        /** The request currently on the carrier loop. Its response can finish after end(). */
-        private Answer serving;
 
         final EventLoop loop;
         final byte[] cid;
@@ -574,11 +577,16 @@ final class ExchangeServer {
                 f -> end(new ClosedChannelException());
 
         // Downlink.
+        private final PieceSizing sizing = new PieceSizing();
+        private int slots = 1, curLimit;
         private long ack, asgEnd, fill, finLow = -1;
         private final Map<Long, Piece> pieces = new HashMap<>();
         /** The open downlink piece, in write mode; null: none. */
         private ByteBuffer cur;
         private long curAt;
+        /** At most one piece awaiting its first response, independent of the replay window. */
+        private long waiting = -1;
+        private volatile int queued;
         private boolean wclosed;
         private final List<Held> held = new ArrayList<>();
         /** A write waiting for the window: its completion. */
@@ -636,10 +644,9 @@ final class ExchangeServer {
             if (coalesceTimer != null) coalesceTimer.cancel(false);
             pieces.clear();
             cur = null;
-            if (serving != null) serving.finalWrite = cleanup.fork();
+            queued = 0;
             for (Held h : held) {
                 if (h.timer != null) h.timer.cancel(false);
-                if (h.a.finalWrite == null) h.a.finalWrite = cleanup.fork();
                 h.a.send(endedFlags(), null);
             }
             held.clear();
@@ -665,14 +672,11 @@ final class ExchangeServer {
 
         /** Serves an authenticated request. */
         private void serve(Answer a) {
-            serving = a;
-            try { respond(a); } finally { serving = null; }
-        }
-
-        private void respond(Answer a) {
             Exchange.Header q = a.q;
             last = System.nanoTime();
             if (ended) { a.send(endedFlags(), null); return; }
+            // Even a response submitted before end() can still hold a piece.
+            a.finalWrite = cleanup.fork();
             if (admitting && q.kind() != Exchange.KIND_CLOSE) { a.send(Exchange.FLAG_BUSY, null); return; }
             if (q.ack() > ack) {
                 if (q.ack() > asgEnd) {
@@ -681,8 +685,13 @@ final class ExchangeServer {
                     return;
                 }
                 long acked = q.ack();
-                pieces.keySet().removeIf(k -> k < acked);
+                for (long n = ack; n < acked; n++) {
+                    Piece p = pieces.remove(n);
+                    if (p != null && p.sent != 0) sizing.delivered(p.data.remaining(), slots, cfg.downPieceSize(), p.sent, last);
+                }
+                if (waiting >= 0 && waiting < acked) { waiting = -1; queued = 0; }
                 ack = q.ack();
+                if (pieces.isEmpty()) coalesce();
                 unblock();
             }
             complete();
@@ -753,7 +762,8 @@ final class ExchangeServer {
         /** Answers a DOWN request, now or once its piece is assigned. */
         private void down(Answer a) {
             Held h = new Held(a, a.q.seq());
-            if (answer(h)) return;
+            if (h.n >= ack && h.n - ack < cfg.downWindow()) slots = Math.max(slots, (int) (h.n - ack) + 1);
+            if (answer(h)) { unblock(); return; }
             held.add(h);
             h.timer = Loops.schedule(loop, () -> { h.expired = true; if (held.remove(h) && !answer(h)) held.add(h); },
                     cfg.holdTime().toNanos(), TimeUnit.NANOSECONDS, NOTHING);
@@ -777,6 +787,11 @@ final class ExchangeServer {
             if (flags < 0 && p == null) return false;
             if (h.timer != null) h.timer.cancel(false);
             last = System.nanoTime();
+            if (p != null) p.sent = n == waiting ? last : 0;
+            if (n == waiting && p != null) {
+                waiting = -1;
+                queued = 0;
+            }
             if (p == null) h.a.send(flags, null);
             else h.a.send(p.fin ? Exchange.FLAG_FIN : 0, p.data);
             return true;
@@ -798,18 +813,19 @@ final class ExchangeServer {
         private Piece assignCur() {
             ByteBuffer b = cur.flip();
             cur = null;
+            waiting = fill;
             return assign(fill, b, wclosed);
         }
 
-        /** Assigns piece fill when full, or when a request can take it and its coalescing delay ran out; else arms the timer. */
+        /** A partial piece can leave early when the last outstanding response is acknowledged. */
         private void coalesce() {
             if (cur == null || cur.position() == 0 || ended) return;
-            if (cur.position() >= cfg.downPieceSize() || wclosed) { assignCur(); answerHeld(); return; }
+            if (cur.position() >= curLimit || wclosed) { assignCur(); answerHeld(); return; }
             if (held.isEmpty()) return;
             long due = curAt + cfg.coalesce().toNanos() - System.nanoTime();
-            if (due <= 0) { assignCur(); answerHeld(); return; }
+            if ((slots > 1 && pieces.isEmpty()) || due <= 0) { assignCur(); answerHeld(); return; }
             if (coalesceTimer == null || coalesceTimer.isDone()) {
-                coalesceTimer = Loops.schedule(loop, this::coalesce, due, TimeUnit.NANOSECONDS, NOTHING);
+                coalesceTimer = Loops.schedule(loop, () -> { coalesceTimer = null; coalesce(); }, due, TimeUnit.NANOSECONDS, NOTHING);
             }
         }
 
@@ -821,12 +837,17 @@ final class ExchangeServer {
                 ByteBuffer seg = b.segment(blockedAt);
                 int rem = seg.remaining() - segOffset;
                 if (rem <= 0) { blockedAt++; segOffset = 0; continue; }
-                if (fill >= ack + cfg.downWindow()) return; // the window is full: the write waits
-                if (cur == null) { cur = ByteBuffer.allocate(Math.min(cfg.downPieceSize(), 64 << 10)); curAt = System.nanoTime(); }
-                int n = Math.min(rem, cfg.downPieceSize() - cur.position());
-                cur = Exchange.append(cur, seg.slice(seg.position() + segOffset, n), cfg.downPieceSize());
+                if (waiting >= 0 || fill >= ack + cfg.downWindow()) return; // the window is full: the write waits
+                if (cur == null) {
+                    curAt = System.nanoTime();
+                    curLimit = sizing.size(cfg.downPieceSize(), curAt);
+                    cur = ByteBuffer.allocate(Math.min(curLimit, 64 << 10));
+                }
+                int n = Math.min(rem, curLimit - cur.position());
+                cur = Exchange.append(cur, seg.slice(seg.position() + segOffset, n), curLimit);
+                queued = cur.position();
                 segOffset += n;
-                if (cur.position() >= cfg.downPieceSize()) { assignCur(); answerHeld(); }
+                if (cur.position() >= curLimit) { assignCur(); answerHeld(); }
             }
             PipeWriter.Completion c = blocked;
             blocked = null;
@@ -859,13 +880,15 @@ final class ExchangeServer {
             }
         }
 
-        final class Writer implements PipeWriter, Exchange.Half, AdapterPorts.ReleasingHalf {
+        final class Writer implements Exchange.Writer, AdapterPorts.ReleasingHalf {
+            @Override public java.util.OptionalLong unsent() { return java.util.OptionalLong.of(queued); }
             @Override public java.util.concurrent.CompletionStage<Void> released() { return cleanup.completion(); }
 
             @Override public void write(OutboundBatch batch, Completion done) {
                 Loops.run(loop, () -> {
                     if (ended || wclosed) { done.failed(new ClosedChannelException()); return; }
                     blocked = done;
+                    sizing.offered(batch.bytes());
                     blockedBatch = batch;
                     blockedAt = 0;
                     segOffset = 0;

@@ -598,6 +598,26 @@ class RelativeStallTest {
         assertEquals(Attach.OUT_ACTIVE, r.pipes.get("p").mp().out());
     }
 
+    @Test void cutAtReinjection() throws Exception {
+        String what = "Java multi step=stall pipe=0 outbound one-way";
+        var r = new Replay(true, 120 * Time.SECOND, false);
+        r.add("p", 0, 50_000, 5000, 40_000);
+        r.add("q", 1, 50_000, 5000, 40_000);
+        r.prepare();
+        r.open("s", "p", 16, 0);
+        var p = r.pipes.get("p");
+        long limit = p.mp().tref() + r.path.health.tSuspect(p);
+        r.session.setNow(limit - 1);
+        r.barrier();
+        assertEquals(Attach.OUT_ACTIVE, p.mp().out(), what);
+        assertTrue(r.events.stream().noneMatch(e -> "suspect_reinjection".equals(e.get("mode"))), what);
+        r.session.setNow(limit);
+        r.barrier();
+        assertEquals(Attach.OUT_SUSPECT, p.mp().out(), what);
+        assertTrue(r.events.stream().anyMatch(e -> "suspect_reinjection".equals(e.get("mode"))
+                && "q".equals(e.get("pipe")) && "s".equals(e.get("stream"))), () -> what + r.events);
+    }
+
     private static final class Replay {
         private static final long ORIGIN = 2 * Time.SECOND;
         private static final long SETTLE = 100 * Time.MILLISECOND;

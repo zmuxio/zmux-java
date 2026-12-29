@@ -87,10 +87,9 @@ async fn serve_h3(
             next = h3.accept() => {
                 let req = match next {
                     Ok(Some(req)) => req,
-                    Ok(None) => break,
                     Err(err) if err.is_h3_no_error() => break,
                     // Some peers use QUIC application code zero on ordinary shutdown.
-                    Err(h3::error::ConnectionError::Remote(
+                    Ok(None) | Err(h3::error::ConnectionError::Remote(
                         h3::quic::ConnectionErrorIncoming::ApplicationClose { error_code: 0 },
                     )) => break,
                     Err(h3::error::ConnectionError::Remote(
@@ -183,7 +182,7 @@ async fn handle_h3(
             match pairs.entry(token) {
                 Entry::Occupied(pair) => match pair.remove() {
                     PairHalf::Down(tx) => {
-                        tx.send(body.freeze()).map_err(|_| "split GET canceled")?
+                        tx.send(body.freeze()).map_err(|_| "split GET canceled")?;
                     }
                     PairHalf::Up(_) => return Err("duplicate split POST".into()),
                 },
@@ -201,7 +200,7 @@ async fn handle_h3(
                         .status(StatusCode::BAD_REQUEST)
                         .body(())?,
                 )
-                .await?
+                .await?;
         }
     }
     stream.finish().await?;
@@ -392,7 +391,10 @@ async fn serve_wt(
         let _ = pipe.closed().await;
         expect_datagram(&primary, MARKER).await?;
         primary
-            .send_datagram_wait(Bytes::from_static(MARKER))
+            .send_datagram_wait(
+                Bytes::from_static(MARKER),
+                zmux::DatagramSendOptions::default(),
+            )
             .await?;
         expect_peer_close(&session).await?;
         println!("PASS wt server bootstrap=1 datagram=1 cancel=peer close=42 reason=done");
@@ -424,10 +426,18 @@ async fn run_wt(port: u16, certificates: Vec<CertificateDer<'static>>) -> Result
         .map_err(|e| format!("WT negotiation failed: {e:?}"))?;
     if owned_webtransport() {
         let carrier = wt::Carrier::new(session.clone(), &options)?;
-        let primary = Session::connect(carrier.open_pipe().await?, zmux_config()).await?;
+        let primary = Session::start(
+            carrier.open_pipe(&zmux::DialRequest::bidi()).await?,
+            zmux::Role::Client,
+            zmux_config(),
+        )
+        .await?;
         cancel_probe(&session).await?;
         primary
-            .send_datagram_wait(Bytes::from_static(MARKER))
+            .send_datagram_wait(
+                Bytes::from_static(MARKER),
+                zmux::DatagramSendOptions::default(),
+            )
             .await?;
         expect_datagram(&primary, MARKER).await?;
         session.close(42, b"done");
@@ -446,8 +456,8 @@ async fn cancel_probe(session: &wt::Session) -> Result<()> {
     // peer acknowledges the independent probe's bootstrap.
     let handshake = async {
         let pipe = PipeIo::new(app).with_carrier_secure();
-        let probe = Session::connect(pipe, zmux_config()).await?;
-        let (mut send, mut recv) = probe.open_bi().await?;
+        let probe = Session::start(pipe, zmux::Role::Client, zmux_config()).await?;
+        let (mut send, mut recv) = probe.open_bi(None).await?;
         send.write_all(ARMED).await?;
         send.finish()?;
         if recv.read_to_end(ARMED.len()).await? != ARMED {
@@ -488,7 +498,7 @@ fn zmux_config() -> Config {
 }
 
 async fn expect_datagram(session: &Session, expected: &[u8]) -> Result<()> {
-    let actual = session.read_datagram().await?;
+    let actual = session.receive_datagram().await?;
     if actual.as_ref() != expected {
         return Err(format!("WT datagram {actual:?} differs from {expected:?}").into());
     }
