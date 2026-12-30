@@ -2,6 +2,7 @@ package io.zmux.internal.core;
 
 import io.zmux.internal.buffer.ReadBuf;
 import io.zmux.internal.util.Bufs;
+import io.zmux.internal.util.Seq;
 import io.zmux.internal.wire.Capsule;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
@@ -246,7 +247,7 @@ public final class PacketSend {
             flows.add(f);
             return;
         }
-        Flow last = flows.remove(flows.size() - 1);
+        Flow last = Seq.removeLast(flows);
         if (last != f) {
             flows.set(f.listed, last);
             last.listed = f.listed;
@@ -446,7 +447,7 @@ public final class PacketSend {
 
     /** The session ended: every queue ends with error. */
     void closeAll(CoreException error) {
-        while (!flows.isEmpty()) close(flows.get(flows.size() - 1), error);
+        while (!flows.isEmpty()) close(Seq.last(flows), error);
     }
 
     /** st is gone: its queue ends (its counters stay readable). */
