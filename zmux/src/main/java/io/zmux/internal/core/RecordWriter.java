@@ -79,22 +79,20 @@ final class RecordWriter {
     private int coverStart, coverLength, coverSegment;
     private int bareFrames, lengthStart, lengthBytes, paddingStart, paddingBytes;
     private PeerQuality peerQuality;
-    private Shaping qualityBudget;
     private long qualityAt;
     private boolean firstAttachmentRecord, qualityOpportunity;
     private int qualityStart, qualityBytes;
     /** Bytes stream data leaves in the next record for a report that is due. */
     private int reportRoom;
 
-    /** shaping: the session's; a report in a record without a plan pays under it unless it is absent or disabled. */
-    void peerQuality(PeerQuality reports, long now, boolean first, Shaping shaping) {
+    void peerQuality(PeerQuality reports, long now, boolean first) {
         peerQuality = reports;
-        qualityBudget = shaping == null || shaping.disabled() ? null : shaping;
         qualityAt = now;
         firstAttachmentRecord = first;
         // Bulk data that fills every record would otherwise keep the reports back for good. The room holds the entries
-        // of several pipes; what does not fit stays due. With shaping the reports take the place of padding instead.
-        if (qualityBudget == null && !first && reports != null && reports.due(now)) {
+        // of several pipes; what does not fit stays due. A shaped pipe leaves none (streamRoom): its reports take the
+        // place of padding.
+        if (!first && reports != null && reports.due(now)) {
             reportRoom = Math.min(REPORT_ROOM, Math.min(recMax, budget) / 4);
         }
     }
@@ -219,7 +217,6 @@ final class RecordWriter {
         earlyStreams = emittingGroup = pendingFlush = false;
         pendingSplitHeader = stagedHistory = splitDataHeader = splitSizeBytes = 0;
         peerQuality = null;
-        qualityBudget = null;
         reportRoom = 0;
         if (coverResults != null) coverResults.clear();
         dataRoom = -1;
@@ -855,8 +852,9 @@ final class RecordWriter {
 
     private boolean writeQuality(int bare, long room, boolean shaped) {
         int full = recBytes + pendLen(true);
-        long allowance = !shaped && qualityBudget != null
-                ? qualityBudget.room(pipe, qualityBudget.chains(null, UnitClass.RECORD)) : room;
+        // The record of a shaped pipe that has no plan pays under the budget as well.
+        long allowance = !shaped && shape != null
+                ? shape.owner().room(pipe, shape.owner().chains(null, UnitClass.RECORD)) : room;
         int limit = Math.min(maxFrames(), bare + (int) Math.min(recMax, allowance));
         while (limit > full && cost(bare, limit) > allowance) limit--;
         var batch = peerQuality.plan(qualityAt, limit - full);
@@ -971,7 +969,8 @@ final class RecordWriter {
     /** Check the existing data gate before sampling a record for an eligible STREAM range. */
     int streamRoom(int header) {
         int ordinary = roomWithoutPlan() - header;
-        if (shape == null || ordinary <= 0) return ordinary - reportRoom;
+        if (shape == null) return ordinary - reportRoom;
+        if (ordinary <= 0) return ordinary;
         if (shape.dataFit(this, ordinary) <= 0) return 0;
         return dataFit(room() - header);
     }

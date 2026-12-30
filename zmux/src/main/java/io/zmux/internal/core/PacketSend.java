@@ -246,7 +246,7 @@ public final class PacketSend {
             flows.add(f);
             return;
         }
-        Flow last = flows.removeLast();
+        Flow last = flows.remove(flows.size() - 1);
         if (last != f) {
             flows.set(f.listed, last);
             last.listed = f.listed;
@@ -446,7 +446,7 @@ public final class PacketSend {
 
     /** The session ended: every queue ends with error. */
     void closeAll(CoreException error) {
-        while (!flows.isEmpty()) close(flows.getLast(), error);
+        while (!flows.isEmpty()) close(flows.get(flows.size() - 1), error);
     }
 
     /** st is gone: its queue ends (its counters stay readable). */

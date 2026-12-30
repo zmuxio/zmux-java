@@ -501,7 +501,7 @@ public final class Transmitter {
         if (established && state.compareTo(SessionState.CLOSING) < 0 && FrameClass.maySend(p, FrameKind.PIPE_QUALITY, -1)) {
             // The first record of a new attachment (and the transport parameters of pipe 0) is excluded.
             boolean first = ol.tx.pos() == 0 || (p.mp() != null && p.mp().link.firstRecord());
-            w.peerQuality(port.peerQuality(), now, first, pipes.shaping());
+            w.peerQuality(port.peerQuality(), now, first);
         }
         if (established && port.pacer() != null) {
             long room = port.pacer().turnRoom(p, now);

@@ -190,7 +190,7 @@ public final class PeerReceiveQualityContractTest {
         var writer = new RecordWriter();
         writer.init(batch, Framing.BYTES, 8192, 8192, pipe);
         writer.shape(pipe.shape());
-        writer.peerQuality(test.quality, test.now, false, test.s.pipes().shaping());
+        writer.peerQuality(test.quality, test.now, false);
         assertTrue(writer.stream(0, 0, ByteBuffer.wrap(new byte[]{1}), Pin.NONE, false, true));
         writer.end();
         assertEquals(shaped ? report.size() + 1 : 0, writer.added());
@@ -198,44 +198,64 @@ public final class PeerReceiveQualityContractTest {
         batch.release();
     }
 
-    /** Bulk data that fills its records leaves room for the report that is due. */
+    /** Bulk data that fills its records leaves room for the report that is due, unless a shaper plans the records. */
     @Test void aFullRecordLeavesRoomForAReport() throws Exception {
+        var budget = io.zmux.TestBudgets.window(10, 0, 0, Duration.ZERO);
+        fullRecord(s -> {}, true);
+        fullRecord(s -> s.setShaper(ignored -> null, budget), true);
+        fullRecord(s -> s.setShaper(ignored -> planning(), budget), false);
+        fullRecord(s -> {
+            s.setShaper(ignored -> planning(), budget);
+            s.disableShaping();
+        }, true);
+    }
+
+    private static io.zmux.shaping.Shaper planning() {
+        return new io.zmux.shaping.Shaper() {
+            @Override public java.util.Set<io.zmux.shaping.Capability> capabilities() {
+                return java.util.Set.of(io.zmux.shaping.Capability.PLAN);
+            }
+            @Override public void onEvent(io.zmux.shaping.Event event, io.zmux.shaping.Effects effects) {}
+        };
+    }
+
+    private static void fullRecord(java.util.function.Consumer<Session> shape, boolean reports) throws Exception {
         var test = new Case(Map.of());
         test.now = 250_000 * US;
         test.s.setNow(test.now);
+        shape.accept(test.s);
         test.seed(test.reportPath, 0, test.now);
         var stream = test.s.streams().openStream(true);
         test.s.sending().write(stream, ByteBuffer.allocate(200_000), false);
         var batch = new Batch();
         assertTrue(test.s.pollTransmit(0, 0, batch, 65536, test.now));
         assertTrue(batch.bytes() > 65_000, "the record is not full: " + batch.bytes());
-        assertNull(test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE), "the report is still due");
+        assertEquals(reports, test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE) == null, "the report was sent");
         test.s.writeDone(batch, null, test.now);
         batch.release();
     }
 
-    /** With shaping disabled a report goes as it would unshaped: the frozen accounts do not hold it back. */
-    @Test void aDisabledShapingLeavesReportsUnshaped() throws Exception {
+    /** The unplanned record of a shaped pipe pays for its report; without a shaper no account holds a report back. */
+    @Test void onlyAShaperHoldsAReportToTheBudget() throws Exception {
         var test = new Case(Map.of());
         var pipe = test.reportPath;
         test.now = 250_000 * US;
         test.s.setNow(test.now);
         test.seed(pipe, 0, test.now);
-        assertNotNull(test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE));
-        test.s.setShaper(null, io.zmux.TestBudgets.window(10, 0, 0, Duration.ZERO));
-        for (boolean disabled : new boolean[] {false, true}) {
-            if (disabled) test.s.disableShaping();
+        var budget = io.zmux.TestBudgets.window(10, 0, 0, Duration.ZERO);
+        for (boolean shaped : new boolean[] {true, false}) {
+            if (shaped) test.s.setShaper(ignored -> planning(), budget);
+            else test.s.setShaper(ignored -> null, budget);
             var batch = new Batch();
             batch.reset(0, 0);
             var writer = new RecordWriter();
             writer.init(batch, Framing.BYTES, 8192, 8192, pipe);
-            writer.shape(pipe.shape());
-            writer.peerQuality(test.quality, test.now, false, test.s.pipes().shaping());
+            writer.shape(test.s.pipes().shaping().of(pipe));
+            writer.peerQuality(test.quality, test.now, false);
             assertTrue(writer.stream(0, 0, ByteBuffer.wrap(new byte[]{1}), Pin.NONE, false, true));
             writer.end();
             assertEquals(0, writer.added());
-            // Enabled, the empty window admits no report; disabled, the report is sent.
-            assertEquals(disabled, test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE) == null);
+            assertEquals(!shaped, test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE) == null);
             batch.release();
         }
     }
@@ -630,7 +650,7 @@ public final class PeerReceiveQualityContractTest {
             var batch = new Batch();
             batch.reset(pipe.id, 0);
             w.init(batch, Framing.BYTES, 8192, 8194, pipe);
-            if (eligible) w.peerQuality(quality, now, first, s.pipes().shaping());
+            if (eligible) w.peerQuality(quality, now, first);
             if (shaping) w.shape(s.pipes().shaping().of(pipe));
             if (withAck) {
                 var scratch = ByteBuffer.allocate(32);
