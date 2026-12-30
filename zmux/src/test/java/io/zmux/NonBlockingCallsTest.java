@@ -116,13 +116,24 @@ class NonBlockingCallsTest {
             try (var pair = Pair.memory(ccfg, scfg, Framing.BYTE_STREAM)) {
                 var c = pair.client();
                 // The peer's credit arrives with its transport parameters.
+                var held = new ArrayList<AutoCloseable>(); // An unreachable handle releases its stream, and with it the credit.
                 var first = c.openBi(Preamble.EMPTY);
+                held.add(first);
                 first.write(new byte[1]); first.flush();
-                assertNotNull(pair.server().acceptBi(Duration.ofSeconds(5)));
-                for (int i = 1; i < 4; i++) c.tryOpenBi(Preamble.EMPTY).flush();
+                held.add(pair.server().acceptBi(Duration.ofSeconds(5)));
+                for (int i = 1; i < 4; i++) {
+                    var stream = c.tryOpenBi(Preamble.EMPTY);
+                    held.add(stream);
+                    stream.flush();
+                }
                 assertThrows(StreamLimitException.class, () -> c.tryOpenBi(Preamble.EMPTY));
-                for (int i = 0; i < 4; i++) c.tryOpenUni(Preamble.EMPTY).flush();
+                for (int i = 0; i < 4; i++) {
+                    var stream = c.tryOpenUni(Preamble.EMPTY);
+                    held.add(stream);
+                    stream.flush();
+                }
                 assertThrows(StreamLimitException.class, () -> c.tryOpenUni(Preamble.EMPTY));
+                for (var stream : held) stream.close();
             }
         }
     }

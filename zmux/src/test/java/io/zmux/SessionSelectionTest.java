@@ -101,7 +101,7 @@ class SessionSelectionTest {
                     opened.add(c.openBi(Preamble.EMPTY));
                     opened.getLast().write(new byte[] {1});
                 }
-                for (int i = 0; i < 10; i++) assertNotNull(s.acceptBi());
+                for (int i = 0; i < 10; i++) opened.add(s.acceptBi());
                 for (var stream : opened) stream.close();
             }
             var abandoned = new CopyOnWriteArrayList<Throwable>();

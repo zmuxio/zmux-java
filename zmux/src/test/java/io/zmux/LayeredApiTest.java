@@ -218,15 +218,17 @@ final class LayeredApiTest {
                  var server = listener.accept();
                  var stream = server.openBi(Preamble.EMPTY)) {
                 stream.pinId();
-                // Once taken, the stream leaves nothing for the client's read drain to wait for.
-                assertNotNull(client.acceptBi());
-                var first = listener.shutdownAsync(1, "held");
-                assertThrows(SocketTimeoutException.class, () -> listener.shutdown(2, "late", Duration.ZERO));
-                var failure = assertThrows(ExecutionException.class, first::get);
-                assertInstanceOf(DrainIncompleteException.class, failure.getCause());
-                assertThrows(DrainIncompleteException.class, () -> listener.shutdown(3, "closed"));
-                var end = assertInstanceOf(SessionError.ApplicationClosed.class, client.awaitClosed());
-                assertEquals(1, end.code());
+                // Once taken, the stream leaves nothing for the client's read drain to wait for; an unreachable handle releases it.
+                try (var taken = client.acceptBi()) {
+                    assertNotNull(taken);
+                    var first = listener.shutdownAsync(1, "held");
+                    assertThrows(SocketTimeoutException.class, () -> listener.shutdown(2, "late", Duration.ZERO));
+                    var failure = assertThrows(ExecutionException.class, first::get);
+                    assertInstanceOf(DrainIncompleteException.class, failure.getCause());
+                    assertThrows(DrainIncompleteException.class, () -> listener.shutdown(3, "closed"));
+                    var end = assertInstanceOf(SessionError.ApplicationClosed.class, client.awaitClosed());
+                    assertEquals(1, end.code());
+                }
             }
         }
     }
