@@ -28,7 +28,7 @@ class AckSimTest {
 
     /** One direction of a carrier: a serialising bottleneck of rate bytes per second, then a fixed delay. */
     static final class Link {
-        final double rate;
+        double rate;
         long delay;
         long jitter;
         long rnd;

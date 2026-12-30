@@ -171,7 +171,7 @@ public final class Session {
     /** Advances the session clock for API calls; the driver calls it before every operation. */
     public void setNow(long t) {
         if (t > now) now = t;
-        if (listenerMemory != null && !isClosing()) conn.memoryPressure(listenerMemory.pressure());
+        if (listenerMemory != null && !isClosing()) tuner.memoryPressure(listenerMemory.pressure());
     }
 
     public long now() { return now; }
@@ -207,6 +207,7 @@ public final class Session {
         dg.wakeSend();
         conn.backingRoom();
         conn.receiveCreditRoom();
+        tuner.retryGrowth();
     }
     public SessionState state() { return state; }
     /** The terminal error, null while open. */
@@ -2265,12 +2266,6 @@ public final class Session {
             v = new long[] {ka.lastRtt(), ka.lastRtt(), -1, ka.lastRtt()};
             src[0] = io.zmux.PipeStats.RttSource.PING;
         }
-        long minimum = tuner.reportedMinimum();
-        if (p.mp() == null && tuner.carrierMinRtt() < 0 && minimum >= 0 && (v == null || minimum < v[1])) {
-            if (v == null) v = new long[] {minimum, minimum, -1, minimum};
-            v[1] = minimum;
-            src[0] = io.zmux.PipeStats.RttSource.CREDIT_LOOP;
-        }
         return v;
     }
 
@@ -2666,8 +2661,8 @@ public final class Session {
     // ---- receive-window auto-tuning and the memory budget ----
 
     private final class TunerPort implements WindowTuner.Port {
-        @Override public long now() { return now; }
         @Override public boolean multipath() { return path instanceof PathSession; }
+        @Override public void changeWindow(Stream st, long window) { streams.changeWindow(st, window); }
         @Override public long inputEpoch() { return pipes.inputEpoch(); }
         @Override public long inputClassRtt() { return pipes.classRtt(rx.rxPipe()); }
         @Override public boolean pressure() { return underPressure(); }
@@ -3939,6 +3934,7 @@ public final class Session {
 
         @Override
         public void resumed() {
+            tuner.pathChanged();
             stats.resumed(now);
             deadlines.changed(ProtocolTimeline.Reason.RESUME.bit() | ProtocolTimeline.Reason.KEEPALIVE.bit());
             state = preSuspend;

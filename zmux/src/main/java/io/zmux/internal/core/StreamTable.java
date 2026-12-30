@@ -109,7 +109,8 @@ public final class StreamTable {
     private WaitList memoryOpen;
     private final WaitList[] openW = {new WaitList(), new WaitList()};
     private final java.util.LinkedHashSet<Stream> provisional = new java.util.LinkedHashSet<>();
-    private long openLocalBidiRecv;
+    // Exact base-2^63 sum so a close can bring a saturated cap back into range.
+    private long localWindowLow, localWindowHigh;
     private volatile boolean greaseFirst;
 
     StreamTable(CoreConfig cfg, SessionStats stats, Outbox outbox, Lifecycle life, Datagrams dg,
@@ -206,8 +207,22 @@ public final class StreamTable {
         TransportParams l = cfg.local();
         long s = addWindows(0, rem[0].paid, l.maxStreamDataBidiRemote);
         s = addWindows(s, rem[1].paid, l.maxStreamDataUni);
-        s = addWindows(s, openLocalBidiRecv, l.maxStreamDataBidiLocal);
+        s = localWindowHigh == 0 ? addWindows(s, 1, localWindowLow) : Long.MAX_VALUE;
         return Math.max(c, s);
+    }
+
+    void changeWindow(Stream st, long window) {
+        localWindowChanged(st, st.rcv.window(), window);
+        StreamRecv.changeWindow(st, window);
+    }
+
+    private void localWindowChanged(Stream st, long old, long window) {
+        if (!st.local || !st.bidi || !st.idSet || old == window) return;
+        long delta = window - old;
+        long sum = localWindowLow + delta;
+        if (sum < 0) localWindowHigh += delta > 0 ? 1 : -1;
+        localWindowLow = sum & Long.MAX_VALUE;
+        conn.bufferCap(bufferCap());
     }
 
     private static long addWindows(long total, long count, long window) {
@@ -305,6 +320,7 @@ public final class StreamTable {
         }
         if (st.hasRecv && st.rcv.window() == 0) {
             StreamRecv.initWindow(st, configuredInitialWindow(st));
+            localWindowChanged(st, 0, st.rcv.window());
         }
     }
 
@@ -569,10 +585,7 @@ public final class StreamTable {
         loc[t].next = (st.id >>> 2) + 1;
         st.idSet = true;
         provisional.remove(st);
-        if (st.bidi) {
-            openLocalBidiRecv++;
-            conn.bufferCap(bufferCap());
-        }
+        if (st.bidi) localWindowChanged(st, 0, st.rcv.window());
         streams.put(st.id, st);
         port.opened(st);
         applyPeerParams(st);
@@ -1091,10 +1104,7 @@ public final class StreamTable {
             if (d > 0) bufSub(d);
             st.rcv.discardHistory(conn);
         }
-        if (st.local && st.bidi && st.hasRecv) {
-            openLocalBidiRecv--;
-            conn.bufferCap(bufferCap());
-        }
+        if (st.hasRecv) localWindowChanged(st, st.rcv.window(), 0);
         int t = Stream.typeIndex(st.bidi);
         if (!st.local) {
             RemoteCount rc = rem[t];

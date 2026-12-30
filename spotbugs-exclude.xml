@@ -233,7 +233,7 @@
         <Field name="~(holdLocal|recordSplits|holdPeer|lastTraffic|recordSplitRejectedOverheadLimit)"/>
       </And>
       <And><Class name="io.zmux.internal.core.PipeTable"/><Field name="~(version|inputEpoch)"/></And>
-      <And><Class name="io.zmux.internal.core.StreamTable"/><Field name="~(openLocalBidiRecv|uniTarget|drainUnread)"/></And>
+      <And><Class name="io.zmux.internal.core.StreamTable"/><Field name="~(localWindowLow|localWindowHigh|uniTarget|drainUnread)"/></And>
       <!-- SessionRuntime holds the datagram queue monitor for both producers and the consumer. -->
       <And><Class name="io.zmux.internal.core.Datagrams"/><Field name="~(pendingBytes|stagedDrops)"/></And>
       <And><Class name="io.zmux.internal.core.Stream"/><Field name="~(pendingPackets|pendingPacketBytes)"/></And>

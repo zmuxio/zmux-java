@@ -219,7 +219,7 @@ public final class MemoryBudget implements SharedMemory {
     private long offers;
     private boolean notifying, delivering;
 
-    private enum Interest { WINDOW, RECEIVE, REPLY }
+    private enum Interest { WINDOW, GROWTH, RECEIVE, REPLY }
 
     private static final java.util.Comparator<Ticket> AGE = java.util.Comparator.comparingLong(t -> t.age);
 
@@ -802,12 +802,16 @@ public final class MemoryBudget implements SharedMemory {
             turnover = price;
         }
 
+        private long optionalReserve() {
+            long turn = turnovers.isEmpty() ? 0 : turnovers.lastKey();
+            long keepFree = growthReserve();
+            return turn >= Long.MAX_VALUE - keepFree ? Long.MAX_VALUE : keepFree + turn + 1;
+        }
+
         private long optionalRoom() {
             if (over || hasConsumers()) return 0;
             if (limit == UNLIMITED) return UNLIMITED;
-            long available = Math.max(0, room() - growthReserve());
-            long turn = turnovers.isEmpty() ? 0 : turnovers.lastKey();
-            return Math.max(0, available - turn - 1);
+            return Math.max(0, room() - optionalReserve());
         }
 
         // Growth doesn't replace unread bytes, so the post-grant turnover price
@@ -821,11 +825,27 @@ public final class MemoryBudget implements SharedMemory {
             synchronized (lock) { awaitCut(); return allowance(); }
         }
 
+        @Override public void cancelWindowGrowth() {
+            withdraw(Interest.GROWTH);
+        }
+
         @Override public long growWindow(long wanted) {
             boolean changed;
             synchronized (lock) {
                 awaitCut();
-                if (wanted <= credit || wanted > allowance()) return credit;
+                cancelInterest(Interest.GROWTH);
+                if (closed || wanted <= credit) return credit;
+                if (wanted > allowance()) {
+                    // A quote can lose its room before commit. Observe the full step
+                    // without competing with required opens or credit replacement.
+                    long reserve = optionalReserve();
+                    if (!over && wanted - credit <= (Long.MAX_VALUE - reserve) / cost) {
+                        long bytes = (wanted - credit) * cost;
+                        if (bytes <= listenerRoom(turnover) && bytes + reserve > room())
+                            seek(Interest.GROWTH, bytes, bytes + reserve);
+                    }
+                    return credit;
+                }
                 long previous = charged();
                 credit = wanted;
                 changed = book(previous);

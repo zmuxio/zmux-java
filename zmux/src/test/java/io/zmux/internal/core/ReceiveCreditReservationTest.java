@@ -523,7 +523,7 @@ class ReceiveCreditReservationTest {
             long grown = initial + 4096;
             session.conn.grow(grown);
             assertEquals(grown, session.conn.maxDataValue());
-            session.conn.maxDataSent(grown, new RecordWriter());
+            session.conn.maxDataSent(grown);
             long committed = budget.used();
             budget.ledger().limit(committed);
             session.setNow(0);
@@ -667,7 +667,7 @@ class ReceiveCreditReservationTest {
             assertEquals(1, updates.get());
             long partial = conn.maxDataValue();
             assertEquals(initial + 4, partial);
-            conn.maxDataSent(partial, new RecordWriter());
+            conn.maxDataSent(partial);
             assertEquals(1, updates.get());
 
             budget.release(4 * cost);

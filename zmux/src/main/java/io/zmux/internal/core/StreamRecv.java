@@ -119,6 +119,7 @@ public final class StreamRecv {
         boolean effect = end > r.highest || (f.fin && !r.finKnown);
         r.highest = Math.max(r.highest, end);
         if (f.fin && !r.finKnown) {
+            stopTuning(st);
             r.finKnown = true;
             r.finalSize = end;
             if (r.state == Stream.RECV_RECV) r.state = Stream.RECV_SIZE_KNOWN;
@@ -255,6 +256,7 @@ public final class StreamRecv {
         }
         r.resetRel = rel; // an effective repeat only lowers it
         if (!r.finKnown) {
+            stopTuning(st);
             r.finKnown = true;
             r.finalSize = f.finalSize;
         }
@@ -291,7 +293,8 @@ public final class StreamRecv {
         }
         boolean repeat = f.value <= r.blockSeen && r.state == Stream.RECV_RECV;
         r.blockSeen = Math.max(r.blockSeen, f.value);
-        creditChanged(st);
+        if (r.tune != null) r.tune.delivery.outOfCredit(f.value);
+        if (f.value == r.adv) creditChanged(st);
         return !repeat;
     }
 
@@ -492,6 +495,7 @@ public final class StreamRecv {
         if (!st.hasRecv) return;
         StreamRecv.RecvPart r = st.rcv;
         if (r.stopped || r.state == Stream.RECV_DATA_READ || r.state == Stream.RECV_RESET_READ) return;
+        stopTuning(st);
         r.stopped = true;
         r.stopCode = code;
         // Pushed bytes the application did not consume leave the buffer count with the rest;
@@ -534,10 +538,10 @@ public final class StreamRecv {
         if (st.discarded) return;
         StreamRecv.RecvPart r = st.rcv;
         long w = initial;
-        if (r.tune != null) r.tune.resetScope();
+        if (r.tune != null) tuner.reset(r.tune);
         r.maxWin = StreamRecv.windowCap(max);
         if (w > r.window) {
-            r.window = w;
+            table.changeWindow(st, w);
             ctl.stream(st, ControlQueue.MAX_STREAM_DATA);
         }
     }
@@ -553,26 +557,19 @@ public final class StreamRecv {
     // ---- writing ----
 
     /** Writes MAX_STREAM_DATA for st when its window moved (or a copy is forced); false when the batch is full. */
-    boolean writeMaxStreamData(RecordWriter w, Stream st, PathLayer path, long now) {
+    boolean writeMaxStreamData(RecordWriter w, Stream st, PathLayer path) {
         StreamRecv.RecvPart r = st.rcv;
+        if (r.finKnown || r.stopped) return true;
         tuner.streamUpdate(st);
-        long v = r.readOff + r.window;
-        if (r.finKnown || r.stopped || !(v > r.adv || st.rcv.forceMaxStreamData)) return true;
+        long v = Math.max(r.adv, r.readOff + r.window);
+        if (v == r.adv && !r.forceMaxStreamData) return true;
         long id = st.id;
         if (!w.trackedFrame(1 + io.zmux.internal.wire.VarInt.length(id) + io.zmux.internal.wire.VarInt.length(v), v <= r.adv,
                 bb -> io.zmux.internal.wire.FrameEncoder.maxStreamData(bb, id, v),
                 FrameDesc.value(FrameDesc.Kind.MAX_STREAM_DATA, id, v))) return false;
         path.maxStreamDataSent(st, r.highest >= r.adv || r.blockSeen == r.adv);
-        if (r.tune != null && v > r.adv) {
-            long old = r.adv;
-            Tuner scope = r.tune;
-            long generation = scope.generation();
-            w.atDispatch(at -> {
-                if (r.tune != null && generation == r.tune.generation() && !r.finKnown && !r.stopped)
-                    r.tune.sent(old, r.highest, r.blockSeen, at);
-            });
-        }
-        r.adv = Math.max(r.adv, v);
+        if (r.tune != null && v > r.adv) r.tune.delivery.sent(r.adv, v, r.highest == r.adv);
+        r.adv = v;
         st.rcv.forceMaxStreamData = false;
         return true;
     }
@@ -608,8 +605,8 @@ public final class StreamRecv {
         st.rcv.tune = null;
     }
 
-    /** Auto-tuning grew st's receive window. */
-    static void growWindow(Stream st, long w) {
+    /** Auto-tuning changed st's receive window. */
+    static void changeWindow(Stream st, long w) {
         st.rcv.window = w;
     }
 

@@ -53,7 +53,7 @@ class QualityAndLimiterTest {
         config.local().maxStreamsUni = 0;
         Session session = new Session(config.build(), 0);
         long original = session.conn.window();
-        session.tuner.growConn(original + 50);
+        session.tuner.growConn(original + 50, null);
         long proposal = session.tuner().proposal();
         assertEquals(original + 50, proposal);
         assertTrue(budget.tryCharge(slack));

@@ -98,6 +98,8 @@ public interface SharedMemory {
         long windowAllowance();
         /** Grant the complete optional step under the grant lock, or keep the current credit. */
         long growWindow(long wanted);
+        /** Withdraw the notification for an optional increase that is no longer current. */
+        void cancelWindowGrowth();
         /**
          * Settle earned credit, protecting already advertised offsets. The cap room excludes
          * already paid positions. Only funded replacements from the eligible suffix reduce it.

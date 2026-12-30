@@ -50,7 +50,7 @@ class WindowTurnoverTest {
         try {
             assertEquals(W, flow.windowAllowance());
             if (growth) flow.grow(W);
-            flow.maxDataSent(W, new RecordWriter());
+            flow.maxDataSent(W);
             long delivered = 0;
             for (int tick = 1; tick <= 71; tick++) {
                 clock[0] = tick * 100L * Time.MILLISECOND;
@@ -74,7 +74,7 @@ class WindowTurnoverTest {
                 }
                 assertEquals(clock[0], due[0]);
                 assertEquals(W + (long) tick * M, flow.maxDataValue());
-                flow.maxDataSent(flow.maxDataValue(), new RecordWriter());
+                flow.maxDataSent(flow.maxDataValue());
                 int n = cost == 1 ? M : queue.read(delivered, output.clear(), M);
                 assertEquals(M, n);
                 if (cost != 1) assertEquals(tick, output.getInt(0));
@@ -147,22 +147,22 @@ class WindowTurnoverTest {
             long boundary = budget.used() + KEEP + M * ConnFlow.RECEIVE_COST + 1;
             long start = s.conn.window();
             budget.limit(boundary + 20);
-            s.tuner.growConn(start + 100);
+            s.tuner.growConn(start + 100, null);
             assertEquals(-1, s.tuner.proposal(), "do not propose a truncated increase");
-            s.tuner.growConn(start + 10);
+            s.tuner.growConn(start + 10, null);
             budget.limit(boundary + 10);
             assertEquals(-1, s.tuner.proposal(), "the full step no longer fits at delivery");
-            s.tuner.growConn(start + 5);
+            s.tuner.growConn(start + 5, null);
             assertEquals(start + 5, s.tuner.proposal());
             budget.limit(boundary + 2);
             s.tuner.applyProposal(start + 5, true);
             assertEquals(start, s.conn.window(), "approval cannot spend a smaller grant");
             assertEquals(start + 1, s.conn.windowAllowance());
             budget.limit(boundary);
-            s.tuner.growConn(start + 1);
+            s.tuner.growConn(start + 1, null);
             assertEquals(-1, s.tuner.proposal());
             budget.limit(boundary + 2);
-            s.tuner.growConn(start + 1);
+            s.tuner.growConn(start + 1, null);
             assertEquals(start + 1, s.tuner.proposal());
             s.tuner.applyProposal(start + 1, true);
             assertEquals(start + 1, s.conn.window());
@@ -245,7 +245,7 @@ class WindowTurnoverTest {
         var s = receiver(budget, M);
         try {
             long start = s.conn.window();
-            s.tuner.growConn(start + 1);
+            s.tuner.growConn(start + 1, null);
             assertEquals(start + 1, s.tuner.proposal());
             s.conn.bufferCap(10);
             assertTrue(s.conn.received(10));
@@ -253,10 +253,10 @@ class WindowTurnoverTest {
             s.tuner.applyProposal(start + 1, true);
             assertEquals(start, s.conn.window());
             s.conn.retire(5, 5);
-            s.tuner.growConn(start + 1);
+            s.tuner.growConn(start + 1, null);
             assertEquals(-1, s.tuner.proposal());
             s.conn.retire(1, 1);
-            s.tuner.growConn(start + 1);
+            s.tuner.growConn(start + 1, null);
             assertEquals(start + 1, s.tuner.proposal());
             s.tuner.applyProposal(start + 1, true);
             assertEquals(start + 1, s.conn.window());

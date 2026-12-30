@@ -8,10 +8,10 @@ package io.zmux.internal.core;
 public final class WindowTuner {
     /** What the tuner asks of the session. */
     interface Port {
-        long now();
         /** Multipath: RTTs come from the pipes the data arrived on. */
         boolean multipath();
 
+        void changeWindow(Stream st, long window);
         long inputEpoch();
         long inputClassRtt();
 
@@ -26,24 +26,48 @@ public final class WindowTuner {
     private final Port port;
     private final Tuner.Span span = this::interval;
     private long carrierMin = -1;
-    private final Tuner.MinFilter loopMin = new Tuner.MinFilter();
     private final Tuner.MinFilter independent = new Tuner.MinFilter();
-    private long proposalEvidence, scopeEpoch, pressureSequence, revision, askedRevision, inputEpoch;
-    private Tuner authority;
+    private long path, pressureSequence, inputEpoch;
+
+    // Only trials depend on continued evidence from the requesting scope.
+    private record Growth(long window, Tuner owner) {}
+    private Growth pending;
+    private boolean waiting, asking, obsolete;
+
+    void memoryPressure(boolean active) {
+        if (active && pending != null) cancelGrowth();
+        conn.memoryPressure(active);
+    }
 
     void pathChanged() {
         carrierMin = -1;
         independent.clear();
-        loopMin.clear();
-        invalidateScopes();
+        invalidatePath();
     }
 
-    private void invalidateScopes() {
-        scopeEpoch++;
-        revision++;
-        proposal = 0;
-        authority = null;
-        if (conn.tuner() != null) conn.tuner().synchronize(scopeEpoch);
+    private void invalidatePath() {
+        path++;
+        cancelGrowth();
+    }
+
+    private void cancelGrowth() {
+        if (asking) obsolete = true;
+        pending = null;
+        if (waiting) {
+            waiting = false;
+            conn.receiveAccount().cancelWindowGrowth();
+        }
+    }
+
+    private void checkOwner() {
+        if (pending == null || pending.owner == null) return;
+        Tuner owner = pending.owner;
+        if (!owner.delivery.ready(horizon(owner))) cancelGrowth();
+    }
+
+    void reset(Tuner scope) {
+        if (pending != null && pending.owner == scope) cancelGrowth();
+        scope.resetScope();
     }
 
     boolean reserve() {
@@ -52,11 +76,7 @@ public final class WindowTuner {
     }
 
     void release(Tuner scope) {
-        if (authority == scope) {
-            authority = null;
-            proposal = 0;
-            revision++;
-        }
+        if (pending != null && (pending.owner == scope || scope == conn.tuner())) cancelGrowth();
         var account = conn.receiveAccount();
         if (account != null) account.releaseView(Tuner.CHARGE);
     }
@@ -64,17 +84,16 @@ public final class WindowTuner {
     private void synchronize(Tuner scope) {
         long sequence = conn.pressureSequence();
         long membership = port.multipath() ? port.inputEpoch() : 0;
-        if (sequence != pressureSequence || membership != inputEpoch) {
+        if (membership != inputEpoch) {
             inputEpoch = membership;
-            pressureSequence = sequence;
-            invalidateScopes();
+            invalidatePath();
         }
-        if (scope != null) scope.synchronize(scopeEpoch);
+        if (sequence != pressureSequence) {
+            pressureSequence = sequence;
+            cancelGrowth();
+        }
+        if (scope != null) scope.synchronize(path, pressureSequence);
     }
-    private boolean trial;
-    private boolean proposedTrial;
-    private long proposal;
-    private boolean asking;
 
     WindowTuner(CoreConfig cfg, ConnFlow conn, Port port) {
         this.cfg = cfg;
@@ -89,6 +108,7 @@ public final class WindowTuner {
 
     /** The bootstrap carrier's minimum RTT; zero is a sample, -1 means it reports none. */
     void carrierMinRtt(long d) {
+        if (!port.multipath() && carrierMin >= 0 && carrierMin != d) invalidatePath();
         carrierMin = d;
     }
 
@@ -96,13 +116,13 @@ public final class WindowTuner {
         return carrierMin;
     }
 
-    /** A loop RTT sample (QX_PING, PIPE_ACK). */
+    /** Independent RTT evidence from QX_PING and PIPE_ACK. */
     void loopRtt(long rtt, long now) {
+        boolean tracking = !port.multipath() && carrierMin < 0 && independent.has();
+        long previous = independent.value();
         independent.update(rtt, now);
-        loopMin.update(rtt, now);
+        if (tracking && previous != independent.value()) invalidatePath();
     }
-
-    long reportedMinimum() { return loopMin.has() ? loopMin.value() : -1; }
 
     private long baseRtt(Tuner t) {
         if (port.multipath()) return t.maxRttSeen();
@@ -114,103 +134,117 @@ public final class WindowTuner {
         return Math.max(Tuner.RATE_FLOOR, baseRtt(t));
     }
 
-    private long grow(Tuner t, long window, long maxWindow, long allowance) {
-        synchronize(t);
-        t.expire(port.now(), span);
-        trial = false;
-        long base = baseRtt(t);
-        long proposal = t.proposal(window, base);
-        if (conn.growthPaused() || port.pressure()) {
-            t.invalidate();
-            return window;
-        }
-        if (t.intervals() == 0) return window;
-        long span = Math.max(cfg.latencyBudget(), Time.mul(Math.max(0, base), Tuner.K));
-        long target = (long) (t.maxRate() * span / 1e9);
-        long w = growthStep(Math.max(target, proposal), window);
-        if (maxWindow > 0) w = Math.min(w, maxWindow);
-        w = Math.min(w, allowance);
-        trial = w > Math.max(window, target);
-        return Math.max(w, window);
+    private long horizon(Tuner scope) {
+        return Math.max(cfg.latencyBudget(), Time.mul(Math.max(0, baseRtt(scope)), Tuner.K));
     }
 
-    /**
-     * The window a target allows in one update: at most double the current one. One sample that is not a round trip
-     * of the path (a credit loop that waited on a stalled sender) then moves the window one step, not to the budget,
-     * while a path that grew longer still reaches its BDP in a few round trips.
-     */
-    static long growthStep(long target, long window) {
-        return Math.min(target, window > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : 2 * window);
+    private boolean permitted() {
+        return !conn.growthPaused() && !port.pressure() && !port.closing();
+    }
+
+    private Growth growth(Tuner scope, long window, long cap) {
+        if (!permitted()) return null;
+        long ceiling = Math.min(Time.mul(window, 2), cap > 0 ? cap : Long.MAX_VALUE);
+        if (ceiling <= window) return null;
+        long spanNanos = horizon(scope);
+        double target = scope.maxRate() * spanNanos / 1e9;
+        if (target >= ceiling) return new Growth(ceiling, null);
+        if (scope.delivery.ready(spanNanos)) return new Growth(ceiling, scope);
+        return (long) target > window ? new Growth((long) target, null) : null;
     }
 
     /** Stream data up to end arrived on st. */
     void data(Stream st, long previous, long end, long sessionPrevious, long covered, long now) {
         if (!on() || covered == 0) return;
         long pipe = port.multipath() ? port.inputClassRtt() : -1;
-        var minimum = port.multipath() ? null : loopMin;
         StreamRecv.RecvPart r = st.rcv;
-        if (r.tune() == null && end >= r.window() / 4) StreamRecv.startTuning(st, this);
+        if (!r.finKnown() && !r.stopped() && r.tune() == null && end >= r.window() / 4)
+            StreamRecv.startTuning(st, this);
         synchronize(r.tune());
-        if (r.tune() != null) r.tune().data(previous, end, covered, pipe, now, r.window(), minimum, span);
+        if (r.tune() != null) r.tune().data(previous, end, covered, pipe, now, r.window(), span);
         Tuner ct = conn.tunerIfDue(this);
         synchronize(ct);
-        if (ct != null) ct.data(sessionPrevious, conn.received(), covered, pipe, now, conn.window(), minimum, span);
+        if (ct != null) ct.data(sessionPrevious, conn.received(), covered, pipe, now, conn.window(), span);
+        checkOwner();
     }
 
-    /** Before MAX_STREAM_DATA of st: grows its window, and the session's along with it. */
     void streamUpdate(Stream st) {
-        StreamRecv.RecvPart r = st.rcv;
-        if (!on() || r.tune() == null) return;
-        long maxW = cfg.streamWindowCap();
-        if (r.maxWin() != 0) maxW = r.maxWin() == StreamRecv.AUTOMATIC ? 0 : r.maxWin();
+        var r = st.rcv;
+        Tuner scope = r.tune();
+        if (!on() || scope == null || r.finKnown() || r.stopped()) return;
+        synchronize(scope);
+        long cap = r.maxWin() == 0 ? cfg.streamWindowCap() : r.maxWin();
+        long current = scope.delivery.revert(r.readOff(), r.window());
+        if (current != r.window()) port.changeWindow(st, current);
+        Growth step = growth(scope, current, cap == StreamRecv.AUTOMATIC ? 0 : cap);
+        if (step == null) return;
+
+        // Buy session backing first. A session trial already in progress must
+        // be measured before a stream trial can ask it for another increase.
+        Tuner session = conn.tuner();
+        synchronize(session);
+        if (step.owner == null || session == null || !session.delivery.validating()) {
+            long target = Math.min(Time.mul(conn.window(), 2), Time.add(step.window, step.window / 2));
+            if (cfg.connWindowCap() > 0) target = Math.min(target, cfg.connWindowCap());
+            growConn(target, step.owner);
+        }
         conn.settleBeforeGrowth();
-        // Stream limits share the session's funded positions.
-        long w = grow(r.tune(), r.window(), maxW, conn.window());
-        if (w > r.window()) {
-            r.tune().grew(w, r.adv(), trial, port.now());
-            StreamRecv.growWindow(st, w);
-            long cw = w + w / 2;
-            if (cfg.connWindowCap() > 0) cw = Math.min(cw, cfg.connWindowCap());
-            trial = false;
-            growConn(growthStep(cw, conn.window()), r.tune());
+        long granted = Math.min(step.window, conn.fundedWindow());
+        if (granted > current) {
+            scope.delivery.grew(current, granted, step.owner != null);
+            port.changeWindow(st, granted);
+            checkOwner();
         }
     }
 
-    /** Before MAX_DATA: grows the session window. */
     void connUpdate() {
-        if (!on() || conn.tuner() == null) return;
-        growConn(grow(conn.tuner(), conn.window(), cfg.connWindowCap(), Long.MAX_VALUE));
+        Tuner scope = conn.tuner();
+        if (!on() || scope == null) return;
+        synchronize(scope);
+        // An outstanding delta was quoted against the larger window.
+        if (conn.revertTrial()) cancelGrowth();
+        Growth step = growth(scope, conn.window(), cfg.connWindowCap());
+        if (step != null) growConn(step.window, step.owner);
     }
 
-    /** Raises the session window to w, or proposes it to the application's predicate. */
-    void growConn(long w) { growConn(w, conn.tuner()); }
-
-    private void growConn(long w, Tuner scope) {
+    void growConn(long w, Tuner owner) {
         if (w <= conn.window()) return;
-        // Take an automatic step whole. Spending every last affordable position
-        // on a partial step crowds out concurrent sends and further turnover
-        // in the same read. The ledger rechecks the step at commit.
-        if (w > conn.windowAllowance()) return;
-        synchronize(scope);
-        if (w <= conn.window() || conn.growthPaused() || port.pressure()) return;
-        if (cfg.windowPredicate()) {
-            if (w > proposal || (authority != null && authority.evidence() != proposalEvidence)) {
-                revision++;
-                proposal = w;
-                proposedTrial = trial;
-                authority = scope;
-                proposalEvidence = scope == null ? -1 : scope.evidence();
+        synchronize(conn.tuner());
+        checkOwner();
+        if (!permitted() || w > conn.windowAllowance()) return;
+        if (pending != null) {
+            if (waiting && w == pending.window) {
+                applyGrowth();
+                return;
             }
+            if (!waiting && w <= pending.window) return;
+            cancelGrowth();
+        }
+        pending = new Growth(w, owner);
+        if (!cfg.windowPredicate()) applyGrowth();
+    }
+
+    private void applyGrowth() {
+        synchronize(conn.tuner());
+        checkOwner();
+        if (pending == null) return;
+        long before = conn.window();
+        if (pending.window <= before || !permitted()) {
+            cancelGrowth();
             return;
         }
-        applyGrowth(w, trial);
+        conn.grow(pending.window);
+        if (conn.window() == before) {
+            waiting = true;
+            return;
+        }
+        if (conn.tuner() != null) conn.tuner().delivery.grew(before, conn.window(), pending.owner != null);
+        waiting = false;
+        pending = null;
     }
 
-    private void applyGrowth(long w, boolean fromLoop) {
-        long before = conn.window();
-        conn.grow(w);
-        if (conn.window() > before && conn.tuner() != null)
-            conn.tuner().grew(conn.window(), conn.advertised(), fromLoop, port.now());
+    void retryGrowth() {
+        if (waiting) applyGrowth();
     }
 
     /** The byte increase corresponding to proposal w. */
@@ -220,31 +254,25 @@ public final class WindowTuner {
 
     /** A pending session window growth for the application's predicate: the proposed window, or -1. */
     public long proposal() {
-        synchronize(authority);
-        if (proposal <= conn.window() || asking || conn.growthPaused() || port.pressure()) return -1;
-        if (proposal > conn.windowAllowance()) {
-            proposal = 0;
-            authority = null;
+        if (pending == null || waiting || asking) return -1;
+        synchronize(conn.tuner());
+        checkOwner();
+        if (pending == null || !permitted()) return -1;
+        if (pending.window <= conn.window() || pending.window > conn.windowAllowance()) {
+            cancelGrowth();
             return -1;
         }
-        askedRevision = revision;
+        obsolete = false;
         asking = true;
-        return proposal;
+        return pending.window;
     }
 
-    /** Applies the predicate's answer for proposal w. */
+    /** Applies the predicate's answer only to the request the application saw. */
     public void applyProposal(long w, boolean ok) {
         if (!asking) return;
         asking = false;
-        synchronize(authority);
-        if (proposal != w || askedRevision != revision) return;
-        proposal = 0;
-        Tuner scope = authority;
-        authority = null;
-        if (scope != null) {
-            scope.expire(port.now(), span);
-            if (proposalEvidence != scope.evidence()) return;
-        }
-        if (ok && !conn.growthPaused() && !port.closing() && !port.pressure()) applyGrowth(w, proposedTrial);
+        if (obsolete || pending == null || pending.window != w) return;
+        if (ok) applyGrowth();
+        else cancelGrowth();
     }
 }

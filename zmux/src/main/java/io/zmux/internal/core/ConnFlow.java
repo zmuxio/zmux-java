@@ -85,6 +85,10 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
         return Math.max(win, budget.windowAllowance() - Math.max(0, rel - settled));
     }
 
+    long fundedWindow() {
+        return budget == null ? win : budget.window() - Math.max(0, rel - settled);
+    }
+
     long pressureSequence() { return budget == null ? 0 : budget.pressureSequence(); }
     boolean underPressure() { return budget != null && budget.pressure(); }
 
@@ -306,13 +310,16 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     private void settle(boolean retry) {
         if (buffered >= bufferCap) growthPaused = true;
         else if (buffered < bufferCap - bufferCap / 2) growthPaused = false;
-        long before = proposedMaxData();
+        long before = maxDataValue();
         long capRoom = Math.max(0, bufferCap - (buffered - held));
         long eligible = held == 0 || underPressure() ? 0 : Math.min(held, capRoom);
         long candidate = rel + pendingRelease + eligible;
         if (memoryPressure) win = Math.max(initialWindow, Math.max(0, before - candidate));
         if (budget != null) {
-            long needed = Math.max(win, before - settled);
+            // The account holds both the window and paid replacements for unread data.
+            long paid = buffered - held;
+            long keep = Math.max(win, adv - settled - paid);
+            long needed = Math.max(keep + paid, before - settled);
             long wanted = Math.max(needed, candidate + win - settled);
             long granted = budget.renew(needed, wanted, capRoom, eligible);
             candidate = Math.min(candidate, settled + granted - win);
@@ -333,7 +340,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     void memoryPressure(boolean active) {
         if (memoryPressure == active) return;
         memoryPressure = active;
-        if (active && tune != null) tune.invalidate();
+        if (active && tune != null) tune.delivery.reset();
         settle(true);
     }
 
@@ -349,6 +356,15 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
 
     void settleBeforeGrowth() {
         if (pendingRelease != 0 || held != 0) settle(true);
+    }
+
+    boolean revertTrial() {
+        long next = tune.delivery.revert(rel, win);
+        if (next == win) return false;
+        win = next;
+        // Return surplus backing even with other streams unread.
+        settle(false);
+        return true;
     }
 
     /** Raises the window to w (auto-tuning or the application's predicate). */
@@ -369,6 +385,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     boolean onDataBlocked(long v) {
         boolean stale = v <= blockSeen;
         blockSeen = Math.max(blockSeen, v);
+        if (tune != null) tune.delivery.outOfCredit(v);
         if (v == adv) {
             peerBlock = true;
             checkCredit();
@@ -391,15 +408,9 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     }
 
     /** MAX_DATA v was written. */
-    void maxDataSent(long v, RecordWriter writer) {
-        if (tune != null && v > adv) {
-            long old = adv;
-            Tuner scope = tune;
-            long generation = scope.generation();
-            writer.atDispatch(at -> {
-                if (tune != null && generation == tune.generation()) tune.sent(old, recv, blockSeen, at);
-            });
-        }
+    void maxDataSent(long v) {
+        if (v <= adv) return;
+        if (tune != null) tune.delivery.sent(adv, v, recv == adv);
         adv = v;
         peerBlock = false;
     }
@@ -485,7 +496,7 @@ final class ConnFlow extends io.zmux.internal.memory.MemoryBudget.SendLedger {
     long netReleasable() { return budget == null ? 0 : budget.netReleasable(); }
 
     private void receiveBalances() {
-        if (budget != null) budget.received(buffered, Math.max(0, proposedMaxData() - settled - buffered));
+        if (budget != null) budget.received(buffered, Math.max(0, maxDataValue() - settled - buffered));
     }
 
     void flight(long bytes) { if (budget != null) budget.flight(bytes); }

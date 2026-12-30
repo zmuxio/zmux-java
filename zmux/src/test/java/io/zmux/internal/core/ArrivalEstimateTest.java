@@ -362,7 +362,6 @@ class ArrivalEstimateTest {
         var stream = new Stream(true, true);
         StreamRecv.initWindow(stream, CoreConfig.DEFAULT_STREAM_WINDOW);
         long idle = budget.used();
-        var writer = new RecordWriter();
         try {
             for (int tick = 0; tick < 1000; tick++) {
                 if (tick == 500) {
@@ -380,8 +379,7 @@ class ArrivalEstimateTest {
                 s.conn.releaseUnbuffered(n);
                 s.tuner.streamUpdate(stream);
                 s.tuner.connUpdate();
-                s.conn.maxDataSent(s.conn.maxDataValue(), writer);
-                writer.firstWrite().dispatched(at);
+                s.conn.maxDataSent(s.conn.maxDataValue());
             }
             assertEquals(110 * MS, stream.rcv.tune().maxRttSeen());
             assertEquals(110 * MS, s.conn.tuner().maxRttSeen());

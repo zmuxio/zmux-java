@@ -757,7 +757,7 @@ public final class Transmitter {
                         bb -> FrameEncoder.maxData(bb, v), FrameDesc.value(FrameDesc.Kind.MAX_DATA, 0, v))) return;
                 ctl.forceMaxDataDone();
                 path.maxDataSent(conn.peerBlocked() || conn.received() >= conn.advertised());
-                conn.maxDataSent(v, w);
+                conn.maxDataSent(v);
             }
             ctl.maxDataDone();
         }
@@ -774,7 +774,7 @@ public final class Transmitter {
         }
         for (Stream st = ctl.first(); st != null; ) {
             Stream next = ControlQueue.next(st);
-            if (!writeStreamCtl(w, st, path, now)) return;
+            if (!writeStreamCtl(w, st, path)) return;
             st = next;
         }
         if (ctl.dataBlocked() && conn.blockedAtLimit()) {
@@ -804,14 +804,14 @@ public final class Transmitter {
     }
 
     /** Writes the pending control frames of one stream; false when the batch is full. */
-    private boolean writeStreamCtl(RecordWriter w, Stream st, PathLayer path, long now) {
+    private boolean writeStreamCtl(RecordWriter w, Stream st, PathLayer path) {
         if (ControlQueue.held(st)) {
             // No identifier to name: the bits stay until allocation queues it again.
             ctl.settle(st);
             return true;
         }
         if (ControlQueue.has(st, ControlQueue.MAX_STREAM_DATA)) {
-            if (!recv.writeMaxStreamData(w, st, path, now)) return false;
+            if (!recv.writeMaxStreamData(w, st, path)) return false;
             ControlQueue.done(st, ControlQueue.MAX_STREAM_DATA);
         }
         if (ControlQueue.has(st, ControlQueue.STOP)) {

@@ -1,68 +1,125 @@
 package io.zmux.internal.core;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static io.zmux.internal.core.Time.MILLISECOND;
+import static io.zmux.internal.core.Time.SECOND;
+import static org.junit.jupiter.api.Assertions.*;
 
+import io.zmux.internal.memory.MemoryBudget;
 import io.zmux.internal.wire.Frame;
 import io.zmux.internal.wire.FrameKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class TunerStaleRttTest {
-    @Test void blockedBurstsRecoverEvenWhenTheCarrierMinimumIsStale() {
-        checkRecovery(600 * Time.MILLISECOND, 75_000_000L); // 1 Gbit/s
-        checkRecovery(5 * Time.SECOND, 62_500_000L); // 100 Mbit/s
-        checkRecovery(5 * Time.SECOND, 6_250_000_000L); // 10 Gbit/s
-        checkRecovery(Time.MILLISECOND, 100_000_000L); // 800 Gbit/s
-        checkRecovery(100 * Time.MILLISECOND, 5_000_000_000L); // 400 Gbit/s
+    @ParameterizedTest
+    @CsvSource({"200,5000000", "400,10000000", "600,75000000", "5000,62500000",
+            "5000,6250000000", "1,100000000", "100,5000000000"})
+    void blockedBurstsRecoverEvenWhenTheCarrierMinimumIsStale(long ms, long bdp) {
+        var session = new Session(CoreConfig.defaults(), 0);
+        try {
+            var conn = session.conn;
+            var stream = new Stream(true, true);
+            StreamRecv.initWindow(stream, conn.window());
+            session.tuner.carrierMinRtt(600 * Time.MICROSECOND);
+            sample(session, stream, conn.window(), 0);
+            for (int i = 1; i <= 40 && conn.window() < bdp; i++) {
+                session.tuner.connUpdate();
+                conn.maxDataSent(conn.maxDataValue());
+                long at = i * ms * MILLISECOND;
+                sample(session, stream, 1, at);
+                sample(session, stream, conn.advertised() - conn.received(), at);
+            }
+            assertTrue(conn.window() >= bdp, "window " + conn.window() + " below BDP " + bdp);
+            StreamRecv.stopTuning(stream);
+        } finally { session.finishClose(); }
     }
 
-    private static void checkRecovery(long rtt, long bdp) {
-        var t = new Tuner();
-        long stale = 600 * Time.MICROSECOND;
-        Tuner.Span interval = ignored -> Tuner.RATE_FLOOR;
-        long window = 1L << 20;
-        long off = window;
-        long now = 0;
-        t.data(0, off, window, -1, now, window, null, interval);
-        // A whole window arrives at a single clock tick after waiting for credit.
-        for (int i = 0; i < 20 && window < bdp; i++) {
-            t.sent(off, off, 0, now);
-            now += rtt;
-            t.data(off, off + window, window, -1, now, window, null, interval);
-            off += window;
-            long next = WindowTuner.growthStep(t.proposal(window, stale), window);
-            if (next > window) t.grew(next, off, true, now);
-            window = next;
+    private static void sample(Session s, Stream st, long n, long at) {
+        long before = s.conn.received();
+        assertTrue(s.conn.received(n));
+        s.tuner.data(st, before, before + n, before, n, at);
+        s.conn.retire(n, 0);
+        s.conn.releaseUnbuffered(n);
+    }
+
+    @Test void outOfOrderDataKeepsBothRatesBounded() {
+        var cfg = CoreConfig.builder();
+        cfg.local().initialMaxData = 1024;
+        var s = new Session(cfg.build(), 0);
+        var st = new Stream(true, true);
+        StreamRecv.initWindow(st, 1024);
+        try {
+            s.tuner.loopRtt(100 * MILLISECOND, 0);
+            long at = 0;
+            for (int end : new int[] {1, 64, 32, 96}) {
+                long before = s.conn.received();
+                long high = Math.max(before, end * 1024L);
+                s.conn.maxDataSent(high);
+                assertTrue(s.conn.received(high - before));
+                s.tuner.data(st, before, high, before, 1, at);
+                at += 150 * MILLISECOND;
+            }
+            assertTrue(st.rcv.tune().maxRate() <= 1 << 20);
+            assertTrue(s.conn.tuner().maxRate() <= 1 << 20);
+            s.tuner.streamUpdate(st);
+            s.tuner.connUpdate();
+            assertTrue(st.rcv.window() <= 1 << 20);
+            assertTrue(s.conn.window() <= 1 << 20);
+        } finally {
+            StreamRecv.stopTuning(st);
+            s.finishClose();
         }
-        assertTrue(window >= bdp, "window " + window + " below BDP " + bdp);
+    }
+
+    @Test void trialApprovalExpiresAfterAnUnblockedWindow() {
+        var s = new Session(CoreConfig.builder().windowPredicate(true).build(), 0);
+        var st = new Stream(true, true);
+        long w = s.conn.window();
+        StreamRecv.initWindow(st, w);
+        try {
+            for (int i = 0; i < 3; i++) {
+                sample(s, st, w, i * SECOND);
+                if (i < 2) s.conn.maxDataSent(s.conn.maxDataValue() + i * w);
+            }
+            s.tuner.connUpdate();
+            assertEquals(2 * w, s.tuner.proposal());
+            // The open measurement has no exhausted limit when this window completes.
+            sample(s, st, w, 3 * SECOND);
+            s.tuner.applyProposal(2 * w, true);
+            assertEquals(w, s.conn.window());
+        } finally {
+            StreamRecv.stopTuning(st);
+            s.finishClose();
+        }
     }
 
     @Test void delayedApprovalCannotCrossAReplacementEvenAtTheSameTickAndSize() {
         var session = new Session(CoreConfig.builder().windowPredicate(true).build(), 0);
         try {
             var tuner = session.tuner;
-            long start = session.conn.window(), growth = start + 100;
-            tuner.growConn(growth);
+            long start = session.conn.window(), growth = 2 * start;
+            tuner.carrierMinRtt(MILLISECOND);
+            tuner.growConn(growth, null);
             assertEquals(growth, tuner.proposal());
-            tuner.loopRtt(1, 0);
-            tuner.pathChanged();
-            assertEquals(-1, tuner.reportedMinimum());
-            tuner.growConn(growth);
+            tuner.carrierMinRtt(2 * MILLISECOND);
+            tuner.growConn(growth, null);
             tuner.applyProposal(growth, true);
             assertEquals(start, session.conn.window());
             assertEquals(growth, tuner.proposal());
+            assertEquals(start, tuner.increase(growth));
             tuner.applyProposal(growth, true);
             assertEquals(growth, session.conn.window());
+            assertEquals(-1, tuner.proposal());
         } finally { session.finishClose(); }
     }
 
     @Test void enteringAndLeavingPressureExpiresAnOutstandingApproval() {
-        var budget = new io.zmux.internal.memory.MemoryBudget(32L << 20, null);
+        var budget = new MemoryBudget(32L << 20, null);
         var session = new Session(CoreConfig.builder().budget(budget).windowPredicate(true).build(), 0);
         try {
             long window = session.conn.window();
-            session.tuner.growConn(window + 80);
+            session.tuner.growConn(window + 80, null);
             long pending = session.tuner.proposal();
             long slack = budget.limit() - budget.used();
             assertTrue(budget.tryCharge(slack));
@@ -72,71 +129,80 @@ class TunerStaleRttTest {
         } finally { session.finishClose(); }
     }
 
-    @Test void aParkedUpdateStartsAtHandoffAndAReplacedPathRetiresOldObservations() {
-        var session = new Session(CoreConfig.builder().windowPredicate(true).build(), 0);
+    @Test void approvalAndMemoryWaitExcludeTheFirstLargerGrant() {
+        var budget = new MemoryBudget(32L << 20, null);
+        var s = new Session(CoreConfig.builder().budget(budget).windowPredicate(true).build(), 0);
         try {
-            long window = session.conn.advertised();
-            assertTrue(session.conn.received(window));
-            Tuner scope = session.conn.tunerIfDue(session.tuner);
-            RecordWriter writer = new RecordWriter();
-            session.conn.maxDataSent(window + 1, writer);
-            writer.firstWrite().dispatched(700);
-            scope.arrived(window + 1, 900, null, t -> Time.MILLISECOND);
-            assertEquals(200, scope.minLoopSeen());
-            session.tuner.growConn(window + 100);
-            long pending = session.tuner.proposal();
-            scope.sent(window + 1, window + 1, 0, 900);
-            scope.arrived(window + 2, 900, null, t -> Time.MILLISECOND);
-            session.tuner.applyProposal(pending, true);
-            assertEquals(window, session.conn.window());
-            session.tuner.pathChanged();
-            assertEquals(-1, scope.minLoopSeen());
-            assertEquals(0, scope.intervals());
-        } finally { session.finishClose(); }
+            long w = s.conn.window();
+            assertTrue(s.conn.received(w));
+            var d = s.conn.tunerIfDue(s.tuner).delivery;
+            boolean[] notified = {false};
+            s.onReceiveRoom(() -> notified[0] = true);
+            d.data(0, 1, 1, w);
+            for (int i = 1; i <= 2; i++) {
+                d.outOfCredit(i * w);
+                d.data(i * 100L * MILLISECOND, i * w + 1, w, w);
+            }
+            s.tuner.growConn(2 * w, s.conn.tuner());
+            assertEquals(2 * w, s.tuner.proposal());
+            long charge = budget.limit() - budget.used() - w;
+            assertTrue(budget.tryCharge(charge));
+            s.setNow(500 * MILLISECOND);
+            s.tuner.applyProposal(2 * w, true);
+            assertEquals(w, s.conn.window());
+            assertFalse(d.validating());
+            budget.release(charge);
+            assertTrue(notified[0]);
+            s.receiveRoom();
+            assertEquals(2 * w, s.conn.window());
+            assertTrue(d.validating());
+            d.data(540 * MILLISECOND, w, w, 2 * w);
+            s.conn.maxDataSent(3 * w);
+            d.data(550 * MILLISECOND, 3 * w, 2 * w, 2 * w);
+            d.data(600 * MILLISECOND, 3 * w + 1, 1, 2 * w);
+            d.data(700 * MILLISECOND, 5 * w + 1, 2 * w, 2 * w);
+            assertFalse(d.validating());
+            assertEquals(20d * w, d.last());
+        } finally { s.finishClose(); }
     }
 
-    @Test void emptyIntervalsExpireWithoutAClockTaskUnlessCreditIsOutstanding() {
-        Tuner scope = new Tuner();
-        Tuner.Span span = t -> Time.MILLISECOND;
-        long ms = Time.MILLISECOND;
-        scope.data(0, 16, 16, 14, 0, 32, null, span);
-        scope.data(16, 32, 16, 9, ms, 32, null, span);
-        assertEquals(14, scope.maxRttSeen());
-        scope.sent(32, 32, 0, ms);
-        scope.expire(6 * ms, span);
-        assertEquals(14, scope.maxRttSeen());
-        scope.data(32, 33, 1, 8, 6 * ms, 32, null, span);
-        assertEquals(5 * ms, scope.minLoopSeen());
-        scope.expire(10 * ms, span);
-        assertEquals(-1, scope.minLoopSeen());
-        assertEquals(-1, scope.maxRttSeen());
-        assertEquals(0, scope.intervals());
-    }
-
-    @Test
-    void unblockedWindowTargetIsIndependentOfFrameBoundaries() {
-        long base = 4 * Time.MICROSECOND;
-        long budget = CoreConfig.DEFAULT_LATENCY_BUDGET;
-        long sent = Time.MILLISECOND;
-        long arrival = sent + budget;
-        Tuner.Span span = t -> Math.max(Tuner.RATE_FLOOR, Math.max(base, t.minLoopSeen()));
-        for (boolean split : new boolean[] {false, true}) {
-            Tuner t = new Tuner();
-            Tuner.MinFilter loopMin = new Tuner.MinFilter();
-            t.arrived(0, 0, loopMin, span);
-            t.arrived(5_000_000, sent, loopMin, span); // 5 GB/s, 500 kB of old credit unused
-            t.sent(5_500_000, 5_000_000, 0, sent);
-            if (split) t.arrived(5_500_000, arrival, loopMin, span);
-            t.arrived(5_500_001, arrival, loopMin, span);
-            long rtt = Math.max(base, t.minLoopSeen());
-            assertEquals(500_000, (long) (t.maxRate() * Math.max(budget, Tuner.K * rtt) / 1e9));
-            assertEquals(-1, t.minLoopSeen());
-            assertFalse(loopMin.has());
+    @Test void aStalledSenderKeepsItsWindow() {
+        var t = new Tuner();
+        long w = 8 << 20, n = 10 << 20;
+        Tuner.Span interval = ignored -> 10 * MILLISECOND;
+        t.data(0, 1, 1, -1, 0, w, interval);
+        t.data(1, n, n - 1, -1, 100 * MILLISECOND, w, interval);
+        for (int i = 1; i <= 2; i++) {
+            t.delivery.outOfCredit(i * n);
+            t.data(i * n, (i + 1) * n, n, -1, 100 * MILLISECOND + i * 30L * SECOND, w, interval);
         }
+        assertEquals(0, t.maxRate());
+        assertFalse(t.delivery.ready(40 * MILLISECOND));
+    }
+
+    @Test void gapsAndDuplicatesCannotAdvanceEitherRate() {
+        var t = new Tuner();
+        Tuner.Span interval = ignored -> MILLISECOND;
+        t.data(0, 40, 16, 10, 0, 64, interval);
+        t.delivery.outOfCredit(40);
+        t.data(40, 40, 8, 50, 3 * MILLISECOND, 64, interval);
+        t.data(40, 40, 0, 70, 3 * MILLISECOND, 64, interval);
+        t.data(40, 41, 1, 80, MILLISECOND, 64, interval);
+        assertEquals(50, t.maxRttSeen());
+        assertEquals(0, t.maxRate());
+        t.data(40, 41, 1, 10, 3 * MILLISECOND, 64, interval);
+        assertEquals(1e9 / (3 * MILLISECOND), t.maxRate());
+        t.data(41, 103, 62, 10, 4 * MILLISECOND, 64, interval);
+        assertEquals(0, t.delivery.last());
+        t.data(103, 104, 1, 12, 8 * MILLISECOND, 64, interval);
+        assertEquals(12, t.maxRttSeen());
+        assertEquals(0, t.maxRate());
+        assertEquals(8000, t.delivery.last());
+        assertEquals(251, ConnFlow.updateThreshold(1001));
     }
 
     @Test
-    void onlyAMatchingBlockKnownAtSendTimeQualifiesBothScopes() throws Exception {
+    void oldBlockedReportsCountButOnlyTheCurrentLimitMakesCreditDue() throws Exception {
         checkBlocked(true, 0);
         checkBlocked(false, 0);
         checkBlocked(true, 1);
@@ -152,7 +218,7 @@ class TunerStaleRttTest {
             s.tuner.data(st, 0, limit / 4, 0, limit / 4, 0);
             // One byte of credit in each scope is below the regular update threshold.
             s.conn.releaseUnbuffered(1);
-            StreamRecv.growWindow(st, limit + 1);
+            StreamRecv.changeWindow(st, limit + 1);
             Frame blocked = new Frame();
             blocked.streamId = st.id;
             blocked.value = limit - gap;
@@ -165,8 +231,8 @@ class TunerStaleRttTest {
             assertEquals(waiting, s.ctl.maxData());
             RecordWriter writer = new RecordWriter();
             writer.init(new Batch(), Framing.BYTES, 65535, Session.DEFAULT_BATCH);
-            assertTrue(s.recv.writeMaxStreamData(writer, st, s.path(), 0));
-            s.conn.maxDataSent(limit + 1, writer);
+            assertTrue(s.recv.writeMaxStreamData(writer, st, s.path()));
+            s.conn.maxDataSent(limit + 1);
             writer.firstWrite().dispatched(0);
             if (!early) {
                 // Both updates are in flight. Only repeats cost a no-effect token.
@@ -189,79 +255,8 @@ class TunerStaleRttTest {
                     }
                 }
             }
-            long delay = 5 * Time.MILLISECOND;
-            assertTrue(s.conn.received(limit + 1 - s.conn.received()));
-            s.tuner.data(st, limit / 4, limit + 1, limit / 4, limit + 1 - limit / 4, delay);
-            long expected = waiting ? delay : -1;
-            assertEquals(expected, st.rcv.tune().minLoopSeen());
-            assertEquals(expected, s.conn.tuner().minLoopSeen());
-        } finally {
-            s.finishClose();
-        }
-    }
-
-    @Test
-    void aSameTickObservationExpiresWithItsRateInterval() {
-        Tuner tuner = new Tuner();
-        Tuner.Span span = t -> 10 * Time.MILLISECOND;
-        long now = 2 * Time.MILLISECOND;
-        assertEquals(-1, tuner.minLoopSeen());
-        tuner.sent(10, 10, 0, 0);
-        tuner.arrived(11, now, null, span);
-        assertEquals(now, tuner.minLoopSeen());
-        tuner.sent(20, 20, 0, now);
-        tuner.arrived(21, now, null, span);
-        assertEquals(0, tuner.minLoopSeen());
-
-        for (int i = 1; i <= 4; i++) {
-            now += 10 * Time.MILLISECOND;
-            tuner.arrived(21 + i, now, null, span);
-            assertEquals(i == 4 ? -1 : 0, tuner.minLoopSeen());
-        }
-        tuner.sent(30, 30, 0, now);
-        tuner.arrived(31, now + 2 * Time.MILLISECOND, null, span);
-        assertEquals(2 * Time.MILLISECOND, tuner.minLoopSeen());
-    }
-
-    @Test
-    void aBackwardClockReadingConsumesThePendingSampleWithoutUpdatingEitherFilter() {
-        Tuner tuner = new Tuner();
-        Tuner.MinFilter loopMin = new Tuner.MinFilter();
-        Tuner.Span span = t -> Time.MILLISECOND;
-        tuner.sent(1, 1, 0, 1000);
-        tuner.arrived(2, 900, loopMin, span);
-        tuner.arrived(3, 1200, loopMin, span);
-        assertEquals(-1, tuner.minLoopSeen());
-        assertFalse(loopMin.has());
-
-        tuner.sent(3, 3, 0, 1200);
-        tuner.arrived(4, 1700, loopMin, span);
-        tuner.sent(4, 4, 0, 2500);
-        tuner.arrived(5, 2000, loopMin, span);
-        assertEquals(500, tuner.minLoopSeen());
-        assertEquals(500, loopMin.value());
-    }
-
-    @Test void gapsDoNotCrossLimitsAndTrialsAreConsumedOnce() {
-        var t = new Tuner();
-        Tuner.Span span = ignored -> Time.MILLISECOND;
-        long ms = Time.MILLISECOND;
-        t.data(0, 500, 500, 1, 0, 1000, null, span);
-        t.data(500, 1000, 500, 1, ms, 1000, null, span);
-        t.sent(1000, 1000, 0, ms);
-        t.data(1000, 1000, 1, 9, 2 * ms, 1000, null, span);
-        assertEquals(9, t.maxRttSeen());
-        assertEquals(-1, t.minLoopSeen());
-        t.data(1000, 1000, 0, 19, 3 * ms, 1000, null, span);
-        t.data(1000, 1001, 1, 29, ms, 1000, null, span);
-        assertEquals(9, t.maxRttSeen());
-        t.data(1000, 1001, 1, 1, 5 * ms, 1000, null, span);
-        assertEquals(2, t.intervals());
-        assertEquals(4 * ms, t.minLoopSeen());
-        assertEquals(8000, t.proposal(1000, 1));
-        assertEquals(1000, t.proposal(1000, 1));
-        t.grew(2000, 1001, true, 5 * ms);
-        assertEquals(-1, t.minLoopSeen());
-        assertEquals(251, ConnFlow.updateThreshold(1001));
+            assertTrue(st.rcv.tune().delivery.blocked());
+            assertTrue(s.conn.tuner().delivery.blocked());
+        } finally { s.finishClose(); }
     }
 }

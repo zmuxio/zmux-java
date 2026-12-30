@@ -266,7 +266,7 @@ public abstract sealed class PipeStats permits io.zmux.internal.diag.PipeSnapsho
     public enum SettingSource { DEFAULT, LOCAL, PEER }
 
     /** Where an RTT estimate comes from. */
-    public enum RttSource { ACK, KERNEL, PING, CREDIT_LOOP }
+    public enum RttSource { ACK, KERNEL, PING }
 
     /** The peer's request for the outbound direction (PIPE_STATUS). */
     public record PeerRequest(long priority, boolean standby) {}
