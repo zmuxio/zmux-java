@@ -441,4 +441,28 @@ class PacketSendTest {
         assertEquals(1, l.counters().sentCapsules());
         assertTrue(l.datagrams.isEmpty());
     }
+
+    /** The session refers to a packet stream only while it holds packets, however the stream ends. */
+    @Test void aStreamIsListedOnlyWhileItHoldsPackets() throws Exception {
+        for (int packets : new int[] {0, 1, 3}) {
+            var l = new Link(true, -1, 65535, 0);
+            l.open();
+            var ended = l.st;
+            PacketSend.Flow flow = l.a.packets.flow(ended, l.maxPacket);
+            assertEquals(0, l.a.packets.listed(), "an idle stream");
+            for (int i = 0; i < packets; i++) l.trySend(i, 3000, DatagramMode.CAPSULE_ONLY);
+            l.open();
+            l.trySend(9, 3000, DatagramMode.CAPSULE_ONLY);
+            assertEquals(packets == 0 ? 1 : 2, l.a.packets.listed());
+            l.a.sending().reset(ended, 1);
+            l.pump();
+            assertEquals(0, flow.entries(), packets + " packets");
+            // A late packet is refused and lists nothing.
+            var late = PacketSend.Entry.packet(5, ByteBuffer.wrap(packet(5, 100)), true);
+            assertThrows(CoreException.class, () -> l.a.admitPacket(ended, late, 3000, l.options(DatagramSendOptions.INHERIT), DatagramMode.CAPSULE_ONLY, false));
+            assertTrue(l.a.packets.listed() <= 1, "an ended stream");
+            l.drain();
+            assertEquals(0, l.a.packets.listed(), "everything sent");
+        }
+    }
 }

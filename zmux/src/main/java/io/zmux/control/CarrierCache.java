@@ -538,13 +538,13 @@ public final class CarrierCache {
         private final EnumMap<SessionControl.Blocking, Long> suppressions = new EnumMap<>(SessionControl.Blocking.class);
         // The start opportunity last counted per demand owner and slot, counted once per opportunity. Owners are
         // weakly held: an ended demand owner's records go with it.
-        private final java.util.WeakHashMap<Object, java.util.Map<Long, Counted>> counted = new java.util.WeakHashMap<>();
+        private final java.util.WeakHashMap<Object, java.util.Map<Long, Long>> counted = new java.util.WeakHashMap<>();
 
         /** Records the opportunity as counted; false when it was already. */
         private boolean firstCount(StartOpportunity opportunity) {
-            var mark = new Counted(opportunity.epoch(), opportunity.started());
             var slots = counted.computeIfAbsent(opportunity.owner(), owner -> new java.util.HashMap<>());
-            return !mark.equals(slots.put(opportunity.slot(), mark));
+            Long epoch = slots.put(opportunity.slot(), opportunity.epoch());
+            return epoch == null || epoch != opportunity.epoch();
         }
 
         private void suppress(SessionControl.Blocking reason) { suppressions.compute(reason, (key, count) -> count == null ? 1 : increment(count)); }
@@ -979,15 +979,13 @@ public final class CarrierCache {
     }
 
     /**
-     * One start opportunity of a demand owner on a key: the owner's identity (a takeover keeps it), its plan epoch,
-     * how many starts of the key it made, and a slot telling apart the starts of one opportunity that wait at once
-     * (the further starts of an affinity quota behind its attempt); 0 otherwise.
+     * One start opportunity of a demand owner: the owner's identity (a takeover hands it on), its plan epoch, and a
+     * slot telling apart the starts of one opportunity that wait at once (the further starts of an affinity quota
+     * behind its attempt); 0 otherwise.
      */
-    record StartOpportunity(Object owner, long epoch, long started, long slot) {
+    record StartOpportunity(Object owner, long epoch, long slot) {
         StartOpportunity { Objects.requireNonNull(owner); }
     }
-
-    private record Counted(long epoch, long started) {}
 
     /**
      * Counts a blocked start once per (key, demand owner, opportunity): the one place of the once-per-opportunity
@@ -1011,6 +1009,12 @@ public final class CarrierCache {
             use(id, entry);
             evict(id);
         }
+    }
+
+    /** The owner's opportunity on the key ended: its next blocked start there counts again. */
+    synchronized void endOpportunity(Key id, Object owner) {
+        var entry = entries.get(id);
+        if (entry != null) entry.counted.remove(owner);
     }
 
     /**

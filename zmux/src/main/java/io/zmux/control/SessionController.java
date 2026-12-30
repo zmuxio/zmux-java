@@ -758,17 +758,16 @@ public final class SessionController implements AutoCloseable {
     record BlockedStart(Candidate candidate, CarrierCache.Suppression reason, Long retry) {}
 
     /** A demand owner's start opportunities, as a binding commit hands them on. */
-    private record Opportunities(Object identity, long epoch, java.util.Map<CarrierCache.Key, Long> started) {}
+    private record Opportunities(Object identity, long epoch) {}
 
     final class Owner {
         // The demand owner's start opportunities: it names them, the key owner's counter
-        // (CarrierCache.suppressStart) counts each once. An opportunity ends when the target revision changes, when
-        // the demand ends, or on its key when the key's start happened; rescans and wakes recheck it without opening
-        // a new one.
-        private Object starts = new Object(); // the identity in the key owner's counter; a takeover keeps it
+        // (CarrierCache.suppressStart) counts each once. All end when the target revision changes or the demand
+        // ends. The one on a key also ends when the key's start happened: the key owner then forgets it, so the
+        // demand keeps no count per key. Rescans and wakes recheck it without opening a new one.
+        private Object starts = new Object(); // the identity in the key owner's counter; a takeover hands it on
         private long epoch;
         private long plan = -1; // the target revision planned; a new one opens new opportunities
-        private final java.util.Map<CarrierCache.Key, Long> started = new java.util.HashMap<>();
         private int heldOpeners, heldCleanup;
 
         Occupancy occupancy() {
@@ -784,18 +783,21 @@ public final class SessionController implements AutoCloseable {
         void inheritOpportunities(Owner previous, SessionTarget from, SessionTarget to) {
             if (previous.cache() != cache || !from.groups().equals(to.groups()) || !from.replace().equals(to.replace())) return;
             long revision = to.revision();
-            var handed = previous.opportunities();
+            var handed = previous.handOver();
             synchronized (budget) {
                 starts = handed.identity();
                 epoch = handed.epoch();
                 plan = revision;
-                started.clear();
-                started.putAll(handed.started());
             }
         }
 
-        private Opportunities opportunities() {
-            synchronized (budget) { return new Opportunities(starts, epoch, java.util.Map.copyOf(started)); }
+        /** Gives the opportunities up: this owner goes on under a new identity. */
+        private Opportunities handOver() {
+            synchronized (budget) {
+                var handed = new Opportunities(starts, epoch);
+                starts = new Object();
+                return handed;
+            }
         }
 
         /**
@@ -808,13 +810,12 @@ public final class SessionController implements AutoCloseable {
                 if (revision == plan) return;
                 plan = revision;
                 epoch++;
-                started.clear();
             }
         }
 
         /** The key's start happened: its next blocked start is a new opportunity. */
         void started(CarrierCache.Key key) {
-            synchronized (budget) { started.merge(key, 1L, Long::sum); }
+            synchronized (budget) { cache.endOpportunity(key, starts); }
         }
 
         private CarrierCache cache() { return SessionController.this.cache; }
@@ -829,10 +830,7 @@ public final class SessionController implements AutoCloseable {
 
         /** The demand is met: its opportunities end. */
         void endOpportunities() {
-            synchronized (budget) {
-                epoch++;
-                started.clear();
-            }
+            synchronized (budget) { epoch++; }
         }
 
         void recoveryDemand(java.util.Set<Candidate> next) {
@@ -842,8 +840,8 @@ public final class SessionController implements AutoCloseable {
                 for (var key : wanted) if (recovery.add(key)) cache.recoveryDemand(key, this, true);
                 recovery.removeIf(key -> {
                     if (wanted.contains(key)) return false;
-                    started.merge(key, 1L, Long::sum); // the recovery demand ended: a later one is new
                     cache.recoveryDemand(key, this, false);
+                    cache.endOpportunity(key, starts); // a later recovery demand is new
                     return true;
                 });
             }
@@ -876,7 +874,7 @@ public final class SessionController implements AutoCloseable {
         void suppressDue(Candidate candidate, SessionControl.Blocking reason, long slot, long cutoff) {
             synchronized (budget) {
                 var key = key(candidate);
-                var opportunity = new CarrierCache.StartOpportunity(starts, epoch, started.getOrDefault(key, 0L), slot);
+                var opportunity = new CarrierCache.StartOpportunity(starts, epoch, slot);
                 boolean recovering = recovery.contains(key);
                 cache.suppressStart(key, opportunity, reason, recovering ? this : null, cutoff, recovering ? stagger : 0);
             }

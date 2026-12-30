@@ -198,6 +198,22 @@ public final class PeerReceiveQualityContractTest {
         batch.release();
     }
 
+    /** Bulk data that fills its records leaves room for the report that is due. */
+    @Test void aFullRecordLeavesRoomForAReport() throws Exception {
+        var test = new Case(Map.of());
+        test.now = 250_000 * US;
+        test.s.setNow(test.now);
+        test.seed(test.reportPath, 0, test.now);
+        var stream = test.s.streams().openStream(true);
+        test.s.sending().write(stream, ByteBuffer.allocate(200_000), false);
+        var batch = new Batch();
+        assertTrue(test.s.pollTransmit(0, 0, batch, 65536, test.now));
+        assertTrue(batch.bytes() > 65_000, "the record is not full: " + batch.bytes());
+        assertNull(test.quality.plan(test.now, FrameEncoder.MAX_QUALITY_SIZE), "the report is still due");
+        test.s.writeDone(batch, null, test.now);
+        batch.release();
+    }
+
     /** With shaping disabled a report goes as it would unshaped: the frozen accounts do not hold it back. */
     @Test void aDisabledShapingLeavesReportsUnshaped() throws Exception {
         var test = new Case(Map.of());

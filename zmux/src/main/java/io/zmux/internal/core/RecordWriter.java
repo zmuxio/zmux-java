@@ -83,6 +83,8 @@ final class RecordWriter {
     private long qualityAt;
     private boolean firstAttachmentRecord, qualityOpportunity;
     private int qualityStart, qualityBytes;
+    /** Bytes stream data leaves in the next record for a report that is due. */
+    private int reportRoom;
 
     /** shaping: the session's; a report in a record without a plan pays under it unless it is absent or disabled. */
     void peerQuality(PeerQuality reports, long now, boolean first, Shaping shaping) {
@@ -90,7 +92,14 @@ final class RecordWriter {
         qualityBudget = shaping == null || shaping.disabled() ? null : shaping;
         qualityAt = now;
         firstAttachmentRecord = first;
+        // Bulk data that fills every record would otherwise keep the reports back for good. The room holds the entries
+        // of several pipes; what does not fit stays due. With shaping the reports take the place of padding instead.
+        if (qualityBudget == null && !first && reports != null && reports.due(now)) {
+            reportRoom = Math.min(REPORT_ROOM, Math.min(recMax, budget) / 4);
+        }
     }
+
+    private static final int REPORT_ROOM = 256;
 
     private ArrayList<CoverResult> coverResults;
 
@@ -211,6 +220,7 @@ final class RecordWriter {
         pendingSplitHeader = stagedHistory = splitDataHeader = splitSizeBytes = 0;
         peerQuality = null;
         qualityBudget = null;
+        reportRoom = 0;
         if (coverResults != null) coverResults.clear();
         dataRoom = -1;
         shape = stopShape = null;
@@ -607,6 +617,7 @@ final class RecordWriter {
             endShaped(ps, report, merge);
         } else {
             if (report) writeQuality(bare, Long.MAX_VALUE, false);
+            reportRoom = 0;
             if (merge) merge(ps);
             flushPend(false);
         }
@@ -960,7 +971,7 @@ final class RecordWriter {
     /** Check the existing data gate before sampling a record for an eligible STREAM range. */
     int streamRoom(int header) {
         int ordinary = roomWithoutPlan() - header;
-        if (shape == null || ordinary <= 0) return ordinary;
+        if (shape == null || ordinary <= 0) return ordinary - reportRoom;
         if (shape.dataFit(this, ordinary) <= 0) return 0;
         return dataFit(room() - header);
     }

@@ -255,7 +255,7 @@ final class PeerQuality {
 
     /** The report a record with this much room carries, null when none is due or nothing fits. */
     Batch plan(long now, int room) {
-        if (room <= 0 || batchSequence == VarInt.MAX || (batchSequence != 0 && Time.sub(now, lastBatch) < Time.SECOND)) return null;
+        if (room <= 0 || !spaced(now)) return null;
         if (!fitsOne(now, Math.min(room, FrameEncoder.MAX_QUALITY_SIZE) - reportSize(batchSequence + 1, 1, 0, 0))) return null;
         var deliveries = dueDeliveries(now);
         var losses = dueLosses(now);
@@ -264,6 +264,13 @@ final class PeerQuality {
         batch.fill(batch.deliveries, deliveries);
         if (!lossesFirst) batch.fill(batch.losses, losses);
         return batch;
+    }
+
+    /** Whether a report could go now and there is something to report. */
+    boolean due(long now) { return spaced(now) && fitsOne(now, FrameEncoder.MAX_QUALITY_SIZE); }
+
+    private boolean spaced(long now) {
+        return batchSequence != VarInt.MAX && (batchSequence == 0 || Time.sub(now, lastBatch) >= Time.SECOND);
     }
 
     /**

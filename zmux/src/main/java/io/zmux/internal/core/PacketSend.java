@@ -141,6 +141,8 @@ public final class PacketSend {
         /** The largest capsule's encoded size: the bound of the committed, unsent bytes. */
         private int largest;
         private boolean dispatching;
+        /** Its index in {@link PacketSend#flows}; -1 while it holds nothing. */
+        private int listed = -1;
         /** Read from any thread; kept apart from the owner-only fields above. */
         final Counts counts = new Counts();
 
@@ -181,10 +183,14 @@ public final class PacketSend {
                     owner.datagrams.releaseCapsulePayload(consumed);
                 }
             }
-            gauge();
+            settle();
         }
 
-        private void gauge() { counts.values.set(PENDING_BYTES, queuedPayload + committedPayload); }
+        /** After a change of what the flow holds: its gauge, and its place among the owner's flows. */
+        private void settle() {
+            counts.values.set(PENDING_BYTES, queuedPayload + committedPayload);
+            owner.list(this);
+        }
 
         Counters snapshot() { return counts.snapshot(); }
     }
@@ -204,7 +210,8 @@ public final class PacketSend {
     private final SessionStats stats;
     private final Outbox outbox;
     private final LongSupplier clock;
-    private ArrayList<Flow> flows;
+    /** The flows that hold entries: an idle or ended stream leaves no reference here. */
+    private final ArrayList<Flow> flows = new ArrayList<>();
 
     private final Datagrams datagrams;
 
@@ -225,12 +232,30 @@ public final class PacketSend {
         if (f == null) {
             f = new Flow(this, st);
             st.packet(f);
-            if (flows == null) flows = new ArrayList<>();
-            flows.add(f);
         }
         f.largest = Math.max(f.largest, Capsule.MAX_DATAGRAM_HEADER + maxPacket);
         return f;
     }
+
+    /** Keeps f among the flows while it holds entries. */
+    private void list(Flow f) {
+        boolean holds = !f.queue.isEmpty() || f.staging != null || !f.committed.isEmpty();
+        if (holds == f.listed >= 0) return;
+        if (holds) {
+            f.listed = flows.size();
+            flows.add(f);
+            return;
+        }
+        Flow last = flows.removeLast();
+        if (last != f) {
+            flows.set(f.listed, last);
+            last.listed = f.listed;
+        }
+        f.listed = -1;
+    }
+
+    /** How many flows hold entries. */
+    int listed() { return flows.size(); }
 
     /** Counts a synchronous refusal of a packet. */
     void refused(Flow f, CoreException e, boolean capsule) {
@@ -271,9 +296,10 @@ public final class PacketSend {
         if (!e.finishMarker()) datagrams.admitCapsule(f, e);
         f.queue.add(e);
         f.queuedPayload += e.payload;
+        list(f);
         dispatch(f);
         if (e.queued() && !e.finishMarker()) f.count(QUEUED_CAPSULES);
-        f.gauge();
+        f.settle();
     }
 
     /** Drops the oldest try entry to make room: counted as queue overflow. */
@@ -301,7 +327,7 @@ public final class PacketSend {
         if (!e.finishMarker()) datagrams.removeCapsule(e);
         f.queuedPayload -= e.payload;
         release(e);
-        f.gauge();
+        f.settle();
         outbox.wake(e.waiter);
     }
 
@@ -387,7 +413,7 @@ public final class PacketSend {
         } finally {
             if (f.staging == null && f.queue.isEmpty()) send.cancelCapsuleWait(f);
             f.dispatching = false;
-            f.gauge();
+            f.settle();
         }
     }
 
@@ -415,19 +441,18 @@ public final class PacketSend {
         }
         while (!f.committed.isEmpty()) datagrams.releaseCapsule(f.committed.removeFirst()[1]);
         f.committedPayload = 0;
-        f.gauge();
+        f.settle();
     }
 
     /** The session ended: every queue ends with error. */
     void closeAll(CoreException error) {
-        if (flows != null) for (Flow f : flows) close(f, error);
+        while (!flows.isEmpty()) close(flows.getLast(), error);
     }
 
-    /** st is gone: its queue ends and the flow is forgotten (its counters stay readable). */
+    /** st is gone: its queue ends (its counters stay readable). */
     void discarded(Stream st) {
         Flow f = st.packet();
         if (f == null) return;
         close(f, CoreException.stream(StreamError.of(StreamError.Kind.CLOSED_LOCALLY, st.id)));
-        flows.remove(f);
     }
 }
